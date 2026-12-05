@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   AudioLines,
@@ -119,7 +119,30 @@ export function VoiceAuditionStudio({
   >({});
   const [approvalConfirmId, setApprovalConfirmId] = useState<string | null>(null);
   const [approvingId, setApprovingId] = useState<string | null>(null);
+  const [playbackSessions, setPlaybackSessions] = useState<
+    Record<
+      string,
+      {
+        playbackSessionId: string;
+        playbackToken: string;
+        blobUrl: string;
+        loading?: boolean;
+        completing?: boolean;
+      }
+    >
+  >({});
   const audioRefs = useRef<Record<string, HTMLAudioElement | null>>({});
+  const blobUrlsRef = useRef<Record<string, string>>({});
+
+  // Revoke all ephemeral Blob URLs cleanly on component unmount
+  useEffect(() => {
+    const map = blobUrlsRef.current;
+    return () => {
+      for (const url of Object.values(map)) {
+        URL.revokeObjectURL(url);
+      }
+    };
+  }, []);
 
   // NPC Assignment Form state
   const [npcName, setNpcName] = useState("");
@@ -347,7 +370,7 @@ export function VoiceAuditionStudio({
           tone: res.persistedToDb ? "success" : "warning",
           text: res.persistedToDb
             ? isId
-              ? `Mock Preview (Rp 0) dibuat & tersimpan ke Supabase private storage (${res.uploadedToPrivateStorage ? "signed URL aktif" : "inline fallback"}).`
+              ? `Mock Preview (Rp 0) dibuat & tersimpan ke Supabase private storage (${res.uploadedToPrivateStorage ? "server-verified playback aktif" : "inline fallback"}).`
               : `Mock Preview (Rp 0) generated & persisted to Supabase.`
             : isId
               ? "Mock Preview (Rp 0) siap diputar di sesi ini. Jalankan SQL Phase 2 setelah pemeriksaan untuk persistensi DB & private bucket."
@@ -364,15 +387,163 @@ export function VoiceAuditionStudio({
     }
   };
 
-  const handleMarkListened = (auditionId: string) => {
-    const now = new Date().toISOString();
-    setAuditions((prev) =>
-      prev.map((item) =>
-        item.id === auditionId && !item.listenedAt
-          ? { ...item, listenedAt: now }
-          : item
-      )
-    );
+  const handleStartVerifiedPlayback = async (auditionId: string) => {
+    setPlaybackSessions((prev) => ({
+      ...prev,
+      [auditionId]: {
+        playbackSessionId: prev[auditionId]?.playbackSessionId ?? "",
+        playbackToken: prev[auditionId]?.playbackToken ?? "",
+        blobUrl: prev[auditionId]?.blobUrl ?? "",
+        loading: true,
+      },
+    }));
+    setStatusMessage(null);
+    try {
+      // 1. Initialize server-side playback session (returns 256-bit token + clean URL without query params)
+      const res = await fetch(
+        `/api/voice/auditions/${encodeURIComponent(auditionId)}/playback`,
+        {
+          method: "POST",
+          cache: "no-store",
+          referrerPolicy: "no-referrer",
+          headers: { Accept: "application/json" },
+        }
+      );
+      const data = (await res.json()) as {
+        playbackSessionId?: string;
+        playbackToken?: string;
+        audioEndpointUrl?: string;
+        error?: string;
+      };
+      if (
+        !res.ok ||
+        !data.playbackSessionId ||
+        !data.playbackToken ||
+        !data.audioEndpointUrl
+      ) {
+        throw new Error(data.error ?? `HTTP ${res.status}`);
+      }
+
+      // 2. Fetch private audio bytes via HTTP headers ONLY (never token in query string) -> ephemeral Blob URL
+      const audioRes = await fetch(data.audioEndpointUrl, {
+        method: "GET",
+        cache: "no-store",
+        referrerPolicy: "no-referrer",
+        headers: {
+          "X-SHAA-Playback-Session": data.playbackSessionId,
+          "X-SHAA-Playback-Token": data.playbackToken,
+        },
+      });
+      if (!audioRes.ok) {
+        const errBody = (await audioRes.json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        throw new Error(errBody?.error ?? `HTTP ${audioRes.status}`);
+      }
+
+      const serverAccessedAt =
+        audioRes.headers.get("X-SHAA-Audio-Accessed-At") ?? new Date().toISOString();
+      const blob = await audioRes.blob();
+      const nextBlobUrl = URL.createObjectURL(blob);
+
+      // Revoke any prior Blob URL for this audition before storing the new one
+      const prevBlobUrl = blobUrlsRef.current[auditionId];
+      if (prevBlobUrl) {
+        URL.revokeObjectURL(prevBlobUrl);
+      }
+      blobUrlsRef.current[auditionId] = nextBlobUrl;
+
+      setPlaybackSessions((prev) => ({
+        ...prev,
+        [auditionId]: {
+          playbackSessionId: data.playbackSessionId!,
+          playbackToken: data.playbackToken!,
+          blobUrl: nextBlobUrl,
+          loading: false,
+        },
+      }));
+
+      // Record server-attested `audio_accessed_at` ONLY (playback NOT yet completed until `ended`)
+      setAuditions((prev) =>
+        prev.map((item) =>
+          item.id === auditionId && !item.audioAccessedAt
+            ? { ...item, audioAccessedAt: serverAccessedAt }
+            : item
+        )
+      );
+    } catch (err) {
+      setPlaybackSessions((prev) => {
+        const next = { ...prev };
+        delete next[auditionId];
+        return next;
+      });
+      setStatusMessage({
+        tone: "error",
+        text: err instanceof Error ? err.message : "Failed to initialize playback session",
+      });
+    }
+  };
+
+  const handlePlaybackEnded = async (auditionId: string) => {
+    const session = playbackSessions[auditionId];
+    if (!session?.playbackSessionId || !session.playbackToken || session.completing) {
+      return;
+    }
+
+    setPlaybackSessions((prev) => ({
+      ...prev,
+      [auditionId]: { ...session, completing: true },
+    }));
+
+    try {
+      const res = await fetch(
+        `/api/voice/auditions/${encodeURIComponent(auditionId)}/playback/complete`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({
+            playbackSessionId: session.playbackSessionId,
+            playbackToken: session.playbackToken,
+          }),
+        }
+      );
+      const data = (await res.json()) as {
+        audioAccessedAt?: string;
+        playbackCompletedAt?: string;
+        listenedAt?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.playbackCompletedAt) {
+        throw new Error(data.error ?? `HTTP ${res.status}`);
+      }
+      setAuditions((prev) =>
+        prev.map((item) =>
+          item.id === auditionId
+            ? {
+                ...item,
+                audioAccessedAt: data.audioAccessedAt ?? item.audioAccessedAt,
+                playbackCompletedAt: data.playbackCompletedAt ?? item.playbackCompletedAt,
+                listenedAt: data.listenedAt ?? data.playbackCompletedAt ?? item.listenedAt,
+              }
+            : item
+        )
+      );
+    } catch (err) {
+      setStatusMessage({
+        tone: "warning",
+        text:
+          err instanceof Error
+            ? err.message
+            : isId
+              ? "Server belum dapat memverifikasi penyelesaian pemutaran."
+              : "Server could not verify playback completion yet.",
+      });
+    } finally {
+      setPlaybackSessions((prev) => ({
+        ...prev,
+        [auditionId]: { ...session, completing: false },
+      }));
+    }
   };
 
   const handleReplay = (auditionId: string) => {
@@ -410,7 +581,6 @@ export function VoiceAuditionStudio({
     setStatusMessage(null);
 
     try {
-      const target = auditions.find((a) => a.id === auditionId);
       const res = await fetch(`/api/voice/auditions/${auditionId}/evaluate`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -418,7 +588,6 @@ export function VoiceAuditionStudio({
           scores: draft.scores,
           notes: draft.notes,
           decision: draft.decision,
-          listened: Boolean(target?.listenedAt) || true,
         }),
       });
       const data = (await res.json()) as {
@@ -426,7 +595,6 @@ export function VoiceAuditionStudio({
         overallScore?: number | null;
         evaluationNotes?: string;
         ownerDecision?: "pending" | "shortlisted" | "rejected";
-        listenedAt?: string | null;
         persistedToDb?: boolean;
         error?: string;
       };
@@ -444,7 +612,6 @@ export function VoiceAuditionStudio({
                   data.overallScore ?? computeAuditionOverallScore(draft.scores),
                 evaluationNotes: data.evaluationNotes ?? draft.notes,
                 ownerDecision: data.ownerDecision ?? draft.decision,
-                listenedAt: data.listenedAt ?? item.listenedAt ?? new Date().toISOString(),
               }
             : item
         )
@@ -1257,15 +1424,42 @@ export function VoiceAuditionStudio({
                                   {formatIdr(sample.actualCostIdr)}
                                 </span>
                               </div>
-                              {(sample.signedAudioUrl || sample.audioDataUrl) && (
-                                <audio
-                                  controls
-                                  preload="metadata"
-                                  src={sample.signedAudioUrl ?? sample.audioDataUrl ?? undefined}
-                                  onPlay={() => handleMarkListened(sample.id)}
-                                  className="w-full h-9"
-                                />
-                              )}
+                              {(() => {
+                                const activeSession = playbackSessions[sample.id];
+                                const pairSrc =
+                                  activeSession?.blobUrl ?? sample.audioDataUrl ?? null;
+                                if (pairSrc) {
+                                  return (
+                                    <audio
+                                      controls
+                                      preload="metadata"
+                                      src={pairSrc}
+                                      onEnded={() => handlePlaybackEnded(sample.id)}
+                                      className="w-full h-9"
+                                    />
+                                  );
+                                }
+                                if (sample.hasPrivateAudio) {
+                                  return (
+                                    <button
+                                      type="button"
+                                      disabled={activeSession?.loading}
+                                      onClick={() => handleStartVerifiedPlayback(sample.id)}
+                                      className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#E11D48]/20 hover:bg-[#E11D48]/30 border border-[#E11D48]/40 px-3 py-2 text-xs font-semibold text-white cursor-pointer"
+                                    >
+                                      <Play className="h-3.5 w-3.5" />
+                                      <span>
+                                        {activeSession?.loading
+                                          ? "..."
+                                          : isId
+                                            ? "Muat Sesi Audio Terverifikasi"
+                                            : "Load Verified Audio Session"}
+                                      </span>
+                                    </button>
+                                  );
+                                }
+                                return null;
+                              })()}
                             </div>
                           )
                       )}
@@ -1337,13 +1531,18 @@ export function VoiceAuditionStudio({
             ) : (
               <div className="space-y-4">
                 {filteredAuditions.map((item) => {
-                  const audioSrc = item.signedAudioUrl ?? item.audioDataUrl ?? null;
+                  const activeSession = playbackSessions[item.id];
+                  const audioSrc =
+                    activeSession?.blobUrl ?? item.audioDataUrl ?? null;
                   const isMascot =
                     item.characterSlug === "neoz" ||
                     item.characterSlug === "vara" ||
                     item.characterSlug === "yuji";
+                  const playbackVerifiedCompleted = Boolean(
+                    item.audioAccessedAt && item.playbackCompletedAt && item.listenedAt
+                  );
                   const canApprove =
-                    isMascot && !item.isMockPreview && Boolean(item.listenedAt);
+                    isMascot && !item.isMockPreview && playbackVerifiedCompleted;
                   const draft = evalDrafts[item.id];
                   const isEvalOpen = expandedEvalId === item.id;
 
@@ -1382,8 +1581,8 @@ export function VoiceAuditionStudio({
                                 : "Live MP3 · Kiosapi.id"}
                             </span>
                             <span className="text-[10px] px-2 py-0.5 rounded bg-white/[0.04] text-gray-400">
-                              {item.signedAudioUrl
-                                ? "Private Storage Signed URL"
+                              {item.hasPrivateAudio
+                                ? "Private Storage (Session-Verified)"
                                 : "Session Mock Buffer"}
                             </span>
                           </div>
@@ -1427,7 +1626,7 @@ export function VoiceAuditionStudio({
                               controls
                               preload="metadata"
                               src={audioSrc}
-                              onPlay={() => handleMarkListened(item.id)}
+                              onEnded={() => handlePlaybackEnded(item.id)}
                               className="w-full h-9"
                             />
                             <button
@@ -1439,11 +1638,29 @@ export function VoiceAuditionStudio({
                               <span>{isId ? "Ulang" : "Replay"}</span>
                             </button>
                           </>
+                        ) : item.hasPrivateAudio ? (
+                          <button
+                            type="button"
+                            disabled={activeSession?.loading}
+                            onClick={() => handleStartVerifiedPlayback(item.id)}
+                            className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-[#E11D48] hover:bg-[#F43F5E] disabled:opacity-50 text-xs font-bold text-white cursor-pointer"
+                          >
+                            <Play className="h-3.5 w-3.5" />
+                            <span>
+                              {activeSession?.loading
+                                ? isId
+                                  ? "Membuat Sesi Playback..."
+                                  : "Starting Playback Session..."
+                                : isId
+                                  ? "Mulai Sesi Pemutaran Terverifikasi"
+                                  : "Start Verified Playback Session"}
+                            </span>
+                          </button>
                         ) : (
                           <p className="text-xs text-gray-400">
                             {isId
-                              ? "Signed URL private audio bucket tidak tersedia pada sesi ini."
-                              : "Private audio bucket signed URL unavailable in this session."}
+                              ? "Audio private Storage belum tersedia pada sesi ini."
+                              : "Private Storage audio is unavailable in this session."}
                           </p>
                         )}
                       </div>
@@ -1459,16 +1676,24 @@ export function VoiceAuditionStudio({
                           </span>
                           <span
                             className={
-                              item.listenedAt ? "text-emerald-300" : "text-amber-300"
+                              playbackVerifiedCompleted
+                                ? "text-emerald-300"
+                                : item.audioAccessedAt
+                                  ? "text-sky-300"
+                                  : "text-amber-300"
                             }
                           >
-                            {item.listenedAt
+                            {playbackVerifiedCompleted
                               ? isId
-                                ? "✓ Sudah didengarkan"
-                                : "✓ Listened"
-                              : isId
-                                ? "Belum didengarkan"
-                                : "Not yet listened"}
+                                ? "✓ Pemutaran selesai (terverifikasi server)"
+                                : "✓ Playback completed (server-verified)"
+                              : item.audioAccessedAt
+                                ? isId
+                                  ? "● Audio diakses (belum selesai diputar)"
+                                  : "● Audio accessed (not yet completed)"
+                                : isId
+                                  ? "Belum diakses"
+                                  : "Not yet accessed"}
                           </span>
                         </div>
 
@@ -1502,12 +1727,12 @@ export function VoiceAuditionStudio({
                               title={
                                 item.isMockPreview
                                   ? isId
-                                    ? "Mock preview tidak dapat dikunci sebagai Voice ID resmi. Dengarkan sampel MP3 live Kiosapi.id terlebih dahulu."
-                                    : "Mock preview cannot be locked as a permanent Voice ID. Listen to a live Kiosapi.id MP3 first."
-                                  : !item.listenedAt
+                                    ? "Mock preview tidak dapat dikunci sebagai Voice ID resmi. Putar sampel MP3 live Kiosapi.id hingga selesai terlebih dahulu."
+                                    : "Mock preview cannot be locked as a permanent Voice ID. Play a live Kiosapi.id MP3 to completion first."
+                                  : !playbackVerifiedCompleted
                                     ? isId
-                                      ? "Dengarkan audio terlebih dahulu sebelum mengunci."
-                                      : "Listen to the sample first before locking."
+                                      ? "Selesaikan pemutaran audio melalui sesi playback terverifikasi server terlebih dahulu (akses audio saja tidak cukup)."
+                                      : "Complete playback through a server-verified playback session first (accessing audio alone is not sufficient)."
                                     : undefined
                               }
                               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
@@ -1690,8 +1915,8 @@ export function VoiceAuditionStudio({
               </p>
               <p className="text-gray-400 leading-relaxed">
                 {isId
-                  ? "Voice ID untuk Neoz, Vara, dan Yuji TIDAK PERNAH dikunci secara otomatis. Setiap karakter utama wajib menggunakan Voice ID berbeda, melalui audisi MP3 live yang didengarkan pemilik, dan setiap pembaruan otomatis menaikkan Voice Version tanpa menimpa versi lama."
-                  : "Voice IDs for Neoz, Vara, and Yuji are NEVER locked automatically. Each main character requires a distinct Voice ID approved by the owner after listening to live MP3 auditions, with automatic Voice Version Protection."}
+                  ? "Voice ID untuk Neoz, Vara, dan Yuji TIDAK PERNAH dikunci secara otomatis. Setiap karakter utama wajib menggunakan Voice ID berbeda, melalui sampel MP3 live yang selesai diputar pada sesi playback terverifikasi server, dan setiap pembaruan otomatis membuat Voice Version baru tanpa mengubah seluruh isi versi historis. Batasan teknis: verifikasi playback memastikan pengiriman audio privat, token sesi valid, dan durasi pemutaran selesai — namun sistem web tidak dapat membuktikan secara fisik apakah manusia benar-benar mendengarkan, sehingga persetujuan eksplisit pemilik tetap wajib."
+                  : "Voice IDs for Neoz, Vara, and Yuji are NEVER locked automatically. Each main character requires a distinct Voice ID, a live MP3 sample completing a server-verified playback session, and full-row immutable Voice Version Protection. Technical limitation: server-verified playback confirms authenticated private audio delivery, valid session tokens, and completed playback duration — no web system can physically prove human attentiveness, so explicit owner confirmation remains mandatory."}
               </p>
             </div>
           </div>

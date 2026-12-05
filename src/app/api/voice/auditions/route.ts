@@ -1,7 +1,11 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { ProviderError } from "@/lib/providers";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
-import { PAID_VOICE_GENERATION_ENABLED, type RunAuditionInput } from "@/lib/voice";
+import {
+  assertNoClientUserIdOverride,
+  PAID_VOICE_GENERATION_ENABLED,
+  type RunAuditionInput,
+} from "@/lib/voice";
 import {
   loadVoiceStudioState,
   runAndPersistVoiceAudition,
@@ -53,6 +57,19 @@ export async function POST(request: NextRequest) {
   } catch {
     return NextResponse.json(
       { error: "Invalid JSON request payload." },
+      { status: 400 }
+    );
+  }
+
+  // Reject any client attempt to pass or tamper with `user_id`
+  try {
+    assertNoClientUserIdOverride(body);
+  } catch (err) {
+    return NextResponse.json(
+      {
+        error: err instanceof Error ? err.message : "user_id cannot be set by client.",
+        code: "VALIDATION_ERROR",
+      },
       { status: 400 }
     );
   }

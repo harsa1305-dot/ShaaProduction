@@ -148,9 +148,13 @@ describe("Phase 1 — Supabase SQL Migration Security & Schema Integrity", () =>
     }
   });
 
-  it("enforces strict RLS, revokes anon access, and avoids deprecated auth.role()", () => {
+  it("enforces strict RLS, revokes public & anon access before granting authenticated, and avoids deprecated auth.role()", () => {
     expect(sql).toContain("enable row level security");
+    expect(sql).toContain("revoke all on table public.%I from public");
     expect(sql).toContain("revoke all on table public.%I from anon");
+    expect(sql.indexOf("revoke all on table public.%I from public")).toBeLessThan(
+      sql.indexOf("grant select, insert, update, delete on table public.%I to authenticated")
+    );
     expect(sql).toContain("to authenticated");
     expect(sql).toContain("(select auth.uid())");
     expect(sql).toContain("with check");

@@ -575,7 +575,7 @@ do $$
 declare
   tbl text;
 begin
-  -- Revoke all access from anon across all 20 tables
+  -- Revoke all access from public & anon across all 20 tables before granting to authenticated
   foreach tbl in array array[
     'users',
     'user_settings',
@@ -600,6 +600,7 @@ begin
   ]
   loop
     execute format('alter table public.%I enable row level security;', tbl);
+    execute format('revoke all on table public.%I from public;', tbl);
     execute format('revoke all on table public.%I from anon;', tbl);
     execute format('grant select, insert, update, delete on table public.%I to authenticated;', tbl);
   end loop;

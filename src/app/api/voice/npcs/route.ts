@@ -1,7 +1,10 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { ProviderError } from "@/lib/providers";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
-import type { CreateNpcVoiceAssignmentInput } from "@/lib/voice";
+import {
+  assertNoClientUserIdOverride,
+  type CreateNpcVoiceAssignmentInput,
+} from "@/lib/voice";
 import {
   createAndPersistNpcVoiceAssignment,
   loadVoiceStudioState,
@@ -60,6 +63,7 @@ export async function POST(request: NextRequest) {
   }
 
   try {
+    assertNoClientUserIdOverride(body);
     const result = await createAndPersistNpcVoiceAssignment(auth.ownerId, body);
     return NextResponse.json(result, { status: 201 });
   } catch (err) {

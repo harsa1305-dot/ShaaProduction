@@ -2,15 +2,18 @@ import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { ProviderError } from "@/lib/providers";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { assertNoClientUserIdOverride } from "@/lib/voice";
 import { approveMascotVoiceInBible } from "@/lib/voice/voice-repository";
 
-const approveRequestSchema = z.object({
-  targetMascot: z.enum(["neoz", "vara", "yuji"]),
-  auditionId: z.string().uuid(),
-  candidateVoiceId: z.string().trim().min(1),
-  candidateModelId: z.enum(["minimax/speech-2.8-turbo", "minimax/speech-2.8-hd"]),
-  ownerExplicitlyApproved: z.boolean(),
-});
+const approveRequestSchema = z
+  .object({
+    targetMascot: z.enum(["neoz", "vara", "yuji"]),
+    auditionId: z.string().uuid(),
+    candidateVoiceId: z.string().trim().min(1),
+    candidateModelId: z.enum(["minimax/speech-2.8-turbo", "minimax/speech-2.8-hd"]),
+    ownerExplicitlyApproved: z.boolean(),
+  })
+  .strict();
 
 export async function POST(request: NextRequest) {
   const supabase = await createSupabaseServerClient();
@@ -34,6 +37,18 @@ export async function POST(request: NextRequest) {
     json = await request.json();
   } catch {
     return NextResponse.json({ error: "Invalid JSON payload." }, { status: 400 });
+  }
+
+  try {
+    assertNoClientUserIdOverride(json);
+  } catch (err) {
+    return NextResponse.json(
+      {
+        error: err instanceof Error ? err.message : "user_id cannot be set by client.",
+        code: "VALIDATION_ERROR",
+      },
+      { status: 400 }
+    );
   }
 
   const parsed = approveRequestSchema.safeParse(json);

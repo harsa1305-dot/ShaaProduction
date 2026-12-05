@@ -63,10 +63,124 @@ export interface AuditionSampleRecord {
   evaluationScores: AuditionEvaluationScores;
   overallScore: number | null;
   evaluationNotes: string;
+  /** Server timestamp when private Storage audio bytes were streamed via a valid playback session. */
+  audioAccessedAt: string | null;
+  /** Server timestamp when a valid playback session passed completion validation (after `ended` + min duration). */
+  playbackCompletedAt: string | null;
+  /** Mirror of `playbackCompletedAt` kept for compatibility; NEVER stamped on audio access alone. */
   listenedAt: string | null;
   ownerDecision: "pending" | "shortlisted" | "approved" | "rejected";
   createdAt: string;
 }
+
+/**
+ * Exhaustive list of all 27 non-`updated_at` columns on `public.voice_profiles`
+ * (21 from Phase 1 + 6 from Phase 2). When `is_locked = true` or `approved_status = 'approved'`,
+ * NONE of these columns may be altered in-place; only technical `updated_at` may change.
+ */
+export const VOICE_PROFILE_IMMUTABLE_COLUMNS = [
+  "id",
+  "user_id",
+  "character_id",
+  "version",
+  "is_locked",
+  "provider",
+  "provider_voice_id",
+  "language",
+  "pitch",
+  "timbre",
+  "resonance",
+  "articulation",
+  "tempo",
+  "intonation",
+  "characteristics",
+  "laugh_style",
+  "cry_style",
+  "shout_style",
+  "whisper_style",
+  "approved_at",
+  "created_at",
+  "character_name",
+  "model_id",
+  "approved_status",
+  "personality_profile",
+  "is_recurring_npc",
+  "series_id",
+] as const;
+
+/**
+ * Mirrors PostgreSQL `protect_locked_voice_profiles()` full-row immutability semantics:
+ * rejects modifying ANY column other than technical `updated_at` on a locked/approved row,
+ * and rejects changing `user_id` on any row.
+ */
+export function assertLockedVoiceProfileRowUpdateAllowed(
+  oldRow: Record<string, unknown>,
+  newRow: Record<string, unknown>
+): void {
+  if (JSON.stringify(newRow.user_id ?? null) !== JSON.stringify(oldRow.user_id ?? null)) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: "Ownership Protection: user_id on voice_profiles cannot be changed.",
+    });
+  }
+
+  const isImmutable =
+    oldRow.is_locked === true || oldRow.approved_status === "approved";
+  if (!isImmutable) return;
+
+  const allKeys = new Set([...Object.keys(oldRow), ...Object.keys(newRow)]);
+  for (const key of allKeys) {
+    if (key === "updated_at") continue;
+    const oldVal = JSON.stringify(oldRow[key] ?? null);
+    const newVal = JSON.stringify(newRow[key] ?? null);
+    if (oldVal !== newVal) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: `Voice Version Protection: locked/approved voice_profiles column '${key}' is immutable. Create a new version instead.`,
+      });
+    }
+  }
+}
+
+export function assertLockedVoiceProfileDeleteAllowed(
+  oldRow: Record<string, unknown>
+): void {
+  if (oldRow.is_locked === true || oldRow.approved_status === "approved") {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message:
+        "Voice Version Protection: locked or approved voice_profiles rows cannot be deleted.",
+    });
+  }
+}
+
+/**
+ * Computes minimum elapsed wall-clock milliseconds required between server-verified
+ * `audio_accessed_at` and server-verified `playback_completed_at` (~70% of clip duration,
+ * clamped between 500ms and 30,000ms) so instant completion spoofing after fetch is blocked.
+ */
+export function computeMinimumPlaybackMs(
+  durationSeconds: number | null | undefined
+): number {
+  const safeDuration =
+    typeof durationSeconds === "number" && Number.isFinite(durationSeconds) && durationSeconds > 0
+      ? durationSeconds
+      : 1.2;
+  return Math.max(500, Math.min(Math.round(safeDuration * 700), 30_000));
+}
+
+export const playbackCompletionSchema = z
+  .object({
+    playbackSessionId: z.string().uuid(),
+    playbackToken: z.string().trim().min(32).max(128),
+  })
+  .strict();
 
 export interface VoiceIdentityBibleEntry {
   characterSlug: MascotSlug;
@@ -250,6 +364,8 @@ export async function executeVoiceAudition(
       evaluationScores: {},
       overallScore: null,
       evaluationNotes: "",
+      audioAccessedAt: null,
+      playbackCompletedAt: null,
       listenedAt: null,
       ownerDecision: "pending", // NEVER auto-approved!
       createdAt: new Date().toISOString(),
@@ -303,6 +419,8 @@ export async function executeVoiceAudition(
     evaluationScores: {},
     overallScore: null,
     evaluationNotes: "",
+    audioAccessedAt: null,
+    playbackCompletedAt: null,
     listenedAt: null,
     ownerDecision: "pending",
     createdAt: new Date().toISOString(),
@@ -311,16 +429,43 @@ export async function executeVoiceAudition(
   return { record, audioBytes: mockAudio.bytes };
 }
 
-export const auditionEvaluationSchema = z.object({
-  scores: z.record(z.string(), z.number().int().min(1).max(5)),
-  notes: z.string().trim().max(1000).default(""),
-  decision: z.enum(["pending", "shortlisted", "rejected"]).default("shortlisted"),
-  listened: z.boolean().default(true),
-});
+/**
+ * Rejects any client request payload attempting to inject or override `user_id` / `userId`.
+ * Ownership MUST always derive strictly from the verified server-side Supabase Auth session.
+ */
+export function assertNoClientUserIdOverride(rawBody: unknown): void {
+  if (!rawBody || typeof rawBody !== "object") return;
+  const obj = rawBody as Record<string, unknown>;
+  if ("user_id" in obj || "userId" in obj) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message:
+        "Ownership violation: client payloads cannot specify or modify user_id. Owner identity is derived strictly from the authenticated server session.",
+    });
+  }
+}
 
+export const auditionEvaluationSchema = z
+  .object({
+    scores: z.record(z.string(), z.number().int().min(1).max(5)),
+    notes: z.string().trim().max(1000).default(""),
+    decision: z.enum(["pending", "shortlisted", "rejected"]).default("shortlisted"),
+  })
+  .strict();
+
+/**
+ * Validates 7-criteria evaluation ratings & notes.
+ * SECURITY: Never accepts or trusts browser-supplied `listened` / `listened_at`,
+ * `is_mock_preview`, `user_id`, or `owner_decision: "approved"`.
+ * `listened_at` is recorded exclusively by the server-side private audio playback endpoint.
+ */
 export function validateAndComputeAuditionEvaluation(
-  input: z.input<typeof auditionEvaluationSchema>
+  input: unknown
 ) {
+  assertNoClientUserIdOverride(input);
+
   const parsed = auditionEvaluationSchema.safeParse(input);
   if (!parsed.success) {
     throw new ProviderError({
@@ -344,28 +489,44 @@ export function validateAndComputeAuditionEvaluation(
     overallScore: computeAuditionOverallScore(cleanScores),
     evaluationNotes: parsed.data.notes,
     ownerDecision: parsed.data.decision,
-    listenedAt: parsed.data.listened ? new Date().toISOString() : null,
   };
 }
 
 /**
  * Validates strict Voice Identity Bible approval rules for main mascots (Neoz, Vara, Yuji):
  * 1. Explicit owner confirmation is mandatory (NEVER auto-locked).
- * 2. Owner must have listened to a real (non-mock) audition sample before permanent lock.
- * 3. Neoz, Vara, and Yuji MUST each have DISTINCT approved Voice IDs.
- * 4. Voice Version Protection: preserves prior locked version by incrementing version number.
+ * 2. Sample MUST NOT be a mock preview.
+ * 3. Provider MUST be verified (`kiosapi_id`) and model MUST be verified (`minimax/speech-2.8-turbo` or `hd`).
+ * 4. Voice ID MUST be one of the 9 verified Indonesian presets.
+ * 5. Audio sample MUST live in private Storage bucket `audio` under `{ownerId}/...` AND exist on Storage.
+ * 6. Audio MUST have been streamed via a server playback session (`audioAccessedServerVerified`) AND
+ *    completed server-validated playback (`playbackCompletedServerVerified` & `completedPlaybackSessionVerified`).
+ *    HONEST TECHNICAL LIMITATION: Server-verified playback confirms authenticated private audio delivery,
+ *    token-bound playback session completion, and minimum elapsed duration — no web application can prove
+ *    with physical certainty that a human listened attentively (e.g., muted speakers), which is why explicit
+ *    owner confirmation remains mandatory.
+ * 7. Neoz, Vara, and Yuji MUST each have DISTINCT approved Voice IDs.
+ * 8. Voice Version Protection: preserves prior locked version by creating a new version (`v + 1`).
  */
 export function validateMascotVoiceApproval(params: {
+  ownerId: string;
   targetMascot: MascotSlug;
+  auditionProvider: string;
   candidateVoiceId: string;
   candidateModelId: KiosApiIdTtsModelId;
   isMockSample: boolean;
-  ownerListened: boolean;
+  storageBucket: string;
+  storagePath: string | null;
+  storageFileVerified: boolean;
+  audioAccessedServerVerified: boolean;
+  playbackCompletedServerVerified: boolean;
+  completedPlaybackSessionVerified: boolean;
   ownerExplicitlyApproved: boolean;
   existingBible: VoiceIdentityBibleEntry[];
 }): {
   approved: true;
   nextVersion: number;
+  requiresNewVersionInsert: boolean;
   voiceId: KiosApiIdIndonesianVoiceId;
   modelId: KiosApiIdTtsModelId;
 } {
@@ -385,17 +546,28 @@ export function validateMascotVoiceApproval(params: {
       code: "VALIDATION_ERROR",
       retryable: false,
       message:
-        "Cannot lock a permanent Voice ID from a mock preview sample. Listen to a live Kiosapi.id MP3 audition first.",
+        "Cannot lock a permanent Voice ID from a mock preview sample. Play a live Kiosapi.id MP3 audition to completion first.",
     });
   }
 
-  if (!params.ownerListened) {
+  if (params.auditionProvider !== "kiosapi_id") {
     throw new ProviderError({
       provider: "kiosapi_id",
       code: "VALIDATION_ERROR",
       retryable: false,
-      message:
-        "Owner must listen to the audition audio sample before approving and locking the Voice ID.",
+      message: `Unverified audition provider '${params.auditionProvider}'. Live Kiosapi.id synthesis is required for approval.`,
+    });
+  }
+
+  if (
+    params.candidateModelId !== "minimax/speech-2.8-turbo" &&
+    params.candidateModelId !== "minimax/speech-2.8-hd"
+  ) {
+    throw new ProviderError({
+      provider: "kiosapi_id",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: `Unverified TTS model '${params.candidateModelId}'. Only MiniMax Speech 2.8 Turbo or HD is permitted.`,
     });
   }
 
@@ -405,6 +577,54 @@ export function validateMascotVoiceApproval(params: {
       code: "VALIDATION_ERROR",
       retryable: false,
       message: `Voice ID '${params.candidateVoiceId}' is not in the verified Kiosapi.id Indonesian preset list.`,
+    });
+  }
+
+  if (
+    params.storageBucket !== VOICE_AUDIO_STORAGE_BUCKET ||
+    !params.storagePath ||
+    params.storagePath.includes("..") ||
+    !params.storagePath.startsWith(`${params.ownerId}/`)
+  ) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message:
+        "Audition sample must be stored in owner-scoped private Supabase Storage (`audio` bucket) before approval.",
+    });
+  }
+
+  if (!params.storageFileVerified) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message:
+        "Audition audio file could not be verified in private Supabase Storage. Approval denied.",
+    });
+  }
+
+  if (!params.audioAccessedServerVerified) {
+    throw new ProviderError({
+      provider: "kiosapi_id",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message:
+        "Audition audio has not been accessed via a verified server playback session yet.",
+    });
+  }
+
+  if (
+    !params.playbackCompletedServerVerified ||
+    !params.completedPlaybackSessionVerified
+  ) {
+    throw new ProviderError({
+      provider: "kiosapi_id",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message:
+        "Server-verified playback completion is required before approving and locking the Voice ID. Accessing audio alone is not sufficient; finish playback through the studio player first.",
     });
   }
 
@@ -428,11 +648,15 @@ export function validateMascotVoiceApproval(params: {
   const current = params.existingBible.find(
     (entry) => entry.characterSlug === params.targetMascot
   );
-  const nextVersion = current?.isLocked ? current.voiceVersion + 1 : current?.voiceVersion ?? 1;
+  const requiresNewVersionInsert = Boolean(current?.isLocked);
+  const nextVersion = requiresNewVersionInsert
+    ? (current?.voiceVersion ?? 1) + 1
+    : current?.voiceVersion ?? 1;
 
   return {
     approved: true,
     nextVersion,
+    requiresNewVersionInsert,
     voiceId: params.candidateVoiceId,
     modelId: params.candidateModelId,
   };

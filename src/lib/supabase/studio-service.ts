@@ -280,7 +280,9 @@ export async function bootstrapOwnerStudioData(owner: OwnerProfile): Promise<{
         approved_at: null,
       }));
 
-      await supabase
+      // Writes to voice_profiles use server-only service_role (admin) because
+      // authenticated clients are strictly read-only (SELECT) on voice_profiles.
+      await admin
         .from("voice_profiles")
         .upsert(voiceRows, { onConflict: "character_id,version,language", ignoreDuplicates: true });
     }

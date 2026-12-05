@@ -6,10 +6,14 @@ import {
   KiosApiIdVoiceAdapter,
 } from "@/lib/providers/audio-adapter";
 import {
+  assertLockedVoiceProfileDeleteAllowed,
+  assertLockedVoiceProfileRowUpdateAllowed,
+  assertNoClientUserIdOverride,
   AUDITION_EVALUATION_CRITERIA,
   AUDITION_SCRIPTS,
   buildAuditionStoragePath,
   buildInitialMascotVoiceBible,
+  computeMinimumPlaybackMs,
   executeVoiceAudition,
   generateMockPreviewAudioWav,
   getAuditionScriptForCharacter,
@@ -24,6 +28,7 @@ import {
   validateNpcVoiceAssignment,
   VERIFIED_INDONESIAN_VOICE_PRESETS,
   VOICE_AUDIO_STORAGE_BUCKET,
+  VOICE_PROFILE_IMMUTABLE_COLUMNS,
   VOICE_TTS_MODELS,
   type NpcVoiceAssignmentRecord,
   type VoiceIdentityBibleEntry,
@@ -320,7 +325,7 @@ describe("Phase 2 — Zero-Cost Safety Gate & Mocked Audition Execution", () => 
 });
 
 describe("Phase 2 — 7-Criteria Evaluation & Voice Identity Bible Guards", () => {
-  it("computes accurate 7-criteria evaluation average and validates score ranges", () => {
+  it("computes accurate 7-criteria evaluation average, validates ranges, and rejects browser listened/user_id tampering", () => {
     expect(AUDITION_EVALUATION_CRITERIA).toHaveLength(7);
 
     const evaluated = validateAndComputeAuditionEvaluation({
@@ -336,14 +341,36 @@ describe("Phase 2 — 7-Criteria Evaluation & Voice Identity Bible Guards", () =
       },
       notes: "Artikulasi sangat natural dan berwibawa untuk Neoz.",
       decision: "shortlisted",
-      listened: true,
     });
 
     // (5+4+5+5+4+5+4)/7 = 32/7 = 4.5714 -> 4.57
     expect(evaluated.overallScore).toBe(4.57);
     expect(Object.keys(evaluated.evaluationScores)).toHaveLength(7);
     expect(evaluated.ownerDecision).toBe("shortlisted");
-    expect(evaluated.listenedAt).not.toBeNull();
+    expect("listenedAt" in evaluated).toBe(false);
+
+    // Rejects browser-supplied listened / listened_at / owner_decision:approved / user_id
+    expect(() =>
+      validateAndComputeAuditionEvaluation({
+        scores: { clarity: 5 },
+        listened: true,
+      })
+    ).toThrow();
+    expect(() =>
+      validateAndComputeAuditionEvaluation({
+        scores: { clarity: 5 },
+        decision: "approved",
+      })
+    ).toThrow();
+    expect(() =>
+      validateAndComputeAuditionEvaluation({
+        scores: { clarity: 5 },
+        user_id: "attacker-uuid",
+      })
+    ).toThrow(/Ownership violation/i);
+    expect(() => assertNoClientUserIdOverride({ userId: "attacker-uuid" })).toThrow(
+      /Ownership violation/i
+    );
 
     expect(() =>
       validateAndComputeAuditionEvaluation({
@@ -352,7 +379,7 @@ describe("Phase 2 — 7-Criteria Evaluation & Voice Identity Bible Guards", () =
     ).toThrow();
   });
 
-  it("starts Neoz, Vara, Yuji strictly unlocked and enforces every approval protection guard", () => {
+  it("starts Neoz, Vara, Yuji strictly unlocked and enforces all 7 approval protection guards", () => {
     const bible = buildInitialMascotVoiceBible();
     expect(bible).toHaveLength(3);
     for (const entry of bible) {
@@ -362,59 +389,95 @@ describe("Phase 2 — 7-Criteria Evaluation & Voice Identity Bible Guards", () =
       expect(entry.approvedAt).toBeNull();
     }
 
+    const baseValidApproval = {
+      ownerId: "owner-uuid-1",
+      targetMascot: "neoz" as const,
+      auditionProvider: "kiosapi_id",
+      candidateVoiceId: "Indonesian_ReservedYoungMan",
+      candidateModelId: "minimax/speech-2.8-turbo" as const,
+      isMockSample: false,
+      storageBucket: "audio",
+      storagePath:
+        "owner-uuid-1/auditions/neoz/speech-2.8-turbo-Indonesian_ReservedYoungMan-1765000000000.mp3",
+      storageFileVerified: true,
+      audioAccessedServerVerified: true,
+      playbackCompletedServerVerified: true,
+      completedPlaybackSessionVerified: true,
+      ownerExplicitlyApproved: true,
+      existingBible: bible,
+    };
+
     // Guard 1: Rejects auto-lock without explicit owner approval
     expect(() =>
       validateMascotVoiceApproval({
-        targetMascot: "neoz",
-        candidateVoiceId: "Indonesian_ReservedYoungMan",
-        candidateModelId: "minimax/speech-2.8-turbo",
-        isMockSample: false,
-        ownerListened: true,
+        ...baseValidApproval,
         ownerExplicitlyApproved: false,
-        existingBible: bible,
       })
     ).toThrow(/Explicit owner approval/i);
 
     // Guard 2: Rejects locking from mock preview
     expect(() =>
       validateMascotVoiceApproval({
-        targetMascot: "neoz",
-        candidateVoiceId: "Indonesian_ReservedYoungMan",
-        candidateModelId: "minimax/speech-2.8-turbo",
+        ...baseValidApproval,
         isMockSample: true,
-        ownerListened: true,
-        ownerExplicitlyApproved: true,
-        existingBible: bible,
       })
     ).toThrow(/mock preview/i);
 
-    // Guard 3: Rejects locking without listening first
+    // Guard 3: Rejects unverified provider
     expect(() =>
       validateMascotVoiceApproval({
-        targetMascot: "vara",
-        candidateVoiceId: "Indonesian_CalmWoman",
-        candidateModelId: "minimax/speech-2.8-turbo",
-        isMockSample: false,
-        ownerListened: false,
-        ownerExplicitlyApproved: true,
-        existingBible: bible,
+        ...baseValidApproval,
+        auditionProvider: "mock_preview",
       })
-    ).toThrow(/listen to the audition/i);
+    ).toThrow(/Unverified audition provider/i);
 
-    // Guard 4: Valid explicit approval for Neoz -> v1
-    const neozApproved = validateMascotVoiceApproval({
-      targetMascot: "neoz",
-      candidateVoiceId: "Indonesian_ReservedYoungMan",
-      candidateModelId: "minimax/speech-2.8-turbo",
-      isMockSample: false,
-      ownerListened: true,
-      ownerExplicitlyApproved: true,
-      existingBible: bible,
-    });
+    // Guard 4: Rejects missing or wrong-owner private Storage path
+    expect(() =>
+      validateMascotVoiceApproval({
+        ...baseValidApproval,
+        storagePath: "other-user/auditions/neoz/sample.mp3",
+      })
+    ).toThrow(/owner-scoped private Supabase Storage/i);
+
+    // Guard 5: Rejects unverified private Storage file existence
+    expect(() =>
+      validateMascotVoiceApproval({
+        ...baseValidApproval,
+        storageFileVerified: false,
+      })
+    ).toThrow(/could not be verified in private Supabase Storage/i);
+
+    // Guard 6A: Rejects if audio was never accessed via server playback session
+    expect(() =>
+      validateMascotVoiceApproval({
+        ...baseValidApproval,
+        audioAccessedServerVerified: false,
+      })
+    ).toThrow(/not been accessed/i);
+
+    // Guard 6B: Rejects if audio was accessed ONLY without verified playback completion
+    expect(() =>
+      validateMascotVoiceApproval({
+        ...baseValidApproval,
+        playbackCompletedServerVerified: false,
+      })
+    ).toThrow(/playback completion is required/i);
+
+    // Guard 6C: Rejects if no completed server playback session row exists
+    expect(() =>
+      validateMascotVoiceApproval({
+        ...baseValidApproval,
+        completedPlaybackSessionVerified: false,
+      })
+    ).toThrow(/playback completion is required/i);
+
+    // Guard 7: Valid explicit approval for Neoz -> v1
+    const neozApproved = validateMascotVoiceApproval(baseValidApproval);
     expect(neozApproved.approved).toBe(true);
     expect(neozApproved.nextVersion).toBe(1);
+    expect(neozApproved.requiresNewVersionInsert).toBe(false);
 
-    // Guard 5: Distinct Voice ID rule — Yuji cannot lock Neoz's locked preset
+    // Guard 8: Distinct Voice ID rule — Yuji cannot lock Neoz's locked preset
     const bibleAfterNeoz: VoiceIdentityBibleEntry[] = bible.map((entry) =>
       entry.characterSlug === "neoz"
         ? {
@@ -429,28 +492,125 @@ describe("Phase 2 — 7-Criteria Evaluation & Voice Identity Bible Guards", () =
 
     expect(() =>
       validateMascotVoiceApproval({
+        ...baseValidApproval,
         targetMascot: "yuji",
-        candidateVoiceId: "Indonesian_ReservedYoungMan",
-        candidateModelId: "minimax/speech-2.8-turbo",
-        isMockSample: false,
-        ownerListened: true,
-        ownerExplicitlyApproved: true,
+        storagePath:
+          "owner-uuid-1/auditions/yuji/speech-2.8-turbo-Indonesian_ReservedYoungMan-1765000000001.mp3",
         existingBible: bibleAfterNeoz,
       })
     ).toThrow(/already locked to Neoz/i);
 
-    // Guard 6: Voice Version Protection — re-approving Neoz increments version to v2
+    // Guard 9: Voice Version Protection — re-approving Neoz requires inserting v2 without overwriting v1
     const neozUpgrade = validateMascotVoiceApproval({
-      targetMascot: "neoz",
+      ...baseValidApproval,
       candidateVoiceId: "Indonesian_BossyLeader",
       candidateModelId: "minimax/speech-2.8-hd",
-      isMockSample: false,
-      ownerListened: true,
-      ownerExplicitlyApproved: true,
+      storagePath:
+        "owner-uuid-1/auditions/neoz/speech-2.8-hd-Indonesian_BossyLeader-1765000000002.mp3",
       existingBible: bibleAfterNeoz,
     });
     expect(neozUpgrade.nextVersion).toBe(2);
+    expect(neozUpgrade.requiresNewVersionInsert).toBe(true);
     expect(neozUpgrade.voiceId).toBe("Indonesian_BossyLeader");
+  });
+
+  it("enforces full-row immutability across ALL 27 columns of locked/approved voice_profiles (allowing only updated_at)", () => {
+    expect(VOICE_PROFILE_IMMUTABLE_COLUMNS).toHaveLength(27);
+    expect(computeMinimumPlaybackMs(10)).toBe(7000);
+    expect(computeMinimumPlaybackMs(0.3)).toBe(500);
+    expect(computeMinimumPlaybackMs(120)).toBe(30000);
+
+    const lockedRow: Record<string, unknown> = {
+      id: "vp-001",
+      user_id: "owner-001",
+      character_id: "char-neoz",
+      version: 1,
+      is_locked: true,
+      provider: "kiosapi_id",
+      provider_voice_id: "Indonesian_ReservedYoungMan",
+      language: "id",
+      pitch: "medium-low",
+      timbre: "cool resonant",
+      resonance: "chest",
+      articulation: "crisp",
+      tempo: "measured",
+      intonation: "calm authoritative",
+      characteristics: "mysterious",
+      laugh_style: "subtle smirk",
+      cry_style: "restrained",
+      shout_style: "commanding",
+      whisper_style: "icy focus",
+      approved_at: "2026-12-06T00:00:00Z",
+      created_at: "2026-12-06T00:00:00Z",
+      updated_at: "2026-12-06T00:00:00Z",
+      character_name: "Neoz",
+      model_id: "minimax/speech-2.8-turbo",
+      approved_status: "approved",
+      personality_profile: { traitsId: ["Tenang", "Misterius"] },
+      is_recurring_npc: false,
+      series_id: null,
+    };
+
+    const mutationSamples: Record<(typeof VOICE_PROFILE_IMMUTABLE_COLUMNS)[number], unknown> = {
+      id: "vp-tampered",
+      user_id: "attacker-999",
+      character_id: "char-vara",
+      version: 2,
+      is_locked: false,
+      provider: "custom",
+      provider_voice_id: "Indonesian_BossyLeader",
+      language: "en",
+      pitch: "high",
+      timbre: "bright",
+      resonance: "nasal",
+      articulation: "slurred",
+      tempo: "fast",
+      intonation: "cheerful",
+      characteristics: "playful",
+      laugh_style: "loud",
+      cry_style: "dramatic",
+      shout_style: "panicked",
+      whisper_style: "soft",
+      approved_at: "2027-01-01T00:00:00Z",
+      created_at: "2027-01-01T00:00:00Z",
+      character_name: "Neoz Edited",
+      model_id: "minimax/speech-2.8-hd",
+      approved_status: "draft",
+      personality_profile: { traitsId: ["Tampered"] },
+      is_recurring_npc: true,
+      series_id: "series-999",
+    };
+
+    // Every single one of the 27 non-updated_at columns MUST be rejected on locked/approved row
+    for (const col of VOICE_PROFILE_IMMUTABLE_COLUMNS) {
+      const tampered = { ...lockedRow, [col]: mutationSamples[col] };
+      expect(() => assertLockedVoiceProfileRowUpdateAllowed(lockedRow, tampered)).toThrow();
+    }
+
+    // Even when ONLY approved_status = 'approved' (is_locked = false hypothetical), still fully immutable
+    const approvedOnlyRow = { ...lockedRow, is_locked: false, approved_status: "approved" };
+    expect(() =>
+      assertLockedVoiceProfileRowUpdateAllowed(approvedOnlyRow, {
+        ...approvedOnlyRow,
+        pitch: "changed-pitch",
+      })
+    ).toThrow(/Voice Version Protection/i);
+
+    // Deleting locked or approved row is strictly rejected
+    expect(() => assertLockedVoiceProfileDeleteAllowed(lockedRow)).toThrow(
+      /cannot be deleted/i
+    );
+    expect(() => assertLockedVoiceProfileDeleteAllowed(approvedOnlyRow)).toThrow(
+      /cannot be deleted/i
+    );
+
+    // Technical `updated_at` change ONLY is permitted
+    expect(() =>
+      assertLockedVoiceProfileRowUpdateAllowed(lockedRow, {
+        ...lockedRow,
+        updated_at: "2026-12-06T01:00:00Z",
+      })
+    ).not.toThrow();
   });
 });
 
@@ -579,12 +739,44 @@ describe("Phase 2 — Additive-Only SQL Migration & Seed Security Audit", () => 
     );
     const sql = fs.readFileSync(sqlPath, "utf8");
 
-    // Zero destructive DDL
+    // Zero destructive DDL & zero broad dynamic ILIKE constraint drop loops
     expect(sql).not.toMatch(/drop\s+table/i);
     expect(sql).not.toMatch(/truncate\s+table/i);
+    expect(sql).not.toMatch(/pg_get_constraintdef/i);
+    expect(sql).not.toMatch(/ilike\s+'%/i);
+
+    // Atomic transaction + Phase 1 preflight check
+    expect(sql).toMatch(/^begin;/m);
+    expect(sql).toMatch(/^commit;/m);
+    expect(sql).toContain("to_regclass('public.voice_profiles')");
+
+    // Safe session-timezone-independent timestamptz defaults (no timezone('utc', now()))
+    expect(sql).not.toContain("timezone('utc', now())");
+    expect(sql).toContain("default now()");
+    expect(sql).toContain("new.updated_at = pg_catalog.now();");
 
     // Zero duplicate storage bucket creation (reuses private 'audio' bucket from Phase 1)
     expect(sql).not.toMatch(/insert\s+into\s+storage\.buckets/i);
+
+    // Precise constraint replacement preserving all existing Phase 1 valid values
+    expect(sql).toContain("drop constraint if exists voice_profiles_provider_check");
+    expect(sql).toContain("drop constraint if exists cost_records_currency_check");
+    expect(sql).toContain("drop constraint if exists provider_logs_provider_check");
+    expect(sql).toContain("drop constraint if exists production_jobs_provider_check");
+    expect(sql).toContain("drop constraint if exists production_jobs_job_type_check");
+    for (const existingJobType of [
+      "clip_video",
+      "character_image",
+      "thumbnail_image",
+      "audio_process",
+      "subtitle_generate",
+      "video_assembly",
+      "teaser_assembly",
+      "voice_tts",
+      "voice_audition",
+    ]) {
+      expect(sql).toContain(`'${existingJobType}'`);
+    }
 
     // Additive extensions on existing tables
     expect(sql).toContain("alter table public.voice_profiles");
@@ -596,19 +788,54 @@ describe("Phase 2 — Additive-Only SQL Migration & Seed Security Audit", () => 
     expect(sql).toContain("add column if not exists total_cost_idr");
     expect(sql).toContain("check (currency in ('USD', 'IDR'))");
 
-    // New tables
+    // New tables & defense-in-depth DB guards (including playback session separation)
     expect(sql).toContain("create table if not exists public.voice_auditions");
+    expect(sql).toContain("audio_accessed_at timestamptz");
+    expect(sql).toContain("playback_completed_at timestamptz");
+    expect(sql).toContain("chk_voice_auditions_completion_requires_access");
+    expect(sql).toContain("chk_voice_auditions_listened_requires_completion");
+    expect(sql).toContain("create table if not exists public.voice_audition_playback_sessions");
     expect(sql).toContain("estimated_cost_idr");
     expect(sql).toContain("actual_cost_idr");
+    expect(sql).toContain("chk_voice_auditions_storage_path");
+    expect(sql).toContain("chk_voice_auditions_no_mock_approval");
     expect(sql).toContain("create table if not exists public.npc_voice_assignments");
+    expect(sql).toContain("idx_voice_auditions_user_created");
+    expect(sql).toContain("idx_voice_playback_sessions_user_audition");
+    expect(sql).toContain("idx_voice_playback_sessions_audition_id");
+    expect(sql).toContain("idx_npc_voice_assignments_series_id");
+    expect(sql).toContain("idx_cost_records_user_currency");
 
-    // Strict RLS: enabled, anon revoked, authenticated granted, (select auth.uid()), with check, zero auth.role()
+    // Hardened least-privilege RLS: authenticated has SELECT ONLY on voice_auditions,
+    // voice_profiles, npc_voice_assignments; voice_audition_playback_sessions is service_role ONLY.
+    expect(sql).toContain("array['voice_auditions', 'voice_profiles', 'npc_voice_assignments']");
     expect(sql).toContain("enable row level security");
+    expect(sql).toContain("revoke all on table public.%I from public");
     expect(sql).toContain("revoke all on table public.%I from anon");
-    expect(sql).toContain("grant select, insert, update, delete on table public.%I to authenticated");
+    expect(sql).toContain("revoke all on table public.%I from authenticated");
+    expect(sql).toContain("grant select on table public.%I to authenticated");
+    expect(sql).toContain("grant all on table public.%I to service_role");
+    expect(sql).toContain("revoke all on table public.voice_audition_playback_sessions from authenticated");
+    expect(sql).toContain("grant all on table public.voice_audition_playback_sessions to service_role");
+    expect(sql).not.toMatch(/grant\s+select,\s*insert/i);
+    expect(sql).toContain('drop policy if exists "%s_insert_own"');
+    expect(sql).toContain('drop policy if exists "%s_update_own"');
+    expect(sql).toContain('drop policy if exists "%s_delete_own"');
     expect(sql).toContain("using ((select auth.uid()) = user_id)");
-    expect(sql).toContain("with check ((select auth.uid()) = user_id)");
     expect(sql).not.toContain("auth.role()");
+
+    // Database-level FULL-ROW Voice Version Protection & integrity triggers
+    expect(sql).toContain("create or replace function public.protect_locked_voice_profiles()");
+    expect(sql).toContain("(pg_catalog.to_jsonb(new) operator(pg_catalog.-) 'updated_at')");
+    expect(sql).toContain("(pg_catalog.to_jsonb(old) operator(pg_catalog.-) 'updated_at')");
+    expect(sql).toContain("create or replace function public.protect_voice_auditions_integrity()");
+    expect(sql).toContain("create or replace function public.protect_voice_playback_sessions_integrity()");
+    expect(sql).toContain("create or replace function public.protect_npc_voice_assignments_owner()");
+    expect(sql).toContain("trg_voice_profiles_protect_locked");
+    expect(sql).toContain("trg_voice_auditions_protect_integrity");
+    expect(sql).toContain("trg_voice_playback_sessions_protect_integrity");
+    expect(sql).toContain("trg_npc_voice_assignments_protect_owner");
+    expect(sql).toContain("chk_voice_profiles_approved_requires_voice");
 
     // Zero secrets
     expect(sql).not.toMatch(/kios_live_/i);

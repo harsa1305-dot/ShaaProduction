@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { ZodError } from "zod";
 import { ProviderError } from "@/lib/providers";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { assertNoClientUserIdOverride } from "@/lib/voice";
 import { saveAuditionEvaluation } from "@/lib/voice/voice-repository";
 
 export async function PATCH(
@@ -29,12 +30,7 @@ export async function PATCH(
     return NextResponse.json({ error: "Invalid audition ID." }, { status: 400 });
   }
 
-  let body: {
-    scores: Record<string, number>;
-    notes?: string;
-    decision?: "pending" | "shortlisted" | "rejected";
-    listened?: boolean;
-  };
+  let body: unknown;
   try {
     body = await request.json();
   } catch {
@@ -42,6 +38,7 @@ export async function PATCH(
   }
 
   try {
+    assertNoClientUserIdOverride(body);
     const result = await saveAuditionEvaluation(userData.user.id, id, body);
     return NextResponse.json(result);
   } catch (err) {

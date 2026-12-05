@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
 import {
   KIOSAPI_ID_TTS_IDR_PER_1K_CHARS,
@@ -7,7 +9,10 @@ import {
   type KiosApiIdIndonesianVoiceId,
   type KiosApiIdTtsModelId,
 } from "@/lib/providers";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
+import {
+  createSupabaseAdminClient,
+  createSupabaseServerClient,
+} from "@/lib/supabase/server";
 import { checkSupabaseInfrastructure } from "@/lib/supabase/studio-service";
 import {
   isVerifiedIndonesianVoiceId,
@@ -15,9 +20,11 @@ import {
   type AuditionEvaluationScores,
 } from "./presets";
 import {
-  auditionEvaluationSchema,
+  assertNoClientUserIdOverride,
   buildInitialMascotVoiceBible,
+  computeMinimumPlaybackMs,
   executeVoiceAudition,
+  playbackCompletionSchema,
   validateAndComputeAuditionEvaluation,
   validateMascotVoiceApproval,
   validateNpcVoiceAssignment,
@@ -30,8 +37,12 @@ import {
 } from "./voice-service";
 
 export interface AuditionSampleWithUrl extends AuditionSampleRecord {
-  /** Short-lived 1-hour signed URL from private Supabase Storage bucket `audio` (when uploaded). */
-  signedAudioUrl: string | null;
+  /**
+   * Indicates a persisted private audio file is stored in Supabase Storage and
+   * requires a server-issued playback session (`POST /api/voice/auditions/{id}/playback`)
+   * to stream (`GET /audio`) and complete (`POST /playback/complete`).
+   */
+  hasPrivateAudio: boolean;
   /** Inline data URL fallback ONLY for zero-cost mock previews before Storage/SQL migration is applied. */
   audioDataUrl?: string | null;
 }
@@ -46,6 +57,17 @@ export interface VoiceStudioSnapshot {
   totalAuditionEstimatedCostIdr: number;
   totalAuditionActualCostIdr: number;
 }
+
+export interface IssuedPlaybackSession {
+  playbackSessionId: string;
+  playbackToken: string;
+  /** Header-authenticated audio endpoint URL (NEVER contains session/token query params). */
+  audioEndpointUrl: string;
+  minPlaybackMs: number;
+  expiresAt: string;
+}
+
+const PLAYBACK_SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes
 
 function toNumber(val: unknown, fallback = 0): number {
   const n = typeof val === "number" ? val : Number(val);
@@ -72,11 +94,71 @@ function asSampleType(
   return "shared_script";
 }
 
+function hashPlaybackToken(rawToken: string): string {
+  return crypto.createHash("sha256").update(rawToken).digest("hex");
+}
+
+function verifyPlaybackTokenHash(rawToken: string, expectedHash: string): boolean {
+  if (!rawToken || !expectedHash || expectedHash.length !== 64) return false;
+  const computed = hashPlaybackToken(rawToken);
+  const a = Buffer.from(computed, "hex");
+  const b = Buffer.from(expectedHash, "hex");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
 /**
- * Loads the complete owner-scoped Voice Audition Studio state from Supabase (RLS enforced).
+ * Verifies that an owner-scoped audio object actually exists in private Supabase Storage
+ * (`audio` bucket) with non-zero file size.
+ */
+export async function verifyPrivateAudioObjectExists(
+  admin: SupabaseClient,
+  verifiedOwnerId: string,
+  storagePath: string | null
+): Promise<boolean> {
+  if (
+    !storagePath ||
+    storagePath.includes("..") ||
+    !storagePath.startsWith(`${verifiedOwnerId}/`)
+  ) {
+    return false;
+  }
+
+  const lastSlash = storagePath.lastIndexOf("/");
+  if (lastSlash <= 0 || lastSlash >= storagePath.length - 1) return false;
+
+  const folder = storagePath.slice(0, lastSlash);
+  const fileName = storagePath.slice(lastSlash + 1);
+
+  const { data, error } = await admin.storage
+    .from(VOICE_AUDIO_STORAGE_BUCKET)
+    .list(folder, { search: fileName, limit: 25 });
+
+  if (error || !Array.isArray(data)) return false;
+
+  const matched = data.find((entry) => entry.name === fileName);
+  if (!matched) return false;
+
+  const rawSize =
+    matched.metadata && typeof matched.metadata === "object"
+      ? (matched.metadata as Record<string, unknown>).size
+      : undefined;
+
+  if (rawSize !== undefined && toNumber(rawSize, 0) <= 0) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Loads the complete owner-scoped Voice Audition Studio state using the authenticated RLS client
+ * (SELECT ONLY on voice_auditions, voice_profiles, npc_voice_assignments).
  * Gracefully degrades to clean unlocked defaults when Phase 2 SQL migration has not yet been applied.
  */
-export async function loadVoiceStudioState(ownerId: string): Promise<VoiceStudioSnapshot> {
+export async function loadVoiceStudioState(
+  verifiedOwnerId: string
+): Promise<VoiceStudioSnapshot> {
   const initialBible = buildInitialMascotVoiceBible();
   const [supabase, infra] = await Promise.all([
     createSupabaseServerClient(),
@@ -102,25 +184,24 @@ export async function loadVoiceStudioState(ownerId: string): Promise<VoiceStudio
     supabase
       .from("voice_auditions")
       .select("*")
-      .eq("user_id", ownerId)
+      .eq("user_id", verifiedOwnerId)
       .order("created_at", { ascending: false })
       .limit(60),
     supabase
       .from("npc_voice_assignments")
       .select("*")
-      .eq("user_id", ownerId)
+      .eq("user_id", verifiedOwnerId)
       .order("created_at", { ascending: false })
       .limit(100),
     supabase
       .from("characters")
       .select("id, slug, name")
-      .eq("user_id", ownerId)
+      .eq("user_id", verifiedOwnerId)
       .eq("is_official_mascot", true),
   ]);
 
   const voiceTablesReady = !auditionsRes.error && !npcsRes.error;
 
-  // Build Mascot Voice Identity Bible safely — NEVER auto-locked unless verified & approved in DB
   const mascotBible: VoiceIdentityBibleEntry[] = initialBible.map((entry) => ({
     ...entry,
   }));
@@ -130,7 +211,7 @@ export async function loadVoiceStudioState(ownerId: string): Promise<VoiceStudio
     const { data: profiles } = await supabase
       .from("voice_profiles")
       .select("*")
-      .eq("user_id", ownerId)
+      .eq("user_id", verifiedOwnerId)
       .in("character_id", charIds)
       .eq("language", "id")
       .order("version", { ascending: false });
@@ -153,13 +234,17 @@ export async function loadVoiceStudioState(ownerId: string): Promise<VoiceStudio
         const explicitlyLockedAndApproved =
           Boolean(latestProfile.is_locked) &&
           hasVerifiedVoice &&
-          (approvedStatusRaw === "approved" ||
-            (approvedStatusRaw === undefined && Boolean(latestProfile.approved_at)));
+          approvedStatusRaw === "approved" &&
+          Boolean(latestProfile.approved_at);
 
         entry.voiceVersion = Math.max(1, toNumber(latestProfile.version, 1));
         entry.modelId = asModelId(latestProfile.model_id);
 
-        if (explicitlyLockedAndApproved && rawVoiceId && isVerifiedIndonesianVoiceId(rawVoiceId)) {
+        if (
+          explicitlyLockedAndApproved &&
+          rawVoiceId &&
+          isVerifiedIndonesianVoiceId(rawVoiceId)
+        ) {
           entry.approvedVoiceId = rawVoiceId;
           entry.approvedStatus = "approved";
           entry.isLocked = true;
@@ -178,23 +263,15 @@ export async function loadVoiceStudioState(ownerId: string): Promise<VoiceStudio
     }
   }
 
-  // Hydrate audition samples with short-lived 1-hour signed URLs from private `audio` bucket
   const auditions: AuditionSampleWithUrl[] = [];
   if (!auditionsRes.error && Array.isArray(auditionsRes.data)) {
     for (const row of auditionsRes.data) {
       const voiceIdStr = String(row.voice_id ?? "");
       if (!isVerifiedIndonesianVoiceId(voiceIdStr)) continue;
 
-      let signedAudioUrl: string | null = null;
-      const bucket = String(row.storage_bucket || VOICE_AUDIO_STORAGE_BUCKET);
+      const idStr = String(row.id);
       const storagePath = typeof row.storage_path === "string" ? row.storage_path : "";
-
-      if (storagePath && audioBucketReady) {
-        const { data: signed } = await supabase.storage
-          .from(bucket)
-          .createSignedUrl(storagePath, 3600);
-        signedAudioUrl = signed?.signedUrl ?? null;
-      }
+      const hasPrivateAudio = Boolean(storagePath && audioBucketReady);
 
       const rawScores =
         row.evaluation_scores && typeof row.evaluation_scores === "object"
@@ -202,7 +279,7 @@ export async function loadVoiceStudioState(ownerId: string): Promise<VoiceStudio
           : {};
 
       auditions.push({
-        id: String(row.id),
+        id: idStr,
         characterSlug: String(row.character_slug),
         characterName: String(row.character_name),
         provider: row.provider === "kiosapi_id" ? "kiosapi_id" : "mock_preview",
@@ -226,18 +303,23 @@ export async function loadVoiceStudioState(ownerId: string): Promise<VoiceStudio
             ? toNumber(row.overall_score, 0)
             : null,
         evaluationNotes: String(row.evaluation_notes ?? ""),
+        audioAccessedAt:
+          typeof row.audio_accessed_at === "string" ? row.audio_accessed_at : null,
+        playbackCompletedAt:
+          typeof row.playback_completed_at === "string"
+            ? row.playback_completed_at
+            : null,
         listenedAt: typeof row.listened_at === "string" ? row.listened_at : null,
         ownerDecision: asDecision(row.owner_decision),
         createdAt:
           typeof row.created_at === "string"
             ? row.created_at
             : new Date().toISOString(),
-        signedAudioUrl,
+        hasPrivateAudio,
       });
     }
   }
 
-  // Hydrate NPC voice assignments
   const npcAssignments: NpcVoiceAssignmentRecord[] = [];
   if (!npcsRes.error && Array.isArray(npcsRes.data)) {
     for (const row of npcsRes.data) {
@@ -283,22 +365,24 @@ export async function loadVoiceStudioState(ownerId: string): Promise<VoiceStudio
 
 /**
  * Executes a voice audition sample, uploads bytes into private Supabase Storage bucket `audio`,
- * persists audition metadata & IDR cost tracking, and returns a signed or inline preview URL.
- *
- * Strictly enforces PAID_VOICE_GENERATION_ENABLED === false during Phase 2.
+ * persists audition metadata via server-only `service_role` (using verified session `ownerId`),
+ * and records transparent IDR cost tracking.
  */
 export async function runAndPersistVoiceAudition(
-  ownerId: string,
+  verifiedOwnerId: string,
   input: RunAuditionInput
 ): Promise<{
   audition: AuditionSampleWithUrl;
   persistedToDb: boolean;
   uploadedToPrivateStorage: boolean;
 }> {
+  assertNoClientUserIdOverride(input);
+
   const supabase = await createSupabaseServerClient();
+  const admin = createSupabaseAdminClient();
   let uploadedToPrivateStorage = false;
 
-  const { record, audioBytes } = await executeVoiceAudition(ownerId, input, {
+  const { record, audioBytes } = await executeVoiceAudition(verifiedOwnerId, input, {
     allowPaidLiveGeneration: PAID_VOICE_GENERATION_ENABLED,
     uploadToPrivateAudioStorage: supabase
       ? async ({ bucket, path, bytes, contentType }) => {
@@ -313,23 +397,14 @@ export async function runAndPersistVoiceAudition(
   });
 
   let persistedToDb = false;
-  let signedAudioUrl: string | null = null;
   let persistedId = record.id;
 
-  if (supabase) {
-    if (uploadedToPrivateStorage) {
-      const { data: signed } = await supabase.storage
-        .from(record.storageBucket)
-        .createSignedUrl(record.storagePath, 3600);
-      signedAudioUrl = signed?.signedUrl ?? null;
-    }
-
-    // Resolve official mascot character_id if present
+  if (admin) {
     let characterId: string | null = null;
-    const { data: mascotRow } = await supabase
+    const { data: mascotRow } = await admin
       .from("characters")
       .select("id")
-      .eq("user_id", ownerId)
+      .eq("user_id", verifiedOwnerId)
       .eq("slug", record.characterSlug)
       .eq("is_official_mascot", true)
       .maybeSingle();
@@ -337,11 +412,11 @@ export async function runAndPersistVoiceAudition(
       characterId = mascotRow.id;
     }
 
-    const { data: inserted, error: insertErr } = await supabase
+    const { data: inserted, error: insertErr } = await admin
       .from("voice_auditions")
       .insert({
         id: record.id,
-        user_id: ownerId,
+        user_id: verifiedOwnerId,
         character_id: characterId,
         character_slug: record.characterSlug,
         character_name: record.characterName,
@@ -362,8 +437,10 @@ export async function runAndPersistVoiceAudition(
         evaluation_scores: record.evaluationScores,
         overall_score: record.overallScore,
         evaluation_notes: record.evaluationNotes,
-        listened_at: record.listenedAt,
-        owner_decision: record.ownerDecision,
+        audio_accessed_at: null,
+        playback_completed_at: null,
+        listened_at: null,
+        owner_decision: "pending",
       })
       .select("id")
       .single();
@@ -373,9 +450,8 @@ export async function runAndPersistVoiceAudition(
       persistedId = inserted.id;
     }
 
-    // Record transparent cost tracking entry in IDR (actual = 0 for mock preview)
     await recordCostEntry({
-      userId: ownerId,
+      userId: verifiedOwnerId,
       category: "voice_generation",
       recordType: record.isMockPreview ? "estimate" : "actual",
       provider: record.provider,
@@ -398,7 +474,7 @@ export async function runAndPersistVoiceAudition(
 
     if (record.provider === "kiosapi_id") {
       await recordProviderLog({
-        userId: ownerId,
+        userId: verifiedOwnerId,
         provider: "kiosapi_id",
         endpoint: "https://api.kiosapi.id/v1/audio/speech",
         httpMethod: "POST",
@@ -417,9 +493,9 @@ export async function runAndPersistVoiceAudition(
     }
   }
 
-  // Provide inline data URL fallback strictly for zero-cost mock previews when Storage isn't migrated yet
+  const hasPrivateAudio = persistedToDb && uploadedToPrivateStorage;
   const audioDataUrl =
-    !signedAudioUrl && record.isMockPreview
+    !hasPrivateAudio && record.isMockPreview
       ? `data:${record.contentType};base64,${Buffer.from(audioBytes).toString("base64")}`
       : null;
 
@@ -427,7 +503,7 @@ export async function runAndPersistVoiceAudition(
     audition: {
       ...record,
       id: persistedId,
-      signedAudioUrl,
+      hasPrivateAudio,
       audioDataUrl,
     },
     persistedToDb,
@@ -436,37 +512,489 @@ export async function runAndPersistVoiceAudition(
 }
 
 /**
- * Persists 7-criteria evaluation ratings, notes, listened status, and shortlist/reject decision.
+ * Step 1 of Server-Verified Playback Lifecycle:
+ * Issues an opaque, expiring server playback session bound strictly to `(verifiedOwnerId, auditionId)`
+ * after verifying the private audio file physically exists in Supabase Storage.
+ */
+export async function createAuditionPlaybackSession(
+  verifiedOwnerId: string,
+  auditionId: string
+): Promise<IssuedPlaybackSession> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "CONFIG_ERROR",
+      retryable: false,
+      message: "Supabase server admin client is not configured.",
+    });
+  }
+
+  const { data: row, error: fetchErr } = await admin
+    .from("voice_auditions")
+    .select("id, user_id, storage_bucket, storage_path, duration_seconds")
+    .eq("id", auditionId)
+    .eq("user_id", verifiedOwnerId)
+    .maybeSingle();
+
+  if (fetchErr || !row) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: "Audition sample not found for this studio owner.",
+    });
+  }
+
+  const storagePath = typeof row.storage_path === "string" ? row.storage_path : null;
+  const exists = await verifyPrivateAudioObjectExists(admin, verifiedOwnerId, storagePath);
+  if (row.storage_bucket !== VOICE_AUDIO_STORAGE_BUCKET || !exists) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: "Private audio file could not be verified in Supabase Storage.",
+    });
+  }
+
+  const playbackSessionId = crypto.randomUUID();
+  const playbackToken = crypto.randomBytes(32).toString("hex");
+  const sessionTokenHash = hashPlaybackToken(playbackToken);
+  const nowMs = Date.now();
+  const issuedAt = new Date(nowMs).toISOString();
+  const expiresAt = new Date(nowMs + PLAYBACK_SESSION_TTL_MS).toISOString();
+  const minPlaybackMs = computeMinimumPlaybackMs(
+    row.duration_seconds !== null && row.duration_seconds !== undefined
+      ? toNumber(row.duration_seconds, 1.2)
+      : 1.2
+  );
+
+  const { error: insertErr } = await admin
+    .from("voice_audition_playback_sessions")
+    .insert({
+      id: playbackSessionId,
+      user_id: verifiedOwnerId,
+      audition_id: auditionId,
+      session_token_hash: sessionTokenHash,
+      status: "issued",
+      min_playback_ms: minPlaybackMs,
+      issued_at: issuedAt,
+      expires_at: expiresAt,
+      audio_accessed_at: null,
+      completed_at: null,
+    });
+
+  if (insertErr) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "UNKNOWN_ERROR",
+      retryable: false,
+      message: `Failed to issue playback session: ${insertErr.message}`,
+    });
+  }
+
+  return {
+    playbackSessionId,
+    playbackToken,
+    audioEndpointUrl: `/api/voice/auditions/${encodeURIComponent(auditionId)}/audio`,
+    minPlaybackMs,
+    expiresAt,
+  };
+}
+
+/**
+ * Step 2 of Server-Verified Playback Lifecycle (Audio Access ONLY — NOT Completion):
+ * Validates the server-issued playback session + token + owner identity, streams real bytes
+ * from private Supabase Storage bucket `audio`, and records ONLY `audio_accessed_at`.
+ * NEVER stamps `playback_completed_at` or `listened_at` on audio access alone.
+ */
+export async function streamAndVerifyAuditionAudio(
+  verifiedOwnerId: string,
+  auditionId: string,
+  playbackSessionId: string,
+  playbackToken: string
+): Promise<{
+  bytes: Uint8Array;
+  contentType: string;
+  audioAccessedAt: string;
+  playbackSessionId: string;
+}> {
+  const admin = createSupabaseAdminClient();
+  if (!admin) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "CONFIG_ERROR",
+      retryable: false,
+      message: "Supabase server admin client is not configured.",
+    });
+  }
+
+  if (!playbackSessionId || !playbackToken) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: "Valid server-issued playback session and token are required to stream audio.",
+    });
+  }
+
+  const { data: sessionRow, error: sessionErr } = await admin
+    .from("voice_audition_playback_sessions")
+    .select("*")
+    .eq("id", playbackSessionId)
+    .maybeSingle();
+
+  if (sessionErr || !sessionRow) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: "Invalid or unknown playback session.",
+    });
+  }
+
+  if (sessionRow.user_id !== verifiedOwnerId) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "AUTH_ERROR",
+      retryable: false,
+      message: "Playback session does not belong to the authenticated owner.",
+    });
+  }
+
+  if (sessionRow.audition_id !== auditionId) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: "Playback session does not match the requested audition.",
+    });
+  }
+
+  if (
+    !verifyPlaybackTokenHash(playbackToken, String(sessionRow.session_token_hash ?? ""))
+  ) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "AUTH_ERROR",
+      retryable: false,
+      message: "Invalid playback session token.",
+    });
+  }
+
+  const expiresMs = Date.parse(String(sessionRow.expires_at ?? ""));
+  if (!Number.isFinite(expiresMs) || Date.now() > expiresMs) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: "Playback session has expired. Request a new playback session.",
+    });
+  }
+
+  const { data: row, error: fetchErr } = await admin
+    .from("voice_auditions")
+    .select("id, user_id, storage_bucket, storage_path, audio_accessed_at")
+    .eq("id", auditionId)
+    .eq("user_id", verifiedOwnerId)
+    .maybeSingle();
+
+  if (fetchErr || !row) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: "Audition sample not found for this owner.",
+    });
+  }
+
+  const storagePath = typeof row.storage_path === "string" ? row.storage_path : "";
+  if (
+    row.storage_bucket !== VOICE_AUDIO_STORAGE_BUCKET ||
+    !storagePath ||
+    storagePath.includes("..") ||
+    !storagePath.startsWith(`${verifiedOwnerId}/`)
+  ) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: "Audition audio file is not stored in a valid owner-scoped private audio path.",
+    });
+  }
+
+  const { data: blob, error: downloadErr } = await admin.storage
+    .from(VOICE_AUDIO_STORAGE_BUCKET)
+    .download(storagePath);
+
+  if (downloadErr || !blob) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: "Audition audio file was not found in private Supabase Storage.",
+    });
+  }
+
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  if (bytes.byteLength === 0) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: "Audition audio file in private Storage is empty.",
+    });
+  }
+
+  const nowIso = new Date().toISOString();
+  const sessionAccessedAt =
+    typeof sessionRow.audio_accessed_at === "string"
+      ? sessionRow.audio_accessed_at
+      : nowIso;
+
+  if (!sessionRow.audio_accessed_at) {
+    await admin
+      .from("voice_audition_playback_sessions")
+      .update({
+        status: sessionRow.status === "completed" ? "completed" : "audio_accessed",
+        audio_accessed_at: sessionAccessedAt,
+      })
+      .eq("id", playbackSessionId)
+      .eq("user_id", verifiedOwnerId)
+      .is("audio_accessed_at", null);
+  }
+
+  const auditionAccessedAt =
+    typeof row.audio_accessed_at === "string" ? row.audio_accessed_at : nowIso;
+
+  if (!row.audio_accessed_at) {
+    await admin
+      .from("voice_auditions")
+      .update({ audio_accessed_at: auditionAccessedAt })
+      .eq("id", auditionId)
+      .eq("user_id", verifiedOwnerId)
+      .is("audio_accessed_at", null);
+  }
+
+  return {
+    bytes,
+    contentType: storagePath.endsWith(".mp3") ? "audio/mpeg" : "audio/wav",
+    audioAccessedAt: auditionAccessedAt,
+    playbackSessionId,
+  };
+}
+
+/**
+ * Step 3 of Server-Verified Playback Lifecycle (Playback Completion):
+ * Called by frontend after `<audio>` fires `ended`.
+ * Server strictly validates:
+ *   1. Session ownership (`session.user_id === verifiedOwnerId`) & audition binding (`session.audition_id === auditionId`)
+ *   2. Constant-time SHA-256 token verification (`session_token_hash`)
+ *   3. Session not expired (`expires_at >= now`)
+ *   4. Audio bytes were ACTUALLY streamed (`audio_accessed_at IS NOT NULL`)
+ *   5. Elapsed server wall-clock time `(now - audio_accessed_at) >= min_playback_ms`
+ * NEVER accepts client-supplied `listened_at` or `completed_at`.
+ */
+export async function completeAuditionPlaybackSession(
+  verifiedOwnerId: string,
+  auditionId: string,
+  rawInput: unknown
+): Promise<{
+  auditionId: string;
+  playbackSessionId: string;
+  status: "completed";
+  audioAccessedAt: string;
+  playbackCompletedAt: string;
+  listenedAt: string;
+}> {
+  assertNoClientUserIdOverride(rawInput);
+
+  const parsed = playbackCompletionSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: parsed.error.issues.map((i) => i.message).join("; "),
+    });
+  }
+
+  const { playbackSessionId, playbackToken } = parsed.data;
+  const admin = createSupabaseAdminClient();
+  if (!admin) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "CONFIG_ERROR",
+      retryable: false,
+      message: "Supabase server admin client is not configured.",
+    });
+  }
+
+  const { data: sessionRow, error: sessionErr } = await admin
+    .from("voice_audition_playback_sessions")
+    .select("*")
+    .eq("id", playbackSessionId)
+    .maybeSingle();
+
+  if (sessionErr || !sessionRow) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: "Invalid or unknown playback session.",
+    });
+  }
+
+  if (sessionRow.user_id !== verifiedOwnerId) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "AUTH_ERROR",
+      retryable: false,
+      message: "Playback session belongs to a different user. Completion denied.",
+    });
+  }
+
+  if (sessionRow.audition_id !== auditionId) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: "Playback session does not belong to this audition sample.",
+    });
+  }
+
+  if (
+    !verifyPlaybackTokenHash(playbackToken, String(sessionRow.session_token_hash ?? ""))
+  ) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "AUTH_ERROR",
+      retryable: false,
+      message: "Invalid playback session token. Completion denied.",
+    });
+  }
+
+  const nowMs = Date.now();
+  const expiresMs = Date.parse(String(sessionRow.expires_at ?? ""));
+  if (!Number.isFinite(expiresMs) || nowMs > expiresMs) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: "Playback session has expired before completion.",
+    });
+  }
+
+  const audioAccessedAt =
+    typeof sessionRow.audio_accessed_at === "string"
+      ? sessionRow.audio_accessed_at
+      : null;
+  if (!audioAccessedAt) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message:
+        "Cannot complete playback session before private audio has been accessed/streamed.",
+    });
+  }
+
+  const accessedMs = Date.parse(audioAccessedAt);
+  const minPlaybackMs = toNumber(sessionRow.min_playback_ms, 500);
+  if (!Number.isFinite(accessedMs) || nowMs - accessedMs < minPlaybackMs) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: `Playback completion reported too early. Minimum elapsed playback time (${minPlaybackMs}ms) has not been reached.`,
+    });
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  const completedAt =
+    typeof sessionRow.completed_at === "string" ? sessionRow.completed_at : nowIso;
+
+  if (sessionRow.status !== "completed") {
+    const { error: updateSessionErr } = await admin
+      .from("voice_audition_playback_sessions")
+      .update({
+        status: "completed",
+        completed_at: completedAt,
+      })
+      .eq("id", playbackSessionId)
+      .eq("user_id", verifiedOwnerId);
+
+    if (updateSessionErr) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to record playback session completion: ${updateSessionErr.message}`,
+      });
+    }
+  }
+
+  const { data: auditionRow } = await admin
+    .from("voice_auditions")
+    .select("id, audio_accessed_at, playback_completed_at, listened_at")
+    .eq("id", auditionId)
+    .eq("user_id", verifiedOwnerId)
+    .maybeSingle();
+
+  const finalCompletedAt =
+    typeof auditionRow?.playback_completed_at === "string"
+      ? auditionRow.playback_completed_at
+      : completedAt;
+
+  if (auditionRow && !auditionRow.playback_completed_at) {
+    await admin
+      .from("voice_auditions")
+      .update({
+        playback_completed_at: finalCompletedAt,
+        listened_at: finalCompletedAt,
+      })
+      .eq("id", auditionId)
+      .eq("user_id", verifiedOwnerId)
+      .is("playback_completed_at", null);
+  }
+
+  return {
+    auditionId,
+    playbackSessionId,
+    status: "completed",
+    audioAccessedAt,
+    playbackCompletedAt: finalCompletedAt,
+    listenedAt: finalCompletedAt,
+  };
+}
+
+/**
+ * Persists 7-criteria evaluation ratings, notes, and shortlist/reject decision via server-only `service_role`.
+ * SECURITY: NEVER accepts or updates `audio_accessed_at`, `playback_completed_at`, `listened_at`,
+ * `is_mock_preview`, `user_id`, or `owner_decision: 'approved'`.
  */
 export async function saveAuditionEvaluation(
-  ownerId: string,
+  verifiedOwnerId: string,
   auditionId: string,
-  input: {
-    scores: Record<string, number>;
-    notes?: string;
-    decision?: "pending" | "shortlisted" | "rejected";
-    listened?: boolean;
-  }
+  input: unknown
 ) {
-  const parsed = auditionEvaluationSchema.parse(input);
-  const evaluated = validateAndComputeAuditionEvaluation(parsed);
-  const supabase = await createSupabaseServerClient();
+  const evaluated = validateAndComputeAuditionEvaluation(input);
+  const admin = createSupabaseAdminClient();
 
   let persistedToDb = false;
-  if (supabase) {
-    const { error } = await supabase
+  if (admin) {
+    const { error } = await admin
       .from("voice_auditions")
       .update({
         evaluation_scores: evaluated.evaluationScores,
         overall_score: evaluated.overallScore,
         evaluation_notes: evaluated.evaluationNotes,
-        listened_at: evaluated.listenedAt,
         owner_decision: evaluated.ownerDecision,
         decided_at:
           evaluated.ownerDecision !== "pending" ? new Date().toISOString() : null,
       })
       .eq("id", auditionId)
-      .eq("user_id", ownerId);
+      .eq("user_id", verifiedOwnerId);
 
     if (!error) {
       persistedToDb = true;
@@ -482,11 +1010,12 @@ export async function saveAuditionEvaluation(
 
 /**
  * Approves and locks an official mascot Voice ID in the Voice Identity Bible.
- * Server-verifies directly from the persisted `voice_auditions` table that the sample
- * is NOT a mock preview and HAS been listened to by the owner.
+ * Uses server-only `service_role` AFTER route-level session verification (`verifiedOwnerId`)
+ * and enforces all approval checks including server-verified completed playback session
+ * and full-row immutable Voice Version Protection.
  */
 export async function approveMascotVoiceInBible(
-  ownerId: string,
+  verifiedOwnerId: string,
   params: {
     targetMascot: MascotSlug;
     auditionId: string;
@@ -508,22 +1037,21 @@ export async function approveMascotVoiceInBible(
     });
   }
 
-  const supabase = await createSupabaseServerClient();
-  if (!supabase) {
+  const admin = createSupabaseAdminClient();
+  if (!admin) {
     throw new ProviderError({
       provider: "supabase",
       code: "CONFIG_ERROR",
       retryable: false,
-      message: "Supabase server client is not configured.",
+      message: "Supabase server admin client is not configured.",
     });
   }
 
-  // Server-side verification against persisted audition sample (cannot be spoofed by client)
-  const { data: auditionRow, error: auditionErr } = await supabase
+  const { data: auditionRow, error: auditionErr } = await admin
     .from("voice_auditions")
     .select("*")
     .eq("id", params.auditionId)
-    .eq("user_id", ownerId)
+    .eq("user_id", verifiedOwnerId)
     .maybeSingle();
 
   if (auditionErr || !auditionRow) {
@@ -532,7 +1060,7 @@ export async function approveMascotVoiceInBible(
       code: "VALIDATION_ERROR",
       retryable: false,
       message:
-        "Persisted live audition sample not found. Run and listen to a live Kiosapi.id MP3 audition before locking Voice ID.",
+        "Persisted live audition sample not found. Run and play a live Kiosapi.id MP3 audition to completion before locking Voice ID.",
     });
   }
 
@@ -554,13 +1082,57 @@ export async function approveMascotVoiceInBible(
     });
   }
 
-  const snapshot = await loadVoiceStudioState(ownerId);
+  if (auditionRow.model_id !== params.candidateModelId) {
+    throw new ProviderError({
+      provider: "kiosapi_id",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: `Audition sample model_id '${auditionRow.model_id}' does not match requested '${params.candidateModelId}'.`,
+    });
+  }
+
+  const storagePath =
+    typeof auditionRow.storage_path === "string" ? auditionRow.storage_path : null;
+  const storageFileVerified = await verifyPrivateAudioObjectExists(
+    admin,
+    verifiedOwnerId,
+    storagePath
+  );
+
+  // Verify a genuine server-completed playback session exists for (verifiedOwnerId, auditionId)
+  const { data: completedSession } = await admin
+    .from("voice_audition_playback_sessions")
+    .select("id, status, audio_accessed_at, completed_at")
+    .eq("user_id", verifiedOwnerId)
+    .eq("audition_id", params.auditionId)
+    .eq("status", "completed")
+    .order("completed_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  const completedPlaybackSessionVerified = Boolean(
+    completedSession &&
+      completedSession.status === "completed" &&
+      completedSession.audio_accessed_at &&
+      completedSession.completed_at
+  );
+
+  const snapshot = await loadVoiceStudioState(verifiedOwnerId);
   const validation = validateMascotVoiceApproval({
+    ownerId: verifiedOwnerId,
     targetMascot: params.targetMascot,
+    auditionProvider: String(auditionRow.provider ?? ""),
     candidateVoiceId: params.candidateVoiceId,
     candidateModelId: params.candidateModelId,
     isMockSample: Boolean(auditionRow.is_mock_preview),
-    ownerListened: Boolean(auditionRow.listened_at),
+    storageBucket: String(auditionRow.storage_bucket ?? ""),
+    storagePath,
+    storageFileVerified,
+    audioAccessedServerVerified: Boolean(auditionRow.audio_accessed_at),
+    playbackCompletedServerVerified: Boolean(
+      auditionRow.playback_completed_at && auditionRow.listened_at
+    ),
+    completedPlaybackSessionVerified,
     ownerExplicitlyApproved: params.ownerExplicitlyApproved,
     existingBible: snapshot.mascotBible,
   });
@@ -575,10 +1147,10 @@ export async function approveMascotVoiceInBible(
     });
   }
 
-  const { data: dbChar, error: charErr } = await supabase
+  const { data: dbChar, error: charErr } = await admin
     .from("characters")
     .select("id")
-    .eq("user_id", ownerId)
+    .eq("user_id", verifiedOwnerId)
     .eq("slug", params.targetMascot)
     .eq("is_official_mascot", true)
     .maybeSingle();
@@ -598,61 +1170,87 @@ export async function approveMascotVoiceInBible(
     (e) => e.characterSlug === params.targetMascot
   )!;
 
-  // Voice Version Protection: insert new version rather than mutating/erasing older locked versions
-  const { error: upsertErr } = await supabase.from("voice_profiles").upsert(
-    {
-      user_id: ownerId,
-      character_id: dbChar.id,
-      character_name: mascotSpec.name,
-      version: validation.nextVersion,
-      is_locked: true,
-      provider: "kiosapi_id",
-      model_id: validation.modelId,
-      provider_voice_id: validation.voiceId,
-      approved_status: "approved",
-      personality_profile: baseEntry.personalityProfile,
-      is_recurring_npc: false,
-      language: "id",
-      pitch: mascotSpec.voiceBaseline.pitch,
-      timbre: mascotSpec.voiceBaseline.timbre,
-      resonance: mascotSpec.voiceBaseline.resonance,
-      articulation: mascotSpec.voiceBaseline.articulation,
-      tempo: mascotSpec.voiceBaseline.tempo,
-      intonation: mascotSpec.voiceBaseline.intonation,
-      characteristics: mascotSpec.voiceBaseline.characteristics,
-      laugh_style: mascotSpec.voiceBaseline.laughStyle,
-      cry_style: mascotSpec.voiceBaseline.cryStyle,
-      shout_style: mascotSpec.voiceBaseline.shoutStyle,
-      whisper_style: mascotSpec.voiceBaseline.whisperStyle,
-      approved_at: nowIso,
-    },
-    { onConflict: "character_id,version,language" }
-  );
+  // Full-Row Voice Version Protection:
+  // Never overwrite or delete an existing locked/approved row; always insert a brand-new version.
+  const { data: latestExisting } = await admin
+    .from("voice_profiles")
+    .select("id, version, is_locked, approved_status")
+    .eq("user_id", verifiedOwnerId)
+    .eq("character_id", dbChar.id)
+    .eq("language", "id")
+    .order("version", { ascending: false })
+    .limit(1)
+    .maybeSingle();
 
-  if (upsertErr) {
+  const existingIsImmutable = Boolean(
+    latestExisting &&
+      (latestExisting.is_locked || latestExisting.approved_status === "approved")
+  );
+  const targetVersion = existingIsImmutable
+    ? Math.max(validation.nextVersion, toNumber(latestExisting?.version, 1) + 1)
+    : Math.max(1, toNumber(latestExisting?.version, 1));
+
+  const profilePayload = {
+    user_id: verifiedOwnerId,
+    character_id: dbChar.id,
+    character_name: mascotSpec.name,
+    version: targetVersion,
+    is_locked: true,
+    provider: "kiosapi_id",
+    model_id: validation.modelId,
+    provider_voice_id: validation.voiceId,
+    approved_status: "approved",
+    personality_profile: baseEntry.personalityProfile,
+    is_recurring_npc: false,
+    language: "id",
+    pitch: mascotSpec.voiceBaseline.pitch,
+    timbre: mascotSpec.voiceBaseline.timbre,
+    resonance: mascotSpec.voiceBaseline.resonance,
+    articulation: mascotSpec.voiceBaseline.articulation,
+    tempo: mascotSpec.voiceBaseline.tempo,
+    intonation: mascotSpec.voiceBaseline.intonation,
+    characteristics: mascotSpec.voiceBaseline.characteristics,
+    laugh_style: mascotSpec.voiceBaseline.laughStyle,
+    cry_style: mascotSpec.voiceBaseline.cryStyle,
+    shout_style: mascotSpec.voiceBaseline.shoutStyle,
+    whisper_style: mascotSpec.voiceBaseline.whisperStyle,
+    approved_at: nowIso,
+  };
+
+  const writeRes =
+    latestExisting && !existingIsImmutable
+      ? await admin
+          .from("voice_profiles")
+          .update(profilePayload)
+          .eq("id", latestExisting.id)
+          .eq("user_id", verifiedOwnerId)
+          .eq("is_locked", false)
+      : await admin.from("voice_profiles").insert(profilePayload);
+
+  if (writeRes.error) {
     throw new ProviderError({
       provider: "supabase",
       code: "UNKNOWN_ERROR",
       retryable: false,
-      message: `Failed to lock Voice Identity Bible entry: ${upsertErr.message}`,
+      message: `Failed to lock Voice Identity Bible entry: ${writeRes.error.message}`,
     });
   }
 
-  await supabase
+  await admin
     .from("voice_auditions")
     .update({
       owner_decision: "approved",
       decided_at: nowIso,
     })
     .eq("id", params.auditionId)
-    .eq("user_id", ownerId);
+    .eq("user_id", verifiedOwnerId);
 
   return {
     entry: {
       ...baseEntry,
       modelId: validation.modelId,
       approvedVoiceId: validation.voiceId,
-      voiceVersion: validation.nextVersion,
+      voiceVersion: targetVersion,
       approvedStatus: "approved",
       isLocked: true,
       approvedAt: nowIso,
@@ -661,33 +1259,31 @@ export async function approveMascotVoiceInBible(
   };
 }
 
-/**
- * Validates and saves a cross-episode NPC voice assignment, ensuring NPCs never collide
- * with locked official mascot Voice IDs.
- */
 export async function createAndPersistNpcVoiceAssignment(
-  ownerId: string,
+  verifiedOwnerId: string,
   input: CreateNpcVoiceAssignmentInput
 ): Promise<{
   assignment: NpcVoiceAssignmentRecord;
   persistedToDb: boolean;
 }> {
-  const snapshot = await loadVoiceStudioState(ownerId);
+  assertNoClientUserIdOverride(input);
+
+  const snapshot = await loadVoiceStudioState(verifiedOwnerId);
   const lockedMainVoiceIds = snapshot.mascotBible
     .filter((entry) => entry.isLocked && entry.approvedVoiceId)
     .map((entry) => entry.approvedVoiceId as KiosApiIdIndonesianVoiceId);
 
   const validated = validateNpcVoiceAssignment(input, lockedMainVoiceIds);
-  const supabase = await createSupabaseServerClient();
+  const admin = createSupabaseAdminClient();
 
   let persistedId = crypto.randomUUID();
   let persistedToDb = false;
 
-  if (supabase) {
-    const { data, error } = await supabase
+  if (admin) {
+    const { data, error } = await admin
       .from("npc_voice_assignments")
       .insert({
-        user_id: ownerId,
+        user_id: verifiedOwnerId,
         series_id: validated.seriesId,
         npc_name: validated.npcName,
         npc_role: validated.npcRole,
@@ -731,17 +1327,17 @@ export async function createAndPersistNpcVoiceAssignment(
 }
 
 export async function removeNpcVoiceAssignment(
-  ownerId: string,
+  verifiedOwnerId: string,
   assignmentId: string
 ): Promise<{ deleted: boolean }> {
-  const supabase = await createSupabaseServerClient();
-  if (!supabase) return { deleted: false };
+  const admin = createSupabaseAdminClient();
+  if (!admin) return { deleted: false };
 
-  const { error } = await supabase
+  const { error } = await admin
     .from("npc_voice_assignments")
     .delete()
     .eq("id", assignmentId)
-    .eq("user_id", ownerId);
+    .eq("user_id", verifiedOwnerId);
 
   return { deleted: !error };
 }
