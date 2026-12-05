@@ -1,6 +1,6 @@
 import { sanitizeSecrets } from "@/lib/env";
 
-export type ProviderName = "sumopod" | "kiosapi" | "supabase" | "ffmpeg";
+export type ProviderName = "sumopod" | "kiosapi" | "kiosapi_id" | "supabase" | "ffmpeg";
 
 export type ProviderErrorCode =
   | "CONFIG_ERROR"
@@ -10,6 +10,9 @@ export type ProviderErrorCode =
   | "VALIDATION_ERROR"
   | "RATE_LIMITED"
   | "INSUFFICIENT_BALANCE"
+  | "SPEND_CAP_REACHED"
+  | "MODERATION_BLOCKED"
+  | "EXPIRED_ASSET"
   | "UPSTREAM_UNAVAILABLE"
   | "TIMEOUT"
   | "TASK_NOT_READY"
@@ -144,8 +147,9 @@ export function mapHttpErrorToProviderError(params: {
     extractedMessage.slice(0, 500) || `HTTP ${status} error from ${provider}`
   );
   const lower = sanitizedMsg.toLowerCase();
+  const codeLower = (upstreamCode ?? "").toLowerCase();
 
-  if (status === 401) {
+  if (status === 401 || codeLower === "authentication_error") {
     return new ProviderError({
       provider,
       code: "AUTH_ERROR",
@@ -158,7 +162,40 @@ export function mapHttpErrorToProviderError(params: {
     });
   }
 
-  if (status === 402 || lower.includes("insufficient") || lower.includes("quota") || lower.includes("balance")) {
+  // Distinguish spend_cap / key_budget from true account balance exhaustion
+  if (
+    codeLower === "spend_cap_reached" ||
+    codeLower === "key_budget_reached" ||
+    lower.includes("spend_cap_reached") ||
+    lower.includes("key_budget_reached")
+  ) {
+    return new ProviderError({
+      provider,
+      code: "SPEND_CAP_REACHED",
+      httpStatus: status,
+      retryable: false,
+      endpoint,
+      modelId,
+      upstreamCode,
+      message: `${provider} spend cap or key budget reached (${status}): ${sanitizedMsg}`,
+    });
+  }
+
+  // Official insufficient balance / exhausted credit signals ONLY
+  if (
+    status === 402 ||
+    codeLower === "insufficient_balance" ||
+    codeLower === "insufficient_quota" ||
+    lower.includes("insufficient_balance") ||
+    lower.includes("insufficient balance") ||
+    lower.includes("insufficient quota") ||
+    lower.includes("insufficient credit") ||
+    lower.includes("not enough balance") ||
+    lower.includes("balance exhausted") ||
+    lower.includes("credits exhausted") ||
+    lower.includes("quota is not enough") ||
+    lower.includes("saldo tidak cukup")
+  ) {
     return new ProviderError({
       provider,
       code: "INSUFFICIENT_BALANCE",
@@ -167,15 +204,52 @@ export function mapHttpErrorToProviderError(params: {
       endpoint,
       modelId,
       upstreamCode,
-      message: `${provider} balance or quota error (${status}): ${sanitizedMsg}`,
+      message: `${provider} balance or quota exhausted (${status}): ${sanitizedMsg}`,
+    });
+  }
+
+  if (
+    status === 422 &&
+    (codeLower === "prompt_blocked" ||
+      codeLower === "output_blocked" ||
+      codeLower === "generation_refused" ||
+      lower.includes("blocked") ||
+      lower.includes("moderation") ||
+      lower.includes("safety"))
+  ) {
+    return new ProviderError({
+      provider,
+      code: "MODERATION_BLOCKED",
+      httpStatus: status,
+      retryable: false,
+      endpoint,
+      modelId,
+      upstreamCode,
+      message: `${provider} moderation/safety block (${status}): ${sanitizedMsg}`,
+    });
+  }
+
+  if (status === 410) {
+    return new ProviderError({
+      provider,
+      code: "EXPIRED_ASSET",
+      httpStatus: status,
+      retryable: false,
+      endpoint,
+      modelId,
+      upstreamCode,
+      message: `${provider} generated asset has expired and been pruned (410): ${sanitizedMsg}`,
     });
   }
 
   if (
     status === 403 ||
+    codeLower === "account_suspended" ||
+    codeLower === "model_disabled" ||
     lower.includes("group") ||
     lower.includes("no channel") ||
-    lower.includes("not allowed for this token")
+    lower.includes("not allowed for this token") ||
+    lower.includes("no access to model")
   ) {
     return new ProviderError({
       provider,
@@ -189,7 +263,12 @@ export function mapHttpErrorToProviderError(params: {
     });
   }
 
-  if (status === 404 || lower.includes("model_not_found") || lower.includes("does not exist")) {
+  if (
+    status === 404 ||
+    codeLower === "model_not_found" ||
+    lower.includes("model_not_found") ||
+    lower.includes("does not exist")
+  ) {
     return new ProviderError({
       provider,
       code: "MODEL_NOT_FOUND",
@@ -242,6 +321,19 @@ export function mapHttpErrorToProviderError(params: {
     });
   }
 
+  if (status === 504 || codeLower === "generation_timeout") {
+    return new ProviderError({
+      provider,
+      code: "TIMEOUT",
+      httpStatus: status,
+      retryable: true,
+      endpoint,
+      modelId,
+      upstreamCode,
+      message: `${provider} generation timeout (${status}): ${sanitizedMsg}`,
+    });
+  }
+
   if (status >= 500) {
     return new ProviderError({
       provider,
@@ -265,4 +357,14 @@ export function mapHttpErrorToProviderError(params: {
     upstreamCode,
     message: `${provider} unexpected HTTP ${status}: ${sanitizedMsg}`,
   });
+}
+
+/**
+ * Strict precision guard for Phase 3 Dual Video Provider Routing:
+ * ONLY returns true when a provider reports an official insufficient-balance / exhausted-credit error.
+ * Rate limits (429 without balance wording), auth failures (401), forbidden (403),
+ * invalid params (400), moderation (422), timeouts (504), and 5xx outages NEVER trigger fallback.
+ */
+export function isOfficialInsufficientBalanceError(error: unknown): boolean {
+  return error instanceof ProviderError && error.code === "INSUFFICIENT_BALANCE";
 }

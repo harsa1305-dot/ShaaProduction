@@ -37,8 +37,12 @@ export interface CostRecordInput {
   modelId: string;
   units: number;
   unitType: string;
-  unitPriceUsd: number;
-  totalCostUsd: number;
+  unitPriceUsd?: number;
+  totalCostUsd?: number;
+  /** Optional multi-currency fields (supports IDR billing from Kiosapi.id without inventing exchange rates). */
+  currency?: "USD" | "IDR";
+  unitPrice?: number;
+  totalCost?: number;
   metadata?: Record<string, unknown>;
 }
 
@@ -88,6 +92,10 @@ export async function recordCostEntry(entry: CostRecordInput): Promise<void> {
     const supabase = await createSupabaseServerClient();
     if (!supabase) return;
 
+    const currency = entry.currency ?? "USD";
+    const unitPrice = entry.unitPrice ?? entry.unitPriceUsd ?? 0;
+    const totalCost = entry.totalCost ?? entry.totalCostUsd ?? 0;
+
     await supabase.from("cost_records").insert({
       user_id: entry.userId,
       project_id: entry.projectId ?? null,
@@ -99,9 +107,9 @@ export async function recordCostEntry(entry: CostRecordInput): Promise<void> {
       model_id: entry.modelId,
       units: entry.units,
       unit_type: entry.unitType,
-      unit_price_usd: entry.unitPriceUsd,
-      total_cost_usd: entry.totalCostUsd,
-      currency: "USD",
+      unit_price_usd: unitPrice,
+      total_cost_usd: totalCost,
+      currency,
       metadata: sanitizeMetadata(entry.metadata),
     });
   } catch {

@@ -260,3 +260,206 @@ export function estimateEpisodeProductionCost(
     currency: "USD",
   };
 }
+
+// ============================================================================
+// KIOSAPI.ID VERIFIED OFFICIAL IDR PRICING (https://kiosapi.id/pricing)
+// ============================================================================
+// Directly verified from Kiosapi.id official pricing catalog & OpenAPI spec:
+// - Voice TTS (per 1,000 input characters, charged on success):
+//     - minimax/speech-2.8-turbo : Rp 2.500 / 1,000 chars
+//     - minimax/speech-2.8-hd    : Rp 4.000 / 1,000 chars
+// - Secondary Video MiniMax H3 (per output second, 4..12s, charged on success):
+//     - minimax/h3     (768p)    : Rp 2.500 / second
+//     - minimax/h3     (2k)      : Rp 4.000 / second
+//     - minimax/h3-i2v (768p)    : Rp 2.500 / second
+//     - minimax/h3-i2v (2k)      : Rp 4.000 / second
+
+export type KiosApiIdTtsModelId = "minimax/speech-2.8-turbo" | "minimax/speech-2.8-hd";
+export type KiosApiIdVideoModelId = "minimax/h3" | "minimax/h3-i2v";
+export type KiosApiIdVideoOption = "768p" | "2k";
+
+export const KIOSAPI_ID_TTS_IDR_PER_1K_CHARS: Record<KiosApiIdTtsModelId, number> = {
+  "minimax/speech-2.8-turbo": 2500,
+  "minimax/speech-2.8-hd": 4000,
+};
+
+export const KIOSAPI_ID_VIDEO_IDR_PER_SECOND: Record<KiosApiIdVideoOption, number> = {
+  "768p": 2500,
+  "2k": 4000,
+};
+
+export function roundIdr(amount: number): number {
+  return Math.round(amount * 100) / 100;
+}
+
+function clampDiscountPct(discountPct: number | undefined): number {
+  if (discountPct === undefined || !Number.isFinite(discountPct)) return 0;
+  return Math.max(0, Math.min(20, discountPct));
+}
+
+/**
+ * Estimates Kiosapi.id MiniMax Speech TTS cost in IDR (billed per 1,000 input chars).
+ */
+export function calculateKiosApiIdTtsCostIdr(params: {
+  inputChars: number;
+  modelId?: KiosApiIdTtsModelId | string;
+  discountPct?: number;
+}): {
+  inputChars: number;
+  kiloChars: number;
+  unitPriceIdr: number;
+  grossIdr: number;
+  discountPct: number;
+  netIdr: number;
+  currency: "IDR";
+} {
+  if (!Number.isFinite(params.inputChars) || params.inputChars < 0) {
+    throw new Error(`Invalid TTS inputChars: ${params.inputChars}`);
+  }
+  const modelKey: KiosApiIdTtsModelId =
+    params.modelId === "minimax/speech-2.8-hd"
+      ? "minimax/speech-2.8-hd"
+      : "minimax/speech-2.8-turbo";
+  const unitPriceIdr = KIOSAPI_ID_TTS_IDR_PER_1K_CHARS[modelKey];
+  const kiloChars = params.inputChars / 1000;
+  const grossIdr = roundIdr(kiloChars * unitPriceIdr);
+  const discountPct = clampDiscountPct(params.discountPct);
+  const netIdr = roundIdr(grossIdr * (1 - discountPct / 100));
+
+  return {
+    inputChars: params.inputChars,
+    kiloChars: Math.round(kiloChars * 10000) / 10000,
+    unitPriceIdr,
+    grossIdr,
+    discountPct,
+    netIdr,
+    currency: "IDR",
+  };
+}
+
+/**
+ * Estimates Kiosapi.id Secondary MiniMax H3 video generation cost in IDR (4..12s).
+ */
+export function calculateKiosApiIdVideoCostIdr(params: {
+  durationSeconds: number;
+  option: KiosApiIdVideoOption;
+  discountPct?: number;
+}): {
+  durationSeconds: number;
+  option: KiosApiIdVideoOption;
+  unitPriceIdr: number;
+  grossIdr: number;
+  discountPct: number;
+  netIdr: number;
+  currency: "IDR";
+} {
+  if (
+    !Number.isInteger(params.durationSeconds) ||
+    params.durationSeconds < 4 ||
+    params.durationSeconds > 12
+  ) {
+    throw new Error(
+      `Kiosapi.id MiniMax H3 durationSeconds must be an integer between 4 and 12 (received ${params.durationSeconds}).`
+    );
+  }
+  const unitPriceIdr = KIOSAPI_ID_VIDEO_IDR_PER_SECOND[params.option];
+  const grossIdr = roundIdr(params.durationSeconds * unitPriceIdr);
+  const discountPct = clampDiscountPct(params.discountPct);
+  const netIdr = roundIdr(grossIdr * (1 - discountPct / 100));
+
+  return {
+    durationSeconds: params.durationSeconds,
+    option: params.option,
+    unitPriceIdr,
+    grossIdr,
+    discountPct,
+    netIdr,
+    currency: "IDR",
+  };
+}
+
+export interface KiosApiIdVideoResolutionMapping {
+  exportResolution: TargetExportResolution;
+  option: KiosApiIdVideoOption;
+  conversionMethod: "downscale_2k_to_1080p" | "downscale_768p_to_720p" | "upscale_768p_to_1080p";
+  honestDisclosure: string;
+}
+
+/**
+ * Maps SHAA target export resolution (720p / 1080p) to Kiosapi.id MiniMax H3 lowercase option keys (`768p` / `2k`).
+ */
+export function mapExportToKiosApiIdVideoOption(
+  exportResolution: TargetExportResolution,
+  preferEconomy768p = false
+): KiosApiIdVideoResolutionMapping {
+  if (exportResolution === "720p") {
+    return {
+      exportResolution: "720p",
+      option: "768p",
+      conversionMethod: "downscale_768p_to_720p",
+      honestDisclosure:
+        "Kiosapi.id MiniMax H3 renders natively at 768p and is downscaled cleanly to 720p @ 24 FPS via local FFmpeg Worker.",
+    };
+  }
+  if (preferEconomy768p) {
+    return {
+      exportResolution: "1080p",
+      option: "768p",
+      conversionMethod: "upscale_768p_to_1080p",
+      honestDisclosure:
+        "Economy mode: Kiosapi.id MiniMax H3 renders natively at 768p and is upscaled to 1080p @ 24 FPS via local FFmpeg Worker.",
+    };
+  }
+  return {
+    exportResolution: "1080p",
+    option: "2k",
+    conversionMethod: "downscale_2k_to_1080p",
+    honestDisclosure:
+      "Primary 1080p standard: Kiosapi.id MiniMax H3 renders natively at 2k and is downscaled to crisp 1080p @ 24 FPS via local FFmpeg Worker.",
+  };
+}
+
+/**
+ * Pre-audition IDR cost estimator for Phase 2 Voice Identity Bible auditions.
+ */
+export function estimateVoiceAuditionBatchIdr(params: {
+  turboSamplesChars: number[];
+  hdSamplesChars?: number[];
+  discountPct?: number;
+}): {
+  turboSampleCount: number;
+  hdSampleCount: number;
+  turboTotalChars: number;
+  hdTotalChars: number;
+  turboCostIdr: number;
+  hdCostIdr: number;
+  totalEstimatedIdr: number;
+  currency: "IDR";
+} {
+  const turboTotalChars = params.turboSamplesChars.reduce((a, b) => a + Math.max(0, b), 0);
+  const hdCharsList = params.hdSamplesChars ?? [];
+  const hdTotalChars = hdCharsList.reduce((a, b) => a + Math.max(0, b), 0);
+
+  const turboCalc = calculateKiosApiIdTtsCostIdr({
+    inputChars: turboTotalChars,
+    modelId: "minimax/speech-2.8-turbo",
+    discountPct: params.discountPct,
+  });
+  const hdCalc = calculateKiosApiIdTtsCostIdr({
+    inputChars: hdTotalChars,
+    modelId: "minimax/speech-2.8-hd",
+    discountPct: params.discountPct,
+  });
+
+  return {
+    turboSampleCount: params.turboSamplesChars.length,
+    hdSampleCount: hdCharsList.length,
+    turboTotalChars,
+    hdTotalChars,
+    turboCostIdr: turboCalc.netIdr,
+    hdCostIdr: hdCalc.netIdr,
+    totalEstimatedIdr: roundIdr(turboCalc.netIdr + hdCalc.netIdr),
+    currency: "IDR",
+  };
+}
+

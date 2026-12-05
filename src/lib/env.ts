@@ -17,6 +17,16 @@ export const PROVIDER_ENDPOINTS = {
     imagesEdits: "https://kiosapi.com/v1/images/edits",
     models: "https://kiosapi.com/v1/models",
   },
+  kiosapiId: {
+    baseUrl: "https://api.kiosapi.id/v1",
+    models: "https://api.kiosapi.id/v1/models",
+    saldo: "https://api.kiosapi.id/v1/saldo",
+    tier: "https://api.kiosapi.id/v1/tier",
+    pemakaian: "https://api.kiosapi.id/v1/pemakaian",
+    audioSpeech: "https://api.kiosapi.id/v1/audio/speech",
+    videosGenerations: "https://api.kiosapi.id/v1/videos/generations",
+    jobs: "https://api.kiosapi.id/v1/jobs",
+  },
 } as const;
 
 export const REQUIRED_ENV_KEYS = [
@@ -52,9 +62,17 @@ const supabaseUrlSchema = z
 
 const nonEmptySchema = z.string().trim().min(1);
 
+export const KIOSAPI_ID_DEFAULTS = {
+  baseUrl: PROVIDER_ENDPOINTS.kiosapiId.baseUrl,
+  ttsModel: "minimax/speech-2.8-turbo",
+  ttsHdModel: "minimax/speech-2.8-hd",
+  videoModel: "minimax/h3",
+  videoI2vModel: "minimax/h3-i2v",
+} as const;
+
 export interface EnvItemStatus {
-  key: RequiredEnvKey;
-  group: "supabase" | "deepseek" | "minimax";
+  key: RequiredEnvKey | "KIOS_ID_API_KEY";
+  group: "supabase" | "deepseek" | "minimax" | "kiosapi_id";
   configured: boolean;
   valid: boolean;
   isSecret: boolean;
@@ -68,10 +86,12 @@ export interface StudioConfigStatus {
   supabaseReady: boolean;
   deepseekReady: boolean;
   minimaxReady: boolean;
+  kiosapiIdReady: boolean;
   items: EnvItemStatus[];
   endpoints: {
     sumopodBaseUrl: string;
     kiosapiBaseUrl: string;
+    kiosapiIdBaseUrl: string;
   };
 }
 
@@ -84,6 +104,25 @@ function getRawEnv(source: Record<string, string | undefined> = process.env) {
     DEEPSEEK_MODEL: (source.DEEPSEEK_MODEL ?? "deepseek-v4.1-flash-1017").trim(),
     MINIMAX_API_KEY: (source.MINIMAX_API_KEY ?? "").trim(),
     MINIMAX_MODEL: (source.MINIMAX_MODEL ?? "MiniMax-H3").trim(),
+    /** Preserves existing KIOS_ID_API_KEY variable without duplicating API key env vars. */
+    KIOS_ID_API_KEY: (source.KIOS_ID_API_KEY ?? "").trim(),
+    KIOSAPI_ID_BASE_URL: (
+      source.KIOSAPI_ID_BASE_URL ?? KIOSAPI_ID_DEFAULTS.baseUrl
+    )
+      .trim()
+      .replace(/\/+$/, ""),
+    KIOSAPI_ID_TTS_MODEL: (
+      source.KIOSAPI_ID_TTS_MODEL ?? KIOSAPI_ID_DEFAULTS.ttsModel
+    ).trim(),
+    KIOSAPI_ID_TTS_HD_MODEL: (
+      source.KIOSAPI_ID_TTS_HD_MODEL ?? KIOSAPI_ID_DEFAULTS.ttsHdModel
+    ).trim(),
+    KIOSAPI_ID_VIDEO_MODEL: (
+      source.KIOSAPI_ID_VIDEO_MODEL ?? KIOSAPI_ID_DEFAULTS.videoModel
+    ).trim(),
+    KIOSAPI_ID_VIDEO_I2V_MODEL: (
+      source.KIOSAPI_ID_VIDEO_I2V_MODEL ?? KIOSAPI_ID_DEFAULTS.videoI2vModel
+    ).trim(),
   };
 }
 
@@ -137,6 +176,34 @@ export function getMiniMaxConfig(
     apiKey: raw.MINIMAX_API_KEY,
     model: raw.MINIMAX_MODEL,
     baseUrl: PROVIDER_ENDPOINTS.kiosapi.baseUrl,
+  };
+}
+
+export interface KiosApiIdResolvedConfig {
+  apiKey: string;
+  baseUrl: string;
+  ttsModel: string;
+  ttsHdModel: string;
+  videoModel: string;
+  videoI2vModel: string;
+}
+
+/**
+ * Server-side Kiosapi.id configuration using the preserved `KIOS_ID_API_KEY` env var.
+ * NEVER exposes secret keys to the client.
+ */
+export function getKiosApiIdConfig(
+  source: Record<string, string | undefined> = process.env
+): KiosApiIdResolvedConfig | null {
+  const raw = getRawEnv(source);
+  if (!raw.KIOS_ID_API_KEY) return null;
+  return {
+    apiKey: raw.KIOS_ID_API_KEY,
+    baseUrl: raw.KIOSAPI_ID_BASE_URL || KIOSAPI_ID_DEFAULTS.baseUrl,
+    ttsModel: raw.KIOSAPI_ID_TTS_MODEL || KIOSAPI_ID_DEFAULTS.ttsModel,
+    ttsHdModel: raw.KIOSAPI_ID_TTS_HD_MODEL || KIOSAPI_ID_DEFAULTS.ttsHdModel,
+    videoModel: raw.KIOSAPI_ID_VIDEO_MODEL || KIOSAPI_ID_DEFAULTS.videoModel,
+    videoI2vModel: raw.KIOSAPI_ID_VIDEO_I2V_MODEL || KIOSAPI_ID_DEFAULTS.videoI2vModel,
   };
 }
 
@@ -234,6 +301,18 @@ export function getStudioConfigStatus(
       safePreview: raw.MINIMAX_MODEL || null,
       issue: hasRawMinimaxModel ? undefined : "Set MINIMAX_MODEL=MiniMax-H3",
     },
+    {
+      key: "KIOS_ID_API_KEY",
+      group: "kiosapi_id",
+      configured: Boolean(raw.KIOS_ID_API_KEY),
+      valid: raw.KIOS_ID_API_KEY.length >= 12,
+      isSecret: true,
+      safePreview: null,
+      issue:
+        raw.KIOS_ID_API_KEY.length >= 12
+          ? undefined
+          : "Missing Kiosapi.id API Key (KIOS_ID_API_KEY)",
+    },
   ];
 
   const supabaseReady = items
@@ -245,16 +324,21 @@ export function getStudioConfigStatus(
   const minimaxReady = items
     .filter((i) => i.group === "minimax")
     .every((i) => i.valid && (i.key !== "MINIMAX_API_KEY" || i.configured));
+  const kiosapiIdReady = items
+    .filter((i) => i.group === "kiosapi_id")
+    .every((i) => i.configured && i.valid);
 
   return {
     allReady: supabaseReady && deepseekReady && minimaxReady,
     supabaseReady,
     deepseekReady,
     minimaxReady,
+    kiosapiIdReady,
     items,
     endpoints: {
       sumopodBaseUrl: PROVIDER_ENDPOINTS.sumopod.baseUrl,
       kiosapiBaseUrl: PROVIDER_ENDPOINTS.kiosapi.baseUrl,
+      kiosapiIdBaseUrl: raw.KIOSAPI_ID_BASE_URL || KIOSAPI_ID_DEFAULTS.baseUrl,
     },
   };
 }
@@ -265,6 +349,7 @@ export function getStudioConfigStatus(
 export function sanitizeSecrets(input: string): string {
   return input
     .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_API_KEY]")
+    .replace(/\bkios_(?:live|test)_[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_KIOSAPI_ID_KEY]")
     .replace(/\bsb_(?:secret|publishable)_[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_SUPABASE_KEY]")
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]");
 }
