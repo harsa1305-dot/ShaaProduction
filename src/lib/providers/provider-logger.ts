@@ -43,6 +43,7 @@ export interface CostRecordInput {
   currency?: "USD" | "IDR";
   unitPrice?: number;
   totalCost?: number;
+  inputChars?: number | null;
   metadata?: Record<string, unknown>;
 }
 
@@ -96,7 +97,7 @@ export async function recordCostEntry(entry: CostRecordInput): Promise<void> {
     const unitPrice = entry.unitPrice ?? entry.unitPriceUsd ?? 0;
     const totalCost = entry.totalCost ?? entry.totalCostUsd ?? 0;
 
-    await supabase.from("cost_records").insert({
+    const payload: Record<string, unknown> = {
       user_id: entry.userId,
       project_id: entry.projectId ?? null,
       episode_id: entry.episodeId ?? null,
@@ -107,11 +108,21 @@ export async function recordCostEntry(entry: CostRecordInput): Promise<void> {
       model_id: entry.modelId,
       units: entry.units,
       unit_type: entry.unitType,
-      unit_price_usd: unitPrice,
-      total_cost_usd: totalCost,
+      unit_price_usd: currency === "USD" ? unitPrice : 0,
+      total_cost_usd: currency === "USD" ? totalCost : 0,
       currency,
       metadata: sanitizeMetadata(entry.metadata),
-    });
+    };
+
+    if (currency === "IDR" || entry.inputChars !== undefined) {
+      payload.unit_price_idr = currency === "IDR" ? unitPrice : 0;
+      payload.total_cost_idr = currency === "IDR" ? totalCost : 0;
+      if (entry.inputChars !== undefined) {
+        payload.input_chars = entry.inputChars;
+      }
+    }
+
+    await supabase.from("cost_records").insert(payload);
   } catch {
     // Non-fatal if DB migration hasn't been executed yet
   }

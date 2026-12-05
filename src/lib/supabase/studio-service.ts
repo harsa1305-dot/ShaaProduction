@@ -255,13 +255,16 @@ export async function bootstrapOwnerStudioData(owner: OwnerProfile): Promise<{
       .single();
 
     if (insertedChar?.id) {
-      // Seed baseline Voice Identity Bible in both ID and EN (locked version 1)
+      // Seed baseline Voice Identity Bible in both ID and EN as DRAFT/UNLOCKED.
+      // Phase 2 Rule: NEVER auto-lock or auto-approve main mascot Voice IDs;
+      // the owner locks the final Kiosapi.id preset only after listening to live samples.
       const voiceRows = (["id", "en"] as const).map((language) => ({
         user_id: owner.id,
         character_id: insertedChar.id,
         version: 1,
-        is_locked: true,
-        provider: "minimax_native",
+        is_locked: false,
+        provider: "minimax_speech",
+        provider_voice_id: null,
         language,
         pitch: mascot.voiceBaseline.pitch,
         timbre: mascot.voiceBaseline.timbre,
@@ -274,7 +277,7 @@ export async function bootstrapOwnerStudioData(owner: OwnerProfile): Promise<{
         cry_style: mascot.voiceBaseline.cryStyle,
         shout_style: mascot.voiceBaseline.shoutStyle,
         whisper_style: mascot.voiceBaseline.whisperStyle,
-        approved_at: new Date().toISOString(),
+        approved_at: null,
       }));
 
       await supabase

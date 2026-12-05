@@ -1,0 +1,2110 @@
+"use client";
+
+import { useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  AudioLines,
+  BookOpenCheck,
+  CheckCircle2,
+  Coins,
+  Database,
+  Headphones,
+  Lock,
+  Mic,
+  Play,
+  RotateCcw,
+  Save,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Star,
+  Trash2,
+  Unlock,
+  Users,
+  Volume2,
+} from "lucide-react";
+import type { UiLanguage } from "@/lib/i18n/types";
+import { OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
+import {
+  calculateKiosApiIdTtsCostIdr,
+  type KiosApiIdTtsModelId,
+} from "@/lib/providers/cost-calculator";
+import type { KiosApiIdIndonesianVoiceId } from "@/lib/providers/voice-presets";
+import {
+  AUDITION_EVALUATION_CRITERIA,
+  AUDITION_SCRIPTS,
+  computeAuditionOverallScore,
+  getAuditionScriptForCharacter,
+  getAvailableNpcVoicePresets,
+  getStandardAuditionPlanEstimateIdr,
+  MASCOT_AUDITION_SHORTLISTS,
+  resolveVoiceForEpisode,
+  VERIFIED_INDONESIAN_VOICE_PRESETS,
+  VOICE_TTS_MODELS,
+  type AuditionEvaluationScores,
+  type NpcVoiceAssignmentRecord,
+  type VoiceIdentityBibleEntry,
+} from "@/lib/voice";
+import type {
+  AuditionSampleWithUrl,
+  VoiceStudioSnapshot,
+} from "@/lib/voice/voice-repository";
+
+interface VoiceAuditionStudioProps {
+  lang: UiLanguage;
+  initialSnapshot: VoiceStudioSnapshot;
+}
+
+type StudioTab = "audition" | "bible" | "npcs";
+type CharacterTarget = MascotSlug | "npc_custom";
+type ScriptMode = "shared_script" | "character_script" | "custom";
+
+function formatIdr(amount: number): string {
+  const rounded = Math.round(amount);
+  return `Rp ${rounded.toLocaleString("id-ID")}`;
+}
+
+export function VoiceAuditionStudio({
+  lang,
+  initialSnapshot,
+}: VoiceAuditionStudioProps) {
+  const isId = lang === "id";
+  const [activeTab, setActiveTab] = useState<StudioTab>("audition");
+
+  // Studio persisted / session state
+  const [mascotBible, setMascotBible] = useState<VoiceIdentityBibleEntry[]>(
+    initialSnapshot.mascotBible
+  );
+  const [auditions, setAuditions] = useState<AuditionSampleWithUrl[]>(
+    initialSnapshot.auditions
+  );
+  const [npcAssignments, setNpcAssignments] = useState<NpcVoiceAssignmentRecord[]>(
+    initialSnapshot.npcAssignments
+  );
+
+  // Audition Composer state
+  const [targetChar, setTargetChar] = useState<CharacterTarget>("neoz");
+  const [customNpcName, setCustomNpcName] = useState("Sensei Kaito");
+  const [showAllNinePresets, setShowAllNinePresets] = useState(false);
+  const [selectedVoiceId, setSelectedVoiceId] = useState<KiosApiIdIndonesianVoiceId>(
+    MASCOT_AUDITION_SHORTLISTS.neoz[0]
+  );
+  const [selectedModelId, setSelectedModelId] = useState<KiosApiIdTtsModelId>(
+    "minimax/speech-2.8-turbo"
+  );
+  const [scriptMode, setScriptMode] = useState<ScriptMode>("shared_script");
+  const [scriptText, setScriptText] = useState<string>(AUDITION_SCRIPTS.shared.text);
+  const [speed, setSpeed] = useState<number>(1.0);
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [statusMessage, setStatusMessage] = useState<{
+    tone: "success" | "warning" | "error";
+    text: string;
+  } | null>(null);
+
+  // Deck Filters & Evaluation editor state
+  const [filterChar, setFilterChar] = useState<string>("all");
+  const [filterModel, setFilterModel] = useState<string>("all");
+  const [expandedEvalId, setExpandedEvalId] = useState<string | null>(null);
+  const [evalDrafts, setEvalDrafts] = useState<
+    Record<
+      string,
+      {
+        scores: AuditionEvaluationScores;
+        notes: string;
+        decision: "pending" | "shortlisted" | "rejected";
+        saving?: boolean;
+      }
+    >
+  >({});
+  const [approvalConfirmId, setApprovalConfirmId] = useState<string | null>(null);
+  const [approvingId, setApprovingId] = useState<string | null>(null);
+  const audioRefs = useRef<Record<string, HTMLAudioElement | null>>({});
+
+  // NPC Assignment Form state
+  const [npcName, setNpcName] = useState("");
+  const [npcRole, setNpcRole] = useState("supporting");
+  const [npcRecurring, setNpcRecurring] = useState(true);
+  const [npcModelId, setNpcModelId] = useState<KiosApiIdTtsModelId>(
+    "minimax/speech-2.8-turbo"
+  );
+  const [npcVoiceId, setNpcVoiceId] = useState<KiosApiIdIndonesianVoiceId>(
+    "Indonesian_SweetGirl"
+  );
+  const [npcFirstEp, setNpcFirstEp] = useState<number>(1);
+  const [npcLastEp, setNpcLastEp] = useState<string>("");
+  const [npcEmotionNotes, setNpcEmotionNotes] = useState("");
+  const [savingNpc, setSavingNpc] = useState(false);
+
+  // Episode voice resolver test state
+  const [lookupSpeaker, setLookupSpeaker] = useState("Neoz");
+  const [lookupEpisode, setLookupEpisode] = useState<number>(1);
+
+  const auditionPlanEstimate = useMemo(() => getStandardAuditionPlanEstimateIdr(0), []);
+
+  const lockedMascotCount = useMemo(
+    () => mascotBible.filter((m) => m.isLocked && m.approvedVoiceId).length,
+    [mascotBible]
+  );
+
+  const lockedMainVoiceIds = useMemo(
+    () =>
+      mascotBible
+        .filter((m) => m.isLocked && m.approvedVoiceId)
+        .map((m) => m.approvedVoiceId as KiosApiIdIndonesianVoiceId),
+    [mascotBible]
+  );
+
+  const availableNpcPresets = useMemo(
+    () => getAvailableNpcVoicePresets(lockedMainVoiceIds),
+    [lockedMainVoiceIds]
+  );
+
+  const liveCostTurbo = useMemo(
+    () =>
+      calculateKiosApiIdTtsCostIdr({
+        inputChars: scriptText.trim().length,
+        modelId: "minimax/speech-2.8-turbo",
+      }),
+    [scriptText]
+  );
+
+  const liveCostHd = useMemo(
+    () =>
+      calculateKiosApiIdTtsCostIdr({
+        inputChars: scriptText.trim().length,
+        modelId: "minimax/speech-2.8-hd",
+      }),
+    [scriptText]
+  );
+
+  const totalActualIdr = useMemo(
+    () => Math.round(auditions.reduce((s, a) => s + a.actualCostIdr, 0) * 100) / 100,
+    [auditions]
+  );
+
+  const totalEstimatedIdr = useMemo(
+    () => Math.round(auditions.reduce((s, a) => s + a.estimatedCostIdr, 0) * 100) / 100,
+    [auditions]
+  );
+
+  const activeShortlist = useMemo(() => {
+    if (targetChar === "npc_custom") return [] as readonly KiosApiIdIndonesianVoiceId[];
+    return MASCOT_AUDITION_SHORTLISTS[targetChar];
+  }, [targetChar]);
+
+  const visiblePresets = useMemo(() => {
+    if (targetChar === "npc_custom" || showAllNinePresets) {
+      return VERIFIED_INDONESIAN_VOICE_PRESETS;
+    }
+    return VERIFIED_INDONESIAN_VOICE_PRESETS.filter((p) =>
+      activeShortlist.includes(p.id)
+    );
+  }, [targetChar, showAllNinePresets, activeShortlist]);
+
+  const filteredAuditions = useMemo(() => {
+    return auditions.filter((item) => {
+      if (filterChar !== "all" && item.characterSlug !== filterChar) return false;
+      if (filterModel !== "all" && item.modelId !== filterModel) return false;
+      return true;
+    });
+  }, [auditions, filterChar, filterModel]);
+
+  // Identify Turbo vs HD comparison pairs (same characterSlug + same voiceId)
+  const turboVsHdPairs = useMemo(() => {
+    const groups = new Map<
+      string,
+      {
+        key: string;
+        characterName: string;
+        voiceId: KiosApiIdIndonesianVoiceId;
+        turbo?: AuditionSampleWithUrl;
+        hd?: AuditionSampleWithUrl;
+      }
+    >();
+    for (const a of auditions) {
+      const key = `${a.characterSlug}::${a.voiceId}`;
+      const existing = groups.get(key) ?? {
+        key,
+        characterName: a.characterName,
+        voiceId: a.voiceId,
+      };
+      if (a.modelId === "minimax/speech-2.8-turbo" && !existing.turbo) {
+        existing.turbo = a;
+      }
+      if (a.modelId === "minimax/speech-2.8-hd" && !existing.hd) {
+        existing.hd = a;
+      }
+      groups.set(key, existing);
+    }
+    return Array.from(groups.values()).filter((g) => g.turbo && g.hd);
+  }, [auditions]);
+
+  const resolvedLookup = useMemo(
+    () =>
+      resolveVoiceForEpisode({
+        speakerName: lookupSpeaker,
+        episodeNumber: Math.max(1, lookupEpisode || 1),
+        mascotBible,
+        npcAssignments,
+      }),
+    [lookupSpeaker, lookupEpisode, mascotBible, npcAssignments]
+  );
+
+  const handleSelectCharacter = (next: CharacterTarget) => {
+    setTargetChar(next);
+    if (next !== "npc_custom") {
+      const shortlist = MASCOT_AUDITION_SHORTLISTS[next];
+      setSelectedVoiceId(shortlist[0]);
+      if (scriptMode !== "custom") {
+        setScriptText(getAuditionScriptForCharacter(next, scriptMode));
+      }
+    } else if (scriptMode === "character_script") {
+      setScriptMode("shared_script");
+      setScriptText(AUDITION_SCRIPTS.shared.text);
+    }
+  };
+
+  const handleSelectScriptMode = (nextMode: ScriptMode) => {
+    setScriptMode(nextMode);
+    if (nextMode === "shared_script") {
+      setScriptText(AUDITION_SCRIPTS.shared.text);
+    } else if (nextMode === "character_script") {
+      setScriptText(getAuditionScriptForCharacter(targetChar, "character_script"));
+    }
+  };
+
+  const runMockAuditionForModel = async (modelId: KiosApiIdTtsModelId) => {
+    const slug =
+      targetChar === "npc_custom"
+        ? customNpcName
+            .trim()
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "_") || "npc_audition"
+        : targetChar;
+    const name =
+      targetChar === "npc_custom"
+        ? customNpcName.trim() || "NPC Audition"
+        : OFFICIAL_MASCOTS.find((m) => m.slug === targetChar)?.name ?? targetChar;
+
+    const res = await fetch("/api/voice/auditions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({
+        characterSlug: slug,
+        characterName: name,
+        voiceId: selectedVoiceId,
+        modelId,
+        sampleType: scriptMode,
+        scriptText: scriptText.trim(),
+        speed,
+        executionMode: "mock_preview",
+      }),
+    });
+
+    const data = (await res.json()) as {
+      audition?: AuditionSampleWithUrl;
+      persistedToDb?: boolean;
+      uploadedToPrivateStorage?: boolean;
+      error?: string;
+    };
+
+    if (!res.ok || !data.audition) {
+      throw new Error(data.error ?? `HTTP ${res.status}`);
+    }
+
+    return data;
+  };
+
+  const handleGenerateMockSample = async (compareBoth = false) => {
+    if (scriptText.trim().length < 5) {
+      setStatusMessage({
+        tone: "error",
+        text: isId
+          ? "Naskah audisi minimal 5 karakter."
+          : "Audition script must be at least 5 characters.",
+      });
+      return;
+    }
+
+    setIsGenerating(true);
+    setStatusMessage(null);
+    try {
+      if (compareBoth) {
+        const turboRes = await runMockAuditionForModel("minimax/speech-2.8-turbo");
+        const hdRes = await runMockAuditionForModel("minimax/speech-2.8-hd");
+        setAuditions((prev) => [hdRes.audition!, turboRes.audition!, ...prev]);
+        setStatusMessage({
+          tone: "success",
+          text: isId
+            ? `Pasangan perbandingan Turbo & HD (Mock Preview Rp 0) berhasil dibuat untuk ${selectedVoiceId}.`
+            : `Turbo vs HD Mock Preview pair (Rp 0) generated for ${selectedVoiceId}.`,
+        });
+      } else {
+        const res = await runMockAuditionForModel(selectedModelId);
+        setAuditions((prev) => [res.audition!, ...prev]);
+        setStatusMessage({
+          tone: res.persistedToDb ? "success" : "warning",
+          text: res.persistedToDb
+            ? isId
+              ? `Mock Preview (Rp 0) dibuat & tersimpan ke Supabase private storage (${res.uploadedToPrivateStorage ? "signed URL aktif" : "inline fallback"}).`
+              : `Mock Preview (Rp 0) generated & persisted to Supabase.`
+            : isId
+              ? "Mock Preview (Rp 0) siap diputar di sesi ini. Jalankan SQL Phase 2 setelah pemeriksaan untuk persistensi DB & private bucket."
+              : "Mock Preview (Rp 0) ready to play in session. Apply Phase 2 SQL after review for DB & private Storage persistence.",
+        });
+      }
+    } catch (err) {
+      setStatusMessage({
+        tone: "error",
+        text: err instanceof Error ? err.message : "Failed to generate mock audition",
+      });
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  const handleMarkListened = (auditionId: string) => {
+    const now = new Date().toISOString();
+    setAuditions((prev) =>
+      prev.map((item) =>
+        item.id === auditionId && !item.listenedAt
+          ? { ...item, listenedAt: now }
+          : item
+      )
+    );
+  };
+
+  const handleReplay = (auditionId: string) => {
+    const el = audioRefs.current[auditionId];
+    if (!el) return;
+    el.currentTime = 0;
+    void el.play().catch(() => {});
+  };
+
+  const openEvaluationEditor = (item: AuditionSampleWithUrl) => {
+    if (expandedEvalId === item.id) {
+      setExpandedEvalId(null);
+      return;
+    }
+    setEvalDrafts((prev) => ({
+      ...prev,
+      [item.id]: prev[item.id] ?? {
+        scores: { ...item.evaluationScores },
+        notes: item.evaluationNotes,
+        decision:
+          item.ownerDecision === "approved" ? "shortlisted" : item.ownerDecision,
+      },
+    }));
+    setExpandedEvalId(item.id);
+  };
+
+  const handleSaveEvaluation = async (auditionId: string) => {
+    const draft = evalDrafts[auditionId];
+    if (!draft) return;
+
+    setEvalDrafts((prev) => ({
+      ...prev,
+      [auditionId]: { ...draft, saving: true },
+    }));
+    setStatusMessage(null);
+
+    try {
+      const target = auditions.find((a) => a.id === auditionId);
+      const res = await fetch(`/api/voice/auditions/${auditionId}/evaluate`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          scores: draft.scores,
+          notes: draft.notes,
+          decision: draft.decision,
+          listened: Boolean(target?.listenedAt) || true,
+        }),
+      });
+      const data = (await res.json()) as {
+        evaluationScores?: AuditionEvaluationScores;
+        overallScore?: number | null;
+        evaluationNotes?: string;
+        ownerDecision?: "pending" | "shortlisted" | "rejected";
+        listenedAt?: string | null;
+        persistedToDb?: boolean;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error ?? `HTTP ${res.status}`);
+      }
+
+      setAuditions((prev) =>
+        prev.map((item) =>
+          item.id === auditionId
+            ? {
+                ...item,
+                evaluationScores: data.evaluationScores ?? draft.scores,
+                overallScore:
+                  data.overallScore ?? computeAuditionOverallScore(draft.scores),
+                evaluationNotes: data.evaluationNotes ?? draft.notes,
+                ownerDecision: data.ownerDecision ?? draft.decision,
+                listenedAt: data.listenedAt ?? item.listenedAt ?? new Date().toISOString(),
+              }
+            : item
+        )
+      );
+      setStatusMessage({
+        tone: "success",
+        text: isId
+          ? `Penilaian 7 kriteria disimpan (${data.overallScore ?? "—"} / 5.00).`
+          : `7-criteria evaluation saved (${data.overallScore ?? "—"} / 5.00).`,
+      });
+      setExpandedEvalId(null);
+    } catch (err) {
+      setStatusMessage({
+        tone: "error",
+        text: err instanceof Error ? err.message : "Failed to save evaluation",
+      });
+    } finally {
+      setEvalDrafts((prev) => ({
+        ...prev,
+        [auditionId]: { ...draft, saving: false },
+      }));
+    }
+  };
+
+  const handleApproveAndLockMascot = async (item: AuditionSampleWithUrl) => {
+    if (
+      item.characterSlug !== "neoz" &&
+      item.characterSlug !== "vara" &&
+      item.characterSlug !== "yuji"
+    ) {
+      return;
+    }
+
+    setApprovingId(item.id);
+    setStatusMessage(null);
+    try {
+      const res = await fetch("/api/voice/bible/approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          targetMascot: item.characterSlug,
+          auditionId: item.id,
+          candidateVoiceId: item.voiceId,
+          candidateModelId: item.modelId,
+          ownerExplicitlyApproved: true,
+        }),
+      });
+      const data = (await res.json()) as {
+        entry?: VoiceIdentityBibleEntry;
+        error?: string;
+      };
+      if (!res.ok || !data.entry) {
+        throw new Error(data.error ?? `HTTP ${res.status}`);
+      }
+
+      setMascotBible((prev) =>
+        prev.map((b) =>
+          b.characterSlug === data.entry!.characterSlug ? data.entry! : b
+        )
+      );
+      setAuditions((prev) =>
+        prev.map((a) =>
+          a.id === item.id ? { ...a, ownerDecision: "approved" } : a
+        )
+      );
+      setApprovalConfirmId(null);
+      setStatusMessage({
+        tone: "success",
+        text: isId
+          ? `Voice ID ${data.entry.approvedVoiceId} resmi dikunci untuk ${data.entry.characterName} (v${data.entry.voiceVersion}).`
+          : `Voice ID ${data.entry.approvedVoiceId} officially locked for ${data.entry.characterName} (v${data.entry.voiceVersion}).`,
+      });
+    } catch (err) {
+      setStatusMessage({
+        tone: "error",
+        text: err instanceof Error ? err.message : "Approval failed",
+      });
+    } finally {
+      setApprovingId(null);
+    }
+  };
+
+  const handleCreateNpcAssignment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (npcName.trim().length < 2) {
+      setStatusMessage({
+        tone: "error",
+        text: isId ? "Nama NPC minimal 2 karakter." : "NPC name must be at least 2 characters.",
+      });
+      return;
+    }
+
+    setSavingNpc(true);
+    setStatusMessage(null);
+    try {
+      const parsedLastEp =
+        npcLastEp.trim() !== "" ? Number.parseInt(npcLastEp.trim(), 10) : null;
+      const res = await fetch("/api/voice/npcs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          npcName: npcName.trim(),
+          npcRole,
+          isRecurring: npcRecurring,
+          modelId: npcModelId,
+          voiceId: npcVoiceId,
+          emotionNotes: npcEmotionNotes.trim(),
+          firstEpisodeNumber: Math.max(1, npcFirstEp || 1),
+          lastEpisodeNumber:
+            parsedLastEp !== null && Number.isFinite(parsedLastEp)
+              ? parsedLastEp
+              : null,
+        }),
+      });
+      const data = (await res.json()) as {
+        assignment?: NpcVoiceAssignmentRecord;
+        persistedToDb?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.assignment) {
+        throw new Error(data.error ?? `HTTP ${res.status}`);
+      }
+
+      setNpcAssignments((prev) => [data.assignment!, ...prev]);
+      setNpcName("");
+      setNpcEmotionNotes("");
+      setNpcLastEp("");
+      setStatusMessage({
+        tone: data.persistedToDb ? "success" : "warning",
+        text: data.persistedToDb
+          ? isId
+            ? `NPC '${data.assignment.npcName}' ditetapkan ke preset ${data.assignment.voiceId} untuk konsistensi lintas episode.`
+            : `NPC '${data.assignment.npcName}' assigned to ${data.assignment.voiceId} for cross-episode consistency.`
+          : isId
+            ? `NPC '${data.assignment.npcName}' tervalidasi pada sesi ini (terapkan SQL Phase 2 untuk penyimpanan permanen Supabase).`
+            : `NPC '${data.assignment.npcName}' validated in session (apply Phase 2 SQL for permanent Supabase persistence).`,
+      });
+    } catch (err) {
+      setStatusMessage({
+        tone: "error",
+        text: err instanceof Error ? err.message : "Failed to save NPC voice",
+      });
+    } finally {
+      setSavingNpc(false);
+    }
+  };
+
+  const handleDeleteNpc = async (id: string) => {
+    try {
+      await fetch(`/api/voice/npcs?id=${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+      setNpcAssignments((prev) => prev.filter((n) => n.id !== id));
+    } catch {
+      // Ignore transient UI error
+    }
+  };
+
+  const activeMascotEntry =
+    targetChar !== "npc_custom"
+      ? mascotBible.find((m) => m.characterSlug === targetChar) ?? null
+      : null;
+
+  return (
+    <div className="space-y-6">
+      {/* Top Safety Gate & Cost Transparency Banner */}
+      <section className="studio-card rounded-2xl p-5 sm:p-6 space-y-5 border border-[#E11D48]/30">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-[#E11D48]/15 text-[#FB7185] border border-[#E11D48]/40">
+                <Mic className="h-3.5 w-3.5" />
+                Kiosapi.id · MiniMax Speech 2.8 (Turbo & HD)
+              </span>
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-500/15 text-[#FBBF24] border border-amber-500/40">
+                <Lock className="h-3.5 w-3.5" />
+                {isId
+                  ? "Audio Berbayar: TERKUNCI (Rp 0 terpakai)"
+                  : "Paid Audio: LOCKED (Rp 0 spent)"}
+              </span>
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
+                  initialSnapshot.voiceTablesReady
+                    ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
+                    : "bg-white/[0.04] text-gray-300 border-white/15"
+                }`}
+              >
+                <Database className="h-3.5 w-3.5" />
+                {initialSnapshot.voiceTablesReady
+                  ? isId
+                    ? "SQL Phase 2 Aktif · Private Storage"
+                    : "Phase 2 SQL Ready · Private Storage"
+                  : isId
+                    ? "SQL Phase 2 Menunggu Review Pemilik"
+                    : "Phase 2 SQL Awaiting Owner Review"}
+              </span>
+            </div>
+
+            <h2 className="text-xl sm:text-2xl font-extrabold text-white tracking-tight">
+              {isId
+                ? "Voice Audition Studio & Voice Identity Bible"
+                : "Voice Audition Studio & Voice Identity Bible"}
+            </h2>
+            <p className="text-xs sm:text-sm text-gray-400 max-w-3xl leading-relaxed">
+              {isId
+                ? "Uji 9 preset suara bahasa Indonesia resmi Kiosapi.id, bandingkan MiniMax Speech 2.8 Turbo vs HD, nilai 7 kriteria, dan kunci Voice ID Neoz, Vara, serta Yuji hanya setelah Anda mendengarkan sampel langsung."
+                : "Audition all 9 verified Kiosapi.id native Indonesian presets, compare MiniMax Speech 2.8 Turbo vs HD, score 7 criteria, and lock Neoz, Vara, and Yuji Voice IDs strictly after listening to real samples."}
+            </p>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2.5 shrink-0">
+            <div className="rounded-xl bg-[#090A0F] border border-white/10 px-3.5 py-2.5 text-center">
+              <p className="text-[10px] uppercase tracking-wider text-gray-400">
+                {isId ? "Maskot Terkunci" : "Locked Mascots"}
+              </p>
+              <p className="text-lg font-extrabold text-white mt-0.5">
+                {lockedMascotCount}/3
+              </p>
+            </div>
+            <div className="rounded-xl bg-[#090A0F] border border-white/10 px-3.5 py-2.5 text-center">
+              <p className="text-[10px] uppercase tracking-wider text-gray-400">
+                {isId ? "Est. Sesi" : "Session Est."}
+              </p>
+              <p className="text-sm font-bold text-[#FBBF24] mt-1">
+                {formatIdr(totalEstimatedIdr)}
+              </p>
+            </div>
+            <div className="rounded-xl bg-[#090A0F] border border-white/10 px-3.5 py-2.5 text-center">
+              <p className="text-[10px] uppercase tracking-wider text-gray-400">
+                {isId ? "Biaya Aktual" : "Actual Spent"}
+              </p>
+              <p className="text-sm font-bold text-emerald-400 mt-1">
+                {formatIdr(totalActualIdr)}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {/* Transparent Pre-Audition IDR Plan Breakdown */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-4 border-t border-white/8 text-xs">
+          <div className="rounded-xl bg-[#090A0F]/90 border border-white/8 p-3.5 flex items-center justify-between gap-3">
+            <div>
+              <p className="font-semibold text-gray-200">
+                {isId ? "Tahap 1A · 9 Sampel Umum (Turbo)" : "Round 1A · 9 Shared (Turbo)"}
+              </p>
+              <p className="text-[11px] text-gray-400 mt-0.5">
+                {auditionPlanEstimate.round1TurboSharedOnly.turboTotalChars.toLocaleString("id-ID")}{" "}
+                {isId ? "karakter" : "chars"} · Rp 2.500/1k
+              </p>
+            </div>
+            <span className="font-mono font-bold text-[#FBBF24]">
+              {formatIdr(auditionPlanEstimate.round1TurboSharedOnly.totalEstimatedIdr)}
+            </span>
+          </div>
+
+          <div className="rounded-xl bg-[#090A0F]/90 border border-white/8 p-3.5 flex items-center justify-between gap-3">
+            <div>
+              <p className="font-semibold text-gray-200">
+                {isId ? "Tahap 1B · 18 Sampel Shortlist (Turbo)" : "Round 1B · 18 Shortlist (Turbo)"}
+              </p>
+              <p className="text-[11px] text-gray-400 mt-0.5">
+                {auditionPlanEstimate.round1TurboFullShortlist.turboTotalChars.toLocaleString("id-ID")}{" "}
+                {isId ? "karakter (Umum + Karakter)" : "chars (Shared + Char)"}
+              </p>
+            </div>
+            <span className="font-mono font-bold text-[#FBBF24]">
+              {formatIdr(auditionPlanEstimate.round1TurboFullShortlist.totalEstimatedIdr)}
+            </span>
+          </div>
+
+          <div className="rounded-xl bg-[#090A0F]/90 border border-white/8 p-3.5 flex items-center justify-between gap-3">
+            <div>
+              <p className="font-semibold text-gray-200">
+                {isId ? "Tahap 2 · +3 Finalis HD Pembanding" : "Round 2 · +3 HD Finalists"}
+              </p>
+              <p className="text-[11px] text-gray-400 mt-0.5">
+                18 Turbo + 3 HD (Rp 4.000/1k)
+              </p>
+            </div>
+            <span className="font-mono font-bold text-emerald-300">
+              {formatIdr(
+                auditionPlanEstimate.completeShortlistPlusHdFinalists.totalEstimatedIdr
+              )}
+            </span>
+          </div>
+        </div>
+      </section>
+
+      {/* Studio Sub-Navigation Tabs */}
+      <div
+        role="tablist"
+        aria-label="Voice Studio Sections"
+        className="flex flex-wrap gap-2 border-b border-white/10 pb-3"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "audition"}
+          onClick={() => setActiveTab("audition")}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+            activeTab === "audition"
+              ? "bg-[#E11D48] text-white shadow-lg shadow-[#E11D48]/25"
+              : "bg-[#17181F] text-gray-300 hover:text-white border border-white/10"
+          }`}
+        >
+          <Headphones className="h-4 w-4" />
+          <span>{isId ? "Voice Audition Studio" : "Voice Audition Studio"}</span>
+          <span className="px-1.5 py-0.5 rounded-md text-[10px] bg-black/25">
+            {auditions.length}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "bible"}
+          onClick={() => setActiveTab("bible")}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+            activeTab === "bible"
+              ? "bg-[#E11D48] text-white shadow-lg shadow-[#E11D48]/25"
+              : "bg-[#17181F] text-gray-300 hover:text-white border border-white/10"
+          }`}
+        >
+          <BookOpenCheck className="h-4 w-4" />
+          <span>{isId ? "Voice Identity Bible" : "Voice Identity Bible"}</span>
+          <span className="px-1.5 py-0.5 rounded-md text-[10px] bg-black/25">
+            {lockedMascotCount}/3
+          </span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "npcs"}
+          onClick={() => setActiveTab("npcs")}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+            activeTab === "npcs"
+              ? "bg-[#E11D48] text-white shadow-lg shadow-[#E11D48]/25"
+              : "bg-[#17181F] text-gray-300 hover:text-white border border-white/10"
+          }`}
+        >
+          <Users className="h-4 w-4" />
+          <span>{isId ? "NPC Voice Assignment" : "NPC Voice Assignment"}</span>
+          <span className="px-1.5 py-0.5 rounded-md text-[10px] bg-black/25">
+            {npcAssignments.length}
+          </span>
+        </button>
+      </div>
+
+      {/* Feedback Status Toast */}
+      {statusMessage && (
+        <div
+          className={`rounded-xl px-4 py-3 text-xs sm:text-sm flex items-start gap-2.5 border ${
+            statusMessage.tone === "success"
+              ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-200"
+              : statusMessage.tone === "warning"
+                ? "bg-amber-500/15 border-amber-500/40 text-amber-200"
+                : "bg-rose-500/15 border-rose-500/40 text-rose-200"
+          }`}
+        >
+          {statusMessage.tone === "success" ? (
+            <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+          ) : statusMessage.tone === "warning" ? (
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+          ) : (
+            <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />
+          )}
+          <span>{statusMessage.text}</span>
+        </div>
+      )}
+
+      {/* =====================================================================
+          TAB 1: VOICE AUDITION STUDIO (PRESETS, PLAYER, TURBO VS HD, SCORING)
+      ===================================================================== */}
+      {activeTab === "audition" && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
+            {/* Left Column: Character + Preset Picker */}
+            <div className="xl:col-span-7 studio-card rounded-2xl p-5 sm:p-6 space-y-5">
+              <div className="space-y-2.5">
+                <p className="text-xs font-bold uppercase tracking-wider text-[#F59E0B]">
+                  {isId ? "1. Pilih Karakter Target" : "1. Select Target Character"}
+                </p>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  {OFFICIAL_MASCOTS.map((mascot) => {
+                    const active = targetChar === mascot.slug;
+                    const entry = mascotBible.find((b) => b.characterSlug === mascot.slug);
+                    return (
+                      <button
+                        key={mascot.slug}
+                        type="button"
+                        onClick={() => handleSelectCharacter(mascot.slug)}
+                        className={`rounded-xl px-3.5 py-3 text-left border transition-all cursor-pointer ${
+                          active
+                            ? "bg-[#E11D48]/18 border-[#E11D48] text-white shadow-md shadow-[#E11D48]/15"
+                            : "bg-[#090A0F] border-white/10 text-gray-300 hover:border-white/25"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-sm font-bold">{mascot.name}</span>
+                          {entry?.isLocked ? (
+                            <Lock className="h-3.5 w-3.5 text-emerald-400" />
+                          ) : (
+                            <Unlock className="h-3.5 w-3.5 text-amber-400" />
+                          )}
+                        </div>
+                        <p className="text-[11px] text-gray-400 mt-0.5 truncate">
+                          {entry?.approvedVoiceId ??
+                            (isId ? "Belum dikunci" : "Unlocked draft")}
+                        </p>
+                      </button>
+                    );
+                  })}
+
+                  <button
+                    type="button"
+                    onClick={() => handleSelectCharacter("npc_custom")}
+                    className={`rounded-xl px-3.5 py-3 text-left border transition-all cursor-pointer ${
+                      targetChar === "npc_custom"
+                        ? "bg-[#F59E0B]/18 border-[#F59E0B] text-white"
+                        : "bg-[#090A0F] border-white/10 text-gray-300 hover:border-white/25"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-sm font-bold">NPC / Test</span>
+                      <Users className="h-3.5 w-3.5 text-[#F59E0B]" />
+                    </div>
+                    <p className="text-[11px] text-gray-400 mt-0.5 truncate">
+                      {isId ? "Semua 9 preset" : "All 9 presets"}
+                    </p>
+                  </button>
+                </div>
+
+                {targetChar === "npc_custom" && (
+                  <input
+                    type="text"
+                    value={customNpcName}
+                    onChange={(e) => setCustomNpcName(e.target.value)}
+                    placeholder={isId ? "Nama NPC untuk audisi..." : "NPC name for audition..."}
+                    className="w-full rounded-xl bg-[#090A0F] border border-white/15 px-3.5 py-2.5 text-sm text-white placeholder:text-gray-500 focus:outline-none focus:border-[#F59E0B]"
+                  />
+                )}
+
+                {activeMascotEntry && (
+                  <div className="rounded-xl bg-[#090A0F]/90 border border-white/8 p-3.5 text-xs space-y-1">
+                    <p className="text-gray-200">
+                      <span className="font-semibold text-emerald-400">
+                        {isId ? "Arah Suara:" : "Desired Voice:"}
+                      </span>{" "}
+                      {activeMascotEntry.personalityProfile.desiredVoice}
+                    </p>
+                    <p className="text-gray-400">
+                      <span className="font-semibold text-rose-400">
+                        {isId ? "Hindari:" : "Avoid:"}
+                      </span>{" "}
+                      {activeMascotEntry.personalityProfile.avoid}
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              {/* Verified Indonesian Presets Picker */}
+              <div className="space-y-3 pt-2 border-t border-white/8">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-bold uppercase tracking-wider text-[#F59E0B]">
+                      {isId
+                        ? "2. Pilih Preset Suara Indonesia Resmi (9 Terverifikasi)"
+                        : "2. Select Verified Indonesian Preset (9 Official)"}
+                    </p>
+                    <p className="text-[11px] text-gray-400 mt-0.5">
+                      {targetChar !== "npc_custom" && !showAllNinePresets
+                        ? isId
+                          ? `Menampilkan 3 shortlist resmi untuk ${targetChar.toUpperCase()}.`
+                          : `Showing 3 owner-approved shortlist presets for ${targetChar.toUpperCase()}.`
+                        : isId
+                          ? "Menampilkan seluruh 9 preset bahasa Indonesia terverifikasi Kiosapi.id."
+                          : "Showing all 9 verified Kiosapi.id native Indonesian presets."}
+                    </p>
+                  </div>
+
+                  {targetChar !== "npc_custom" && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllNinePresets((v) => !v)}
+                      className="text-[11px] font-semibold px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/10 text-gray-200 cursor-pointer"
+                    >
+                      {showAllNinePresets
+                        ? isId
+                          ? "Tampilkan Shortlist (3)"
+                          : "Show Shortlist (3)"
+                        : isId
+                          ? "Lihat Semua 9 Preset"
+                          : "Show All 9 Presets"}
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {visiblePresets.map((preset) => {
+                    const selected = selectedVoiceId === preset.id;
+                    const isShortlisted = activeShortlist.includes(preset.id);
+                    const lockedOwner = mascotBible.find(
+                      (m) => m.isLocked && m.approvedVoiceId === preset.id
+                    );
+
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => setSelectedVoiceId(preset.id)}
+                        className={`rounded-xl p-3 text-left border transition-all cursor-pointer space-y-1.5 ${
+                          selected
+                            ? "bg-[#E11D48]/15 border-[#E11D48] ring-1 ring-[#E11D48]/50"
+                            : "bg-[#090A0F] border-white/10 hover:border-white/25"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="text-xs font-bold text-white truncate">
+                            {preset.displayName}
+                          </span>
+                          <span
+                            className={`text-[10px] px-1.5 py-0.5 rounded font-semibold uppercase ${
+                              preset.gender === "female"
+                                ? "bg-pink-500/15 text-pink-300"
+                                : "bg-sky-500/15 text-sky-300"
+                            }`}
+                          >
+                            {preset.gender === "female"
+                              ? isId
+                                ? "Wanita"
+                                : "Female"
+                              : isId
+                                ? "Pria"
+                                : "Male"}
+                          </span>
+                        </div>
+                        <p className="font-mono text-[10px] text-gray-400 truncate">
+                          {preset.id}
+                        </p>
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {isShortlisted && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#F59E0B]/15 text-[#FBBF24] border border-[#F59E0B]/30 font-semibold">
+                              Shortlist
+                            </span>
+                          )}
+                          {preset.isDefault && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/[0.06] text-gray-300">
+                              Default ID
+                            </span>
+                          )}
+                          {lockedOwner && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300">
+                              Locked: {lockedOwner.characterName}
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {/* Right Column: Turbo vs HD Model, Script, Live IDR Cost & Action Controls */}
+            <div className="xl:col-span-5 studio-card rounded-2xl p-5 sm:p-6 space-y-5">
+              <div className="space-y-2.5">
+                <p className="text-xs font-bold uppercase tracking-wider text-[#F59E0B]">
+                  {isId ? "3. Model Suara (Turbo vs HD)" : "3. Voice Model (Turbo vs HD)"}
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {VOICE_TTS_MODELS.map((model) => {
+                    const active = selectedModelId === model.id;
+                    return (
+                      <button
+                        key={model.id}
+                        type="button"
+                        onClick={() => setSelectedModelId(model.id)}
+                        className={`rounded-xl p-3.5 text-left border transition-all cursor-pointer space-y-1 ${
+                          active
+                            ? "bg-[#E11D48]/15 border-[#E11D48]"
+                            : "bg-[#090A0F] border-white/10 hover:border-white/25"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-white">
+                            {model.role === "primary" ? "Speech 2.8 Turbo" : "Speech 2.8 HD"}
+                          </span>
+                          <span
+                            className={`text-[10px] px-1.5 py-0.5 rounded font-semibold ${
+                              model.role === "primary"
+                                ? "bg-emerald-500/15 text-emerald-300"
+                                : "bg-amber-500/15 text-amber-300"
+                            }`}
+                          >
+                            {model.role === "primary"
+                              ? isId
+                                ? "Utama"
+                                : "Primary"
+                              : isId
+                                ? "Pembanding"
+                                : "HD Compare"}
+                          </span>
+                        </div>
+                        <p className="font-mono text-[11px] text-[#FBBF24]">
+                          {formatIdr(model.priceIdrPer1kChars)} / 1.000 {isId ? "kar" : "chars"}
+                        </p>
+                        <p className="text-[11px] text-gray-400 leading-snug">
+                          {isId ? model.description.id : model.description.en}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Script Template & Speed */}
+              <div className="space-y-2.5 pt-2 border-t border-white/8">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-bold uppercase tracking-wider text-[#F59E0B]">
+                    {isId ? "4. Naskah Audisi & Kecepatan" : "4. Audition Script & Speed"}
+                  </p>
+                  <div className="flex gap-1.5">
+                    {(
+                      [
+                        {
+                          key: "shared_script",
+                          label: isId ? "Umum" : "Shared",
+                        },
+                        {
+                          key: "character_script",
+                          label: isId ? "Karakter" : "Character",
+                        },
+                        { key: "custom", label: isId ? "Kustom" : "Custom" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        disabled={
+                          opt.key === "character_script" && targetChar === "npc_custom"
+                        }
+                        onClick={() => handleSelectScriptMode(opt.key)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer disabled:opacity-40 ${
+                          scriptMode === opt.key
+                            ? "bg-[#F59E0B] text-black"
+                            : "bg-[#090A0F] text-gray-300 border border-white/10"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <textarea
+                  rows={4}
+                  value={scriptText}
+                  onChange={(e) => {
+                    setScriptText(e.target.value);
+                    setScriptMode("custom");
+                  }}
+                  className="w-full rounded-xl bg-[#090A0F] border border-white/15 p-3 text-xs sm:text-sm text-gray-100 leading-relaxed focus:outline-none focus:border-[#E11D48]"
+                />
+
+                <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <label className="flex items-center gap-2 text-gray-300">
+                    <span>{isId ? "Kecepatan:" : "Speed:"}</span>
+                    <input
+                      type="range"
+                      min={0.75}
+                      max={1.5}
+                      step={0.05}
+                      value={speed}
+                      onChange={(e) => setSpeed(Number(e.target.value))}
+                      className="accent-[#E11D48] w-24"
+                    />
+                    <span className="font-mono text-white font-semibold">
+                      {speed.toFixed(2)}x
+                    </span>
+                  </label>
+                  <span className="font-mono text-[11px] text-gray-400">
+                    {scriptText.trim().length} {isId ? "karakter" : "chars"}
+                  </span>
+                </div>
+
+                {/* Live Cost Estimator */}
+                <div className="rounded-xl bg-[#090A0F] border border-white/10 p-3 flex items-center justify-between gap-3 text-xs">
+                  <div className="flex items-center gap-2 text-gray-300">
+                    <Coins className="h-4 w-4 text-[#F59E0B] shrink-0" />
+                    <span>
+                      {isId ? "Estimasi jika Live MP3:" : "Live MP3 Cost Est.:"}
+                    </span>
+                  </div>
+                  <div className="font-mono text-[11px] flex items-center gap-3">
+                    <span className="text-emerald-300">
+                      Turbo: {formatIdr(liveCostTurbo.netIdr)}
+                    </span>
+                    <span className="text-amber-300">
+                      HD: {formatIdr(liveCostHd.netIdr)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Action Buttons */}
+              <div className="space-y-2.5 pt-2 border-t border-white/8">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    disabled={isGenerating}
+                    onClick={() => handleGenerateMockSample(false)}
+                    className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#E11D48] hover:bg-[#F43F5E] disabled:opacity-50 px-4 py-3 text-xs font-bold text-white shadow-lg shadow-[#E11D48]/25 transition-all cursor-pointer"
+                  >
+                    <Play className="h-4 w-4" />
+                    <span>
+                      {isGenerating
+                        ? isId
+                          ? "Memproses..."
+                          : "Generating..."
+                        : isId
+                          ? "Generate Mock Preview (Rp 0)"
+                          : "Generate Mock Preview (Rp 0)"}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isGenerating}
+                    onClick={() => handleGenerateMockSample(true)}
+                    className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#F59E0B]/15 hover:bg-[#F59E0B]/25 border border-[#F59E0B]/45 disabled:opacity-50 px-4 py-3 text-xs font-bold text-[#FBBF24] transition-all cursor-pointer"
+                  >
+                    <AudioLines className="h-4 w-4" />
+                    <span>
+                      {isId ? "Bandingkan Turbo + HD (Rp 0)" : "Compare Turbo + HD (Rp 0)"}
+                    </span>
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={!initialSnapshot.paidVoiceGenerationEnabled}
+                  title={
+                    isId
+                      ? "Dinonaktifkan selama Phase 2 hingga pemilik proyek memberikan persetujuan eksplisit untuk audisi berbayar."
+                      : "Disabled during Phase 2 until explicit studio owner approval for paid live auditions."
+                  }
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-white/[0.03] border border-white/10 px-4 py-2.5 text-xs font-semibold text-gray-500 cursor-not-allowed"
+                >
+                  <Lock className="h-3.5 w-3.5" />
+                  <span>
+                    {isId
+                      ? "Generate Live MP3 via Kiosapi.id — Terkunci (Menunggu Persetujuan Pemilik)"
+                      : "Generate Live MP3 via Kiosapi.id — Locked (Awaiting Owner Approval)"}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Turbo vs HD Side-by-Side Comparison Deck (auto-populates when matching pairs exist) */}
+          {turboVsHdPairs.length > 0 && (
+            <section className="studio-card rounded-2xl p-5 sm:p-6 space-y-4 border border-[#F59E0B]/30">
+              <div className="flex items-center gap-2.5">
+                <Sparkles className="h-4 w-4 text-[#F59E0B]" />
+                <h3 className="text-base font-bold text-white">
+                  {isId
+                    ? "Perbandingan Langsung Turbo vs HD"
+                    : "Turbo vs HD Side-by-Side Comparison"}
+                </h3>
+              </div>
+
+              <div className="space-y-3">
+                {turboVsHdPairs.map((pair) => (
+                  <div
+                    key={pair.key}
+                    className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-bold text-white">
+                          {pair.characterName}
+                        </span>
+                        <span className="font-mono text-xs text-[#FBBF24]">
+                          {pair.voiceId}
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-gray-400">
+                        {isId
+                          ? "Selisih tarif live: Rp 1.500 / 1.000 karakter"
+                          : "Live rate delta: Rp 1,500 / 1,000 chars"}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      {[
+                        { label: "Speech 2.8 Turbo (Primary)", sample: pair.turbo },
+                        { label: "Speech 2.8 HD (Comparison)", sample: pair.hd },
+                      ].map(
+                        ({ label, sample }) =>
+                          sample && (
+                            <div
+                              key={sample.id}
+                              className="rounded-xl bg-[#17181F] border border-white/8 p-3 space-y-2"
+                            >
+                              <div className="flex items-center justify-between text-xs">
+                                <span className="font-bold text-white">{label}</span>
+                                <span className="font-mono text-[11px] text-gray-300">
+                                  Est {formatIdr(sample.estimatedCostIdr)} · Act{" "}
+                                  {formatIdr(sample.actualCostIdr)}
+                                </span>
+                              </div>
+                              {(sample.signedAudioUrl || sample.audioDataUrl) && (
+                                <audio
+                                  controls
+                                  preload="metadata"
+                                  src={sample.signedAudioUrl ?? sample.audioDataUrl ?? undefined}
+                                  onPlay={() => handleMarkListened(sample.id)}
+                                  className="w-full h-9"
+                                />
+                              )}
+                            </div>
+                          )
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* Recorded Auditions Deck & 7-Criteria Evaluation */}
+          <section className="studio-card rounded-2xl p-5 sm:p-6 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-white flex items-center gap-2">
+                  <Volume2 className="h-4 w-4 text-[#E11D48]" />
+                  <span>
+                    {isId
+                      ? `Sampel Audisi & Penilaian (${filteredAuditions.length})`
+                      : `Audition Samples & Scoring (${filteredAuditions.length})`}
+                  </span>
+                </h3>
+                <p className="text-xs text-gray-400 mt-0.5">
+                  {isId
+                    ? "Putar sampel melalui audio player, nilai 7 kriteria, dan simpan catatan sebelum mengambil keputusan."
+                    : "Listen via the audio player, rate all 7 criteria, and record notes before making any voice decision."}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <select
+                  aria-label="Filter character"
+                  value={filterChar}
+                  onChange={(e) => setFilterChar(e.target.value)}
+                  className="rounded-lg bg-[#090A0F] border border-white/15 px-3 py-1.5 text-xs text-gray-200"
+                >
+                  <option value="all">{isId ? "Semua Karakter" : "All Characters"}</option>
+                  <option value="neoz">Neoz</option>
+                  <option value="vara">Vara</option>
+                  <option value="yuji">Yuji</option>
+                </select>
+                <select
+                  aria-label="Filter model"
+                  value={filterModel}
+                  onChange={(e) => setFilterModel(e.target.value)}
+                  className="rounded-lg bg-[#090A0F] border border-white/15 px-3 py-1.5 text-xs text-gray-200"
+                >
+                  <option value="all">{isId ? "Turbo & HD" : "Turbo & HD"}</option>
+                  <option value="minimax/speech-2.8-turbo">Speech 2.8 Turbo</option>
+                  <option value="minimax/speech-2.8-hd">Speech 2.8 HD</option>
+                </select>
+              </div>
+            </div>
+
+            {filteredAuditions.length === 0 ? (
+              <div className="rounded-xl bg-[#090A0F]/80 border border-dashed border-white/15 p-8 text-center space-y-2">
+                <Headphones className="h-8 w-8 text-gray-500 mx-auto" />
+                <p className="text-sm font-semibold text-gray-300">
+                  {isId
+                    ? "Belum ada sampel audisi tercatat."
+                    : "No audition samples recorded yet."}
+                </p>
+                <p className="text-xs text-gray-500 max-w-md mx-auto">
+                  {isId
+                    ? "Klik 'Generate Mock Preview (Rp 0)' atau 'Bandingkan Turbo + HD (Rp 0)' di atas untuk menguji audio player, penilaian 7 kriteria, dan alur review tanpa memotong saldo."
+                    : "Click 'Generate Mock Preview (Rp 0)' or 'Compare Turbo + HD (Rp 0)' above to test the audio player, 7-criteria evaluation, and review workflow at zero cost."}
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {filteredAuditions.map((item) => {
+                  const audioSrc = item.signedAudioUrl ?? item.audioDataUrl ?? null;
+                  const isMascot =
+                    item.characterSlug === "neoz" ||
+                    item.characterSlug === "vara" ||
+                    item.characterSlug === "yuji";
+                  const canApprove =
+                    isMascot && !item.isMockPreview && Boolean(item.listenedAt);
+                  const draft = evalDrafts[item.id];
+                  const isEvalOpen = expandedEvalId === item.id;
+
+                  return (
+                    <article
+                      key={item.id}
+                      className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-3.5"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-extrabold text-white">
+                              {item.characterName}
+                            </span>
+                            <span className="font-mono text-xs px-2 py-0.5 rounded bg-white/[0.06] text-[#FBBF24]">
+                              {item.voiceId}
+                            </span>
+                            <span
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded uppercase ${
+                                item.modelId.includes("hd")
+                                  ? "bg-amber-500/20 text-amber-300"
+                                  : "bg-sky-500/20 text-sky-300"
+                              }`}
+                            >
+                              {item.modelId.includes("hd") ? "HD" : "Turbo"}
+                            </span>
+                            <span
+                              className={`text-[10px] font-semibold px-2 py-0.5 rounded ${
+                                item.isMockPreview
+                                  ? "bg-purple-500/20 text-purple-200"
+                                  : "bg-emerald-500/20 text-emerald-300"
+                              }`}
+                            >
+                              {item.isMockPreview
+                                ? "Mock Preview · Rp 0"
+                                : "Live MP3 · Kiosapi.id"}
+                            </span>
+                            <span className="text-[10px] px-2 py-0.5 rounded bg-white/[0.04] text-gray-400">
+                              {item.signedAudioUrl
+                                ? "Private Storage Signed URL"
+                                : "Session Mock Buffer"}
+                            </span>
+                          </div>
+
+                          <p className="text-xs text-gray-400 line-clamp-2">
+                            &ldquo;{item.scriptText}&rdquo;
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {item.overallScore !== null && (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#F59E0B]/15 text-[#FBBF24] text-xs font-bold">
+                              <Star className="h-3.5 w-3.5 fill-current" />
+                              {item.overallScore.toFixed(2)} / 5
+                            </span>
+                          )}
+                          <span
+                            className={`text-[11px] font-bold px-2.5 py-1 rounded-lg capitalize ${
+                              item.ownerDecision === "approved"
+                                ? "bg-emerald-500/20 text-emerald-300"
+                                : item.ownerDecision === "shortlisted"
+                                  ? "bg-amber-500/20 text-amber-300"
+                                  : item.ownerDecision === "rejected"
+                                    ? "bg-rose-500/20 text-rose-300"
+                                    : "bg-white/[0.06] text-gray-300"
+                            }`}
+                          >
+                            {item.ownerDecision}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Audio Player Bar */}
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-3 bg-[#17181F] rounded-xl p-3 border border-white/8">
+                        {audioSrc ? (
+                          <>
+                            <audio
+                              ref={(el) => {
+                                audioRefs.current[item.id] = el;
+                              }}
+                              controls
+                              preload="metadata"
+                              src={audioSrc}
+                              onPlay={() => handleMarkListened(item.id)}
+                              className="w-full h-9"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleReplay(item.id)}
+                              className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-xs font-semibold text-gray-200 shrink-0 cursor-pointer"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              <span>{isId ? "Ulang" : "Replay"}</span>
+                            </button>
+                          </>
+                        ) : (
+                          <p className="text-xs text-gray-400">
+                            {isId
+                              ? "Signed URL private audio bucket tidak tersedia pada sesi ini."
+                              : "Private audio bucket signed URL unavailable in this session."}
+                          </p>
+                        )}
+                      </div>
+
+                      {/* Metadata & Actions Row */}
+                      <div className="flex flex-wrap items-center justify-between gap-3 text-[11px] text-gray-400">
+                        <div className="flex flex-wrap items-center gap-3 font-mono">
+                          <span>{item.inputChars} chars</span>
+                          <span>{item.speed.toFixed(2)}x</span>
+                          <span>Est: {formatIdr(item.estimatedCostIdr)}</span>
+                          <span className="text-emerald-400">
+                            Actual: {formatIdr(item.actualCostIdr)}
+                          </span>
+                          <span
+                            className={
+                              item.listenedAt ? "text-emerald-300" : "text-amber-300"
+                            }
+                          >
+                            {item.listenedAt
+                              ? isId
+                                ? "✓ Sudah didengarkan"
+                                : "✓ Listened"
+                              : isId
+                                ? "Belum didengarkan"
+                                : "Not yet listened"}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => openEvaluationEditor(item)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-xs font-semibold text-white cursor-pointer"
+                          >
+                            <Star className="h-3.5 w-3.5 text-[#F59E0B]" />
+                            <span>
+                              {isEvalOpen
+                                ? isId
+                                  ? "Tutup Penilaian"
+                                  : "Close Rating"
+                                : isId
+                                  ? "Nilai 7 Kriteria"
+                                  : "Rate 7 Criteria"}
+                            </span>
+                          </button>
+
+                          {isMascot && (
+                            <button
+                              type="button"
+                              disabled={!canApprove || approvingId === item.id}
+                              onClick={() =>
+                                setApprovalConfirmId(
+                                  approvalConfirmId === item.id ? null : item.id
+                                )
+                              }
+                              title={
+                                item.isMockPreview
+                                  ? isId
+                                    ? "Mock preview tidak dapat dikunci sebagai Voice ID resmi. Dengarkan sampel MP3 live Kiosapi.id terlebih dahulu."
+                                    : "Mock preview cannot be locked as a permanent Voice ID. Listen to a live Kiosapi.id MP3 first."
+                                  : !item.listenedAt
+                                    ? isId
+                                      ? "Dengarkan audio terlebih dahulu sebelum mengunci."
+                                      : "Listen to the sample first before locking."
+                                    : undefined
+                              }
+                              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                                canApprove
+                                  ? "bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer"
+                                  : "bg-white/[0.04] text-gray-500 border border-white/10 cursor-not-allowed"
+                              }`}
+                            >
+                              <Lock className="h-3.5 w-3.5" />
+                              <span>
+                                {isId
+                                  ? `Kunci untuk ${item.characterName}`
+                                  : `Lock for ${item.characterName}`}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Explicit Owner Confirmation Gate for Locking Mascot Voice ID */}
+                      {approvalConfirmId === item.id && canApprove && (
+                        <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/40 p-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 text-xs">
+                          <p className="text-emerald-200">
+                            {isId
+                              ? `Konfirmasi pemilik: Kunci preset ${item.voiceId} (${item.modelId}) sebagai Voice Identity Bible resmi untuk ${item.characterName}?`
+                              : `Owner confirmation: Lock ${item.voiceId} (${item.modelId}) into the official Voice Identity Bible for ${item.characterName}?`}
+                          </p>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => setApprovalConfirmId(null)}
+                              className="px-3 py-1.5 rounded-lg bg-white/[0.06] text-gray-300 font-semibold cursor-pointer"
+                            >
+                              {isId ? "Batal" : "Cancel"}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={approvingId === item.id}
+                              onClick={() => handleApproveAndLockMascot(item)}
+                              className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer"
+                            >
+                              {approvingId === item.id
+                                ? "..."
+                                : isId
+                                  ? "Ya, Kunci Permanen"
+                                  : "Yes, Lock Permanently"}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Expandable 7-Criteria Evaluation Panel */}
+                      {isEvalOpen && draft && (
+                        <div className="rounded-xl bg-[#17181F] border border-white/10 p-4 space-y-4">
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                            {AUDITION_EVALUATION_CRITERIA.map((criterion) => {
+                              const currentVal = draft.scores[criterion.key] ?? 0;
+                              return (
+                                <div
+                                  key={criterion.key}
+                                  className="flex items-center justify-between gap-2 bg-[#090A0F] rounded-lg px-3 py-2 border border-white/8"
+                                >
+                                  <span className="text-xs text-gray-200">
+                                    {isId ? criterion.label.id : criterion.label.en}
+                                  </span>
+                                  <div className="flex items-center gap-1">
+                                    {[1, 2, 3, 4, 5].map((score) => (
+                                      <button
+                                        key={score}
+                                        type="button"
+                                        onClick={() =>
+                                          setEvalDrafts((prev) => ({
+                                            ...prev,
+                                            [item.id]: {
+                                              ...draft,
+                                              scores: {
+                                                ...draft.scores,
+                                                [criterion.key]: score,
+                                              },
+                                            },
+                                          }))
+                                        }
+                                        className={`h-7 w-7 rounded-md text-xs font-bold cursor-pointer transition-colors ${
+                                          currentVal === score
+                                            ? "bg-[#E11D48] text-white"
+                                            : "bg-white/[0.05] text-gray-400 hover:text-white"
+                                        }`}
+                                      >
+                                        {score}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+
+                          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                            <div className="md:col-span-2">
+                              <textarea
+                                rows={2}
+                                value={draft.notes}
+                                onChange={(e) =>
+                                  setEvalDrafts((prev) => ({
+                                    ...prev,
+                                    [item.id]: { ...draft, notes: e.target.value },
+                                  }))
+                                }
+                                placeholder={
+                                  isId
+                                    ? "Catatan sutradara (intonasi, emosi, kecocokan karakter)..."
+                                    : "Director notes (intonation, emotion, character fit)..."
+                                }
+                                className="w-full rounded-lg bg-[#090A0F] border border-white/15 px-3 py-2 text-xs text-white"
+                              />
+                            </div>
+
+                            <div className="space-y-2">
+                              <select
+                                value={draft.decision}
+                                onChange={(e) =>
+                                  setEvalDrafts((prev) => ({
+                                    ...prev,
+                                    [item.id]: {
+                                      ...draft,
+                                      decision: e.target.value as
+                                        | "pending"
+                                        | "shortlisted"
+                                        | "rejected",
+                                    },
+                                  }))
+                                }
+                                className="w-full rounded-lg bg-[#090A0F] border border-white/15 px-3 py-2 text-xs text-white"
+                              >
+                                <option value="pending">Pending</option>
+                                <option value="shortlisted">Shortlisted</option>
+                                <option value="rejected">Rejected</option>
+                              </select>
+
+                              <button
+                                type="button"
+                                disabled={draft.saving}
+                                onClick={() => handleSaveEvaluation(item.id)}
+                                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#E11D48] hover:bg-[#F43F5E] px-3 py-2 text-xs font-bold text-white cursor-pointer"
+                              >
+                                <Save className="h-3.5 w-3.5" />
+                                <span>
+                                  {draft.saving
+                                    ? "..."
+                                    : isId
+                                      ? "Simpan Penilaian"
+                                      : "Save Evaluation"}
+                                </span>
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* =====================================================================
+          TAB 2: VOICE IDENTITY BIBLE (NEOZ, VARA, YUJI — NEVER AUTO-LOCKED)
+      ===================================================================== */}
+      {activeTab === "bible" && (
+        <div className="space-y-5">
+          <div className="rounded-2xl bg-[#17181F] border border-[#F59E0B]/35 p-5 flex items-start gap-3 text-xs sm:text-sm text-gray-300">
+            <ShieldCheck className="h-5 w-5 text-[#F59E0B] shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <p className="font-bold text-white">
+                {isId
+                  ? "Aturan Perlindungan Identitas Suara SHAA Productions"
+                  : "SHAA Productions Voice Identity Protection Rules"}
+              </p>
+              <p className="text-gray-400 leading-relaxed">
+                {isId
+                  ? "Voice ID untuk Neoz, Vara, dan Yuji TIDAK PERNAH dikunci secara otomatis. Setiap karakter utama wajib menggunakan Voice ID berbeda, melalui audisi MP3 live yang didengarkan pemilik, dan setiap pembaruan otomatis menaikkan Voice Version tanpa menimpa versi lama."
+                  : "Voice IDs for Neoz, Vara, and Yuji are NEVER locked automatically. Each main character requires a distinct Voice ID approved by the owner after listening to live MP3 auditions, with automatic Voice Version Protection."}
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+            {mascotBible.map((entry) => {
+              const mascotMeta = OFFICIAL_MASCOTS.find(
+                (m) => m.slug === entry.characterSlug
+              );
+              const shortlist = MASCOT_AUDITION_SHORTLISTS[entry.characterSlug];
+
+              return (
+                <article
+                  key={entry.characterSlug}
+                  className="studio-card rounded-2xl p-5 space-y-4 flex flex-col justify-between"
+                >
+                  <div className="space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <p className="text-[11px] uppercase tracking-widest text-[#F59E0B] font-semibold">
+                          {isId ? "Maskot Resmi" : "Official Mascot"} · v{entry.voiceVersion}
+                        </p>
+                        <h3 className="text-xl font-extrabold text-white mt-0.5">
+                          {entry.characterName}
+                        </h3>
+                      </div>
+                      <span
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold border ${
+                          entry.isLocked
+                            ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
+                            : "bg-amber-500/15 text-amber-300 border-amber-500/40"
+                        }`}
+                      >
+                        {entry.isLocked ? (
+                          <>
+                            <Lock className="h-3 w-3" />
+                            {isId ? "Terkunci" : "Locked"}
+                          </>
+                        ) : (
+                          <>
+                            <Unlock className="h-3 w-3" />
+                            {isId ? "Draft / Belum Dikunci" : "Draft / Unlocked"}
+                          </>
+                        )}
+                      </span>
+                    </div>
+
+                    {/* Personality chips */}
+                    <div className="flex flex-wrap gap-1.5">
+                      {(isId
+                        ? entry.personalityProfile.traitsId
+                        : entry.personalityProfile.traitsEn
+                      ).map((trait) => (
+                        <span
+                          key={trait}
+                          className="text-[11px] px-2 py-0.5 rounded-md bg-white/[0.05] text-gray-300 border border-white/8"
+                        >
+                          {trait}
+                        </span>
+                      ))}
+                    </div>
+
+                    {/* Locked / Current Voice Spec */}
+                    <div className="rounded-xl bg-[#090A0F] border border-white/10 p-3.5 space-y-1.5 text-xs">
+                      <div className="flex justify-between">
+                        <span className="text-gray-400">Provider</span>
+                        <span className="font-mono text-white">Kiosapi.id</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-gray-400">Model</span>
+                        <span className="font-mono text-gray-200">{entry.modelId}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-gray-400">Approved Voice ID</span>
+                        <span
+                          className={`font-mono font-bold ${
+                            entry.approvedVoiceId ? "text-emerald-300" : "text-amber-300"
+                          }`}
+                        >
+                          {entry.approvedVoiceId ??
+                            (isId ? "Menunggu Audisi" : "Pending Audition")}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5 text-xs">
+                      <p className="text-gray-300 leading-relaxed">
+                        <span className="font-semibold text-emerald-400">
+                          {isId ? "Target Suara:" : "Target Voice:"}
+                        </span>{" "}
+                        {entry.personalityProfile.desiredVoice}
+                      </p>
+                      <p className="text-gray-400 leading-relaxed">
+                        <span className="font-semibold text-rose-400">
+                          {isId ? "Hindari:" : "Avoid:"}
+                        </span>{" "}
+                        {entry.personalityProfile.avoid}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Approved Shortlist */}
+                  <div className="pt-3 border-t border-white/8 space-y-2">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-gray-400">
+                      {isId ? "Shortlist Audisi Resmi" : "Approved Audition Shortlist"}
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {shortlist.map((presetId) => (
+                        <button
+                          key={presetId}
+                          type="button"
+                          onClick={() => {
+                            handleSelectCharacter(entry.characterSlug);
+                            setSelectedVoiceId(presetId);
+                            setActiveTab("audition");
+                          }}
+                          style={{
+                            borderColor: mascotMeta?.accentHex
+                              ? `${mascotMeta.accentHex}55`
+                              : undefined,
+                          }}
+                          className="font-mono text-[10px] px-2 py-1 rounded-lg bg-[#090A0F] hover:bg-white/[0.08] border border-white/15 text-gray-200 cursor-pointer"
+                        >
+                          {presetId}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+          TAB 3: NPC VOICE ASSIGNMENT & CROSS-EPISODE CONSISTENCY
+      ===================================================================== */}
+      {activeTab === "npcs" && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          {/* Assign NPC Form */}
+          <form
+            onSubmit={handleCreateNpcAssignment}
+            className="lg:col-span-5 studio-card rounded-2xl p-5 sm:p-6 space-y-4"
+          >
+            <div>
+              <h3 className="text-base font-bold text-white">
+                {isId ? "Tetapkan Suara NPC Lintas Episode" : "Assign Cross-Episode NPC Voice"}
+              </h3>
+              <p className="text-xs text-gray-400 mt-1">
+                {isId
+                  ? "Preset yang sudah dikunci untuk Neoz, Vara, atau Yuji otomatis dikecualikan agar suara NPC tidak bentrok dengan karakter utama."
+                  : "Presets locked to Neoz, Vara, or Yuji are automatically excluded so NPCs never share a main character voice."}
+              </p>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="block text-gray-300 font-semibold mb-1">
+                  {isId ? "Nama NPC" : "NPC Name"}
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={npcName}
+                  onChange={(e) => setNpcName(e.target.value)}
+                  placeholder={isId ? "Contoh: Sensei Ryu, Ibu Kafe" : "e.g., Sensei Ryu, Cafe Owner"}
+                  className="w-full rounded-xl bg-[#090A0F] border border-white/15 px-3.5 py-2.5 text-sm text-white"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-gray-300 font-semibold mb-1">
+                    {isId ? "Peran" : "Role"}
+                  </label>
+                  <select
+                    value={npcRole}
+                    onChange={(e) => setNpcRole(e.target.value)}
+                    className="w-full rounded-xl bg-[#090A0F] border border-white/15 px-3 py-2.5 text-xs text-white"
+                  >
+                    <option value="supporting">Supporting</option>
+                    <option value="mentor">Mentor</option>
+                    <option value="antagonist">Antagonist</option>
+                    <option value="narrator">Narrator</option>
+                    <option value="episodic">Episodic Guest</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-gray-300 font-semibold mb-1">
+                    {isId ? "Model TTS" : "TTS Model"}
+                  </label>
+                  <select
+                    value={npcModelId}
+                    onChange={(e) =>
+                      setNpcModelId(e.target.value as KiosApiIdTtsModelId)
+                    }
+                    className="w-full rounded-xl bg-[#090A0F] border border-white/15 px-3 py-2.5 text-xs text-white"
+                  >
+                    <option value="minimax/speech-2.8-turbo">
+                      Turbo (Rp 2.500/1k)
+                    </option>
+                    <option value="minimax/speech-2.8-hd">HD (Rp 4.000/1k)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-gray-300 font-semibold mb-1">
+                  {isId
+                    ? `Preset Suara Tersedia (${availableNpcPresets.length}/9)`
+                    : `Available Voice Preset (${availableNpcPresets.length}/9)`}
+                </label>
+                <select
+                  value={npcVoiceId}
+                  onChange={(e) =>
+                    setNpcVoiceId(e.target.value as KiosApiIdIndonesianVoiceId)
+                  }
+                  className="w-full rounded-xl bg-[#090A0F] border border-white/15 px-3 py-2.5 text-xs font-mono text-white"
+                >
+                  {availableNpcPresets.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.id} ({p.gender})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-gray-300 font-semibold mb-1">
+                    {isId ? "Mulai Episode" : "First Episode"}
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={npcFirstEp}
+                    onChange={(e) => setNpcFirstEp(Number(e.target.value) || 1)}
+                    className="w-full rounded-xl bg-[#090A0F] border border-white/15 px-3 py-2 text-xs text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-gray-300 font-semibold mb-1">
+                    {isId ? "Episode Akhir (Opsional)" : "Last Episode (Optional)"}
+                  </label>
+                  <input
+                    type="number"
+                    min={npcFirstEp}
+                    value={npcLastEp}
+                    onChange={(e) => setNpcLastEp(e.target.value)}
+                    placeholder={isId ? "Seterusnya" : "Ongoing"}
+                    className="w-full rounded-xl bg-[#090A0F] border border-white/15 px-3 py-2 text-xs text-white"
+                  />
+                </div>
+              </div>
+
+              <label className="flex items-center gap-2 text-gray-300 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={npcRecurring}
+                  onChange={(e) => setNpcRecurring(e.target.checked)}
+                  className="accent-[#E11D48] h-4 w-4"
+                />
+                <span>
+                  {isId
+                    ? "NPC Recurring (pertahankan suara yang sama lintas episode)"
+                    : "Recurring NPC (preserve identical voice across episodes)"}
+                </span>
+              </label>
+
+              <div>
+                <label className="block text-gray-300 font-semibold mb-1">
+                  {isId ? "Catatan Emosi & Gaya Bicara" : "Emotion & Delivery Notes"}
+                </label>
+                <textarea
+                  rows={2}
+                  value={npcEmotionNotes}
+                  onChange={(e) => setNpcEmotionNotes(e.target.value)}
+                  placeholder={
+                    isId
+                      ? "Bijaksana, tempo agak pelan, nada hangat..."
+                      : "Wise, measured pacing, warm resonance..."
+                  }
+                  className="w-full rounded-xl bg-[#090A0F] border border-white/15 px-3 py-2 text-xs text-white"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={savingNpc}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#E11D48] hover:bg-[#F43F5E] disabled:opacity-50 px-4 py-3 text-xs font-bold text-white cursor-pointer"
+              >
+                <Save className="h-4 w-4" />
+                <span>
+                  {savingNpc
+                    ? "..."
+                    : isId
+                      ? "Simpan Penetapan Suara NPC"
+                      : "Save NPC Voice Assignment"}
+                </span>
+              </button>
+            </div>
+          </form>
+
+          {/* Right Column: Active NPC List + Episode Consistency Checker */}
+          <div className="lg:col-span-7 space-y-5">
+            <section className="studio-card rounded-2xl p-5 sm:p-6 space-y-4">
+              <h3 className="text-base font-bold text-white">
+                {isId
+                  ? `Daftar Suara NPC Aktif (${npcAssignments.length})`
+                  : `Active NPC Voice Assignments (${npcAssignments.length})`}
+              </h3>
+
+              {npcAssignments.length === 0 ? (
+                <p className="text-xs text-gray-400 bg-[#090A0F] border border-dashed border-white/10 rounded-xl p-6 text-center">
+                  {isId
+                    ? "Belum ada NPC yang ditetapkan. Tambahkan NPC pendukung atau recurring melalui formulir di samping."
+                    : "No NPCs assigned yet. Add a supporting or recurring NPC using the form."}
+                </p>
+              ) : (
+                <div className="space-y-2.5">
+                  {npcAssignments.map((npc) => (
+                    <div
+                      key={npc.id}
+                      className="rounded-xl bg-[#090A0F] border border-white/10 p-3.5 flex flex-wrap items-center justify-between gap-3"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-bold text-white">
+                            {npc.npcName}
+                          </span>
+                          <span className="text-[10px] uppercase px-2 py-0.5 rounded bg-white/[0.06] text-gray-300">
+                            {npc.npcRole}
+                          </span>
+                          <span className="font-mono text-xs text-[#FBBF24]">
+                            {npc.voiceId}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-gray-400">
+                          {npc.modelId} · Ep {npc.firstEpisodeNumber}
+                          {npc.lastEpisodeNumber
+                            ? `–${npc.lastEpisodeNumber}`
+                            : isId
+                              ? " – Seterusnya"
+                              : " – Ongoing"}
+                          {npc.emotionNotes ? ` · ${npc.emotionNotes}` : ""}
+                        </p>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteNpc(npc.id)}
+                        aria-label={`Remove ${npc.npcName}`}
+                        className="p-2 rounded-lg bg-white/[0.04] hover:bg-rose-500/20 text-gray-400 hover:text-rose-300 cursor-pointer"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* Cross-Episode Voice Resolver Simulator */}
+            <section className="studio-card rounded-2xl p-5 sm:p-6 space-y-3">
+              <div className="flex items-center gap-2">
+                <Search className="h-4 w-4 text-[#F59E0B]" />
+                <h3 className="text-sm font-bold text-white">
+                  {isId
+                    ? "Uji Konsistensi Suara Antar-Episode"
+                    : "Cross-Episode Voice Consistency Tester"}
+                </h3>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                <input
+                  type="text"
+                  value={lookupSpeaker}
+                  onChange={(e) => setLookupSpeaker(e.target.value)}
+                  placeholder="Neoz / Vara / Yuji / NPC"
+                  className="sm:col-span-2 rounded-xl bg-[#090A0F] border border-white/15 px-3 py-2 text-white"
+                />
+                <input
+                  type="number"
+                  min={1}
+                  value={lookupEpisode}
+                  onChange={(e) => setLookupEpisode(Number(e.target.value) || 1)}
+                  className="rounded-xl bg-[#090A0F] border border-white/15 px-3 py-2 text-white"
+                />
+              </div>
+              <div className="rounded-xl bg-[#090A0F] border border-white/10 p-3 text-xs flex flex-wrap items-center justify-between gap-2">
+                <span className="text-gray-300">
+                  Source:{" "}
+                  <strong className="text-[#FBBF24]">{resolvedLookup.source}</strong>
+                </span>
+                <span className="font-mono text-white">
+                  Voice ID:{" "}
+                  <strong
+                    className={
+                      resolvedLookup.voiceId ? "text-emerald-300" : "text-gray-400"
+                    }
+                  >
+                    {resolvedLookup.voiceId ?? "unassigned"}
+                  </strong>
+                </span>
+                <span className="font-mono text-gray-400">
+                  {resolvedLookup.modelId}
+                </span>
+              </div>
+            </section>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,273 @@
+import type { MascotSlug } from "@/lib/mascots/official-mascots";
+import {
+  estimateVoiceAuditionBatchIdr,
+  type KiosApiIdTtsModelId,
+} from "@/lib/providers/cost-calculator";
+import {
+  KIOSAPI_ID_INDONESIAN_VOICE_PRESETS,
+  type KiosApiIdIndonesianVoiceId,
+} from "@/lib/providers/voice-presets";
+
+/**
+ * HARD SAFETY GATE (Phase 2 Rule #9):
+ * Paid live audio generation via Kiosapi.id MUST remain strictly disabled
+ * until the studio owner gives explicit approval to run live paid auditions.
+ */
+export const PAID_VOICE_GENERATION_ENABLED = false as const;
+
+export const VOICE_TTS_MODELS: readonly {
+  id: KiosApiIdTtsModelId;
+  label: string;
+  role: "primary" | "hd_comparison";
+  priceIdrPer1kChars: number;
+  description: { id: string; en: string };
+}[] = [
+  {
+    id: "minimax/speech-2.8-turbo",
+    label: "MiniMax Speech 2.8 Turbo",
+    role: "primary",
+    priceIdrPer1kChars: 2500,
+    description: {
+      id: "Model suara utama — respons cepat, natural, dan paling ekonomis untuk produksi serial.",
+      en: "Primary voice model — fast, natural Indonesian diction, most economical for series production.",
+    },
+  },
+  {
+    id: "minimax/speech-2.8-hd",
+    label: "MiniMax Speech 2.8 HD",
+    role: "hd_comparison",
+    priceIdrPer1kChars: 4000,
+    description: {
+      id: "Model pembanding kualitas tinggi — detail artikulasi dan emosi lebih kaya untuk perbandingan audisi.",
+      en: "High-definition comparison model — richer articulation and emotional nuance for audition benchmarking.",
+    },
+  },
+] as const;
+
+export interface VerifiedVoicePresetInfo {
+  id: KiosApiIdIndonesianVoiceId;
+  displayName: string;
+  gender: "male" | "female";
+  language: "id";
+  isDefault: boolean;
+  documentedNote: string;
+  recommendedFor: Array<MascotSlug | "npc">;
+}
+
+/**
+ * All 9 verified native Indonesian MiniMax presets from Kiosapi.id official docs.
+ * Zero invented Voice IDs.
+ */
+export const VERIFIED_INDONESIAN_VOICE_PRESETS: readonly VerifiedVoicePresetInfo[] =
+  KIOSAPI_ID_INDONESIAN_VOICE_PRESETS.map((preset) => {
+    const mapRecommended: Record<KiosApiIdIndonesianVoiceId, Array<MascotSlug | "npc">> = {
+      Indonesian_CalmWoman: ["vara", "npc"],
+      Indonesian_ConfidentWoman: ["vara", "npc"],
+      Indonesian_SweetGirl: ["npc"],
+      Indonesian_GentleGirl: ["vara", "npc"],
+      Indonesian_CharmingGirl: ["npc"],
+      Indonesian_CaringMan: ["neoz", "yuji", "npc"],
+      Indonesian_BossyLeader: ["neoz", "npc"],
+      Indonesian_ReservedYoungMan: ["neoz", "yuji", "npc"],
+      Indonesian_DeterminedBoy: ["yuji", "npc"],
+    };
+
+    return {
+      ...preset,
+      displayName: preset.id.replace(/^Indonesian_/, "").replace(/([a-z])([A-Z])/g, "$1 $2"),
+      recommendedFor: mapRecommended[preset.id],
+    };
+  });
+
+export const VERIFIED_VOICE_ID_SET = new Set<string>(
+  VERIFIED_INDONESIAN_VOICE_PRESETS.map((p) => p.id)
+);
+
+export function isVerifiedIndonesianVoiceId(
+  voiceId: string
+): voiceId is KiosApiIdIndonesianVoiceId {
+  return VERIFIED_VOICE_ID_SET.has(voiceId);
+}
+
+/**
+ * Owner-approved audition shortlists per main mascot (Phase 2 Rule #3).
+ */
+export const MASCOT_AUDITION_SHORTLISTS: Record<
+  MascotSlug,
+  readonly KiosApiIdIndonesianVoiceId[]
+> = {
+  neoz: [
+    "Indonesian_ReservedYoungMan",
+    "Indonesian_BossyLeader",
+    "Indonesian_CaringMan",
+  ],
+  vara: [
+    "Indonesian_CalmWoman",
+    "Indonesian_ConfidentWoman",
+    "Indonesian_GentleGirl",
+  ],
+  yuji: [
+    "Indonesian_DeterminedBoy",
+    "Indonesian_CaringMan",
+    "Indonesian_ReservedYoungMan",
+  ],
+} as const;
+
+export interface AuditionScriptTemplate {
+  key: "shared" | MascotSlug;
+  sampleType: "shared_script" | "character_script";
+  title: { id: string; en: string };
+  toneNote: { id: string; en: string };
+  text: string;
+}
+
+/**
+ * Comparable-length Indonesian audition scripts (~155-170 chars each)
+ * so every candidate preset is evaluated fairly under identical cost & duration.
+ */
+export const AUDITION_SCRIPTS: Record<"shared" | MascotSlug, AuditionScriptTemplate> = {
+  shared: {
+    key: "shared",
+    sampleType: "shared_script",
+    title: {
+      id: "Naskah Umum SHAA Productions",
+      en: "Shared SHAA Productions Script",
+    },
+    toneNote: {
+      id: "Digunakan untuk membandingkan seluruh kandidat secara objektif.",
+      en: "Used to compare every preset candidate objectively on identical text.",
+    },
+    text: "Selamat datang di dunia SHAA Productions. Hari ini, kita akan memulai sebuah petualangan baru. Bersiaplah, karena sesuatu yang luar biasa sedang menanti.",
+  },
+  neoz: {
+    key: "neoz",
+    sampleType: "character_script",
+    title: {
+      id: "Naskah Khusus NEOZ (Tenang, Misterius, Berwibawa)",
+      en: "NEOZ Character Script (Calm, Mysterious, Authoritative)",
+    },
+    toneNote: {
+      id: "Nada rendah-menengah terkendali, dingin, jelas, tanpa ceria berlebihan.",
+      en: "Controlled medium-low tone, composed, mysterious, authoritative.",
+    },
+    text: "Jangan bergerak gegabah. Bayangan di balik gerbang itu bukan sekadar ilusi. Tetap di belakangku, dan dengarkan instruksiku baik-baik sebelum semuanya terlambat.",
+  },
+  vara: {
+    key: "vara",
+    sampleType: "character_script",
+    title: {
+      id: "Naskah Khusus VARA (Hangat, Elegan, Bersahabat)",
+      en: "VARA Character Script (Warm, Elegant, Friendly)",
+    },
+    toneNote: {
+      id: "Feminin lembut, dewasa, elegan, ramah, ekspresif dan natural.",
+      en: "Gentle feminine tone, mature, graceful, warm, naturally expressive.",
+    },
+    text: "Tenang saja, kita masih punya cukup waktu untuk memikirkannya bersama. Neoz memang terlihat dingin, tapi percayalah, dia selalu memperhatikan kita dari dekat.",
+  },
+  yuji: {
+    key: "yuji",
+    sampleType: "character_script",
+    title: {
+      id: "Naskah Khusus YUJI (Ceria, Energik, Antusias)",
+      en: "YUJI Character Script (Cheerful, Energetic, Enthusiastic)",
+    },
+    toneNote: {
+      id: "Pria muda lincah, spontan, ekspresif, penuh semangat dan ramah.",
+      en: "Youthful lively male voice, spontaneous, playful, full of energy.",
+    },
+    text: "Wah, lihat itu! Akhirnya kita sampai juga! Ayo cepat masuk sebelum Neoz marah lagi. Aku yakin petualangan hari ini bakal jadi yang paling seru sepanjang masa!",
+  },
+} as const;
+
+export const AUDITION_EVALUATION_CRITERIA = [
+  {
+    key: "indonesian_pronunciation",
+    label: { id: "Pelafalan Bahasa Indonesia", en: "Indonesian Pronunciation" },
+  },
+  {
+    key: "naturalness",
+    label: { id: "Kewajaran / Naturalness", en: "Naturalness" },
+  },
+  {
+    key: "clarity",
+    label: { id: "Kejelasan Artikulasi", en: "Clarity" },
+  },
+  {
+    key: "character_suitability",
+    label: { id: "Kesesuaian Karakter", en: "Character Suitability" },
+  },
+  {
+    key: "emotional_expressiveness",
+    label: { id: "Ekspresi Emosi", en: "Emotional Expressiveness" },
+  },
+  {
+    key: "audio_quality",
+    label: { id: "Kualitas Audio", en: "Audio Quality" },
+  },
+  {
+    key: "consistency",
+    label: { id: "Konsistensi Identitas Suara", en: "Voice Consistency" },
+  },
+] as const;
+
+export type AuditionCriterionKey = (typeof AUDITION_EVALUATION_CRITERIA)[number]["key"];
+export type AuditionEvaluationScores = Partial<Record<AuditionCriterionKey, number>>;
+
+export function computeAuditionOverallScore(scores: AuditionEvaluationScores): number | null {
+  const vals = AUDITION_EVALUATION_CRITERIA.map((c) => scores[c.key]).filter(
+    (v): v is number => typeof v === "number" && Number.isFinite(v) && v >= 1 && v <= 5
+  );
+  if (vals.length === 0) return null;
+  const avg = vals.reduce((sum, n) => sum + n, 0) / vals.length;
+  return Math.round(avg * 100) / 100;
+}
+
+/**
+ * Returns transparent pre-audition IDR cost estimates for the 3-character shortlist plan
+ * using verified Kiosapi.id tariffs (Rp 2.500/1k Turbo, Rp 4.000/1k HD).
+ */
+export function getStandardAuditionPlanEstimateIdr(discountPct = 0) {
+  const sharedLen = AUDITION_SCRIPTS.shared.text.length;
+  const charLens: Record<MascotSlug, number> = {
+    neoz: AUDITION_SCRIPTS.neoz.text.length,
+    vara: AUDITION_SCRIPTS.vara.text.length,
+    yuji: AUDITION_SCRIPTS.yuji.text.length,
+  };
+
+  // Round 1: 9 shortlisted samples on shared script + 9 shortlisted samples on character scripts (Turbo)
+  const turboSharedOnly = estimateVoiceAuditionBatchIdr({
+    turboSamplesChars: Array(9).fill(sharedLen),
+    discountPct,
+  });
+
+  const turboFullShortlist = estimateVoiceAuditionBatchIdr({
+    turboSamplesChars: [
+      ...Array(9).fill(sharedLen),
+      ...Array(3).fill(charLens.neoz),
+      ...Array(3).fill(charLens.vara),
+      ...Array(3).fill(charLens.yuji),
+    ],
+    discountPct,
+  });
+
+  // Round 2: Top 3 finalists (1 per mascot) compared on MiniMax Speech 2.8 HD
+  const turboPlusHdFinalists = estimateVoiceAuditionBatchIdr({
+    turboSamplesChars: [
+      ...Array(9).fill(sharedLen),
+      ...Array(3).fill(charLens.neoz),
+      ...Array(3).fill(charLens.vara),
+      ...Array(3).fill(charLens.yuji),
+    ],
+    hdSamplesChars: [charLens.neoz, charLens.vara, charLens.yuji],
+    discountPct,
+  });
+
+  return {
+    sharedScriptChars: sharedLen,
+    characterScriptChars: charLens,
+    round1TurboSharedOnly: turboSharedOnly,
+    round1TurboFullShortlist: turboFullShortlist,
+    completeShortlistPlusHdFinalists: turboPlusHdFinalists,
+  };
+}

@@ -1,4 +1,10 @@
 import { ProviderError } from "./errors";
+import type { KiosApiIdAdapter } from "./kiosapi-id";
+import {
+  KIOSAPI_ID_INDONESIAN_VOICE_PRESETS,
+  type KiosApiIdIndonesianVoiceId,
+} from "./voice-presets";
+import type { KiosApiIdTtsModelId } from "./cost-calculator";
 
 /**
  * Modular Audio Strategy & Capability Registry (Bagian 17 & 18 + Confirmed Decision #3).
@@ -72,6 +78,9 @@ export interface VoiceSynthesisRequest {
   text: string;
   language: "id" | "en";
   voiceProfileVersion: number;
+  voiceId?: KiosApiIdIndonesianVoiceId;
+  modelId?: KiosApiIdTtsModelId;
+  speed?: number;
   emotion?: string;
 }
 
@@ -146,4 +155,105 @@ export function buildFfmpegAudioNormalizeFilter(
   profile: FfmpegAudioPostProcessProfile = DEFAULT_ANIME_AUDIO_POSTPROCESS
 ): string {
   return `loudnorm=I=${profile.targetIntegratedLufs}:TP=${profile.targetTruePeakDb}:LRA=${profile.loudnessRangeLu},aresample=${profile.sampleRateHz}`;
+}
+
+export interface UnifiedVoiceEngineCapabilityStatus {
+  primaryVoiceProvider: "kiosapi_id";
+  primaryModel: "minimax/speech-2.8-turbo";
+  hdComparisonModel: "minimax/speech-2.8-hd";
+  verifiedIndonesianPresetCount: number;
+  pricingIdrPer1kChars: {
+    turbo: number;
+    hd: number;
+  };
+  paidGenerationEnabled: boolean;
+  mockPreviewReady: boolean;
+  nativeVideoAudioFallback: AudioCapabilityStatus["nativeVideoAudio"];
+  ffmpegPostProcessing: AudioCapabilityStatus["ffmpegPostProcessing"];
+  dedicatedMusicApi: AudioCapabilityStatus["dedicatedMusicApi"];
+  dedicatedSfxApi: AudioCapabilityStatus["dedicatedSfxApi"];
+}
+
+/**
+ * Unified Media Engine Phase 2 capability report combining Kiosapi.id MiniMax Speech 2.8
+ * (Primary Voice Engine) with KiosAPI.com MiniMax-H3 native audio and local FFmpeg normalization.
+ */
+export function getUnifiedVoiceEngineCapabilityStatus(
+  paidGenerationEnabled = false
+): UnifiedVoiceEngineCapabilityStatus {
+  const base = getAudioCapabilityStatus();
+  return {
+    primaryVoiceProvider: "kiosapi_id",
+    primaryModel: "minimax/speech-2.8-turbo",
+    hdComparisonModel: "minimax/speech-2.8-hd",
+    verifiedIndonesianPresetCount: KIOSAPI_ID_INDONESIAN_VOICE_PRESETS.length,
+    pricingIdrPer1kChars: {
+      turbo: 2500,
+      hd: 4000,
+    },
+    paidGenerationEnabled,
+    mockPreviewReady: true,
+    nativeVideoAudioFallback: base.nativeVideoAudio,
+    ffmpegPostProcessing: base.ffmpegPostProcessing,
+    dedicatedMusicApi: base.dedicatedMusicApi,
+    dedicatedSfxApi: base.dedicatedSfxApi,
+  };
+}
+
+const VERIFIED_PRESET_IDS = new Set<string>(
+  KIOSAPI_ID_INDONESIAN_VOICE_PRESETS.map((p) => p.id)
+);
+
+/**
+ * Modular Dedicated Voice TTS Adapter powered by Kiosapi.id MiniMax Speech 2.8 (Turbo & HD).
+ * Strictly enforces the paid generation safety gate so zero balance is spent unless explicitly authorized.
+ */
+export class KiosApiIdVoiceAdapter implements DedicatedAudioProvider {
+  public readonly id = "kiosapi_id_minimax_speech_2_8";
+  public readonly supportsVoiceTts = true;
+  public readonly supportsMusic = false;
+  public readonly supportsSfx = false;
+
+  private readonly adapter: Pick<KiosApiIdAdapter, "synthesizeSpeech">;
+  private readonly allowPaidLiveGeneration: boolean;
+
+  constructor(options: {
+    adapter: Pick<KiosApiIdAdapter, "synthesizeSpeech">;
+    allowPaidLiveGeneration?: boolean;
+  }) {
+    this.adapter = options.adapter;
+    this.allowPaidLiveGeneration = Boolean(options.allowPaidLiveGeneration);
+  }
+
+  async synthesizeVoice(req: VoiceSynthesisRequest): Promise<Uint8Array> {
+    if (!this.allowPaidLiveGeneration) {
+      throw new ProviderError({
+        provider: "kiosapi_id",
+        code: "UNSUPPORTED_CAPABILITY",
+        retryable: false,
+        message:
+          "Live paid voice synthesis via Kiosapi.id is locked until explicit studio owner approval. Use mock preview mode for zero-cost audition testing.",
+      });
+    }
+
+    const voiceId = req.voiceId;
+    if (!voiceId || !VERIFIED_PRESET_IDS.has(voiceId)) {
+      throw new ProviderError({
+        provider: "kiosapi_id",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: `Missing or unverified Indonesian voice_id '${voiceId ?? ""}' for character '${req.characterName}'.`,
+      });
+    }
+
+    const result = await this.adapter.synthesizeSpeech({
+      input: req.text,
+      voice: voiceId,
+      model: req.modelId ?? "minimax/speech-2.8-turbo",
+      responseFormat: "mp3",
+      speed: req.speed ?? 1.0,
+    });
+
+    return result.bytes;
+  }
 }

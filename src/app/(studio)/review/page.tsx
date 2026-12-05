@@ -1,18 +1,21 @@
 import { Clapperboard, ShieldCheck, UserCheck } from "lucide-react";
+import { VoiceAuditionStudio } from "@/components/VoiceAuditionStudio";
 import { getServerI18n } from "@/lib/i18n/server";
 import {
   checkSupabaseInfrastructure,
   getOwnerStudioSettings,
   requireOwnerSession,
 } from "@/lib/supabase/studio-service";
+import { loadVoiceStudioState } from "@/lib/voice/voice-repository";
 
 export default async function CreativeReviewPage() {
   const owner = await requireOwnerSession();
-  const [settings, infra] = await Promise.all([
+  const [settings, infra, voiceSnapshot] = await Promise.all([
     getOwnerStudioSettings(owner.id),
     checkSupabaseInfrastructure(),
+    loadVoiceStudioState(owner.id),
   ]);
-  const { t } = await getServerI18n(
+  const { lang, t } = await getServerI18n(
     infra.schemaMigrated ? settings.uiLanguage : undefined
   );
 
@@ -27,6 +30,9 @@ export default async function CreativeReviewPage() {
         </h1>
         <p className="text-sm text-gray-400 max-w-3xl">{t.review.subtitle}</p>
       </header>
+
+      {/* Phase 2 Voice Engine: Audition Studio, Voice Identity Bible & NPC Voice Assignment */}
+      <VoiceAuditionStudio lang={lang} initialSnapshot={voiceSnapshot} />
 
       <section className="studio-card rounded-2xl p-6 space-y-3">
         <div className="flex items-center gap-2.5 text-sm font-bold text-[#F59E0B]">
