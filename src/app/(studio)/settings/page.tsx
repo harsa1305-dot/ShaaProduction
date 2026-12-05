@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import { getStudioConfigStatus } from "@/lib/env";
 import { getServerI18n } from "@/lib/i18n/server";
+import { getAudioCapabilityStatus } from "@/lib/providers";
 import {
   checkSupabaseInfrastructure,
   EXPECTED_STORAGE_BUCKETS,
@@ -15,6 +16,7 @@ import {
   getOwnerStudioSettings,
   requireOwnerSession,
 } from "@/lib/supabase/studio-service";
+import { ProviderVerificationCard } from "@/components/ProviderVerificationCard";
 import { SettingsClientPanel } from "@/components/SettingsClientPanel";
 
 export default async function SettingsPage() {
@@ -50,6 +52,12 @@ export default async function SettingsPage() {
         settings={settings}
         mascots={mascots}
         schemaMigrated={infra.schemaMigrated}
+      />
+
+      {/* Live Non-Billed AI Provider & Model ID Verification */}
+      <ProviderVerificationCard
+        lang={lang}
+        audioCapabilities={getAudioCapabilityStatus()}
       />
 
       {/* 7 Environment Variables & Verified Backend Endpoints */}

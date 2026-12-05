@@ -9,8 +9,8 @@
 
 - **Phase 0 (Audit & Planning):** Selesai.
 - **Phase 1 (Foundation):** Selesai (Fondasi Next.js 16 + TypeScript, Dark Cinematic UI, 6 menu navigasi responsif, Bilingual ID/EN, Single-Owner Supabase Auth + Proxy + RLS, migrasi 20 tabel PostgreSQL + 6 private Storage buckets, serta manajemen referensi visual maskot resmi **Neoz, Vara, Yuji**).
-- **Phase 2 (AI Integration):** Menunggu persetujuan untuk mulai.
-- **Phase 3–5:** Terjadwal bertahap.
+- **Phase 2 (AI Integration):** Selesai (Adapter Sumopod DeepSeek `deepseek-v4.1-flash-1017`, adapter KiosAPI `MiniMax-H3` + Image, strategi audio modular native + FFmpeg normalisasi, error taxonomy, bounded retry backoff, kalkulator biaya resmi, endpoint verifikasi gratis `POST /api/providers/verify`, dokumentasi teknis `docs/AI_INTEGRATION.md`, dan 28 unit tests mocked).
+- **Phase 3–5:** Menunggu persetujuan untuk mulai bertahap.
 
 ---
 
