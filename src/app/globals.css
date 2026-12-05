@@ -1,0 +1,71 @@
+@import "tailwindcss";
+
+@theme inline {
+  --color-obsidian: #090A0F;
+  --color-charcoal: #17181F;
+  --color-charcoal-elevated: #1F202A;
+  --color-crimson: #E11D48;
+  --color-crimson-hover: #F43F5E;
+  --color-gold: #F59E0B;
+  --color-gold-soft: #FBBF24;
+  --color-text-primary: #FFFFFF;
+  --color-text-secondary: #9CA3AF;
+  --font-sans: "Plus Jakarta Sans", "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body {
+  background-color: #090A0F;
+  color: #FFFFFF;
+  font-family: var(--font-sans);
+  min-height: 100%;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Subtle Dark Cinematic atmospheric backdrop */
+.studio-backdrop {
+  background-color: #090A0F;
+  background-image:
+    radial-gradient(ellipse 70% 45% at 15% -10%, rgba(225, 29, 72, 0.14), transparent 65%),
+    radial-gradient(ellipse 55% 40% at 90% 0%, rgba(245, 158, 11, 0.08), transparent 60%);
+}
+
+.studio-card {
+  background-color: #17181F;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+}
+
+.studio-card-hover {
+  transition: border-color 180ms ease, transform 180ms ease, box-shadow 180ms ease;
+}
+
+.studio-card-hover:hover {
+  border-color: rgba(225, 29, 72, 0.38);
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.45);
+}
+
+/* Clean custom scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #090A0F;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(225, 29, 72, 0.55);
+}

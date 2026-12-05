@@ -1,0 +1,231 @@
+"use client";
+
+import Link from "next/link";
+import { usePathname } from "next/navigation";
+import { useState, type ReactNode } from "react";
+import {
+  Clapperboard,
+  Coins,
+  Film,
+  LayoutDashboard,
+  LogOut,
+  Menu,
+  Settings,
+  ShieldCheck,
+  Sparkles,
+  X,
+} from "lucide-react";
+import type { StudioDictionary } from "@/lib/i18n/dictionaries";
+import type { UiLanguage } from "@/lib/i18n/types";
+import { signOutOwnerAction } from "@/app/login/actions";
+
+interface StudioShellProps {
+  children: ReactNode;
+  ownerEmail: string;
+  ownerDisplayName: string;
+  lang: UiLanguage;
+  dict: StudioDictionary;
+}
+
+export function StudioShell({
+  children,
+  ownerEmail,
+  ownerDisplayName,
+  lang,
+  dict,
+}: StudioShellProps) {
+  const pathname = usePathname();
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  // Strictly the exact 6 navigation items defined in Bagian 6
+  const navItems = [
+    { href: "/", label: dict.nav.dashboard, icon: LayoutDashboard },
+    { href: "/create", label: dict.nav.create, icon: Sparkles },
+    { href: "/review", label: dict.nav.review, icon: Clapperboard },
+    { href: "/production", label: dict.nav.production, icon: Film },
+    { href: "/usage", label: dict.nav.usage, icon: Coins },
+    { href: "/settings", label: dict.nav.settings, icon: Settings },
+  ];
+
+  const isActive = (href: string) =>
+    href === "/" ? pathname === "/" : pathname === href || pathname.startsWith(`${href}/`);
+
+  return (
+    <div className="min-h-screen flex flex-col lg:flex-row">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:flex lg:flex-col lg:w-72 lg:shrink-0 border-r border-white/8 bg-[#0D0E15]/95 backdrop-blur-md sticky top-0 h-screen">
+        <div className="px-6 py-6 border-b border-white/8">
+          <Link href="/" className="block group">
+            <div className="flex items-center gap-3">
+              <div className="h-10 w-10 rounded-xl bg-gradient-to-br from-[#E11D48] to-[#9F1239] flex items-center justify-center shadow-lg shadow-[#E11D48]/25 ring-1 ring-white/15">
+                <span className="text-sm font-black tracking-tight text-white">SH</span>
+              </div>
+              <div>
+                <p className="text-base font-bold tracking-wide text-white group-hover:text-[#F59E0B] transition-colors">
+                  {dict.brand.name}
+                </p>
+                <p className="text-[11px] uppercase tracking-[0.18em] text-[#F59E0B]/90">
+                  {dict.brand.videoMark}
+                </p>
+              </div>
+            </div>
+            <p className="mt-3 text-xs text-gray-400 leading-relaxed">
+              {dict.brand.tagline}
+            </p>
+          </Link>
+        </div>
+
+        <nav className="flex-1 px-4 py-5 space-y-1.5 overflow-y-auto" aria-label="Studio Navigation">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = isActive(item.href);
+            return (
+              <Link
+                key={item.href}
+                href={item.href}
+                className={`flex items-center gap-3.5 px-4 py-3 rounded-xl text-sm font-medium transition-all ${
+                  active
+                    ? "bg-[#E11D48]/15 text-white border border-[#E11D48]/45 shadow-sm shadow-[#E11D48]/15"
+                    : "text-gray-400 hover:text-white hover:bg-white/[0.04] border border-transparent"
+                }`}
+              >
+                <Icon
+                  className={`h-4 w-4 shrink-0 ${
+                    active ? "text-[#E11D48]" : "text-gray-400"
+                  }`}
+                />
+                <span>{item.label}</span>
+              </Link>
+            );
+          })}
+        </nav>
+
+        <div className="p-4 border-t border-white/8 space-y-3">
+          <div className="rounded-xl bg-[#17181F] border border-white/8 p-3.5">
+            <div className="flex items-center gap-2 text-[11px] font-medium text-[#F59E0B]">
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+              <span>{dict.nav.studioPrivateBadge}</span>
+            </div>
+            <p className="mt-1.5 text-xs font-semibold text-white truncate">
+              {ownerDisplayName}
+            </p>
+            <p className="text-[11px] text-gray-400 truncate">{ownerEmail}</p>
+            <div className="mt-2 flex items-center justify-between text-[11px] text-gray-400">
+              <span>UI: {lang.toUpperCase()}</span>
+              <span className="text-emerald-400">RLS Active</span>
+            </div>
+          </div>
+
+          <form action={signOutOwnerAction}>
+            <button
+              type="submit"
+              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold text-gray-300 hover:text-white bg-white/[0.03] hover:bg-[#E11D48]/20 border border-white/10 hover:border-[#E11D48]/40 transition-all cursor-pointer"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span>{dict.nav.logout}</span>
+            </button>
+          </form>
+        </div>
+      </aside>
+
+      {/* Mobile Header */}
+      <header className="lg:hidden sticky top-0 z-40 border-b border-white/8 bg-[#090A0F]/95 backdrop-blur-md px-4 py-3 flex items-center justify-between">
+        <Link href="/" className="flex items-center gap-2.5">
+          <div className="h-8 w-8 rounded-lg bg-gradient-to-br from-[#E11D48] to-[#9F1239] flex items-center justify-center shadow-md shadow-[#E11D48]/25">
+            <span className="text-xs font-black text-white">SH</span>
+          </div>
+          <div>
+            <p className="text-sm font-bold text-white leading-tight">{dict.brand.name}</p>
+            <p className="text-[10px] tracking-[0.14em] uppercase text-[#F59E0B]">
+              {dict.brand.videoMark}
+            </p>
+          </div>
+        </Link>
+
+        <button
+          type="button"
+          onClick={() => setMobileMenuOpen((v) => !v)}
+          aria-label="Toggle Menu"
+          className="h-10 w-10 rounded-xl bg-[#17181F] border border-white/10 flex items-center justify-center text-gray-200 hover:border-[#E11D48]/50 transition-colors"
+        >
+          {mobileMenuOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
+        </button>
+      </header>
+
+      {/* Mobile Slide-down Drawer */}
+      {mobileMenuOpen && (
+        <div className="lg:hidden fixed inset-x-0 top-[61px] bottom-0 z-30 bg-[#090A0F]/98 backdrop-blur-xl px-4 py-5 flex flex-col justify-between overflow-y-auto border-t border-white/8">
+          <nav className="space-y-2" aria-label="Mobile Studio Navigation">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = isActive(item.href);
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  onClick={() => setMobileMenuOpen(false)}
+                  className={`flex items-center gap-3.5 px-4 py-3.5 rounded-xl text-sm font-medium transition-all ${
+                    active
+                      ? "bg-[#E11D48]/20 text-white border border-[#E11D48]/45"
+                      : "text-gray-300 bg-[#17181F]/70 border border-white/5"
+                  }`}
+                >
+                  <Icon className={`h-4 w-4 ${active ? "text-[#E11D48]" : "text-gray-400"}`} />
+                  <span>{item.label}</span>
+                </Link>
+              );
+            })}
+          </nav>
+
+          <div className="pt-6 space-y-3 border-t border-white/8">
+            <div className="rounded-xl bg-[#17181F] border border-white/8 p-3.5">
+              <p className="text-xs font-semibold text-white">{ownerDisplayName}</p>
+              <p className="text-xs text-gray-400 truncate">{ownerEmail}</p>
+            </div>
+            <form action={signOutOwnerAction}>
+              <button
+                type="submit"
+                className="w-full flex items-center justify-center gap-2 px-4 py-3 rounded-xl text-sm font-semibold text-white bg-[#E11D48]/20 border border-[#E11D48]/40"
+              >
+                <LogOut className="h-4 w-4" />
+                <span>{dict.nav.logout}</span>
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Main Studio Content */}
+      <main className="flex-1 min-w-0 pb-20 lg:pb-10">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-10 py-6 lg:py-9">
+          {children}
+        </div>
+      </main>
+
+      {/* Mobile Compact Bottom Bar (Quick Access to all 6 routes) */}
+      <nav
+        aria-label="Mobile Quick Navigation"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-white/10 bg-[#0D0E15]/95 backdrop-blur-md px-1 py-1.5 grid grid-cols-6 gap-0.5"
+      >
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          const active = isActive(item.href);
+          return (
+            <Link
+              key={item.href}
+              href={item.href}
+              className={`flex flex-col items-center justify-center py-1.5 px-1 rounded-lg text-[10px] font-medium transition-colors ${
+                active ? "text-[#E11D48] bg-[#E11D48]/10" : "text-gray-400 hover:text-white"
+              }`}
+            >
+              <Icon className="h-4 w-4 mb-0.5" />
+              <span className="truncate max-w-full">
+                {item.label.split(" ")[0]}
+              </span>
+            </Link>
+          );
+        })}
+      </nav>
+    </div>
+  );
+}

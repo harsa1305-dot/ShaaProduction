@@ -1,0 +1,273 @@
+import Link from "next/link";
+import {
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  Clapperboard,
+  Film,
+  Lock,
+  Settings,
+  ShieldCheck,
+  Sparkles,
+} from "lucide-react";
+import { getStudioConfigStatus } from "@/lib/env";
+import { getServerI18n } from "@/lib/i18n/server";
+import { OFFICIAL_MASCOTS } from "@/lib/mascots/official-mascots";
+import {
+  getOfficialMascotsWithReferences,
+  getOwnerStudioSettings,
+  getStudioDashboardSummary,
+  requireOwnerSession,
+} from "@/lib/supabase/studio-service";
+import { MascotShowcaseCard } from "@/components/MascotShowcaseCard";
+
+export default async function DashboardPage() {
+  const owner = await requireOwnerSession();
+  const [settings, summary, mascots] = await Promise.all([
+    getOwnerStudioSettings(owner.id),
+    getStudioDashboardSummary(owner.id),
+    getOfficialMascotsWithReferences(owner.id),
+  ]);
+
+  const { lang, t } = await getServerI18n(
+    summary.infra.schemaMigrated ? settings.uiLanguage : undefined
+  );
+  const envStatus = getStudioConfigStatus();
+
+  const readinessChecks = [
+    envStatus.supabaseReady,
+    envStatus.deepseekReady,
+    envStatus.minimaxReady,
+    summary.infra.schemaMigrated,
+    summary.infra.storageReady,
+  ];
+  const readinessPct = Math.round(
+    (readinessChecks.filter(Boolean).length / readinessChecks.length) * 100
+  );
+
+  const stages = [
+    { key: "s1", label: t.dashboard.stages.s1, href: "/create" },
+    { key: "s2", label: t.dashboard.stages.s2, href: "/review" },
+    { key: "s3", label: t.dashboard.stages.s3, href: "/review" },
+    { key: "s4", label: t.dashboard.stages.s4, href: "/review" },
+    { key: "s5", label: t.dashboard.stages.s5, href: "/production" },
+    { key: "s6", label: t.dashboard.stages.s6, href: "/production" },
+    { key: "s7", label: t.dashboard.stages.s7, href: "/production" },
+  ];
+
+  return (
+    <div className="space-y-8">
+      {/* Cinematic Hero Banner */}
+      <section className="studio-card rounded-3xl p-6 sm:p-8 lg:p-10 relative overflow-hidden">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute -top-24 -right-24 h-72 w-72 rounded-full bg-[#E11D48]/20 blur-3xl"
+        />
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute -bottom-24 left-1/3 h-64 w-64 rounded-full bg-[#F59E0B]/10 blur-3xl"
+        />
+
+        <div className="relative flex flex-col lg:flex-row lg:items-end lg:justify-between gap-6">
+          <div className="space-y-3 max-w-2xl">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#E11D48]/15 border border-[#E11D48]/35 text-[11px] font-semibold uppercase tracking-[0.16em] text-rose-200">
+              <Sparkles className="h-3.5 w-3.5 text-[#E11D48]" />
+              <span>{t.common.phase1Active}</span>
+            </div>
+
+            <h1 className="text-2xl sm:text-4xl font-extrabold tracking-tight text-white">
+              {t.dashboard.welcomeTitle}
+            </h1>
+            <p className="text-sm sm:text-base text-gray-300 leading-relaxed">
+              {t.dashboard.welcomeSubtitle}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap gap-3 shrink-0">
+            <Link
+              href="/create"
+              className="inline-flex items-center gap-2 rounded-xl bg-[#E11D48] hover:bg-[#F43F5E] px-5 py-3 text-sm font-bold text-white shadow-lg shadow-[#E11D48]/30 transition-all"
+            >
+              <Sparkles className="h-4 w-4" />
+              <span>{t.dashboard.ctaCreate}</span>
+              <ArrowRight className="h-4 w-4" />
+            </Link>
+            <Link
+              href="/settings"
+              className="inline-flex items-center gap-2 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/12 px-5 py-3 text-sm font-semibold text-white transition-all"
+            >
+              <Settings className="h-4 w-4 text-[#F59E0B]" />
+              <span>{t.dashboard.ctaSettings}</span>
+            </Link>
+          </div>
+        </div>
+      </section>
+
+      {/* Studio KPI Strip */}
+      <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="studio-card rounded-2xl p-5 space-y-2">
+          <div className="flex items-center justify-between text-xs text-gray-400">
+            <span>{t.dashboard.stats.activeSeries}</span>
+            <Clapperboard className="h-4 w-4 text-[#E11D48]" />
+          </div>
+          <p className="text-lg font-bold text-white truncate">
+            {summary.activeSeriesTitle ?? t.common.none}
+          </p>
+          <p className="text-[11px] text-gray-400">
+            {summary.activeSeriesProgress
+              ? `${summary.activeSeriesPlatform?.toUpperCase()} · Ep ${summary.activeSeriesProgress}`
+              : "1 active series policy"}
+          </p>
+        </div>
+
+        <div className="studio-card rounded-2xl p-5 space-y-2">
+          <div className="flex items-center justify-between text-xs text-gray-400">
+            <span>{t.dashboard.stats.activeProjects}</span>
+            <Film className="h-4 w-4 text-[#F59E0B]" />
+          </div>
+          <p className="text-2xl font-extrabold text-white">
+            {summary.activeProjectsCount}
+          </p>
+          <p className="text-[11px] text-gray-400">YouTube · Shorts · TikTok</p>
+        </div>
+
+        <div className="studio-card rounded-2xl p-5 space-y-2">
+          <div className="flex items-center justify-between text-xs text-gray-400">
+            <span>{t.dashboard.stats.mascotsLocked}</span>
+            <Lock className="h-4 w-4 text-emerald-400" />
+          </div>
+          <p className="text-2xl font-extrabold text-white">
+            {summary.lockedMascotsCount} / 3
+          </p>
+          <p className="text-[11px] text-gray-400">Neoz · Vara · Yuji</p>
+        </div>
+
+        <div className="studio-card rounded-2xl p-5 space-y-2">
+          <div className="flex items-center justify-between text-xs text-gray-400">
+            <span>{t.dashboard.stats.systemReadiness}</span>
+            <ShieldCheck className="h-4 w-4 text-emerald-400" />
+          </div>
+          <p className="text-2xl font-extrabold text-white">{readinessPct}%</p>
+          <p className="text-[11px] text-gray-400">
+            Supabase · DeepSeek · MiniMax H3
+          </p>
+        </div>
+      </section>
+
+      {/* Infrastructure & Migration Status */}
+      <section className="studio-card rounded-2xl p-6 space-y-4">
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="text-base font-bold text-white">
+            {t.dashboard.readinessTitle}
+          </h2>
+          <Link
+            href="/settings"
+            className="text-xs font-semibold text-[#F59E0B] hover:text-[#FBBF24] transition-colors"
+          >
+            {t.nav.settings} →
+          </Link>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+          <div className="rounded-xl bg-[#090A0F] border border-white/8 p-4 flex items-start gap-3">
+            {summary.infra.schemaMigrated ? (
+              <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
+            ) : (
+              <AlertTriangle className="h-4 w-4 text-[#F59E0B] shrink-0 mt-0.5" />
+            )}
+            <p className="text-gray-300 leading-relaxed">
+              {summary.infra.schemaMigrated
+                ? t.dashboard.readinessDbReady
+                : t.dashboard.readinessDbPending}
+            </p>
+          </div>
+
+          <div className="rounded-xl bg-[#090A0F] border border-white/8 p-4 flex items-start gap-3">
+            {summary.infra.storageReady ? (
+              <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
+            ) : (
+              <AlertTriangle className="h-4 w-4 text-[#F59E0B] shrink-0 mt-0.5" />
+            )}
+            <p className="text-gray-300 leading-relaxed">
+              {summary.infra.storageReady
+                ? t.dashboard.readinessStorageReady
+                : t.dashboard.readinessStoragePending}
+            </p>
+          </div>
+        </div>
+
+        {!summary.infra.schemaMigrated && (
+          <div className="rounded-xl bg-[#F59E0B]/10 border border-[#F59E0B]/30 px-4 py-3 text-xs text-[#FBBF24] leading-relaxed">
+            {t.dashboard.migrationHint}
+          </div>
+        )}
+      </section>
+
+      {/* 7-Stage Production Pipeline */}
+      <section className="studio-card rounded-2xl p-6 space-y-4">
+        <div>
+          <h2 className="text-base font-bold text-white">
+            {t.dashboard.pipelineTitle}
+          </h2>
+          <p className="text-xs text-gray-400 mt-0.5">
+            {t.dashboard.pipelineSubtitle}
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-2.5">
+          {stages.map((stage, idx) => (
+            <Link
+              key={stage.key}
+              href={stage.href}
+              className="rounded-xl bg-[#090A0F] border border-white/8 hover:border-[#E11D48]/45 p-3.5 flex flex-col justify-between gap-2 transition-colors"
+            >
+              <span className="text-[10px] font-mono uppercase tracking-wider text-[#F59E0B]">
+                Stage {idx + 1}
+              </span>
+              <span className="text-xs font-semibold text-white leading-snug">
+                {stage.label.replace(/^\d+\.\s*/, "")}
+              </span>
+            </Link>
+          ))}
+        </div>
+      </section>
+
+      {/* Official Mascots Showcase */}
+      <section className="space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-2">
+          <div>
+            <h2 className="text-lg font-bold text-white">
+              {t.dashboard.mascotsTitle}
+            </h2>
+            <p className="text-xs text-gray-400 mt-0.5">
+              {t.dashboard.mascotsSubtitle}
+            </p>
+          </div>
+          <Link
+            href="/settings"
+            className="text-xs font-semibold text-[#E11D48] hover:text-[#F43F5E] transition-colors"
+          >
+            {t.settings.uploadRefButton} →
+          </Link>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+          {OFFICIAL_MASCOTS.map((spec) => {
+            const refData = mascots.find((m) => m.slug === spec.slug);
+            return (
+              <MascotShowcaseCard
+                key={spec.slug}
+                mascot={spec}
+                lang={lang}
+                identityLocked={Boolean(refData?.identityLocked)}
+                referenceSignedUrl={refData?.referenceSignedUrl ?? null}
+                lockedLabel={t.common.locked}
+                unlockedLabel={t.common.unlocked}
+              />
+            );
+          })}
+        </div>
+      </section>
+    </div>
+  );
+}
