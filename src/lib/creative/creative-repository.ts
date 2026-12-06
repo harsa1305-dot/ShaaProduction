@@ -25,6 +25,21 @@ import type {
   StructuredStoryOutput,
 } from "./types";
 
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isMissingGenerationSourceColumnError(
+  err: { code?: unknown; message?: unknown } | null
+): boolean {
+  if (!err) return false;
+  const code = typeof err.code === "string" ? err.code : "";
+  const msg = typeof err.message === "string" ? err.message : "";
+  return (
+    (code === "42703" || code === "PGRST204") &&
+    /generation_source/i.test(msg)
+  );
+}
+
 function toNum(v: unknown, fb = 0): number {
   const n = typeof v === "number" ? v : Number(v);
   return Number.isFinite(n) ? n : fb;
@@ -294,7 +309,7 @@ export class SupabaseCreativeStore implements CreativeStore {
 
     // 4. Persist any owner-supplied verified informational sources (isolated per project_id)
     if (input.informationalSources && input.informationalSources.length > 0) {
-      await admin.from("research_sources").insert(
+      const { error: researchErr } = await admin.from("research_sources").insert(
         input.informationalSources.map((src) => ({
           user_id: ownerId,
           project_id: projectId,
@@ -306,6 +321,14 @@ export class SupabaseCreativeStore implements CreativeStore {
           verified: src.verified ?? true,
         }))
       );
+      if (researchErr) {
+        throw new ProviderError({
+          provider: "supabase",
+          code: "UNKNOWN_ERROR",
+          retryable: false,
+          message: `Failed to persist isolated research sources: ${sanitizeSecrets(researchErr.message)}`,
+        });
+      }
     }
 
     const seriesMap = new Map([[seriesId, seriesTitle]]);
@@ -391,11 +414,20 @@ export class SupabaseCreativeStore implements CreativeStore {
     const nextVersion =
       latestScripts && latestScripts[0] ? Number(latestScripts[0].version) + 1 : 1;
 
-    await admin
+    const { error: resetErr } = await admin
       .from("scripts")
       .update({ is_current: false })
       .eq("user_id", ownerId)
       .eq("project_id", project.id);
+
+    if (resetErr) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to mark prior script versions non-current: ${sanitizeSecrets(resetErr.message)}`,
+      });
+    }
 
     const totalSec = story.scenes.reduce((acc, s) => acc + s.durationSeconds, 0);
     const dialogueSummary = story.scenes.flatMap((s) =>
@@ -406,26 +438,40 @@ export class SupabaseCreativeStore implements CreativeStore {
       }))
     );
 
-    const { data: scriptRow, error: scriptErr } = await admin
+    const baseScriptPayload = {
+      user_id: ownerId,
+      project_id: project.id,
+      episode_id: project.episodeId,
+      version: nextVersion,
+      title: story.title,
+      hook: story.hook,
+      story_outline: story.storyOutline,
+      conflict: story.conflict,
+      plot_twist: story.plotTwist,
+      climax: story.climax,
+      ending: story.ending,
+      dialogue_json: dialogueSummary,
+      estimated_duration_seconds: totalSec,
+      is_current: true,
+    };
+
+    // Persist explicit `generation_source` column when Phase 4 migration 000006 is applied;
+    // retry without the column ONLY on missing-column error (42703 / PGRST204) pre-migration.
+    let { data: scriptRow, error: scriptErr } = await admin
       .from("scripts")
-      .insert({
-        user_id: ownerId,
-        project_id: project.id,
-        episode_id: project.episodeId,
-        version: nextVersion,
-        title: story.title,
-        hook: story.hook,
-        story_outline: story.storyOutline,
-        conflict: story.conflict,
-        plot_twist: story.plotTwist,
-        climax: story.climax,
-        ending: story.ending,
-        dialogue_json: dialogueSummary,
-        estimated_duration_seconds: totalSec,
-        is_current: true,
-      })
+      .insert({ ...baseScriptPayload, generation_source: generationSource })
       .select("id")
       .single();
+
+    if (scriptErr && isMissingGenerationSourceColumnError(scriptErr)) {
+      const retry = await admin
+        .from("scripts")
+        .insert(baseScriptPayload)
+        .select("id")
+        .single();
+      scriptRow = retry.data;
+      scriptErr = retry.error;
+    }
 
     if (scriptErr || !scriptRow) {
       throw new ProviderError({
@@ -493,7 +539,15 @@ export class SupabaseCreativeStore implements CreativeStore {
             verified: src.verified,
           }))
         );
-        if (!rErr) researchSourcesSaved = toInsert.length;
+        if (rErr) {
+          throw new ProviderError({
+            provider: "supabase",
+            code: "UNKNOWN_ERROR",
+            retryable: false,
+            message: `Failed to save research sources: ${sanitizeSecrets(rErr.message)}`,
+          });
+        }
+        researchSourcesSaved = toInsert.length;
       }
     }
 
@@ -532,7 +586,15 @@ export class SupabaseCreativeStore implements CreativeStore {
           design_status: "pending_approval",
           identity_locked: false,
         });
-        if (!chErr) newCharactersSaved += 1;
+        if (chErr) {
+          throw new ProviderError({
+            provider: "supabase",
+            code: "UNKNOWN_ERROR",
+            retryable: false,
+            message: `Failed to save series character '${slug}': ${sanitizeSecrets(chErr.message)}`,
+          });
+        }
+        newCharactersSaved += 1;
       }
     }
 
@@ -733,11 +795,20 @@ export class SupabaseCreativeStore implements CreativeStore {
 
     const nextStage =
       params.decision === "approved" ? "production_plan" : "creative_dev";
-    await admin
+    const { error: stageErr } = await admin
       .from("projects")
       .update({ stage: nextStage })
       .eq("user_id", params.ownerId)
       .eq("id", params.projectId);
+
+    if (stageErr) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Approval saved, but failed to update project stage: ${sanitizeSecrets(stageErr.message)}`,
+      });
+    }
 
     return {
       id: String(data.id),
@@ -759,9 +830,25 @@ export class SupabaseCreativeStore implements CreativeStore {
     const admin = this.requireAdmin();
     const nowIso = new Date().toISOString();
 
+    const { data: projRow, error: projErr } = await admin
+      .from("projects")
+      .select("id, series_id")
+      .eq("user_id", params.ownerId)
+      .eq("id", params.projectId)
+      .maybeSingle();
+
+    if (projErr || !projRow) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: "Project not found for verified studio owner.",
+      });
+    }
+
     const { data: charRow, error: charErr } = await admin
       .from("characters")
-      .select("id, is_official_mascot, slug")
+      .select("id, series_id, is_official_mascot, slug")
       .eq("user_id", params.ownerId)
       .eq("id", params.characterId)
       .maybeSingle();
@@ -775,16 +862,48 @@ export class SupabaseCreativeStore implements CreativeStore {
       });
     }
 
-    const lockNow = params.decision === "approved" || Boolean(charRow.is_official_mascot);
-    await admin
+    const isOfficial = Boolean(charRow.is_official_mascot);
+    if (isOfficial && params.decision === "revision_requested") {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: `Official mascot '${String(charRow.slug)}' has an immutable canonical identity and cannot be set to revision_requested.`,
+      });
+    }
+
+    if (!isOfficial) {
+      const projSeriesId = typeof projRow.series_id === "string" ? projRow.series_id : null;
+      const charSeriesId = typeof charRow.series_id === "string" ? charRow.series_id : null;
+      if (!projSeriesId || !charSeriesId || projSeriesId !== charSeriesId) {
+        throw new ProviderError({
+          provider: "supabase",
+          code: "VALIDATION_ERROR",
+          retryable: false,
+          message: "Character does not belong to the selected project's series.",
+        });
+      }
+    }
+
+    const lockNow = params.decision === "approved" || isOfficial;
+    const { error: charUpdateErr } = await admin
       .from("characters")
       .update({
-        design_status: params.decision,
+        design_status: isOfficial ? "approved" : params.decision,
         identity_locked: lockNow,
         locked_at: lockNow ? nowIso : null,
       })
       .eq("user_id", params.ownerId)
       .eq("id", params.characterId);
+
+    if (charUpdateErr) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to update character approval lock: ${sanitizeSecrets(charUpdateErr.message)}`,
+      });
+    }
 
     const { data: appRow, error: appErr } = await admin
       .from("approvals")
@@ -950,7 +1069,7 @@ export async function loadCreativeReviewSnapshot(
         .eq("user_id", ownerId)
         .eq("project_id", selectedProject.id)
         .order("created_at", { ascending: true }),
-      selectedProject.seriesId
+      selectedProject.seriesId && UUID_PATTERN.test(selectedProject.seriesId)
         ? supabase
             .from("characters")
             .select("*")
@@ -995,13 +1114,17 @@ export async function loadCreativeReviewSnapshot(
       typeof rawScript.dialogue_json[0] === "object"
         ? (rawScript.dialogue_json[0] as Record<string, unknown>)
         : null;
-    const srcVal = rawScript.generation_source ?? firstDialogue?.generationSource;
+    const srcVal =
+      rawScript.generation_source === "deepseek" ||
+      rawScript.generation_source === "draft_template"
+        ? rawScript.generation_source
+        : (firstDialogue?.generationSource ?? rawScript.generation_source);
     const generationSource: ScriptRecord["generationSource"] =
       srcVal === "deepseek"
         ? "deepseek"
-        : srcVal === "manual"
-          ? "manual"
-          : "draft_template";
+        : srcVal === "draft_template"
+          ? "draft_template"
+          : "manual";
 
     currentScript = {
       id: String(rawScript.id),

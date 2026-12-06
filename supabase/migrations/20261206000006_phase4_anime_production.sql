@@ -169,6 +169,9 @@ create table if not exists public.production_runs (
   completed_at timestamptz,
   created_at timestamptz not null default pg_catalog.now(),
   updated_at timestamptz not null default pg_catalog.now(),
+  constraint chk_production_runs_clip_counts_sum check (
+    completed_clips + failed_clips + reconciling_clips <= total_clips
+  ),
   constraint chk_production_runs_completed_timestamp check (
     status <> 'completed' or completed_at is not null
   )
@@ -256,6 +259,11 @@ create table if not exists public.production_clip_plans (
     last_frame_storage_path is null
     or (position('..' in last_frame_storage_path) = 0 and starts_with(last_frame_storage_path, user_id::text || '/'))
   ),
+  constraint chk_production_clip_plans_provider_currency check (
+    (bound_provider is null and actual_cost_usd is null and actual_cost_idr is null)
+    or (bound_provider = 'kiosapi' and coalesce(actual_cost_idr, 0) = 0)
+    or (bound_provider = 'kiosapi_id' and coalesce(actual_cost_usd, 0) = 0)
+  ),
   constraint chk_production_clip_plans_completed_timestamp check (
     status <> 'completed' or completed_at is not null
   )
@@ -266,6 +274,9 @@ create unique index if not exists idx_production_clip_plans_run_order
 
 create unique index if not exists idx_production_clip_plans_user_idempotency
   on public.production_clip_plans (user_id, idempotency_key);
+
+create index if not exists idx_production_clip_plans_project_id
+  on public.production_clip_plans (project_id);
 
 create index if not exists idx_production_clip_plans_run_status
   on public.production_clip_plans (production_run_id, status, clip_order);
@@ -297,6 +308,9 @@ create table if not exists public.production_timelines (
 
 create unique index if not exists idx_production_timelines_run_unique
   on public.production_timelines (production_run_id);
+
+create index if not exists idx_production_timelines_project_id
+  on public.production_timelines (project_id);
 
 create index if not exists idx_production_timelines_user_updated
   on public.production_timelines (user_id, updated_at desc);
@@ -335,11 +349,69 @@ create table if not exists public.production_publishing_packages (
 create unique index if not exists idx_publishing_packages_run_unique
   on public.production_publishing_packages (production_run_id);
 
+create index if not exists idx_publishing_packages_user_id
+  on public.production_publishing_packages (user_id);
+
+create index if not exists idx_publishing_packages_project_id
+  on public.production_publishing_packages (project_id);
+
 -- ============================================================================
 -- 6. ADDITIVE EXTENSIONS ON EXISTING PHASE 1–3 TABLES (ZERO DATA LOSS)
 -- ============================================================================
 
+-- 6.0 Transactional catalog-backed replacement of legacy single-column CHECK constraints.
+--     In PostgreSQL, multiple CHECK constraints on the same column are evaluated with logical AND.
+--     Dropping only by a hardcoded literal name (`*_check`) can miss auto-numbered (`*_check1`) or
+--     renamed legacy constraints created in earlier runs, which would silently block valid new
+--     values such as `kiosapi_id` or `needs_reconciliation`.
+--     This block inspects `pg_catalog.pg_constraint` directly (strictly single-column `contype = 'c'`
+--     matching `conkey = array[a.attnum]`) on the exact widened columns ONLY, drops them by exact
+--     catalog name with an audit `RAISE NOTICE`, and leaves all unrelated & multi-column constraints
+--     completely untouched. Any validation failure on the recreated constraints rolls back the
+--     entire `BEGIN ... COMMIT` transaction atomically (preserving the original constraints).
+do $$
+declare
+  v_target record;
+  v_con record;
+begin
+  for v_target in
+    select * from (
+      values
+        ('approvals', 'approval_type'),
+        ('production_jobs', 'status'),
+        ('production_jobs', 'job_type'),
+        ('production_jobs', 'provider')
+    ) as t(tbl_name, col_name)
+  loop
+    for v_con in
+      select
+        c.conname,
+        pg_catalog.pg_get_constraintdef(c.oid) as condef
+      from pg_catalog.pg_constraint c
+      join pg_catalog.pg_class tbl on tbl.oid = c.conrelid
+      join pg_catalog.pg_namespace ns on ns.oid = tbl.relnamespace
+      join pg_catalog.pg_attribute a
+        on a.attrelid = tbl.oid
+       and not a.attisdropped
+      where ns.nspname = 'public'
+        and tbl.relname = v_target.tbl_name
+        and a.attname = v_target.col_name
+        and c.contype = 'c'
+        and c.conkey = array[a.attnum]::pg_catalog.int2[]
+    loop
+      raise notice 'Phase 4 migration replacing single-column CHECK on public.%.%: % [%]',
+        v_target.tbl_name, v_target.col_name, v_con.conname, v_con.condef;
+      execute format(
+        'alter table public.%I drop constraint %I;',
+        v_target.tbl_name,
+        v_con.conname
+      );
+    end loop;
+  end loop;
+end $$;
+
 -- 6.1 public.approvals: Persistent 5-gate Stage 5 Production Approval + IDR estimate
+--     Note: preserves all 3 Phase 1 `approval_type` values and does NOT modify `approvals.status`.
 alter table public.approvals
   add column if not exists estimated_cost_idr numeric(14, 2),
   add column if not exists creative_approved boolean not null default false,
@@ -379,7 +451,8 @@ alter table public.approvals
     )
   );
 
--- 6.2 public.production_jobs: Parent/child hierarchy, worker leases, needs_reconciliation
+-- 6.2 public.production_jobs: Parent/child hierarchy, worker leases, needs_reconciliation, kiosapi_id
+--     Preserves ALL Phase 1 & Phase 2 values on `status`, `job_type`, and `provider`.
 alter table public.production_jobs
   add column if not exists parent_job_id uuid references public.production_jobs(id) on delete set null,
   add column if not exists production_run_id uuid references public.production_runs(id) on delete set null,
@@ -438,6 +511,9 @@ create index if not exists idx_production_jobs_parent_job_id
 
 create index if not exists idx_production_jobs_run_id
   on public.production_jobs (production_run_id, clip_index);
+
+create index if not exists idx_production_jobs_video_provider_job_id
+  on public.production_jobs (video_provider_job_id);
 
 create index if not exists idx_production_jobs_worker_queue
   on public.production_jobs (status, next_retry_at, lease_expires_at, created_at);
@@ -502,21 +578,103 @@ alter table public.cost_records
 create index if not exists idx_cost_records_production_run_id
   on public.cost_records (production_run_id);
 
--- 6.7 public.scripts: Explicit generation source provenance (never confuse draft_template with DeepSeek)
+-- 6.7 public.scripts: Explicit generation source provenance
+--     IMPORTANT: Default is 'manual' (NEVER 'deepseek') so unpopulated or legacy rows are never
+--     falsely labeled as live Sumopod DeepSeek AI output.
 alter table public.scripts
-  add column if not exists generation_source text not null default 'deepseek';
+  add column if not exists generation_source text not null default 'manual';
 
 alter table public.scripts
-  drop constraint if exists chk_scripts_generation_source,
+  alter column generation_source set default 'manual';
+
+do $$
+declare
+  v_con record;
+begin
+  for v_con in
+    select c.conname
+    from pg_catalog.pg_constraint c
+    join pg_catalog.pg_class tbl on tbl.oid = c.conrelid
+    join pg_catalog.pg_namespace ns on ns.oid = tbl.relnamespace
+    join pg_catalog.pg_attribute a
+      on a.attrelid = tbl.oid
+     and not a.attisdropped
+    where ns.nspname = 'public'
+      and tbl.relname = 'scripts'
+      and a.attname = 'generation_source'
+      and c.contype = 'c'
+      and c.conkey = array[a.attnum]::pg_catalog.int2[]
+  loop
+    execute format('alter table public.scripts drop constraint %I;', v_con.conname);
+  end loop;
+end $$;
+
+alter table public.scripts
   add constraint chk_scripts_generation_source check (
     generation_source in ('deepseek', 'draft_template', 'manual')
+  );
+
+-- 6.8 In-transaction post-replacement invariant check:
+--     Guarantees ZERO duplicate/conflicting single-column CHECK constraints remain on any widened column.
+do $$
+declare
+  v_expect record;
+  v_count integer;
+  v_names text;
+begin
+  for v_expect in
+    select * from (
+      values
+        ('approvals', 'approval_type', 'chk_approvals_approval_type'),
+        ('production_jobs', 'status', 'chk_production_jobs_status'),
+        ('production_jobs', 'job_type', 'chk_production_jobs_job_type'),
+        ('production_jobs', 'provider', 'chk_production_jobs_provider'),
+        ('scripts', 'generation_source', 'chk_scripts_generation_source')
+    ) as e(tbl_name, col_name, expected_name)
+  loop
+    select
+      count(*)::integer,
+      coalesce(string_agg(c.conname, ', ' order by c.conname), '')
+    into v_count, v_names
+    from pg_catalog.pg_constraint c
+    join pg_catalog.pg_class tbl on tbl.oid = c.conrelid
+    join pg_catalog.pg_namespace ns on ns.oid = tbl.relnamespace
+    join pg_catalog.pg_attribute a
+      on a.attrelid = tbl.oid
+     and not a.attisdropped
+    where ns.nspname = 'public'
+      and tbl.relname = v_expect.tbl_name
+      and a.attname = v_expect.col_name
+      and c.contype = 'c'
+      and c.conkey = array[a.attnum]::pg_catalog.int2[];
+
+    if v_count <> 1 or v_names <> v_expect.expected_name then
+      raise exception 'Constraint Replacement Verification Failed on public.%.%: expected exactly [%] (count=1), found [%] (count=%).',
+        v_expect.tbl_name, v_expect.col_name, v_expect.expected_name, v_names, v_count;
+    end if;
+  end loop;
+end $$;
+
+-- 6.9 Rerun alignment for newly strengthened constraints on Phase 4 tables
+alter table public.production_runs
+  drop constraint if exists chk_production_runs_clip_counts_sum,
+  add constraint chk_production_runs_clip_counts_sum check (
+    completed_clips + failed_clips + reconciling_clips <= total_clips
+  );
+
+alter table public.production_clip_plans
+  drop constraint if exists chk_production_clip_plans_provider_currency,
+  add constraint chk_production_clip_plans_provider_currency check (
+    (bound_provider is null and actual_cost_usd is null and actual_cost_idr is null)
+    or (bound_provider = 'kiosapi' and coalesce(actual_cost_idr, 0) = 0)
+    or (bound_provider = 'kiosapi_id' and coalesce(actual_cost_usd, 0) = 0)
   );
 
 -- ============================================================================
 -- 7. INTEGRITY & UPDATED_AT TRIGGERS (SECURITY INVOKER, EMPTY search_path)
 -- ============================================================================
 
--- 7.1 Protect ownership & idempotency on production_runs
+-- 7.1 Protect ownership, idempotency, and terminal completion on production_runs
 create or replace function public.protect_production_runs_integrity()
 returns trigger
 language plpgsql
@@ -536,6 +694,19 @@ begin
     raise exception 'Idempotency Protection: idempotency_key on production_runs cannot be changed.';
   end if;
 
+  -- Completed runs cannot revert status/completed_at or swap an already-published final asset.
+  -- (Attaching `teaser_video_asset_id` asynchronously after final video completes remains allowed.)
+  if old.status = 'completed' then
+    if new.status is distinct from 'completed'
+      or new.completed_at is distinct from old.completed_at
+    then
+      raise exception 'Completed Run Protection: completed production_runs row (id=%) cannot revert status or alter completed_at.', old.id;
+    end if;
+    if old.final_video_asset_id is not null and new.final_video_asset_id is distinct from old.final_video_asset_id then
+      raise exception 'Completed Run Protection: final_video_asset_id on completed production_runs row (id=%) cannot be altered.', old.id;
+    end if;
+  end if;
+
   return new;
 end;
 $$;
@@ -550,14 +721,29 @@ create trigger trg_production_runs_updated_at
   before update on public.production_runs
   for each row execute function public.set_updated_at();
 
--- 7.2 Protect provider binding, idempotency, and completed clip immutability on production_clip_plans
+-- 7.2 Protect parent-run consistency, provider binding, idempotency, and completed clip immutability
 create or replace function public.protect_production_clip_plans_binding()
 returns trigger
 language plpgsql
 security invoker
 set search_path = ''
 as $$
+declare
+  v_run_user_id uuid;
+  v_run_project_id uuid;
 begin
+  if tg_op = 'INSERT' then
+    select r.user_id, r.project_id
+    into v_run_user_id, v_run_project_id
+    from public.production_runs r
+    where r.id = new.production_run_id;
+
+    if v_run_user_id is null or v_run_user_id <> new.user_id or v_run_project_id <> new.project_id then
+      raise exception 'Clip Integrity Protection: production_clip_plans (run=%) must match parent production_runs user_id and project_id.', new.production_run_id;
+    end if;
+    return new;
+  end if;
+
   if new.user_id is distinct from old.user_id then
     raise exception 'Ownership Protection: user_id on production_clip_plans cannot be changed.';
   end if;
@@ -566,24 +752,39 @@ begin
     raise exception 'Clip Integrity Protection: production_run_id on production_clip_plans cannot be changed.';
   end if;
 
+  if new.project_id is distinct from old.project_id then
+    raise exception 'Clip Integrity Protection: project_id on production_clip_plans cannot be changed.';
+  end if;
+
   if new.idempotency_key is distinct from old.idempotency_key then
     raise exception 'Idempotency Protection: idempotency_key on production_clip_plans cannot be changed.';
   end if;
 
   -- Write-once provider binding on active clip plan (NULL -> kiosapi | kiosapi_id).
-  -- If primary failed with insufficient balance and fell back to a new video_provider_jobs row,
-  -- bound_provider may be set once when a provider task actually binds, and NEVER altered once completed or bound.
   if old.bound_provider is not null and new.bound_provider is distinct from old.bound_provider then
     raise exception 'Clip Provider Binding Protection: bound_provider on production_clip_plans (id=%) is immutable once bound (%).', old.id, old.bound_provider;
   end if;
 
-  -- Completed clips with archived storage cannot revert status or swap final asset.
+  -- Completed clips with archived storage cannot revert status, swap assets, or rewrite actual cost.
   if old.status = 'completed' then
-    if new.status is distinct from 'completed' then
-      raise exception 'Completed Clip Protection: completed clip plan (id=%) cannot revert status or be regenerated.', old.id;
+    if new.status is distinct from 'completed'
+      or new.completed_at is distinct from old.completed_at
+    then
+      raise exception 'Completed Clip Protection: completed clip plan (id=%) cannot revert status or alter completed_at.', old.id;
     end if;
     if old.storage_path is not null and new.storage_path is distinct from old.storage_path then
       raise exception 'Completed Clip Protection: storage_path on completed clip plan (id=%) cannot be altered.', old.id;
+    end if;
+    if old.video_asset_id is not null and new.video_asset_id is distinct from old.video_asset_id then
+      raise exception 'Completed Clip Protection: video_asset_id on completed clip plan (id=%) cannot be altered.', old.id;
+    end if;
+    if old.video_provider_job_id is not null and new.video_provider_job_id is distinct from old.video_provider_job_id then
+      raise exception 'Completed Clip Protection: video_provider_job_id on completed clip plan (id=%) cannot be altered.', old.id;
+    end if;
+    if new.actual_cost_usd is distinct from old.actual_cost_usd
+      or new.actual_cost_idr is distinct from old.actual_cost_idr
+    then
+      raise exception 'Completed Clip Protection: actual costs on completed clip plan (id=%) cannot be altered.', old.id;
     end if;
   end if;
 
@@ -593,7 +794,7 @@ $$;
 
 drop trigger if exists trg_production_clip_plans_protect on public.production_clip_plans;
 create trigger trg_production_clip_plans_protect
-  before update on public.production_clip_plans
+  before insert or update on public.production_clip_plans
   for each row execute function public.protect_production_clip_plans_binding();
 
 drop trigger if exists trg_production_clip_plans_updated_at on public.production_clip_plans;
@@ -601,14 +802,29 @@ create trigger trg_production_clip_plans_updated_at
   before update on public.production_clip_plans
   for each row execute function public.set_updated_at();
 
--- 7.3 Protect ownership on production_timelines & production_publishing_packages
+-- 7.3 Protect ownership & parent-run project match on production_timelines & production_publishing_packages
 create or replace function public.protect_phase4_child_owner()
 returns trigger
 language plpgsql
 security invoker
 set search_path = ''
 as $$
+declare
+  v_run_user_id uuid;
+  v_run_project_id uuid;
 begin
+  if tg_op = 'INSERT' then
+    select r.user_id, r.project_id
+    into v_run_user_id, v_run_project_id
+    from public.production_runs r
+    where r.id = new.production_run_id;
+
+    if v_run_user_id is null or v_run_user_id <> new.user_id or v_run_project_id <> new.project_id then
+      raise exception 'Integrity Protection: child row (run=%) must match parent production_runs user_id and project_id.', new.production_run_id;
+    end if;
+    return new;
+  end if;
+
   if new.user_id is distinct from old.user_id then
     raise exception 'Ownership Protection: user_id cannot be changed.';
   end if;
@@ -617,13 +833,17 @@ begin
     raise exception 'Integrity Protection: production_run_id cannot be changed.';
   end if;
 
+  if new.project_id is distinct from old.project_id then
+    raise exception 'Integrity Protection: project_id cannot be changed.';
+  end if;
+
   return new;
 end;
 $$;
 
 drop trigger if exists trg_production_timelines_protect on public.production_timelines;
 create trigger trg_production_timelines_protect
-  before update on public.production_timelines
+  before insert or update on public.production_timelines
   for each row execute function public.protect_phase4_child_owner();
 
 drop trigger if exists trg_production_timelines_updated_at on public.production_timelines;
@@ -633,13 +853,69 @@ create trigger trg_production_timelines_updated_at
 
 drop trigger if exists trg_publishing_packages_protect on public.production_publishing_packages;
 create trigger trg_publishing_packages_protect
-  before update on public.production_publishing_packages
+  before insert or update on public.production_publishing_packages
   for each row execute function public.protect_phase4_child_owner();
 
 drop trigger if exists trg_publishing_packages_updated_at on public.production_publishing_packages;
 create trigger trg_publishing_packages_updated_at
   before update on public.production_publishing_packages
   for each row execute function public.set_updated_at();
+
+-- 7.4 Protect immutable provider binding, write-once task ID, and completed-job immutability on production_jobs
+create or replace function public.protect_production_jobs_integrity()
+returns trigger
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_run_user_id uuid;
+  v_run_project_id uuid;
+begin
+  if new.production_run_id is not null and (tg_op = 'INSERT' or new.production_run_id is distinct from old.production_run_id) then
+    select r.user_id, r.project_id
+    into v_run_user_id, v_run_project_id
+    from public.production_runs r
+    where r.id = new.production_run_id;
+
+    if v_run_user_id is null or v_run_user_id <> new.user_id or v_run_project_id <> new.project_id then
+      raise exception 'Job Integrity Protection: production_jobs (run=%) must match parent production_runs user_id and project_id.', new.production_run_id;
+    end if;
+  end if;
+
+  if tg_op = 'INSERT' then
+    return new;
+  end if;
+
+  if new.user_id is distinct from old.user_id
+    or new.project_id is distinct from old.project_id
+    or new.idempotency_key is distinct from old.idempotency_key
+    or new.job_type is distinct from old.job_type
+    or new.provider is distinct from old.provider
+  then
+    raise exception 'Job Provider Binding Protection: user_id, project_id, idempotency_key, job_type, and provider on production_jobs (id=%) are immutable from creation.', old.id;
+  end if;
+
+  if old.provider_task_id is not null and new.provider_task_id is distinct from old.provider_task_id then
+    raise exception 'Task ID Protection: provider_task_id on production_jobs (id=%) cannot be altered or cleared.', old.id;
+  end if;
+
+  if old.status = 'completed' then
+    if new.status is distinct from 'completed'
+      or new.completed_at is distinct from old.completed_at
+    then
+      raise exception 'Completed Job Protection: completed production_jobs row (id=%) cannot revert status or alter completed_at.', old.id;
+    end if;
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_production_jobs_protect on public.production_jobs;
+create trigger trg_production_jobs_protect
+  before insert or update on public.production_jobs
+  for each row execute function public.protect_production_jobs_integrity();
 
 -- ============================================================================
 -- 8. LEAST-PRIVILEGE GRANTS & STRICT SINGLE-OWNER RLS POLICIES
