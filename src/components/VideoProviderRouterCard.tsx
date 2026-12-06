@@ -75,6 +75,7 @@ export function VideoProviderRouterCard({
 
       const data = (await res.json()) as {
         reactivated?: boolean;
+        failureReason?: string | null;
         providerState?: MediaProviderStateRecord;
         verification?: { error?: { message?: string }; configuredModelFound?: boolean };
         error?: string;
@@ -100,6 +101,7 @@ export function VideoProviderRouterCard({
         setFeedback({
           tone: "warning",
           text:
+            data.failureReason ??
             data.verification?.error?.message ??
             data.error ??
             (isId

@@ -76,6 +76,7 @@ export function getCurrencyForVideoProvider(provider: VideoProviderId): VideoCur
  * - Network errors (`NETWORK_ERROR`)
  * - HTTP 404 (`MODEL_NOT_FOUND`)
  * - HTTP 400 / 422 (`VALIDATION_ERROR`, `MODERATION_BLOCKED`, `SPEND_CAP_REACHED`)
+ * - Non-balance HTTP 402 (`PAYMENT_REQUIRED`, e.g., billing hold / card verification)
  */
 export function shouldTriggerVideoProviderFallback(error: unknown): boolean {
   if (!(error instanceof ProviderError)) return false;

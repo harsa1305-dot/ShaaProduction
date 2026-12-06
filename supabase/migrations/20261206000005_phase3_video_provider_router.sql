@@ -1,5 +1,5 @@
 -- ============================================================================
--- SHAA PRODUCTIONS — PHASE 3 VIDEO PROVIDER ROUTER MIGRATION (ADDITIVE-ONLY)
+-- SHAA PRODUCTIONS — PHASE 3 VIDEO PROVIDER ROUTER MIGRATION (ADDITIVE-ONLY & HARDENED)
 -- ============================================================================
 -- IMPORTANT: DO NOT EXECUTE WITHOUT OWNER REVIEW.
 -- Prerequisites (must be applied in order):
@@ -8,30 +8,34 @@
 --   3. supabase/migrations/20261206000003_single_owner_security.sql
 --
 -- Scope:
---   Adds strictly additive persistent storage for Phase 3 Dual Video Provider Routing:
+--   Strictly additive persistent storage and billing integrity guards for Phase 3:
 --     1. `public.media_provider_state` — Persistent active/primary/fallback video provider state
 --        surviving refreshes, server restarts, and redeployments.
---     2. `public.video_provider_jobs`  — Immutable provider-bound video job ledger with
---        unique idempotency keys, timeout reconciliation states, and USD/IDR cost separation.
+--     2. `public.video_provider_jobs`  — Immutable provider-bound video job ledger where
+--        `provider`, `model_id`, `currency`, `user_id`, and `idempotency_key` are locked from
+--        row creation; `provider_task_id` is write-once (NULL -> valid non-empty value);
+--        `billing_recorded = true` requires non-null immutable `actual_cost`.
+--     3. Additive idempotency columns & unique indexes on `public.cost_records` so actual
+--        video billing deduplication is enforced at the PostgreSQL level, not only via a boolean.
 --
---   - Does NOT modify or drop any existing Phase 1, Phase 2, or Auth tables.
---   - Atomic (`begin; ... commit;`) and idempotent (rerunnable).
+--   - Non-destructive: preserves all Phase 1, Phase 2, and Auth tables and data.
+--   - Atomic (`begin; ... commit;`) and idempotent (safe to rerun).
 --
 -- Security Model (Least-Privilege Defense-in-Depth):
 --   - `public` / `anon` : ZERO access.
 --   - `authenticated`   : SELECT ONLY on own rows (`(select auth.uid()) = user_id`).
---                         Direct INSERT/UPDATE/DELETE revoked so clients cannot forge
---                         provider fallback states, provider bindings, or billing flags.
+--                         Direct INSERT/UPDATE/DELETE revoked.
 --   - `service_role`    : Full server-side access for `VideoProviderRouter` after
 --                         route-level `requireVerifiedOwnerApi()` validation.
 -- ============================================================================
 
 begin;
 
--- 1. Preflight Guard: Ensure prerequisite tables and single-owner index exist
+-- 1. Preflight Guard: Verify prerequisite tables, single-owner index, IDR cost columns, and set_updated_at()
 do $$
 declare
   v_has_single_owner_idx boolean;
+  v_has_cost_idr_cols boolean;
 begin
   if to_regclass('public.users') is null
     or to_regclass('public.projects') is null
@@ -41,6 +45,10 @@ begin
     or to_regclass('public.provider_logs') is null
   then
     raise exception 'Prerequisite missing: apply Phase 1 & Phase 2 migrations before running 20261206000005_phase3_video_provider_router.sql.';
+  end if;
+
+  if to_regprocedure('public.set_updated_at()') is null then
+    raise exception 'Prerequisite missing: function public.set_updated_at() does not exist. Apply Phase 1 & Phase 2 migrations first.';
   end if;
 
   select exists (
@@ -53,7 +61,20 @@ begin
   into v_has_single_owner_idx;
 
   if not v_has_single_owner_idx then
-    raise exception 'Prerequisite missing: apply 20261206000003_single_owner_security.sql before running 20261206000005_phase3_video_provider_router.sql.';
+    raise exception 'Prerequisite missing: apply 20261206000003_single_owner_security.sql (idx_users_single_owner) before running 20261206000005_phase3_video_provider_router.sql.';
+  end if;
+
+  select (
+    count(*) = 2
+  )
+  into v_has_cost_idr_cols
+  from information_schema.columns
+  where table_schema = 'public'
+    and table_name = 'cost_records'
+    and column_name in ('unit_price_idr', 'total_cost_idr');
+
+  if not v_has_cost_idr_cols then
+    raise exception 'Prerequisite missing: apply 20261206000002_phase2_voice_engine.sql (IDR columns on public.cost_records) before running 20261206000005_phase3_video_provider_router.sql.';
   end if;
 end $$;
 
@@ -97,7 +118,7 @@ create index if not exists idx_media_provider_state_user_domain
   on public.media_provider_state (user_id, domain);
 
 -- ============================================================================
--- 3. TABLE: public.video_provider_jobs (PROVIDER-BOUND VIDEO JOB LEDGER)
+-- 3. TABLE: public.video_provider_jobs (IMMUTABLE PROVIDER-BOUND VIDEO LEDGER)
 -- ============================================================================
 create table if not exists public.video_provider_jobs (
   id uuid primary key default gen_random_uuid(),
@@ -135,10 +156,15 @@ create table if not exists public.video_provider_jobs (
   created_at timestamptz not null default pg_catalog.now(),
   updated_at timestamptz not null default pg_catalog.now(),
   completed_at timestamptz,
-  constraint uq_video_provider_jobs_user_idempotency unique (user_id, idempotency_key),
   constraint chk_video_provider_jobs_provider_currency check (
     (provider = 'kiosapi' and currency = 'USD')
     or (provider = 'kiosapi_id' and currency = 'IDR')
+  ),
+  constraint chk_video_provider_jobs_provider_task_nonempty check (
+    provider_task_id is null or length(btrim(provider_task_id)) > 0
+  ),
+  constraint chk_video_provider_jobs_billing_requires_actual_cost check (
+    billing_recorded = false or actual_cost is not null
   ),
   constraint chk_video_provider_jobs_storage_path check (
     storage_path is null
@@ -148,6 +174,28 @@ create table if not exists public.video_provider_jobs (
     status <> 'completed' or completed_at is not null
   )
 );
+
+-- Safe rerun alignment if public.video_provider_jobs already existed from an earlier draft
+alter table public.video_provider_jobs
+  drop constraint if exists uq_video_provider_jobs_user_idempotency,
+  drop constraint if exists uq_video_provider_jobs_user_idempotency_provider,
+  drop constraint if exists chk_video_provider_jobs_provider_task_nonempty,
+  add constraint chk_video_provider_jobs_provider_task_nonempty
+    check (provider_task_id is null or length(btrim(provider_task_id)) > 0),
+  drop constraint if exists chk_video_provider_jobs_billing_requires_actual_cost,
+  add constraint chk_video_provider_jobs_billing_requires_actual_cost
+    check (billing_recorded = false or actual_cost is not null);
+
+create unique index if not exists idx_video_provider_jobs_user_idem_provider
+  on public.video_provider_jobs (user_id, idempotency_key, provider);
+
+-- Atomically allows at most ONE non-failed (active, reconciling, or completed) row per idempotency key.
+-- Guarantees a job in `submitting`, `reconciling`, `queued`, `in_progress`, or `completed` can NEVER
+-- be duplicated onto another provider, while allowing a fresh immutable fallback row ONLY after the
+-- primary row cleanly failed with verified `INSUFFICIENT_BALANCE` (provider_task_id IS NULL).
+create unique index if not exists idx_video_provider_jobs_one_active_per_idempotency
+  on public.video_provider_jobs (user_id, idempotency_key)
+  where status in ('submitting', 'queued', 'in_progress', 'completed', 'reconciling');
 
 -- Guarantee each upstream provider task ID maps to at most one local video job
 create unique index if not exists idx_video_provider_jobs_provider_task_unique
@@ -170,7 +218,39 @@ create index if not exists idx_video_provider_jobs_scene_id
   on public.video_provider_jobs (scene_id);
 
 -- ============================================================================
--- 4. INTEGRITY, PROVIDER BINDING IMMUTABILITY & UPDATED_AT TRIGGERS
+-- 3.1 ADDITIVE BILLING IDEMPOTENCY ON public.cost_records
+-- ============================================================================
+-- Ensures video billing deduplication is enforced at PostgreSQL unique-index level
+-- in addition to `video_provider_jobs.billing_recorded`, and enforces USD/IDR consistency.
+alter table public.cost_records
+  add column if not exists video_provider_job_id uuid references public.video_provider_jobs(id) on delete set null,
+  add column if not exists billing_idempotency_key text;
+
+alter table public.cost_records
+  drop constraint if exists chk_cost_records_billing_key_nonempty,
+  add constraint chk_cost_records_billing_key_nonempty
+    check (billing_idempotency_key is null or length(btrim(billing_idempotency_key)) >= 8),
+  drop constraint if exists chk_cost_records_video_provider_currency,
+  add constraint chk_cost_records_video_provider_currency
+    check (
+      video_provider_job_id is null
+      or (provider = 'kiosapi' and currency = 'USD' and total_cost_idr = 0 and unit_price_idr = 0)
+      or (provider = 'kiosapi_id' and currency = 'IDR' and total_cost_usd = 0 and unit_price_usd = 0)
+    );
+
+create unique index if not exists idx_cost_records_billing_idempotency_unique
+  on public.cost_records (user_id, billing_idempotency_key)
+  where billing_idempotency_key is not null;
+
+create unique index if not exists idx_cost_records_one_actual_per_video_job
+  on public.cost_records (video_provider_job_id)
+  where video_provider_job_id is not null and record_type = 'actual';
+
+create index if not exists idx_cost_records_video_provider_job_id
+  on public.cost_records (video_provider_job_id);
+
+-- ============================================================================
+-- 4. INTEGRITY, STRICT IMMUTABLE PROVIDER BINDING & BILLING TRIGGERS
 -- ============================================================================
 
 -- 4.1 Protect ownership & domain on media_provider_state
@@ -203,7 +283,7 @@ create trigger trg_media_provider_state_updated_at
   before update on public.media_provider_state
   for each row execute function public.set_updated_at();
 
--- 4.2 Enforce strict Job Provider Binding & Completed Job Immutability
+-- 4.2 Strict Job Provider Binding, Write-Once Task ID, Completed Job & Billing Protection
 create or replace function public.protect_video_provider_jobs_binding()
 returns trigger
 language plpgsql
@@ -211,6 +291,7 @@ security invoker
 set search_path = ''
 as $$
 begin
+  -- 1. Ownership & idempotency key are immutable from creation
   if new.user_id is distinct from old.user_id then
     raise exception 'Ownership Protection: user_id on video_provider_jobs cannot be changed.';
   end if;
@@ -219,31 +300,49 @@ begin
     raise exception 'Idempotency Protection: idempotency_key on video_provider_jobs (id=%) cannot be changed.', old.id;
   end if;
 
-  -- Once an upstream provider task ID is issued, provider/model/currency/task binding is PERMANENTLY LOCKED.
-  if old.provider_task_id is not null then
-    if new.provider is distinct from old.provider
-      or new.model_id is distinct from old.model_id
-      or new.currency is distinct from old.currency
-      or new.provider_task_id is distinct from old.provider_task_id
-    then
-      raise exception 'Job Provider Binding Protection: job (id=%, provider=%, task=%) cannot be reassigned to another provider or task.', old.id, old.provider, old.provider_task_id;
-    end if;
+  -- 2. Provider, model_id, and currency are PERMANENTLY IMMUTABLE from row creation,
+  --    including when provider_task_id is still NULL (submitting / reconciling / failed).
+  if new.provider is distinct from old.provider
+    or new.model_id is distinct from old.model_id
+    or new.currency is distinct from old.currency
+  then
+    raise exception 'Job Provider Binding Protection: provider, model_id, and currency on video_provider_jobs (id=%, status=%) are immutable from creation.', old.id, old.status;
   end if;
 
-  -- Completed jobs are terminal and cannot be reset or re-created in place.
+  -- 3. provider_task_id is strictly WRITE-ONCE: NULL -> valid non-empty value only.
+  --    Once populated, it can never be changed or cleared back to NULL.
+  if old.provider_task_id is not null and new.provider_task_id is distinct from old.provider_task_id then
+    raise exception 'Task ID Immutability Protection: provider_task_id on video_provider_jobs (id=%, task=%) cannot be modified or cleared.', old.id, old.provider_task_id;
+  end if;
+
+  if new.provider_task_id is not null and length(btrim(new.provider_task_id)) = 0 then
+    raise exception 'Task ID Validation Protection: provider_task_id on video_provider_jobs (id=%) must be a non-empty string.', old.id;
+  end if;
+
+  -- 4. Completed jobs are terminal and cannot revert status or alter completion timestamp.
   if old.status = 'completed' then
     if new.status is distinct from 'completed'
-      or new.provider is distinct from old.provider
-      or new.provider_task_id is distinct from old.provider_task_id
       or new.completed_at is distinct from old.completed_at
     then
-      raise exception 'Completed Job Protection: completed video job (id=%) cannot revert status or alter completion binding.', old.id;
+      raise exception 'Completed Job Protection: completed video job (id=%) cannot revert status or alter completed_at.', old.id;
     end if;
   end if;
 
-  -- Prevent un-flagging billing_recorded once actual billing was recorded (duplicate billing protection).
-  if old.billing_recorded = true and new.billing_recorded is distinct from true then
-    raise exception 'Billing Protection: billing_recorded on video_provider_jobs (id=%) cannot be reverted to false.', old.id;
+  -- 5. Billing integrity:
+  --    - Once billing_recorded = true, neither billing_recorded nor actual_cost may be modified or cleared.
+  --    - billing_recorded = true requires actual_cost IS NOT NULL.
+  if old.billing_recorded = true then
+    if new.billing_recorded is distinct from true then
+      raise exception 'Billing Protection: billing_recorded on video_provider_jobs (id=%) cannot be reverted to false.', old.id;
+    end if;
+
+    if new.actual_cost is distinct from old.actual_cost then
+      raise exception 'Billing Protection: actual_cost on video_provider_jobs (id=%) cannot be changed or cleared after billing_recorded is true.', old.id;
+    end if;
+  end if;
+
+  if new.billing_recorded = true and new.actual_cost is null then
+    raise exception 'Billing Protection: billing_recorded cannot be set to true while actual_cost is NULL on video_provider_jobs (id=%).', old.id;
   end if;
 
   return new;

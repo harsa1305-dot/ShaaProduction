@@ -34,6 +34,7 @@ async function loadActualCostTotals(ownerId: string): Promise<CostTotals> {
     .from("cost_records")
     .select("category, record_type, total_cost_usd")
     .eq("user_id", ownerId)
+    .eq("currency", "USD")
     .in("record_type", ["actual", "refund"]);
 
   if (error) return empty;

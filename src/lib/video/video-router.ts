@@ -52,6 +52,8 @@ export interface VideoRouterCostLedgerEntry {
   userId: string;
   projectId?: string | null;
   productionJobId?: string | null;
+  videoProviderJobId: string;
+  billingIdempotencyKey: string;
   provider: VideoProviderId;
   modelId: string;
   recordType: "estimate" | "actual" | "refund";
@@ -91,10 +93,11 @@ export interface ReserveVideoJobInput {
   requestPayload: Record<string, unknown>;
 }
 
+/**
+ * Strictly omits `provider`, `modelId`, and `currency` because those binding columns
+ * are permanently immutable on `video_provider_jobs` from row creation.
+ */
 export interface UpdateVideoJobPatch {
-  provider?: VideoProviderId;
-  modelId?: string;
-  currency?: VideoCurrency;
   providerTaskId?: string | null;
   status?: VideoJobStatus;
   estimatedCost?: number;
@@ -170,6 +173,7 @@ export interface DownloadVideoJobResult {
 
 export interface ReactivatePrimaryResult {
   reactivated: boolean;
+  failureReason: string | null;
   providerState: MediaProviderStateRecord;
   verification: KiosApiVerificationResult;
   billedCostUsd: 0;
@@ -340,14 +344,19 @@ export class VideoProviderRouter {
         ? computePrimaryEstimate(input)
         : computeSecondaryEstimate(input);
 
-    // 2. Reserve persistent job row BEFORE invoking upstream provider
+    // 2. Reserve persistent job row BEFORE invoking upstream provider.
+    //    `provider`, `modelId`, and `currency` are immutable from row creation:
+    //    reuse a clean pre-submission failed row ONLY when provider & model match;
+    //    otherwise insert a fresh immutable row for the active provider.
     let reservedJob: VideoJobRecord;
-    if (existing && existing.status === "failed" && !existing.providerTaskId) {
-      // Safe retry on clean pre-submission failure (no upstream task ID was ever created)
+    if (
+      existing &&
+      existing.status === "failed" &&
+      !existing.providerTaskId &&
+      existing.provider === activeProvider &&
+      existing.modelId === initialEstimate.modelId
+    ) {
       reservedJob = await this.store.updateJob(ownerId, existing.id, {
-        provider: activeProvider,
-        modelId: initialEstimate.modelId,
-        currency: getCurrencyForVideoProvider(activeProvider),
         estimatedCost: initialEstimate.estimatedCost,
         status: "submitting",
         errorCode: null,
@@ -410,10 +419,8 @@ export class VideoProviderRouter {
       // Strict maxAttempts: 1 on POST prevents hidden adapter retries from creating duplicate video billing
       const res = await primary.createVideoTask(primaryReq, { retry: { maxAttempts: 1 } });
 
+      // Write-once providerTaskId (NULL -> valid non-empty value); provider/model/currency stay immutable
       const boundJob = await this.store.updateJob(ownerId, reservedJob.id, {
-        provider: "kiosapi",
-        modelId: res.task.model || "MiniMax-H3",
-        currency: "USD",
         providerTaskId: res.task.id,
         status: res.task.status,
         estimatedCost: res.reservedCostUsd,
@@ -446,6 +453,8 @@ export class VideoProviderRouter {
         userId: ownerId,
         projectId: boundJob.projectId,
         productionJobId: boundJob.productionJobId,
+        videoProviderJobId: boundJob.id,
+        billingIdempotencyKey: `video_job:${boundJob.id}:estimate`,
         provider: "kiosapi",
         modelId: boundJob.modelId,
         recordType: "estimate",
@@ -503,6 +512,15 @@ export class VideoProviderRouter {
 
       // STRICT CHECK: Fallback triggers ONLY on verified official INSUFFICIENT_BALANCE from KiosAPI.com
       if (shouldTriggerVideoProviderFallback(providerErr)) {
+        // 1. Mark primary row failed WITHOUT mutating its immutable provider/model/currency binding
+        await this.store.updateJob(ownerId, reservedJob.id, {
+          status: "failed",
+          actualCost: 0,
+          errorCode: "INSUFFICIENT_BALANCE",
+          errorMessage: providerErr.message,
+        });
+
+        // 2. Persist sticky fallback state in `media_provider_state`
         const nowIso = this.now().toISOString();
         providerState = await this.store.saveProviderState(ownerId, {
           activeProvider: "kiosapi_id",
@@ -513,9 +531,44 @@ export class VideoProviderRouter {
           manualReactivatedAt: providerState.manualReactivatedAt,
         });
 
+        // 3. Validate secondary capabilities BEFORE reserving the brand-new immutable fallback row
+        mapUnifiedInputToKiosApiIdRequest(input);
+        const secondaryEstimate = computeSecondaryEstimate(input);
+
+        const fallbackReservation = await this.store.reserveJob({
+          userId: ownerId,
+          projectId: input.projectId ?? null,
+          productionJobId: input.productionJobId ?? null,
+          sceneId: input.sceneId ?? null,
+          idempotencyKey,
+          provider: "kiosapi_id",
+          modelId: secondaryEstimate.modelId,
+          currency: "IDR",
+          estimatedCost: secondaryEstimate.estimatedCost,
+          requestPayload: {
+            prompt: input.prompt,
+            seconds: input.seconds,
+            resolution: input.resolution,
+            aspectRatio: input.aspectRatio,
+            fallbackFromJobId: reservedJob.id,
+          },
+        });
+
+        if (!fallbackReservation.created) {
+          return {
+            job: fallbackReservation.job,
+            providerState,
+            deduplicated: true,
+            fallbackTriggered: true,
+            reconciliationRequired:
+              fallbackReservation.job.status === "submitting" ||
+              fallbackReservation.job.status === "reconciling",
+          };
+        }
+
         const boundFallbackJob = await this.submitToSecondaryKiosApiId(
           ownerId,
-          reservedJob,
+          fallbackReservation.job,
           input
         );
 
@@ -528,8 +581,8 @@ export class VideoProviderRouter {
         };
       }
 
-      // Non-balance error (401, 403, 429 rate-limit, 502, 504, timeout, 404, 400/422):
-      // NEVER switch provider!
+      // Non-balance error (401, 403, 429 rate-limit, 502, 504, timeout, 404, 400/422, non-balance 402):
+      // NEVER switch provider! Ambiguous timeout enters `reconciling` and locks out re-routing.
       const isAmbiguousNetworkOutcome =
         providerErr.code === "TIMEOUT" || providerErr.code === "NETWORK_ERROR";
 
@@ -565,8 +618,6 @@ export class VideoProviderRouter {
                   : "Invalid Kiosapi.id fallback request",
             });
       await this.store.updateJob(ownerId, reservedJob.id, {
-        provider: "kiosapi_id",
-        currency: "IDR",
         status: "failed",
         errorCode: mappedErr.code,
         errorMessage: mappedErr.message,
@@ -583,10 +634,8 @@ export class VideoProviderRouter {
         retry: { maxAttempts: 1 },
       });
 
+      // Write-once providerTaskId (NULL -> accepted.jobId); provider/model/currency stay immutable
       const boundJob = await this.store.updateJob(ownerId, reservedJob.id, {
-        provider: "kiosapi_id",
-        modelId: accepted.model,
-        currency: "IDR",
         providerTaskId: accepted.jobId,
         status: "in_progress",
         estimatedCost: accepted.estimateRupiah,
@@ -617,6 +666,8 @@ export class VideoProviderRouter {
         userId: ownerId,
         projectId: boundJob.projectId,
         productionJobId: boundJob.productionJobId,
+        videoProviderJobId: boundJob.id,
+        billingIdempotencyKey: `video_job:${boundJob.id}:estimate`,
         provider: "kiosapi_id",
         modelId: boundJob.modelId,
         recordType: "estimate",
@@ -649,9 +700,6 @@ export class VideoProviderRouter {
         providerErr.code === "TIMEOUT" || providerErr.code === "NETWORK_ERROR";
 
       await this.store.updateJob(ownerId, reservedJob.id, {
-        provider: "kiosapi_id",
-        modelId: estimate.modelId,
-        currency: "IDR",
         status: isAmbiguous ? "reconciling" : "failed",
         errorCode: providerErr.code,
         errorMessage: providerErr.message,
@@ -720,7 +768,13 @@ export class VideoProviderRouter {
 
       const isCompleted = task.status === "completed";
       const isFailed = task.status === "failed";
-      const actualCost = isCompleted ? job.estimatedCost : isFailed ? 0 : null;
+      const actualCost = job.billingRecorded
+        ? job.actualCost
+        : isCompleted
+          ? job.estimatedCost
+          : isFailed
+            ? 0
+            : null;
       const shouldRecordBilling = isCompleted && !job.billingRecorded;
       const shouldRecordRefund = isFailed && task.quotaRefunded && !job.billingRecorded;
 
@@ -761,6 +815,8 @@ export class VideoProviderRouter {
           userId: ownerId,
           projectId: updated.projectId,
           productionJobId: updated.productionJobId,
+          videoProviderJobId: updated.id,
+          billingIdempotencyKey: `video_job:${updated.id}:actual`,
           provider: "kiosapi",
           modelId: updated.modelId,
           recordType: "actual",
@@ -780,6 +836,8 @@ export class VideoProviderRouter {
           userId: ownerId,
           projectId: updated.projectId,
           productionJobId: updated.productionJobId,
+          videoProviderJobId: updated.id,
+          billingIdempotencyKey: `video_job:${updated.id}:refund`,
           provider: "kiosapi",
           modelId: updated.modelId,
           recordType: "refund",
@@ -816,11 +874,13 @@ export class VideoProviderRouter {
           : "in_progress";
     const isCompleted = mappedStatus === "completed";
     const isFailed = mappedStatus === "failed";
-    const actualCost = isCompleted
-      ? (poll.costRupiah ?? job.estimatedCost)
-      : isFailed
-        ? 0
-        : null;
+    const actualCost = job.billingRecorded
+      ? job.actualCost
+      : isCompleted
+        ? (poll.costRupiah ?? job.estimatedCost)
+        : isFailed
+          ? 0
+          : null;
     const shouldRecordBilling = isCompleted && !job.billingRecorded;
 
     const updated = await this.store.updateJob(ownerId, job.id, {
@@ -861,6 +921,8 @@ export class VideoProviderRouter {
         userId: ownerId,
         projectId: updated.projectId,
         productionJobId: updated.productionJobId,
+        videoProviderJobId: updated.id,
+        billingIdempotencyKey: `video_job:${updated.id}:actual`,
         provider: "kiosapi_id",
         modelId: updated.modelId,
         recordType: "actual",
@@ -1035,7 +1097,10 @@ export class VideoProviderRouter {
   /**
    * Owner-confirmed manual reactivation of PRIMARY KiosAPI.com after topping up balance.
    * - Requires explicit `ownerConfirmed: true`.
-   * - Calls ONLY free `GET /v1/models` verification ($0.00 / Rp 0) — NEVER creates paid video jobs!
+   * - Verifies API key configuration AND calls ONLY free `GET /v1/models` ($0.00 / Rp 0).
+   * - NEVER reactivates solely because `/v1/models` returned HTTP 200; explicitly verifies
+   *   that `MiniMax-H3` is present and accessible by the configured token!
+   * - NEVER invokes `createVideoTask` or creates any paid video job.
    * - Never alters existing running/completed jobs bound to Kiosapi.id.
    */
   async reactivatePrimaryProvider(
@@ -1053,28 +1118,31 @@ export class VideoProviderRouter {
     }
 
     const currentState = await this.store.getOrInitProviderState(ownerId);
-    const primary = resolveAdapter(this.primaryAdapterProvider);
-    const verification = await primary.verifyConnection();
     const nowIso = this.now().toISOString();
 
-    await this.store.recordLog({
-      userId: ownerId,
-      provider: "kiosapi",
-      endpoint: "https://kiosapi.com/v1/models",
-      httpMethod: "GET",
-      httpStatus: verification.ok ? 200 : verification.error?.httpStatus ?? null,
-      modelId: verification.configuredModel,
-      durationMs: verification.durationMs,
-      success: verification.ok && verification.configuredModelFound,
-      errorMessage: verification.error?.message ?? null,
-      metadata: {
-        action: "manual_primary_reactivation_verify",
-        configuredModelFound: verification.configuredModelFound,
-        billedCostUsd: 0,
-      },
-    });
+    let primary: PrimaryVideoAdapter;
+    try {
+      primary = resolveAdapter(this.primaryAdapterProvider);
+    } catch (err) {
+      const configMsg =
+        err instanceof Error
+          ? err.message
+          : "Primary KiosAPI.com API key is not configured.";
+      const failedVerification: KiosApiVerificationResult = {
+        ok: false,
+        provider: "kiosapi",
+        baseUrl: "https://kiosapi.com/v1",
+        configuredModel: "MiniMax-H3",
+        configuredModelFound: false,
+        totalModelsAvailable: 0,
+        availableVideoModels: [],
+        availableImageModels: [],
+        autoGroupImageCapable: false,
+        tokenGroupHint: null,
+        durationMs: 0,
+        error: { code: "CONFIG_ERROR", message: configMsg, httpStatus: null },
+      };
 
-    if (!verification.ok || !verification.configuredModelFound) {
       const updatedState = await this.store.saveProviderState(ownerId, {
         activeProvider: currentState.activeProvider,
         status: currentState.status,
@@ -1086,6 +1154,62 @@ export class VideoProviderRouter {
 
       return {
         reactivated: false,
+        failureReason: configMsg,
+        providerState: updatedState,
+        verification: failedVerification,
+        billedCostUsd: 0,
+        billedCostIdr: 0,
+      };
+    }
+
+    const verification = await primary.verifyConnection();
+    const miniMaxH3ExplicitlyAccessible =
+      verification.ok &&
+      verification.configuredModelFound &&
+      verification.availableVideoModels.includes("MiniMax-H3");
+
+    await this.store.recordLog({
+      userId: ownerId,
+      provider: "kiosapi",
+      endpoint: "https://kiosapi.com/v1/models",
+      httpMethod: "GET",
+      httpStatus: verification.ok ? 200 : verification.error?.httpStatus ?? null,
+      modelId: "MiniMax-H3",
+      durationMs: verification.durationMs,
+      success: miniMaxH3ExplicitlyAccessible,
+      errorMessage: miniMaxH3ExplicitlyAccessible
+        ? null
+        : verification.error?.message ??
+          verification.tokenGroupHint ??
+          "Model 'MiniMax-H3' is not accessible on this KiosAPI.com token.",
+      metadata: {
+        action: "manual_primary_reactivation_verify",
+        configuredModelFound: verification.configuredModelFound,
+        miniMaxH3ExplicitlyAccessible,
+        availableVideoModelsCount: verification.availableVideoModels.length,
+        billedCostUsd: 0,
+      },
+    });
+
+    if (!miniMaxH3ExplicitlyAccessible) {
+      const failureReason = !verification.ok
+        ? (verification.error?.message ??
+          "KiosAPI.com API key verification failed on GET /v1/models.")
+        : (verification.tokenGroupHint ??
+          "KiosAPI.com returned HTTP 200 on GET /v1/models, but model 'MiniMax-H3' is not available or accessible for this API key token.");
+
+      const updatedState = await this.store.saveProviderState(ownerId, {
+        activeProvider: currentState.activeProvider,
+        status: currentState.status,
+        fallbackReason: currentState.fallbackReason,
+        activatedAt: currentState.activatedAt,
+        lastVerifiedAt: nowIso,
+        manualReactivatedAt: currentState.manualReactivatedAt,
+      });
+
+      return {
+        reactivated: false,
+        failureReason,
         providerState: updatedState,
         verification,
         billedCostUsd: 0,
@@ -1104,6 +1228,7 @@ export class VideoProviderRouter {
 
     return {
       reactivated: true,
+      failureReason: null,
       providerState: reactivatedState,
       verification,
       billedCostUsd: 0,

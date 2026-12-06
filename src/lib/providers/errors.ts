@@ -10,6 +10,7 @@ export type ProviderErrorCode =
   | "VALIDATION_ERROR"
   | "RATE_LIMITED"
   | "INSUFFICIENT_BALANCE"
+  | "PAYMENT_REQUIRED"
   | "SPEND_CAP_REACHED"
   | "MODERATION_BLOCKED"
   | "EXPIRED_ASSET"
@@ -181,21 +182,31 @@ export function mapHttpErrorToProviderError(params: {
     });
   }
 
-  // Official insufficient balance / exhausted credit signals ONLY
-  if (
-    status === 402 ||
+  // Official insufficient balance / exhausted credit signals ONLY.
+  // NEVER blindly treat any HTTP 402 as insufficient balance without verifying the official
+  // provider error code or balance/quota exhaustion reason.
+  const hasOfficialBalanceExhaustedCode =
     codeLower === "insufficient_balance" ||
     codeLower === "insufficient_quota" ||
+    codeLower === "insufficient_user_quota" ||
+    codeLower === "insufficient_credit" ||
+    codeLower === "balance_exhausted";
+
+  const hasOfficialBalanceExhaustedMessage =
     lower.includes("insufficient_balance") ||
     lower.includes("insufficient balance") ||
+    lower.includes("insufficient_quota") ||
+    lower.includes("insufficient_user_quota") ||
     lower.includes("insufficient quota") ||
     lower.includes("insufficient credit") ||
     lower.includes("not enough balance") ||
     lower.includes("balance exhausted") ||
     lower.includes("credits exhausted") ||
     lower.includes("quota is not enough") ||
-    lower.includes("saldo tidak cukup")
-  ) {
+    lower.includes("saldo tidak cukup") ||
+    lower.includes("saldo tidak mencukupi");
+
+  if (hasOfficialBalanceExhaustedCode || hasOfficialBalanceExhaustedMessage) {
     return new ProviderError({
       provider,
       code: "INSUFFICIENT_BALANCE",
@@ -205,6 +216,21 @@ export function mapHttpErrorToProviderError(params: {
       modelId,
       upstreamCode,
       message: `${provider} balance or quota exhausted (${status}): ${sanitizedMsg}`,
+    });
+  }
+
+  // Non-balance HTTP 402 (e.g., card verification, billing hold, invoice/plan issue):
+  // explicitly mapped to PAYMENT_REQUIRED so it NEVER triggers insufficient-balance fallback.
+  if (status === 402) {
+    return new ProviderError({
+      provider,
+      code: "PAYMENT_REQUIRED",
+      httpStatus: status,
+      retryable: false,
+      endpoint,
+      modelId,
+      upstreamCode,
+      message: `${provider} payment required without insufficient balance signal (402): ${sanitizedMsg}`,
     });
   }
 

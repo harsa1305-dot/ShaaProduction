@@ -43,9 +43,11 @@ const INTRUDER_UUID = "99999999-9999-4999-8999-999999999999";
 class PersistentMockVideoStore implements VideoRouterStore {
   public providerStates = new Map<string, MediaProviderStateRecord>();
   public jobsById = new Map<string, VideoJobRecord>();
-  public idempotencyIndex = new Map<string, string>();
+  public idempotencyProviderIndex = new Map<string, string>();
   public costRecords: VideoRouterCostLedgerEntry[] = [];
   public providerLogs: VideoRouterProviderLogEntry[] = [];
+  private billingKeySet = new Set<string>();
+  private actualBilledJobIds = new Set<string>();
 
   async getOrInitProviderState(userId: string): Promise<MediaProviderStateRecord> {
     const existing = this.providerStates.get(userId);
@@ -88,19 +90,45 @@ class PersistentMockVideoStore implements VideoRouterStore {
     userId: string,
     idempotencyKey: string
   ): Promise<VideoJobRecord | null> {
-    const id = this.idempotencyIndex.get(`${userId}::${idempotencyKey}`);
-    if (!id) return null;
-    return this.getJobById(userId, id);
+    const matches = Array.from(this.jobsById.values())
+      .filter((j) => j.userId === userId && j.idempotencyKey === idempotencyKey)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    if (matches.length === 0) return null;
+    const activeOrCompleted = matches.find((j) => j.status !== "failed");
+    return { ...(activeOrCompleted ?? matches[0]!) };
   }
 
   async reserveJob(
     input: ReserveVideoJobInput
   ): Promise<{ job: VideoJobRecord; created: boolean }> {
-    const composite = `${input.userId}::${input.idempotencyKey}`;
-    const existingId = this.idempotencyIndex.get(composite);
-    if (existingId) {
-      return { job: { ...this.jobsById.get(existingId)! }, created: false };
+    // Mirror `chk_video_provider_jobs_provider_currency`
+    const expectedCurrency = input.provider === "kiosapi_id" ? "IDR" : "USD";
+    if (input.currency !== expectedCurrency) {
+      throw new Error(
+        `chk_video_provider_jobs_provider_currency violated: ${input.provider} requires ${expectedCurrency}`
+      );
     }
+
+    // Mirror `idx_video_provider_jobs_user_idem_provider`
+    const perProviderKey = `${input.userId}::${input.idempotencyKey}::${input.provider}`;
+    const existingProviderJobId = this.idempotencyProviderIndex.get(perProviderKey);
+    if (existingProviderJobId) {
+      return { job: { ...this.jobsById.get(existingProviderJobId)! }, created: false };
+    }
+
+    // Mirror `idx_video_provider_jobs_one_active_per_idempotency`:
+    // At most ONE non-failed job (`submitting`/`reconciling`/`queued`/`in_progress`/`completed`) per idempotencyKey
+    const activeWinner = Array.from(this.jobsById.values()).find(
+      (j) =>
+        j.userId === input.userId &&
+        j.idempotencyKey === input.idempotencyKey &&
+        j.status !== "failed"
+    );
+    if (activeWinner) {
+      return { job: { ...activeWinner }, created: false };
+    }
+
     const nowIso = new Date().toISOString();
     const id = crypto.randomUUID();
     const record: VideoJobRecord = {
@@ -129,7 +157,7 @@ class PersistentMockVideoStore implements VideoRouterStore {
       completedAt: null,
     };
     this.jobsById.set(id, record);
-    this.idempotencyIndex.set(composite, id);
+    this.idempotencyProviderIndex.set(perProviderKey, id);
     return { job: { ...record }, created: true };
   }
 
@@ -143,21 +171,84 @@ class PersistentMockVideoStore implements VideoRouterStore {
       throw new Error(`Job not found: ${jobId}`);
     }
 
-    // Mirror PostgreSQL trigger `protect_video_provider_jobs_binding()`
-    if (existing.providerTaskId !== null) {
+    const rawPatch = patch as UpdateVideoJobPatch & Record<string, unknown>;
+
+    // Mirror hardened PostgreSQL trigger `protect_video_provider_jobs_binding()`:
+    // 1. user_id & idempotency_key are immutable from creation
+    if (rawPatch.userId !== undefined && rawPatch.userId !== existing.userId) {
+      throw new Error("Ownership Protection: user_id on video_provider_jobs cannot be changed.");
+    }
+    if (
+      rawPatch.idempotencyKey !== undefined &&
+      rawPatch.idempotencyKey !== existing.idempotencyKey
+    ) {
+      throw new Error(
+        "Idempotency Protection: idempotency_key on video_provider_jobs cannot be changed."
+      );
+    }
+
+    // 2. provider, model_id, and currency are PERMANENTLY IMMUTABLE from creation,
+    //    including when provider_task_id is still NULL (submitting / reconciling / failed).
+    if (
+      (rawPatch.provider !== undefined && rawPatch.provider !== existing.provider) ||
+      (rawPatch.modelId !== undefined && rawPatch.modelId !== existing.modelId) ||
+      (rawPatch.currency !== undefined && rawPatch.currency !== existing.currency)
+    ) {
+      throw new Error(
+        "Job Provider Binding Protection: provider, model_id, and currency on video_provider_jobs are immutable from creation."
+      );
+    }
+
+    // 3. provider_task_id is strictly WRITE-ONCE: NULL -> valid non-empty string only
+    const nextProviderTaskId =
+      patch.providerTaskId !== undefined ? patch.providerTaskId : existing.providerTaskId;
+    if (existing.providerTaskId !== null && nextProviderTaskId !== existing.providerTaskId) {
+      throw new Error(
+        "Task ID Immutability Protection: provider_task_id on video_provider_jobs cannot be modified or cleared."
+      );
+    }
+    if (nextProviderTaskId !== null && nextProviderTaskId.trim().length === 0) {
+      throw new Error(
+        "Task ID Validation Protection: provider_task_id must be a non-empty string."
+      );
+    }
+
+    // 4. Completed jobs are terminal
+    if (existing.status === "completed") {
       if (
-        (patch.provider && patch.provider !== existing.provider) ||
-        (patch.currency && patch.currency !== existing.currency) ||
-        (patch.providerTaskId && patch.providerTaskId !== existing.providerTaskId)
+        (patch.status !== undefined && patch.status !== "completed") ||
+        (patch.completedAt !== undefined && patch.completedAt !== existing.completedAt)
       ) {
-        throw new Error("Job Provider Binding Protection violated");
+        throw new Error(
+          "Completed Job Protection: completed video job cannot revert status or alter completed_at."
+        );
       }
     }
-    if (existing.status === "completed" && patch.status && patch.status !== "completed") {
-      throw new Error("Completed Job Protection violated");
+
+    // 5. Billing integrity:
+    //    - billing_recorded = true requires actual_cost IS NOT NULL
+    //    - once billing_recorded = true, neither billing_recorded nor actual_cost may be modified or cleared
+    const nextBillingRecorded =
+      patch.billingRecorded !== undefined ? patch.billingRecorded : existing.billingRecorded;
+    const nextActualCost =
+      patch.actualCost !== undefined ? patch.actualCost : existing.actualCost;
+
+    if (existing.billingRecorded === true) {
+      if (nextBillingRecorded !== true) {
+        throw new Error(
+          "Billing Protection: billing_recorded cannot be reverted to false."
+        );
+      }
+      if (nextActualCost !== existing.actualCost) {
+        throw new Error(
+          "Billing Protection: actual_cost cannot be changed or cleared after billing_recorded is true."
+        );
+      }
     }
-    if (existing.billingRecorded && patch.billingRecorded === false) {
-      throw new Error("Billing Protection violated");
+    if (nextBillingRecorded === true && nextActualCost === null) {
+      throw new Error(
+        "Billing Protection: billing_recorded cannot be set to true while actual_cost is NULL."
+      );
     }
 
     const updated: VideoJobRecord = {
@@ -170,6 +261,29 @@ class PersistentMockVideoStore implements VideoRouterStore {
   }
 
   async recordCost(entry: VideoRouterCostLedgerEntry): Promise<void> {
+    // Mirror `chk_cost_records_video_provider_currency`
+    const expectedCurrency = entry.provider === "kiosapi_id" ? "IDR" : "USD";
+    if (entry.currency !== expectedCurrency) {
+      throw new Error(
+        `chk_cost_records_video_provider_currency violated: ${entry.provider} requires ${expectedCurrency}`
+      );
+    }
+
+    // Mirror `idx_cost_records_billing_idempotency_unique` (idempotent on 23505)
+    const idemKey = `${entry.userId}::${entry.billingIdempotencyKey}`;
+    if (this.billingKeySet.has(idemKey)) {
+      return;
+    }
+
+    // Mirror `idx_cost_records_one_actual_per_video_job` (idempotent on 23505)
+    if (entry.recordType === "actual" && this.actualBilledJobIds.has(entry.videoProviderJobId)) {
+      return;
+    }
+
+    this.billingKeySet.add(idemKey);
+    if (entry.recordType === "actual") {
+      this.actualBilledJobIds.add(entry.videoProviderJobId);
+    }
     this.costRecords.push({ ...entry });
   }
 
@@ -390,6 +504,9 @@ const apiMockState = {
   providerLogs: [] as Array<Record<string, unknown>>,
   authenticatedWriteDenials: [] as Array<{ table: string; op: string }>,
   kiosApiVerifyOk: true,
+  kiosApiConfiguredModelFound: true,
+  kiosApiAvailableVideoModels: ["MiniMax-H3"] as string[],
+  kiosApiTokenGroupHint: null as string | null,
   kiosApiCreateCalls: 0,
 };
 
@@ -519,12 +636,17 @@ vi.mock("@/lib/providers", async (importOriginal) => {
         provider: "kiosapi" as const,
         baseUrl: "https://kiosapi.com/v1",
         configuredModel: "MiniMax-H3",
-        configuredModelFound: apiMockState.kiosApiVerifyOk,
-        totalModelsAvailable: apiMockState.kiosApiVerifyOk ? 10 : 0,
-        availableVideoModels: apiMockState.kiosApiVerifyOk ? ["MiniMax-H3"] : [],
+        configuredModelFound:
+          apiMockState.kiosApiVerifyOk && apiMockState.kiosApiConfiguredModelFound,
+        totalModelsAvailable: apiMockState.kiosApiVerifyOk
+          ? Math.max(apiMockState.kiosApiAvailableVideoModels.length, 1)
+          : 0,
+        availableVideoModels: apiMockState.kiosApiVerifyOk
+          ? [...apiMockState.kiosApiAvailableVideoModels]
+          : [],
         availableImageModels: [],
         autoGroupImageCapable: false,
-        tokenGroupHint: null,
+        tokenGroupHint: apiMockState.kiosApiTokenGroupHint,
         durationMs: 25,
         error: apiMockState.kiosApiVerifyOk
           ? undefined
@@ -565,7 +687,12 @@ describe("Phase 3 — Video Provider Router SQL Migration Verification", () => {
   );
   const sql = fs.readFileSync(sqlPath, "utf8");
 
-  it("defines additive persistent tables, immutable provider-binding trigger, USD/IDR check, and least-privilege RLS", () => {
+  it("defines additive persistent tables, preflight set_updated_at check, unconditional provider-binding trigger, billing integrity, and least-privilege RLS", () => {
+    // Preflight SQL checks (Section C)
+    expect(sql).toContain("to_regprocedure('public.set_updated_at()') is null");
+    expect(sql).toContain("idx_users_single_owner");
+    expect(sql).toContain("column_name in ('unit_price_idr', 'total_cost_idr')");
+
     expect(sql).toContain("create table if not exists public.media_provider_state");
     expect(sql).toContain("active_provider");
     expect(sql).toContain("primary_provider");
@@ -576,20 +703,45 @@ describe("Phase 3 — Video Provider Router SQL Migration Verification", () => {
     expect(sql).toContain("manual_reactivated_at");
 
     expect(sql).toContain("create table if not exists public.video_provider_jobs");
-    expect(sql).toContain("uq_video_provider_jobs_user_idempotency unique (user_id, idempotency_key)");
+    expect(sql).toContain("idx_video_provider_jobs_user_idem_provider");
+    expect(sql).toContain("idx_video_provider_jobs_one_active_per_idempotency");
     expect(sql).toContain("idx_video_provider_jobs_provider_task_unique");
     expect(sql).toContain("(provider = 'kiosapi' and currency = 'USD')");
     expect(sql).toContain("(provider = 'kiosapi_id' and currency = 'IDR')");
-    expect(sql).toContain("protect_video_provider_jobs_binding()");
-    expect(sql).toContain("billing_recorded");
+    expect(sql).toContain("chk_video_provider_jobs_provider_task_nonempty");
+    expect(sql).toContain("chk_video_provider_jobs_billing_requires_actual_cost");
+    expect(sql).toContain("billing_recorded = false or actual_cost is not null");
 
+    // Additive cost_records billing deduplication & USD/IDR currency lock (Section B)
+    expect(sql).toContain("add column if not exists video_provider_job_id uuid");
+    expect(sql).toContain("add column if not exists billing_idempotency_key text");
+    expect(sql).toContain("chk_cost_records_video_provider_currency");
+    expect(sql).toContain("idx_cost_records_billing_idempotency_unique");
+    expect(sql).toContain("idx_cost_records_one_actual_per_video_job");
+
+    // Hardened binding trigger: provider/model_id/currency immutable unconditionally from creation,
+    // provider_task_id write-once, actual_cost non-null & immutable once billing_recorded = true
+    expect(sql).toContain("protect_video_provider_jobs_binding()");
+    expect(sql).toContain("provider, model_id, and currency on video_provider_jobs");
+    expect(sql).toContain("immutable from creation");
+    expect(sql).toContain("Task ID Immutability Protection");
+    expect(sql).toContain("billing_recorded cannot be set to true while actual_cost is NULL");
+    expect(sql).toContain("actual_cost on video_provider_jobs");
+    expect(sql).toContain("cannot be changed or cleared after billing_recorded is true");
+
+    // Least-privilege RLS & additive-only safety
     expect(sql).toContain("revoke all on table public.%I from public");
     expect(sql).toContain("revoke all on table public.%I from anon");
     expect(sql).toContain("revoke all on table public.%I from authenticated");
     expect(sql).toContain("grant select on table public.%I to authenticated");
     expect(sql).toContain("grant all on table public.%I to service_role");
-    expect(sql).not.toContain("drop table");
-    expect(sql).not.toContain("truncate");
+    const executableSql = sql
+      .split(/\r?\n/)
+      .filter((line) => !line.trim().startsWith("--"))
+      .join("\n")
+      .toLowerCase();
+    expect(executableSql).not.toMatch(/\bdrop\s+table\b/);
+    expect(executableSql).not.toMatch(/\btruncate\b/);
   });
 });
 
@@ -1071,6 +1223,591 @@ describe("Phase 3 — VideoProviderRouter Core Routing, Fallback, Binding & Dupl
   });
 });
 
+describe("Phase 3 Hardening — Strict Provider Binding, Billing Integrity, 402 Precision, Reactivation & Reconciliation (Section G)", () => {
+  let store: PersistentMockVideoStore;
+  let mocks: ReturnType<typeof makeMockAdapters>;
+
+  beforeEach(() => {
+    store = new PersistentMockVideoStore();
+    mocks = makeMockAdapters();
+  });
+
+  it("1 & 2. locks provider, model_id, currency, user_id, and idempotency_key from row creation even when provider_task_id IS NULL (submitting & reconciling)", async () => {
+    const reserved = await store.reserveJob({
+      userId: OWNER_UUID,
+      projectId: null,
+      productionJobId: null,
+      sceneId: null,
+      idempotencyKey: "immutable-from-creation-001",
+      provider: "kiosapi",
+      modelId: "MiniMax-H3",
+      currency: "USD",
+      estimatedCost: 0.936,
+      requestPayload: {},
+    });
+
+    expect(reserved.created).toBe(true);
+    expect(reserved.job.status).toBe("submitting");
+    expect(reserved.job.providerTaskId).toBeNull();
+
+    // Attempt to mutate provider BEFORE provider_task_id is set (status = submitting)
+    await expect(
+      store.updateJob(OWNER_UUID, reserved.job.id, {
+        provider: "kiosapi_id",
+      } as unknown as UpdateVideoJobPatch)
+    ).rejects.toThrow(/Job Provider Binding Protection/i);
+
+    // Attempt to mutate model_id BEFORE provider_task_id is set
+    await expect(
+      store.updateJob(OWNER_UUID, reserved.job.id, {
+        modelId: "minimax/h3",
+      } as unknown as UpdateVideoJobPatch)
+    ).rejects.toThrow(/Job Provider Binding Protection/i);
+
+    // Attempt to mutate currency BEFORE provider_task_id is set
+    await expect(
+      store.updateJob(OWNER_UUID, reserved.job.id, {
+        currency: "IDR",
+      } as unknown as UpdateVideoJobPatch)
+    ).rejects.toThrow(/Job Provider Binding Protection/i);
+
+    // Attempt to mutate user_id or idempotency_key
+    await expect(
+      store.updateJob(OWNER_UUID, reserved.job.id, {
+        userId: INTRUDER_UUID,
+      } as unknown as UpdateVideoJobPatch)
+    ).rejects.toThrow(/Ownership Protection/i);
+
+    await expect(
+      store.updateJob(OWNER_UUID, reserved.job.id, {
+        idempotencyKey: "hijacked-idempotency-key",
+      } as unknown as UpdateVideoJobPatch)
+    ).rejects.toThrow(/Idempotency Protection/i);
+
+    // Move to `reconciling` (provider_task_id still NULL): switching provider MUST remain impossible
+    const reconciling = await store.updateJob(OWNER_UUID, reserved.job.id, {
+      status: "reconciling",
+      errorCode: "TIMEOUT",
+    });
+    expect(reconciling.status).toBe("reconciling");
+    expect(reconciling.providerTaskId).toBeNull();
+
+    await expect(
+      store.updateJob(OWNER_UUID, reserved.job.id, {
+        provider: "kiosapi_id",
+        modelId: "minimax/h3",
+        currency: "IDR",
+      } as unknown as UpdateVideoJobPatch)
+    ).rejects.toThrow(/Job Provider Binding Protection/i);
+
+    // Even attempting to reserve a parallel secondary row for the SAME idempotency_key while
+    // primary is in `reconciling` MUST return the existing reconciling primary row (created=false)
+    const blockedSecondaryReserve = await store.reserveJob({
+      userId: OWNER_UUID,
+      projectId: null,
+      productionJobId: null,
+      sceneId: null,
+      idempotencyKey: "immutable-from-creation-001",
+      provider: "kiosapi_id",
+      modelId: "minimax/h3",
+      currency: "IDR",
+      estimatedCost: 24000,
+      requestPayload: {},
+    });
+    expect(blockedSecondaryReserve.created).toBe(false);
+    expect(blockedSecondaryReserve.job.id).toBe(reserved.job.id);
+    expect(blockedSecondaryReserve.job.provider).toBe("kiosapi");
+    expect(blockedSecondaryReserve.job.status).toBe("reconciling");
+  });
+
+  it("3. enforces write-once provider_task_id (NULL -> valid non-empty string only; rejects overwrite, whitespace, or clear to NULL)", async () => {
+    const { job } = await store.reserveJob({
+      userId: OWNER_UUID,
+      projectId: null,
+      productionJobId: null,
+      sceneId: null,
+      idempotencyKey: "write-once-task-id-001",
+      provider: "kiosapi",
+      modelId: "MiniMax-H3",
+      currency: "USD",
+      estimatedCost: 0.936,
+      requestPayload: {},
+    });
+
+    // Reject whitespace-only task ID
+    await expect(
+      store.updateJob(OWNER_UUID, job.id, { providerTaskId: "   " })
+    ).rejects.toThrow(/Task ID Validation Protection/i);
+
+    // Write once: NULL -> valid task ID succeeds
+    const bound = await store.updateJob(OWNER_UUID, job.id, {
+      providerTaskId: "kiosapi-task-immutable-777",
+      status: "queued",
+    });
+    expect(bound.providerTaskId).toBe("kiosapi-task-immutable-777");
+
+    // Reject overwriting with a different provider_task_id
+    await expect(
+      store.updateJob(OWNER_UUID, job.id, {
+        providerTaskId: "kiosapi-task-other-999",
+      })
+    ).rejects.toThrow(/Task ID Immutability Protection/i);
+
+    // Reject clearing provider_task_id back to NULL
+    await expect(
+      store.updateJob(OWNER_UUID, job.id, {
+        providerTaskId: null,
+      })
+    ).rejects.toThrow(/Task ID Immutability Protection/i);
+
+    // Confirm stored value remains untouched
+    const reloaded = await store.getJobById(OWNER_UUID, job.id);
+    expect(reloaded?.providerTaskId).toBe("kiosapi-task-immutable-777");
+  });
+
+  it("4 & 5. enforces billing_recorded requires non-null actual_cost, locks actual_cost after billing, and deduplicates cost_records without mixing USD/IDR", async () => {
+    const { job } = await store.reserveJob({
+      userId: OWNER_UUID,
+      projectId: null,
+      productionJobId: null,
+      sceneId: null,
+      idempotencyKey: "billing-integrity-001",
+      provider: "kiosapi",
+      modelId: "MiniMax-H3",
+      currency: "USD",
+      estimatedCost: 0.936,
+      requestPayload: {},
+    });
+
+    // 4. Reject billing_recorded = true while actual_cost IS NULL
+    await expect(
+      store.updateJob(OWNER_UUID, job.id, {
+        billingRecorded: true,
+        actualCost: null,
+      })
+    ).rejects.toThrow(/billing_recorded cannot be set to true while actual_cost is NULL/i);
+
+    // Valid completion + billing lock with non-null actual_cost
+    const billed = await store.updateJob(OWNER_UUID, job.id, {
+      providerTaskId: "kiosapi-billed-task-1",
+      status: "completed",
+      completedAt: new Date().toISOString(),
+      actualCost: 0.936,
+      billingRecorded: true,
+    });
+    expect(billed.billingRecorded).toBe(true);
+    expect(billed.actualCost).toBe(0.936);
+
+    // 5a. Reject altering actual_cost after billing_recorded = true
+    await expect(
+      store.updateJob(OWNER_UUID, job.id, {
+        actualCost: 1.5,
+      })
+    ).rejects.toThrow(/actual_cost cannot be changed or cleared after billing_recorded is true/i);
+
+    // 5b. Reject clearing actual_cost to NULL after billing_recorded = true
+    await expect(
+      store.updateJob(OWNER_UUID, job.id, {
+        actualCost: null,
+      })
+    ).rejects.toThrow(/actual_cost cannot be changed or cleared after billing_recorded is true/i);
+
+    // 5c. Reject reverting billing_recorded back to false
+    await expect(
+      store.updateJob(OWNER_UUID, job.id, {
+        billingRecorded: false,
+      })
+    ).rejects.toThrow(/billing_recorded cannot be reverted to false/i);
+
+    // 5d. Verify cost_records DB-level idempotency (replaying same job even with different key produces strictly 1 actual record)
+    await store.recordCost({
+      userId: OWNER_UUID,
+      videoProviderJobId: job.id,
+      billingIdempotencyKey: `video_job:${job.id}:actual`,
+      provider: "kiosapi",
+      modelId: "MiniMax-H3",
+      recordType: "actual",
+      currency: "USD",
+      units: 1,
+      unitType: "seconds",
+      unitPrice: 0.936,
+      totalCost: 0.936,
+    });
+    // Exact replay with same billingIdempotencyKey
+    await store.recordCost({
+      userId: OWNER_UUID,
+      videoProviderJobId: job.id,
+      billingIdempotencyKey: `video_job:${job.id}:actual`,
+      provider: "kiosapi",
+      modelId: "MiniMax-H3",
+      recordType: "actual",
+      currency: "USD",
+      units: 1,
+      unitType: "seconds",
+      unitPrice: 0.936,
+      totalCost: 0.936,
+    });
+    // Replay with DIFFERENT billingIdempotencyKey for the SAME videoProviderJobId (one-actual-per-job unique index!)
+    await store.recordCost({
+      userId: OWNER_UUID,
+      videoProviderJobId: job.id,
+      billingIdempotencyKey: `video_job:${job.id}:actual_retry_2`,
+      provider: "kiosapi",
+      modelId: "MiniMax-H3",
+      recordType: "actual",
+      currency: "USD",
+      units: 1,
+      unitType: "seconds",
+      unitPrice: 0.936,
+      totalCost: 0.936,
+    });
+
+    const actualsForJob = store.costRecords.filter(
+      (c) => c.videoProviderJobId === job.id && c.recordType === "actual"
+    );
+    expect(actualsForJob).toHaveLength(1);
+    expect(actualsForJob[0]?.currency).toBe("USD");
+    expect(actualsForJob[0]?.totalCost).toBe(0.936);
+
+    // 5e. Reject mismatched provider-currency in cost_records (kiosapi=USD, kiosapi_id=IDR)
+    await expect(
+      store.recordCost({
+        userId: OWNER_UUID,
+        videoProviderJobId: job.id,
+        billingIdempotencyKey: `video_job:${job.id}:bad_currency`,
+        provider: "kiosapi",
+        modelId: "MiniMax-H3",
+        recordType: "estimate",
+        currency: "IDR",
+        units: 6,
+        unitType: "seconds",
+        unitPrice: 4000,
+        totalCost: 24000,
+      })
+    ).rejects.toThrow(/chk_cost_records_video_provider_currency/i);
+  });
+
+  it("6. NEVER triggers fallback on non-insufficient-balance HTTP 402 responses (payment_method_required, billing_hold, plain 402, empty 402, spend_cap_reached)", async () => {
+    const nonBalance402Cases = [
+      {
+        label: "HTTP 402 payment_method_required",
+        bodyText: JSON.stringify({
+          error: {
+            code: "payment_method_required",
+            message: "Please verify your payment method in dashboard",
+          },
+        }),
+        expectedCode: "PAYMENT_REQUIRED",
+      },
+      {
+        label: "HTTP 402 billing_hold",
+        bodyText: JSON.stringify({
+          error: {
+            code: "billing_hold",
+            message: "Account invoice requires manual verification",
+          },
+        }),
+        expectedCode: "PAYMENT_REQUIRED",
+      },
+      {
+        label: "HTTP 402 plain text Payment Required",
+        bodyText: "Payment Required",
+        expectedCode: "PAYMENT_REQUIRED",
+      },
+      {
+        label: "HTTP 402 empty body",
+        bodyText: "",
+        expectedCode: "PAYMENT_REQUIRED",
+      },
+      {
+        label: "HTTP 402 spend_cap_reached",
+        bodyText: JSON.stringify({
+          error: {
+            code: "spend_cap_reached",
+            message: "Key monthly spend cap reached",
+          },
+        }),
+        expectedCode: "SPEND_CAP_REACHED",
+      },
+    ];
+
+    const router = new VideoProviderRouter({
+      store,
+      primaryAdapter: mocks.primaryAdapter,
+      secondaryAdapter: mocks.secondaryAdapter,
+      allowPaidVideoGeneration: true,
+    });
+
+    for (let i = 0; i < nonBalance402Cases.length; i += 1) {
+      const tc = nonBalance402Cases[i]!;
+      const err = mapHttpErrorToProviderError({
+        provider: "kiosapi",
+        status: 402,
+        bodyText: tc.bodyText,
+        endpoint: "https://kiosapi.com/v1/videos",
+        modelId: "MiniMax-H3",
+      });
+
+      expect(err.code, `${tc.label} must map to ${tc.expectedCode}`).toBe(tc.expectedCode);
+      expect(shouldTriggerVideoProviderFallback(err), `${tc.label} must NOT trigger fallback`).toBe(
+        false
+      );
+
+      mocks.setPrimaryCreateImpl(async () => {
+        throw err;
+      });
+
+      await expect(
+        router.submitVideoJob(
+          OWNER_UUID,
+          makeBaseInput({ idempotencyKey: `non-balance-402-case-${i}-xyz` })
+        )
+      ).rejects.toMatchObject({ code: tc.expectedCode });
+
+      const state = await router.getProviderState(OWNER_UUID);
+      expect(state.activeProvider, `${tc.label} must preserve kiosapi primary`).toBe("kiosapi");
+      expect(state.status).toBe("primary_active");
+      expect(mocks.calls.secondaryCreate).toHaveLength(0);
+    }
+  });
+
+  it("7. triggers fallback on official insufficient balance WITHOUT mutating the immutable primary row (creates a fresh immutable kiosapi_id row)", async () => {
+    mocks.setPrimaryCreateImpl(async () => {
+      throw mapHttpErrorToProviderError({
+        provider: "kiosapi",
+        status: 402,
+        bodyText: JSON.stringify({
+          error: {
+            code: "insufficient_user_quota",
+            message: "Saldo tidak mencukupi / insufficient balance for MiniMax-H3",
+          },
+        }),
+        endpoint: "https://kiosapi.com/v1/videos",
+        modelId: "MiniMax-H3",
+      });
+    });
+
+    const router = new VideoProviderRouter({
+      store,
+      primaryAdapter: mocks.primaryAdapter,
+      secondaryAdapter: mocks.secondaryAdapter,
+      allowPaidVideoGeneration: true,
+    });
+
+    const sharedKey = "fallback-immutable-audit-001";
+    const result = await router.submitVideoJob(
+      OWNER_UUID,
+      makeBaseInput({ idempotencyKey: sharedKey })
+    );
+
+    expect(result.fallbackTriggered).toBe(true);
+    expect(result.job.provider).toBe("kiosapi_id");
+    expect(result.job.modelId).toBe("minimax/h3");
+    expect(result.job.currency).toBe("IDR");
+    expect(result.job.providerTaskId).toBe("kiosapi-id-job-1");
+    expect(result.providerState.activeProvider).toBe("kiosapi_id");
+    expect(result.providerState.status).toBe("fallback_active");
+
+    // Verify TWO immutable rows exist for this idempotencyKey:
+    //   1) Failed Primary row (`kiosapi` / `MiniMax-H3` / `USD` / `actualCost: 0` / `providerTaskId: null`)
+    //   2) Active Secondary row (`kiosapi_id` / `minimax/h3` / `IDR` / `providerTaskId: kiosapi-id-job-1`)
+    const rowsForKey = Array.from(store.jobsById.values()).filter(
+      (j) => j.idempotencyKey === sharedKey
+    );
+    expect(rowsForKey).toHaveLength(2);
+
+    const primaryRow = rowsForKey.find((r) => r.provider === "kiosapi");
+    const secondaryRow = rowsForKey.find((r) => r.provider === "kiosapi_id");
+    expect(primaryRow).toBeDefined();
+    expect(primaryRow?.status).toBe("failed");
+    expect(primaryRow?.modelId).toBe("MiniMax-H3");
+    expect(primaryRow?.currency).toBe("USD");
+    expect(primaryRow?.actualCost).toBe(0);
+    expect(primaryRow?.providerTaskId).toBeNull();
+    expect(primaryRow?.errorCode).toBe("INSUFFICIENT_BALANCE");
+
+    expect(secondaryRow).toBeDefined();
+    expect(secondaryRow?.id).toBe(result.job.id);
+    expect(secondaryRow?.modelId).toBe("minimax/h3");
+    expect(secondaryRow?.currency).toBe("IDR");
+    expect(secondaryRow?.providerTaskId).toBe("kiosapi-id-job-1");
+  });
+
+  it("8. refuses manual reactivation when GET /v1/models returns HTTP 200 without MiniMax-H3 OR when API key is missing ($0.00 cost, 0 createVideoTask calls)", async () => {
+    await store.saveProviderState(OWNER_UUID, {
+      activeProvider: "kiosapi_id",
+      status: "fallback_active",
+      fallbackReason: "Primary balance exhausted",
+      activatedAt: new Date().toISOString(),
+    });
+
+    const router = new VideoProviderRouter({
+      store,
+      primaryAdapter: mocks.primaryAdapter,
+      secondaryAdapter: mocks.secondaryAdapter,
+      allowPaidVideoGeneration: true,
+    });
+
+    // Case A: HTTP 200 from GET /v1/models, but empty model list (default group token)
+    mocks.setPrimaryVerifyResult({
+      ok: true,
+      provider: "kiosapi",
+      baseUrl: "https://kiosapi.com/v1",
+      configuredModel: "MiniMax-H3",
+      configuredModelFound: false,
+      totalModelsAvailable: 0,
+      availableVideoModels: [],
+      availableImageModels: [],
+      autoGroupImageCapable: false,
+      tokenGroupHint:
+        "KiosAPI returned 0 models for this API key. Create a token specifically in the Video group.",
+      durationMs: 28,
+    });
+
+    const resEmpty = await router.reactivatePrimaryProvider(OWNER_UUID, { ownerConfirmed: true });
+    expect(resEmpty.reactivated).toBe(false);
+    expect(resEmpty.failureReason).toMatch(/Video group|MiniMax-H3/i);
+    expect(resEmpty.providerState.activeProvider).toBe("kiosapi_id");
+    expect(resEmpty.providerState.status).toBe("fallback_active");
+    expect(resEmpty.billedCostUsd).toBe(0);
+    expect(resEmpty.billedCostIdr).toBe(0);
+
+    // Case B: HTTP 200 with other video/image models, but MiniMax-H3 is NOT in availableVideoModels
+    mocks.setPrimaryVerifyResult({
+      ok: true,
+      provider: "kiosapi",
+      baseUrl: "https://kiosapi.com/v1",
+      configuredModel: "MiniMax-H3",
+      configuredModelFound: false,
+      totalModelsAvailable: 2,
+      availableVideoModels: ["wan3-preview"],
+      availableImageModels: ["gpt-image-2"],
+      autoGroupImageCapable: true,
+      tokenGroupHint: null,
+      durationMs: 31,
+    });
+
+    const resWrongModels = await router.reactivatePrimaryProvider(OWNER_UUID, {
+      ownerConfirmed: true,
+    });
+    expect(resWrongModels.reactivated).toBe(false);
+    expect(resWrongModels.failureReason).toMatch(/MiniMax-H3/i);
+    expect(resWrongModels.providerState.activeProvider).toBe("kiosapi_id");
+    expect(resWrongModels.providerState.status).toBe("fallback_active");
+    expect(resWrongModels.billedCostUsd).toBe(0);
+    expect(resWrongModels.billedCostIdr).toBe(0);
+
+    // Case C: Missing MINIMAX_API_KEY (adapter factory throws CONFIG_ERROR)
+    const missingKeyRouter = new VideoProviderRouter({
+      store,
+      primaryAdapter: () => {
+        throw new ProviderError({
+          provider: "kiosapi",
+          code: "CONFIG_ERROR",
+          retryable: false,
+          message: "MINIMAX_API_KEY is not configured in environment variables.",
+        });
+      },
+      secondaryAdapter: mocks.secondaryAdapter,
+      allowPaidVideoGeneration: true,
+    });
+
+    const resMissingKey = await missingKeyRouter.reactivatePrimaryProvider(OWNER_UUID, {
+      ownerConfirmed: true,
+    });
+    expect(resMissingKey.reactivated).toBe(false);
+    expect(resMissingKey.failureReason).toMatch(/MINIMAX_API_KEY/i);
+    expect(resMissingKey.providerState.activeProvider).toBe("kiosapi_id");
+    expect(resMissingKey.billedCostUsd).toBe(0);
+    expect(resMissingKey.billedCostIdr).toBe(0);
+
+    // Strictly ZERO paid createVideoTask calls across all reactivation attempts
+    expect(mocks.calls.primaryCreate).toHaveLength(0);
+    expect(mocks.calls.secondaryCreate).toHaveLength(0);
+  });
+
+  it("9. timeout reconciliation blocks duplicate submission across providers and guarantees zero duplicate billing", async () => {
+    const router = new VideoProviderRouter({
+      store,
+      primaryAdapter: mocks.primaryAdapter,
+      secondaryAdapter: mocks.secondaryAdapter,
+      allowPaidVideoGeneration: true,
+    });
+
+    const key = "reconcile-no-double-bill-001";
+    mocks.setPrimaryCreateImpl(async () => {
+      throw new ProviderError({
+        provider: "kiosapi",
+        code: "TIMEOUT",
+        retryable: true,
+        message: "Gateway timed out after POST /v1/videos was dispatched",
+      });
+    });
+
+    // Initial submit times out -> enters `reconciling`, keeps primary active, ZERO secondary calls
+    await expect(
+      router.submitVideoJob(OWNER_UUID, makeBaseInput({ idempotencyKey: key }))
+    ).rejects.toMatchObject({ code: "TIMEOUT" });
+
+    expect(mocks.calls.primaryCreate).toHaveLength(1);
+    expect(mocks.calls.secondaryCreate).toHaveLength(0);
+
+    // Even if fallback state were later switched by another job, retrying the timed-out idempotencyKey
+    // MUST return the reconciling primary job (reconciliationRequired=true) and NEVER re-submit to Kiosapi.id!
+    await store.saveProviderState(OWNER_UUID, {
+      activeProvider: "kiosapi_id",
+      status: "fallback_active",
+      fallbackReason: "Another job exhausted balance",
+      activatedAt: new Date().toISOString(),
+    });
+
+    const retry = await router.submitVideoJob(OWNER_UUID, makeBaseInput({ idempotencyKey: key }));
+    expect(retry.deduplicated).toBe(true);
+    expect(retry.reconciliationRequired).toBe(true);
+    expect(retry.job.provider).toBe("kiosapi");
+    expect(retry.job.status).toBe("reconciling");
+    expect(mocks.calls.primaryCreate).toHaveLength(1);
+    expect(mocks.calls.secondaryCreate).toHaveLength(0);
+
+    // Attach verified upstream task ID from reconciliation -> poll to completion -> strictly 1 actual billing record
+    const attached = await router.reconcileTimedOutJob(OWNER_UUID, retry.job.id, {
+      outcome: "attach_upstream_task",
+      providerTaskId: "kiosapi-reconciled-task-888",
+    });
+    expect(attached.provider).toBe("kiosapi");
+    expect(attached.providerTaskId).toBe("kiosapi-reconciled-task-888");
+
+    const poll1 = await router.pollVideoJob(OWNER_UUID, attached.id);
+    expect(poll1.providerUsed).toBe("kiosapi");
+    expect(poll1.job.status).toBe("completed");
+    expect(poll1.job.billingRecorded).toBe(true);
+    expect(poll1.job.actualCost).toBe(0.936);
+    expect(poll1.billingRecordedNow).toBe(true);
+
+    // Subsequent poll & duplicate submit produce ZERO additional upstream calls and ZERO extra actual cost rows
+    const poll2 = await router.pollVideoJob(OWNER_UUID, attached.id);
+    expect(poll2.skippedUpstreamPoll).toBe(true);
+    expect(poll2.billingRecordedNow).toBe(false);
+
+    const submitAfterComplete = await router.submitVideoJob(
+      OWNER_UUID,
+      makeBaseInput({ idempotencyKey: key })
+    );
+    expect(submitAfterComplete.deduplicated).toBe(true);
+    expect(submitAfterComplete.job.id).toBe(attached.id);
+    expect(mocks.calls.primaryCreate).toHaveLength(1);
+    expect(mocks.calls.secondaryCreate).toHaveLength(0);
+    expect(mocks.calls.primaryPoll).toEqual(["kiosapi-reconciled-task-888"]);
+
+    const actualRows = store.costRecords.filter(
+      (c) => c.videoProviderJobId === attached.id && c.recordType === "actual"
+    );
+    expect(actualRows).toHaveLength(1);
+    expect(actualRows[0]?.currency).toBe("USD");
+    expect(actualRows[0]?.totalCost).toBe(0.936);
+  });
+});
+
 describe("Phase 3 — Owner-Only Video Provider API Routes & Data API Privilege Enforcement", () => {
   beforeEach(() => {
     apiMockState.sessionUserId = OWNER_UUID;
@@ -1111,6 +1848,9 @@ describe("Phase 3 — Owner-Only Video Provider API Routes & Data API Privilege 
     apiMockState.providerLogs = [];
     apiMockState.authenticatedWriteDenials = [];
     apiMockState.kiosApiVerifyOk = true;
+    apiMockState.kiosApiConfiguredModelFound = true;
+    apiMockState.kiosApiAvailableVideoModels = ["MiniMax-H3"];
+    apiMockState.kiosApiTokenGroupHint = null;
     apiMockState.kiosApiCreateCalls = 0;
   });
 
@@ -1215,5 +1955,37 @@ describe("Phase 3 — Owner-Only Video Provider API Routes & Data API Privilege 
       .insert({ user_id: OWNER_UUID, provider: "kiosapi_id" });
     expect((directJobWrite as { error?: { code?: string } }).error?.code).toBe("42501");
     expect(apiMockState.authenticatedWriteDenials).toHaveLength(2);
+  });
+
+  it("returns HTTP 409 with clear failureReason on POST /reactivate when GET /v1/models returns HTTP 200 without MiniMax-H3", async () => {
+    apiMockState.kiosApiVerifyOk = true;
+    apiMockState.kiosApiConfiguredModelFound = false;
+    apiMockState.kiosApiAvailableVideoModels = [];
+    apiMockState.kiosApiTokenGroupHint =
+      "Model 'MiniMax-H3' is not enabled on this KiosAPI token's group.";
+
+    const res = await postReactivatePrimary(
+      new NextRequest("http://localhost/api/video/provider-state/reactivate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ownerConfirmed: true }),
+      })
+    );
+
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as {
+      reactivated: boolean;
+      failureReason: string | null;
+      billedCostUsd: number;
+      billedCostIdr: number;
+      providerState: { activeProvider: string; status: string };
+    };
+    expect(body.reactivated).toBe(false);
+    expect(body.failureReason).toMatch(/MiniMax-H3/i);
+    expect(body.billedCostUsd).toBe(0);
+    expect(body.billedCostIdr).toBe(0);
+    expect(body.providerState.activeProvider).toBe("kiosapi_id");
+    expect(body.providerState.status).toBe("fallback_active");
+    expect(apiMockState.kiosApiCreateCalls).toBe(0);
   });
 });

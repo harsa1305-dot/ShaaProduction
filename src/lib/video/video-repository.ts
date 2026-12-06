@@ -283,7 +283,8 @@ export class SupabaseVideoRouterStore implements VideoRouterStore {
       .select("*")
       .eq("user_id", userId)
       .eq("idempotency_key", idempotencyKey)
-      .maybeSingle();
+      .order("created_at", { ascending: false })
+      .limit(5);
 
     if (error) {
       throw new ProviderError({
@@ -294,7 +295,14 @@ export class SupabaseVideoRouterStore implements VideoRouterStore {
       });
     }
 
-    return data ? mapVideoJobRow(data as Record<string, unknown>) : null;
+    const rows = Array.isArray(data)
+      ? data.map((row) => mapVideoJobRow(row as Record<string, unknown>))
+      : [];
+    if (rows.length === 0) return null;
+
+    // Prefer active, reconciling, or completed row over an earlier failed primary attempt
+    const activeOrCompleted = rows.find((r) => r.status !== "failed");
+    return activeOrCompleted ?? rows[0] ?? null;
   }
 
   async reserveJob(
@@ -356,9 +364,7 @@ export class SupabaseVideoRouterStore implements VideoRouterStore {
     const admin = this.requireAdmin();
     const payload: Record<string, unknown> = {};
 
-    if (patch.provider !== undefined) payload.provider = patch.provider;
-    if (patch.modelId !== undefined) payload.model_id = patch.modelId;
-    if (patch.currency !== undefined) payload.currency = patch.currency;
+    // provider, model_id, and currency are immutable from creation and never updated here.
     if (patch.providerTaskId !== undefined) payload.provider_task_id = patch.providerTaskId;
     if (patch.status !== undefined) payload.status = patch.status;
     if (patch.estimatedCost !== undefined) payload.estimated_cost = patch.estimatedCost;
@@ -398,11 +404,25 @@ export class SupabaseVideoRouterStore implements VideoRouterStore {
       const admin = createSupabaseAdminClient();
       if (!admin) return;
 
+      // Enforce strict provider-currency pairing before persisting
+      const expectedCurrency: VideoCurrency =
+        entry.provider === "kiosapi_id" ? "IDR" : "USD";
+      if (entry.currency !== expectedCurrency) {
+        throw new ProviderError({
+          provider: entry.provider,
+          code: "VALIDATION_ERROR",
+          retryable: false,
+          message: `Currency mismatch: provider '${entry.provider}' requires '${expectedCurrency}', received '${entry.currency}'.`,
+        });
+      }
+
       const isUsd = entry.currency === "USD";
-      await admin.from("cost_records").insert({
+      const { error } = await admin.from("cost_records").insert({
         user_id: entry.userId,
         project_id: entry.projectId ?? null,
         production_job_id: entry.productionJobId ?? null,
+        video_provider_job_id: entry.videoProviderJobId,
+        billing_idempotency_key: entry.billingIdempotencyKey,
         category: "video_generation",
         record_type: entry.recordType,
         provider: entry.provider,
@@ -416,8 +436,15 @@ export class SupabaseVideoRouterStore implements VideoRouterStore {
         total_cost_idr: isUsd ? 0 : entry.totalCost,
         metadata: entry.metadata ?? {},
       });
-    } catch {
-      // Non-fatal diagnostics guard
+
+      // PostgreSQL unique index 23505 (idx_cost_records_billing_idempotency_unique /
+      // idx_cost_records_one_actual_per_video_job) guarantees idempotent replay without double billing
+      if (error && isUniqueViolation(error)) {
+        return;
+      }
+    } catch (err) {
+      if (err instanceof ProviderError) throw err;
+      // Non-fatal diagnostics guard for pre-migration environments
     }
   }
 
