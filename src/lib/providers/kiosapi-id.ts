@@ -51,6 +51,22 @@ export interface KiosApiIdTierResult {
   durationMs: number;
 }
 
+export interface KiosApiIdUsageEntry {
+  date: string;
+  model: string | null;
+  requests: number;
+  costRupiah: number;
+  tokens: number;
+}
+
+export interface KiosApiIdUsageHistoryResult {
+  days: number;
+  totalRupiah: number;
+  totalRequests: number;
+  entries: KiosApiIdUsageEntry[];
+  durationMs: number;
+}
+
 export interface KiosApiIdVerificationResult {
   ok: boolean;
   provider: "kiosapi_id";
@@ -527,6 +543,125 @@ export class KiosApiIdAdapter {
                 remainingRupiah: Number(raw.next_tier.remaining_rupiah ?? 0),
               }
             : null,
+          durationMs: Date.now() - started,
+        };
+      },
+      { maxAttempts: 2 }
+    );
+  }
+
+  /**
+   * Free read-only usage history check (`GET /v1/pemakaian?hari=N`). Costs Rp 0.
+   * NEVER mutates `media_provider_state` or invokes paid generation.
+   */
+  async getUsageHistory(
+    days = 7,
+    timeoutMs = 15_000
+  ): Promise<KiosApiIdUsageHistoryResult> {
+    const safeDays = Math.max(1, Math.min(90, Math.round(days || 7)));
+    const endpoint = this.url(`/pemakaian?hari=${safeDays}`);
+    const started = Date.now();
+
+    return executeWithRetry(
+      async () => {
+        let response: Response;
+        try {
+          response = await this.fetchImpl(endpoint, {
+            method: "GET",
+            headers: {
+              Authorization: `Bearer ${this.apiKey}`,
+              Accept: "application/json",
+            },
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+        } catch (err) {
+          const isTimeout = err instanceof Error && err.name === "TimeoutError";
+          throw new ProviderError({
+            provider: "kiosapi_id",
+            code: isTimeout ? "TIMEOUT" : "NETWORK_ERROR",
+            endpoint,
+            retryable: true,
+            message:
+              err instanceof Error
+                ? `Kiosapi.id usage history check failed: ${err.message}`
+                : "Kiosapi.id usage history check failed",
+            cause: err,
+          });
+        }
+
+        const bodyText = await response.text();
+        if (!response.ok) {
+          throw mapHttpErrorToProviderError({
+            provider: "kiosapi_id",
+            status: response.status,
+            bodyText,
+            endpoint,
+            retryAfterHeader: response.headers.get("retry-after"),
+          });
+        }
+
+        const raw = JSON.parse(bodyText) as Record<string, unknown>;
+        const rawList = Array.isArray(raw.data)
+          ? raw.data
+          : Array.isArray(raw.items)
+            ? raw.items
+            : Array.isArray(raw.daily)
+              ? raw.daily
+              : Array.isArray(raw.pemakaian)
+                ? raw.pemakaian
+                : Array.isArray(raw.usage)
+                  ? raw.usage
+                  : [];
+
+        const entries: KiosApiIdUsageEntry[] = rawList
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+          .map((item) => ({
+            date: String(item.date ?? item.tanggal ?? item.day ?? item.period ?? "—"),
+            model:
+              typeof item.model === "string"
+                ? item.model
+                : typeof item.model_id === "string"
+                  ? item.model_id
+                  : null,
+            requests: Math.max(
+              0,
+              Math.round(Number(item.requests ?? item.request_count ?? item.jumlah ?? item.count ?? 0) || 0)
+            ),
+            costRupiah: Math.max(
+              0,
+              Number(
+                item.cost_rupiah ??
+                  item.spend_rupiah ??
+                  item.total_rupiah ??
+                  item.biaya_rupiah ??
+                  item.amount_idr ??
+                  0
+              ) || 0
+            ),
+            tokens: Math.max(
+              0,
+              Math.round(Number(item.tokens ?? item.total_tokens ?? 0) || 0)
+            ),
+          }));
+
+        const summedRupiah = entries.reduce((acc, e) => acc + e.costRupiah, 0);
+        const summedReq = entries.reduce((acc, e) => acc + e.requests, 0);
+        const explicitTotalRupiah = Number(
+          raw.total_rupiah ?? raw.total_spend_rupiah ?? raw.total_cost_rupiah ?? Number.NaN
+        );
+        const explicitTotalReq = Number(
+          raw.total_requests ?? raw.total_count ?? Number.NaN
+        );
+
+        return {
+          days: safeDays,
+          totalRupiah: Number.isFinite(explicitTotalRupiah)
+            ? explicitTotalRupiah
+            : Math.round(summedRupiah * 100) / 100,
+          totalRequests: Number.isFinite(explicitTotalReq)
+            ? Math.round(explicitTotalReq)
+            : summedReq,
+          entries,
           durationMs: Date.now() - started,
         };
       },

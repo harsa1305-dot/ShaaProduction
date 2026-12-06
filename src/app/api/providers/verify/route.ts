@@ -1,19 +1,25 @@
 import { NextResponse } from "next/server";
-import { getStudioConfigStatus, PROVIDER_ENDPOINTS } from "@/lib/env";
+import {
+  classifyProviderConnectionStatus,
+  getStudioConfigStatus,
+  PROVIDER_ENDPOINTS,
+} from "@/lib/env";
 import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
 import {
   createKiosApiAdapter,
+  createKiosApiIdAdapter,
   createSumopodAdapter,
   getAudioCapabilityStatus,
   recordProviderLog,
+  type KiosApiIdVerificationResult,
   type KiosApiVerificationResult,
   type SumopodVerificationResult,
 } from "@/lib/providers";
 
 /**
  * Owner-only FREE provider connectivity & model ID verification endpoint.
- * Calls ONLY `GET /v1/models` on Sumopod and KiosAPI — NEVER invokes chat completions,
- * image generation, or video generation ($0.00 cost).
+ * Calls ONLY read-only `GET /v1/models` (plus `GET /v1/saldo` & `GET /v1/tier` on Kiosapi.id)
+ * — NEVER invokes chat completions, image generation, TTS, or video generation ($0.00 / Rp 0).
  */
 export async function POST() {
   const auth = await requireVerifiedOwnerApi();
@@ -36,7 +42,7 @@ export async function POST() {
       durationMs: 0,
       error: {
         code: "CONFIG_ERROR",
-        message: "DEEPSEEK_API_KEY or DEEPSEEK_MODEL is missing in .env.local.",
+        message: "DEEPSEEK_API_KEY or DEEPSEEK_MODEL is missing in environment.",
         httpStatus: null,
       },
     };
@@ -77,7 +83,7 @@ export async function POST() {
       durationMs: 0,
       error: {
         code: "CONFIG_ERROR",
-        message: "MINIMAX_API_KEY or MINIMAX_MODEL is missing in .env.local.",
+        message: "MINIMAX_API_KEY or MINIMAX_MODEL is missing in environment.",
         httpStatus: null,
       },
     };
@@ -103,11 +109,94 @@ export async function POST() {
     });
   }
 
+  let kiosapiIdResult: KiosApiIdVerificationResult;
+  if (!envStatus.kiosapiIdReady) {
+    kiosapiIdResult = {
+      ok: false,
+      provider: "kiosapi_id",
+      baseUrl: envStatus.endpoints.kiosapiIdBaseUrl,
+      role: { voiceEngine: "primary", videoEngine: "secondary_fallback" },
+      totalModelsAvailable: 0,
+      ttsModels: {
+        turboId: "minimax/speech-2.8-turbo",
+        turboFound: false,
+        turboHealth: null,
+        hdId: "minimax/speech-2.8-hd",
+        hdFound: false,
+        hdHealth: null,
+      },
+      videoModels: {
+        t2vId: "minimax/h3",
+        t2vFound: false,
+        t2vOptions: [],
+        t2vHealth: null,
+        i2vId: "minimax/h3-i2v",
+        i2vFound: false,
+        i2vOptions: [],
+        i2vHealth: null,
+      },
+      verifiedIndonesianPresetsCount: 16,
+      balance: null,
+      tier: null,
+      durationMs: 0,
+      error: {
+        code: "CONFIG_ERROR",
+        message: envStatus.kiosapiIdDiagnosis.summary,
+        httpStatus: null,
+      },
+    };
+  } else {
+    const adapter = createKiosApiIdAdapter();
+    kiosapiIdResult = await adapter.verifyConnection();
+    await recordProviderLog({
+      userId: ownerId,
+      provider: "kiosapi_id",
+      endpoint: PROVIDER_ENDPOINTS.kiosapiId.models,
+      httpMethod: "GET",
+      httpStatus: kiosapiIdResult.ok ? 200 : kiosapiIdResult.error?.httpStatus ?? null,
+      modelId: kiosapiIdResult.videoModels.t2vId,
+      durationMs: kiosapiIdResult.durationMs,
+      success: kiosapiIdResult.ok,
+      errorMessage: kiosapiIdResult.error?.message ?? null,
+      metadata: {
+        checkType: "free_models_saldo_tier",
+        totalModelsAvailable: kiosapiIdResult.totalModelsAvailable,
+      },
+    });
+  }
+
   return NextResponse.json({
     verifiedAt: new Date().toISOString(),
     billedCostUsd: 0,
+    billedCostIdr: 0,
+    runtimeEnvironment: envStatus.runtimeEnvironment,
+    connectionStatuses: {
+      sumopod: classifyProviderConnectionStatus({
+        configured: envStatus.deepseekReady,
+        verifiedAttempted: envStatus.deepseekReady,
+        ok: sumopodResult.ok,
+        httpStatus: sumopodResult.error?.httpStatus,
+        errorCode: sumopodResult.error?.code,
+      }),
+      kiosapi: classifyProviderConnectionStatus({
+        configured: envStatus.minimaxReady,
+        verifiedAttempted: envStatus.minimaxReady,
+        ok: kiosapiResult.ok,
+        httpStatus: kiosapiResult.error?.httpStatus,
+        errorCode: kiosapiResult.error?.code,
+      }),
+      kiosapi_id: classifyProviderConnectionStatus({
+        configured: envStatus.kiosapiIdReady,
+        verifiedAttempted: envStatus.kiosapiIdReady,
+        ok: kiosapiIdResult.ok,
+        httpStatus: kiosapiIdResult.error?.httpStatus,
+        errorCode: kiosapiIdResult.error?.code,
+      }),
+    },
+    kiosapiIdDiagnosis: envStatus.kiosapiIdDiagnosis,
     sumopod: sumopodResult,
     kiosapi: kiosapiResult,
+    kiosapiId: kiosapiIdResult,
     audioCapabilities: getAudioCapabilityStatus(),
   });
 }

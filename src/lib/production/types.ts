@@ -3,6 +3,9 @@ import type { MascotSlug } from "@/lib/mascots/official-mascots";
 import type {
   KiosApiIdTtsModelId,
   TargetExportResolution,
+  VideoConversionMethod,
+  VideoConversionType,
+  VideoGenerationResolution,
 } from "@/lib/providers/cost-calculator";
 import { PAID_VIDEO_GENERATION_ENABLED, type VideoProviderId } from "@/lib/video/types";
 import { PAID_VOICE_GENERATION_ENABLED } from "@/lib/voice/presets";
@@ -135,8 +138,15 @@ export interface PlannedClipSpec {
  */
 export interface DualCurrencyProductionEstimate {
   exportResolution: TargetExportResolution;
+  /** Explicit AI generation resolution (`768P` | `2K`), identical to `nativeResolution`. */
+  generationResolution: VideoGenerationResolution;
   nativeResolution: "768P" | "2K";
   kiosApiIdOption: "768p" | "2k";
+  conversionType: VideoConversionType;
+  conversionMethod: VideoConversionMethod;
+  conversionLabel: string;
+  isUpscaled: boolean;
+  scalingMethod: "lanczos";
   resolutionDisclosure: string;
   totalDurationSeconds: number;
   clipCount: number;
@@ -165,6 +175,9 @@ export interface DualCurrencyProductionEstimate {
     subtotalWhenFallbackActiveIdr: number;
     currency: "IDR";
   };
+  /** Always false: primary USD and fallback IDR are alternative routing scenarios, NEVER summed. */
+  scenariosSummed: false;
+  costScenariosNote: string;
   exchangeRateNote: string;
 }
 
@@ -429,6 +442,7 @@ export interface ProductionRoomSnapshot {
     title: string;
     stage: string;
     episodeNumber: number | null;
+    generationResolution: VideoGenerationResolution;
     targetResolution: TargetExportResolution;
     targetDurationSeconds: number;
   }>;
@@ -442,9 +456,13 @@ export interface ProductionRoomSnapshot {
     storySummary: string;
     genres: string[];
     platform: string;
-    presenterSlug: MascotSlug;
+    /** Optional presenter mascot slug (`null` = tanpa presenter / ensemble cast). */
+    presenterSlug: MascotSlug | null;
+    /** Selected main cast slugs for this project (multi-character support). */
+    mainCastSlugs?: string[];
     dialogueLanguage: ProductionLanguage;
     aspectRatio: ProductionAspectRatio;
+    generationResolution?: VideoGenerationResolution;
     targetResolution: TargetExportResolution;
     targetDurationSeconds: number;
   } | null;

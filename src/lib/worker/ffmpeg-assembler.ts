@@ -49,10 +49,16 @@ export function buildHonestResolutionDisclosure(
   fps: number
 ): string {
   if (nativeResolution === "2K" && exportResolution === "1080p") {
-    return `Source ${nativeResolution} downscaled to ${exportResolution} @ ${fps} FPS (NOT claimed as native 1080p source).`;
+    return `Downscaled 1080P — Native Source 2K (${nativeResolution} downscaled to ${exportResolution} @ ${fps} FPS via Lanczos; NOT claimed as native 1080p source).`;
   }
   if (nativeResolution === "768P" && exportResolution === "720p") {
-    return `Source ${nativeResolution} downscaled to ${exportResolution} @ ${fps} FPS (NOT claimed as native 720p source).`;
+    return `Downscaled 720P — Native Source 768P (${nativeResolution} downscaled to ${exportResolution} @ ${fps} FPS via Lanczos; NOT claimed as native 720p source).`;
+  }
+  if (nativeResolution === "768P" && exportResolution === "1080p") {
+    return `Upscaled 1080P — Native Source 768P (${nativeResolution} upscaled to ${exportResolution} @ ${fps} FPS via Lanczos; NOT claimed as native 1080p source).`;
+  }
+  if (nativeResolution === "2K" && exportResolution === "720p") {
+    return `Downscaled 720P — Native Source 2K (${nativeResolution} downscaled to ${exportResolution} @ ${fps} FPS via Lanczos; NOT claimed as native 720p source).`;
   }
   return `Source ${nativeResolution} converted to ${exportResolution} @ ${fps} FPS (honest resolution disclosure: source is ${nativeResolution}, not native ${exportResolution}).`;
 }

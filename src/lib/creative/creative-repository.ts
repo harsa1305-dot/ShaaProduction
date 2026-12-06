@@ -1,43 +1,88 @@
 import { getDeepSeekConfig, sanitizeSecrets } from "@/lib/env";
-import type { MascotSlug } from "@/lib/mascots/official-mascots";
+import {
+  getOfficialMascot,
+  OFFICIAL_MASCOTS,
+  type MascotSlug,
+} from "@/lib/mascots/official-mascots";
 import {
   estimatePhase4ProductionCosts,
   planEpisodeClips,
 } from "@/lib/production/clip-planner";
 import type { CreativeSceneInput } from "@/lib/production/types";
+import {
+  normalizeGenerationResolution,
+  type VideoGenerationResolution,
+} from "@/lib/providers/cost-calculator";
 import { ProviderError } from "@/lib/providers/errors";
 import {
   createSupabaseAdminClient,
   createSupabaseServerClient,
 } from "@/lib/supabase/server";
+import { getOfficialMascotsWithReferences } from "@/lib/supabase/studio-service";
 import type { DeepSeekCompletionResult } from "@/lib/providers/sumopod-deepseek";
-import type {
-  CharacterBibleRecord,
-  CreateProjectInput,
-  CreativeReviewSnapshot,
-  EnvironmentRecord,
-  ProjectSummaryRecord,
-  ResearchSourceRecord,
-  SceneWithStoryboardsRecord,
-  ScriptRecord,
-  SeriesSummaryRecord,
-  StageApprovalSummary,
-  StructuredStoryOutput,
+import type { MediaProviderStatus, VideoProviderId } from "@/lib/video/types";
+import { loadVoiceStudioState } from "@/lib/voice/voice-repository";
+import {
+  resolveEffectiveCastSelection,
+  type CharacterBibleRecord,
+  type CreateProjectInput,
+  type CreativeReviewSnapshot,
+  type EnvironmentRecord,
+  type ProjectCastMemberRecord,
+  type ProjectSummaryRecord,
+  type ResearchSourceRecord,
+  type SceneCharacterAssignment,
+  type SceneWithStoryboardsRecord,
+  type ScriptRecord,
+  type SelectableCharacterCardData,
+  type SeriesSummaryRecord,
+  type StageApprovalSummary,
+  type StructuredStoryOutput,
+  type UpdateProjectCastInput,
+  type UpdateSceneCharacterAssignmentsInput,
 } from "./types";
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function isMissingGenerationSourceColumnError(
+function isMissingColumnError(
+  err: { code?: unknown; message?: unknown } | null,
+  columnPattern?: RegExp
+): boolean {
+  if (!err) return false;
+  const code = typeof err.code === "string" ? err.code : "";
+  const msg = typeof err.message === "string" ? err.message : "";
+  const isMissing = code === "42703" || code === "PGRST204";
+  if (!isMissing) return false;
+  return columnPattern ? columnPattern.test(msg) : true;
+}
+
+function isMissingTableError(
   err: { code?: unknown; message?: unknown } | null
 ): boolean {
   if (!err) return false;
   const code = typeof err.code === "string" ? err.code : "";
   const msg = typeof err.message === "string" ? err.message : "";
   return (
-    (code === "42703" || code === "PGRST204") &&
-    /generation_source/i.test(msg)
+    code === "42P01" ||
+    code === "PGRST205" ||
+    /does not exist|could not find the table/i.test(msg)
   );
+}
+
+function isNotNullPresenterError(
+  err: { code?: unknown; message?: unknown } | null
+): boolean {
+  if (!err) return false;
+  const code = typeof err.code === "string" ? err.code : "";
+  const msg = typeof err.message === "string" ? err.message : "";
+  return code === "23502" && /presenter_slug/i.test(msg);
+}
+
+function isMissingGenerationSourceColumnError(
+  err: { code?: unknown; message?: unknown } | null
+): boolean {
+  return isMissingColumnError(err, /generation_source/i);
 }
 
 function toNum(v: unknown, fb = 0): number {
@@ -45,12 +90,19 @@ function toNum(v: unknown, fb = 0): number {
   return Number.isFinite(n) ? n : fb;
 }
 
-function asMascot(v: unknown): MascotSlug {
-  if (v === "vara" || v === "yuji") return v;
-  return "neoz";
+function asOptionalMascot(v: unknown): MascotSlug | null {
+  if (v === "neoz" || v === "vara" || v === "yuji") return v;
+  return null;
+}
+
+function asPackaging(v: unknown): Record<string, unknown> {
+  return v && typeof v === "object" && !Array.isArray(v)
+    ? (v as Record<string, unknown>)
+    : {};
 }
 
 function mapSeriesRow(r: Record<string, unknown>): SeriesSummaryRecord {
+  const exportRes = r.target_resolution === "720p" ? "720p" : "1080p";
   return {
     id: String(r.id ?? ""),
     title: String(r.title ?? ""),
@@ -64,10 +116,14 @@ function mapSeriesRow(r: Record<string, unknown>): SeriesSummaryRecord {
       r.status === "active" || r.status === "completed" || r.status === "archived"
         ? r.status
         : "draft",
-    presenterSlug: asMascot(r.presenter_slug),
+    presenterSlug: asOptionalMascot(r.presenter_slug),
     dialogueLanguage: r.dialogue_language === "en" ? "en" : "id",
     aspectRatio: r.aspect_ratio === "9:16" ? "9:16" : "16:9",
-    targetResolution: r.target_resolution === "720p" ? "720p" : "1080p",
+    generationResolution: normalizeGenerationResolution(
+      r.generation_resolution,
+      exportRes
+    ),
+    targetResolution: exportRes,
     endingType: r.ending_type === "open" ? "open" : "complete",
   };
 }
@@ -84,6 +140,31 @@ function mapProjectRow(
   const seriesId = typeof r.series_id === "string" ? r.series_id : null;
   const ep = episodeByProjectMap?.get(id);
   const nowIso = new Date().toISOString();
+  const pkg = asPackaging(r.packaging);
+  const exportRes = r.target_resolution === "720p" ? "720p" : "1080p";
+  const generationResolution: VideoGenerationResolution = normalizeGenerationResolution(
+    r.generation_resolution ?? pkg.generationResolution,
+    exportRes
+  );
+  const noPresenter = pkg.presenterMode === "none" || pkg.presenterSlug === null;
+  const rawPresenter = noPresenter ? null : asOptionalMascot(r.presenter_slug);
+  const rawMainCast =
+    Array.isArray(r.main_cast_slugs) && r.main_cast_slugs.length > 0
+      ? r.main_cast_slugs.map((v) => String(v).trim().toLowerCase()).filter(Boolean)
+      : Array.isArray(pkg.mainCastSlugs) && pkg.mainCastSlugs.length > 0
+        ? pkg.mainCastSlugs.map((v) => String(v).trim().toLowerCase()).filter(Boolean)
+        : [rawPresenter ?? "neoz"];
+  const mainCastSlugs = [...new Set(rawMainCast)];
+  const lockedCharacterSlugs = Array.isArray(pkg.lockedCharacterSlugs)
+    ? [
+        ...new Set(
+          pkg.lockedCharacterSlugs
+            .map((v) => String(v).trim().toLowerCase())
+            .filter(Boolean)
+        ),
+      ]
+    : [];
+
   return {
     id,
     seriesId,
@@ -101,10 +182,13 @@ function mapProjectRow(
       r.platform === "youtube_teaser"
         ? r.platform
         : "youtube",
-    presenterSlug: asMascot(r.presenter_slug),
+    presenterSlug: rawPresenter,
+    mainCastSlugs,
+    lockedCharacterSlugs,
     dialogueLanguage: r.dialogue_language === "en" ? "en" : "id",
     aspectRatio: r.aspect_ratio === "9:16" ? "9:16" : "16:9",
-    targetResolution: r.target_resolution === "720p" ? "720p" : "1080p",
+    generationResolution,
+    targetResolution: exportRes,
     targetDurationSeconds: Math.max(4, Math.round(toNum(r.target_duration_seconds, 24))),
     endingType: r.ending_type === "open" ? "open" : "complete",
     stage: String(r.stage ?? "create"),
@@ -148,10 +232,11 @@ export interface CreativeStore {
   recordCharacterDesignApproval(params: {
     ownerId: string;
     projectId: string;
-    characterId: string;
+    characterId?: string;
+    characterSlug?: string;
     decision: "approved" | "revision_requested";
     feedbackNotes: string;
-  }): Promise<{ approval: StageApprovalSummary; characterLocked: boolean }>;
+  }): Promise<{ approval: StageApprovalSummary; characterLocked: boolean; lockedCharacterSlugs?: string[] }>;
 }
 
 /**
@@ -177,6 +262,31 @@ export class SupabaseCreativeStore implements CreativeStore {
     input: CreateProjectInput
   ): Promise<{ project: ProjectSummaryRecord; seriesId: string; episodeId: string }> {
     const admin = this.requireAdmin();
+
+    const { presenterSlug, mainCastSlugs } = resolveEffectiveCastSelection({
+      presenterSlug: input.presenterSlug,
+      mainCastSlugs: input.mainCastSlugs,
+    });
+    const generationResolution: VideoGenerationResolution = normalizeGenerationResolution(
+      input.generationResolution,
+      input.targetResolution
+    );
+    const initialLockedSlugs = Array.isArray(input.lockedCharacterSlugs)
+      ? [
+          ...new Set(
+            input.lockedCharacterSlugs
+              .map((s) => s.trim().toLowerCase())
+              .filter((s) => mainCastSlugs.includes(s) || s === presenterSlug)
+          ),
+        ]
+      : [];
+    // Bridge presenter column for pre-000008 databases where `presenter_slug` is still NOT NULL
+    const legacyFallbackPresenter: MascotSlug =
+      presenterSlug ??
+      (mainCastSlugs.find((s) => s === "neoz" || s === "vara" || s === "yuji") as
+        | MascotSlug
+        | undefined) ??
+      "neoz";
 
     // 1. Resolve or create series (honors `idx_series_one_active_per_user`)
     let seriesId = input.existingSeriesId ?? null;
@@ -214,27 +324,46 @@ export class SupabaseCreativeStore implements CreativeStore {
             ? "short"
             : "youtube";
 
-      const { data: insertedSeries, error: insSeriesErr } = await admin
+      const baseSeriesInsert = {
+        user_id: ownerId,
+        title: seriesTitle,
+        content_type: input.contentType,
+        platform: seriesPlatform,
+        genres: input.genres,
+        target_episodes:
+          seriesPlatform === "tiktok"
+            ? Math.min(5, input.targetEpisodes)
+            : input.targetEpisodes,
+        ending_type: input.endingType,
+        presenter_slug: presenterSlug,
+        dialogue_language: input.dialogueLanguage,
+        aspect_ratio: input.aspectRatio,
+        target_resolution: input.targetResolution,
+        status: hasActiveSeries ? "draft" : "active",
+      };
+
+      let { data: insertedSeries, error: insSeriesErr } = await admin
         .from("series")
-        .insert({
-          user_id: ownerId,
-          title: seriesTitle,
-          content_type: input.contentType,
-          platform: seriesPlatform,
-          genres: input.genres,
-          target_episodes:
-            seriesPlatform === "tiktok"
-              ? Math.min(5, input.targetEpisodes)
-              : input.targetEpisodes,
-          ending_type: input.endingType,
-          presenter_slug: input.presenterSlug,
-          dialogue_language: input.dialogueLanguage,
-          aspect_ratio: input.aspectRatio,
-          target_resolution: input.targetResolution,
-          status: hasActiveSeries ? "draft" : "active",
-        })
+        .insert({ ...baseSeriesInsert, generation_resolution: generationResolution })
         .select("id, title")
         .single();
+
+      if (
+        insSeriesErr &&
+        (isMissingColumnError(insSeriesErr, /generation_resolution/i) ||
+          isNotNullPresenterError(insSeriesErr))
+      ) {
+        const retry = await admin
+          .from("series")
+          .insert({
+            ...baseSeriesInsert,
+            presenter_slug: presenterSlug ?? legacyFallbackPresenter,
+          })
+          .select("id, title")
+          .single();
+        insertedSeries = retry.data;
+        insSeriesErr = retry.error;
+      }
 
       if (insSeriesErr || !insertedSeries) {
         throw new ProviderError({
@@ -248,27 +377,59 @@ export class SupabaseCreativeStore implements CreativeStore {
       seriesTitle = String(insertedSeries.title);
     }
 
-    // 2. Create project row
-    const { data: projRow, error: projErr } = await admin
+    // 2. Create project row (with JSONB bridge for pre-000008 databases)
+    const initialPackaging = {
+      generationResolution,
+      presenterMode: presenterSlug === null ? "none" : "mascot",
+      presenterSlug,
+      mainCastSlugs,
+      lockedCharacterSlugs: initialLockedSlugs,
+    };
+
+    const baseProjectInsert = {
+      user_id: ownerId,
+      series_id: seriesId,
+      title: input.title.trim(),
+      idea_prompt: input.ideaPrompt.trim(),
+      content_type: input.contentType,
+      genres: input.genres,
+      platform: input.platform,
+      presenter_slug: presenterSlug,
+      dialogue_language: input.dialogueLanguage,
+      aspect_ratio: input.aspectRatio,
+      target_resolution: input.targetResolution,
+      target_duration_seconds: input.targetDurationSeconds,
+      ending_type: input.endingType,
+      stage: "create",
+      packaging: initialPackaging,
+    };
+
+    let { data: projRow, error: projErr } = await admin
       .from("projects")
       .insert({
-        user_id: ownerId,
-        series_id: seriesId,
-        title: input.title.trim(),
-        idea_prompt: input.ideaPrompt.trim(),
-        content_type: input.contentType,
-        genres: input.genres,
-        platform: input.platform,
-        presenter_slug: input.presenterSlug,
-        dialogue_language: input.dialogueLanguage,
-        aspect_ratio: input.aspectRatio,
-        target_resolution: input.targetResolution,
-        target_duration_seconds: input.targetDurationSeconds,
-        ending_type: input.endingType,
-        stage: "create",
+        ...baseProjectInsert,
+        generation_resolution: generationResolution,
+        main_cast_slugs: mainCastSlugs,
       })
       .select("*")
       .single();
+
+    if (
+      projErr &&
+      (isMissingColumnError(projErr, /generation_resolution|main_cast_slugs/i) ||
+        isNotNullPresenterError(projErr))
+    ) {
+      const retry = await admin
+        .from("projects")
+        .insert({
+          ...baseProjectInsert,
+          presenter_slug: presenterSlug ?? legacyFallbackPresenter,
+        })
+        .select("*")
+        .single();
+      projRow = retry.data;
+      projErr = retry.error;
+    }
 
     if (projErr || !projRow) {
       throw new ProviderError({
@@ -280,6 +441,29 @@ export class SupabaseCreativeStore implements CreativeStore {
     }
 
     const projectId = String(projRow.id);
+
+    // 2b. Sync normalized `project_cast_members` when migration 000008 is applied (best-effort pre-migration)
+    const nowIso = new Date().toISOString();
+    const castTable = admin.from("project_cast_members");
+    if (castTable && typeof castTable.upsert === "function") {
+      const { error: castSyncErr } = await castTable.upsert(
+        mainCastSlugs.map((slug, idx) => ({
+          user_id: ownerId,
+          project_id: projectId,
+          character_slug: slug,
+          role: idx === 0 ? "lead" : "supporting",
+          is_presenter: presenterSlug === slug,
+          identity_locked: initialLockedSlugs.includes(slug),
+          locked_at: initialLockedSlugs.includes(slug) ? nowIso : null,
+        })),
+        { onConflict: "project_id,character_slug" }
+      );
+      if (castSyncErr && !isMissingTableError(castSyncErr)) {
+        console.warn(
+          `[SHAA Cast] Non-fatal project_cast_members sync warning: ${sanitizeSecrets(castSyncErr.message)}`
+        );
+      }
+    }
 
     // 3. Create episode row linked to series & project
     const epTitle = input.episodeTitle?.trim() || `Episode ${input.episodeNumber}: ${input.title.trim()}`;
@@ -626,6 +810,7 @@ export class SupabaseCreativeStore implements CreativeStore {
             ...scene.actingDirection,
             subtitleDirection: scene.subtitleDirection,
             characterSlugs: scene.characterSlugs,
+            characterAssignments: scene.characterAssignments ?? [],
             environmentName: scene.environmentName,
           },
           dialogue_lines: scene.dialogueLines,
@@ -661,15 +846,60 @@ export class SupabaseCreativeStore implements CreativeStore {
         );
         if (!sbErr) storyboardsSaved += scene.storyboards.length;
       }
+
+      // Sync normalized `scene_character_assignments` when migration 000008 is present
+      const sceneAssignments =
+        scene.characterAssignments && scene.characterAssignments.length > 0
+          ? scene.characterAssignments
+          : scene.characterSlugs.map((slug, sIdx) => ({
+              characterSlug: slug,
+              role: sIdx === 0 ? "lead" : "supporting",
+              actingNotes: "",
+              interactionNotes: "",
+            }));
+      const assignTable = admin.from("scene_character_assignments");
+      if (sceneAssignments.length > 0 && assignTable && typeof assignTable.upsert === "function") {
+        const { error: assignErr } = await assignTable.upsert(
+          sceneAssignments.map((a) => ({
+            user_id: ownerId,
+            project_id: project.id,
+            scene_id: String(sceneRow.id),
+            character_slug: a.characterSlug.toLowerCase(),
+            scene_role: a.role ?? "supporting",
+            acting_direction: a.actingNotes ?? "",
+            interaction_notes: a.interactionNotes ?? "",
+          })),
+          { onConflict: "scene_id,character_slug" }
+        );
+        if (assignErr && !isMissingTableError(assignErr)) {
+          console.warn(
+            `[SHAA SceneAssign] Non-fatal warning: ${sanitizeSecrets(assignErr.message)}`
+          );
+        }
+      }
     }
 
-    // 6. Update project stage & episode synopsis + generationSource badge inside packaging JSON
+    // 6. Update project stage & episode synopsis while PRESERVING packaging resolution & cast metadata!
+    const { presenterSlug: preservedPresenter, mainCastSlugs: preservedCast } =
+      resolveEffectiveCastSelection({
+        presenterSlug: project.presenterSlug,
+        mainCastSlugs: project.mainCastSlugs,
+      });
+    const preservedGenRes = normalizeGenerationResolution(
+      project.generationResolution,
+      project.targetResolution
+    );
     await Promise.all([
       admin
         .from("projects")
         .update({
           stage: "approval_1",
           packaging: {
+            generationResolution: preservedGenRes,
+            presenterMode: preservedPresenter === null ? "none" : "mascot",
+            presenterSlug: preservedPresenter,
+            mainCastSlugs: preservedCast,
+            lockedCharacterSlugs: project.lockedCharacterSlugs ?? [],
             lastScriptVersion: nextVersion,
             lastGenerationSource: generationSource,
             synopsis: story.synopsis,
@@ -823,16 +1053,21 @@ export class SupabaseCreativeStore implements CreativeStore {
   async recordCharacterDesignApproval(params: {
     ownerId: string;
     projectId: string;
-    characterId: string;
+    characterId?: string;
+    characterSlug?: string;
     decision: "approved" | "revision_requested";
     feedbackNotes: string;
-  }): Promise<{ approval: StageApprovalSummary; characterLocked: boolean }> {
+  }): Promise<{
+    approval: StageApprovalSummary;
+    characterLocked: boolean;
+    lockedCharacterSlugs: string[];
+  }> {
     const admin = this.requireAdmin();
     const nowIso = new Date().toISOString();
 
     const { data: projRow, error: projErr } = await admin
       .from("projects")
-      .select("id, series_id")
+      .select("id, series_id, packaging")
       .eq("user_id", params.ownerId)
       .eq("id", params.projectId)
       .maybeSingle();
@@ -846,33 +1081,72 @@ export class SupabaseCreativeStore implements CreativeStore {
       });
     }
 
-    const { data: charRow, error: charErr } = await admin
-      .from("characters")
-      .select("id, series_id, is_official_mascot, slug")
-      .eq("user_id", params.ownerId)
-      .eq("id", params.characterId)
-      .maybeSingle();
+    const pkg = asPackaging(projRow.packaging);
+    const existingLocks = new Set<string>(
+      Array.isArray(pkg.lockedCharacterSlugs)
+        ? pkg.lockedCharacterSlugs.map((s) => String(s).trim().toLowerCase()).filter(Boolean)
+        : []
+    );
 
-    if (charErr || !charRow) {
+    let charRow: Record<string, unknown> | null = null;
+    if (params.characterId) {
+      const { data, error: charErr } = await admin
+        .from("characters")
+        .select("id, series_id, is_official_mascot, slug")
+        .eq("user_id", params.ownerId)
+        .eq("id", params.characterId)
+        .maybeSingle();
+      if (charErr || !data) {
+        throw new ProviderError({
+          provider: "supabase",
+          code: "VALIDATION_ERROR",
+          retryable: false,
+          message: "Character not found for verified studio owner.",
+        });
+      }
+      charRow = data as Record<string, unknown>;
+    } else if (params.characterSlug) {
+      const targetSlug = params.characterSlug.trim().toLowerCase();
+      const { data } = await admin
+        .from("characters")
+        .select("id, series_id, is_official_mascot, slug")
+        .eq("user_id", params.ownerId)
+        .eq("slug", targetSlug)
+        .limit(1)
+        .maybeSingle();
+      charRow = (data as Record<string, unknown> | null) ?? null;
+    }
+
+    const resolvedSlug = String(
+      charRow?.slug ?? params.characterSlug ?? ""
+    )
+      .trim()
+      .toLowerCase();
+    if (!resolvedSlug) {
       throw new ProviderError({
         provider: "supabase",
         code: "VALIDATION_ERROR",
         retryable: false,
-        message: "Character not found for verified studio owner.",
+        message: "Character slug or ID is required.",
       });
     }
 
-    const isOfficial = Boolean(charRow.is_official_mascot);
+    const isOfficial =
+      Boolean(charRow?.is_official_mascot) ||
+      resolvedSlug === "neoz" ||
+      resolvedSlug === "vara" ||
+      resolvedSlug === "yuji";
+
     if (isOfficial && params.decision === "revision_requested") {
       throw new ProviderError({
         provider: "supabase",
         code: "VALIDATION_ERROR",
         retryable: false,
-        message: `Official mascot '${String(charRow.slug)}' has an immutable canonical identity and cannot be set to revision_requested.`,
+        message: `Official mascot '${resolvedSlug}' has an immutable canonical identity and cannot be set to revision_requested.`,
       });
     }
 
-    if (!isOfficial) {
+    if (charRow && !isOfficial) {
       const projSeriesId = typeof projRow.series_id === "string" ? projRow.series_id : null;
       const charSeriesId = typeof charRow.series_id === "string" ? charRow.series_id : null;
       if (!projSeriesId || !charSeriesId || projSeriesId !== charSeriesId) {
@@ -886,23 +1160,63 @@ export class SupabaseCreativeStore implements CreativeStore {
     }
 
     const lockNow = params.decision === "approved" || isOfficial;
-    const { error: charUpdateErr } = await admin
-      .from("characters")
+    const resolvedCharId = typeof charRow?.id === "string" ? charRow.id : null;
+
+    if (resolvedCharId) {
+      const { error: charUpdateErr } = await admin
+        .from("characters")
+        .update({
+          design_status: isOfficial ? "approved" : params.decision,
+          identity_locked: lockNow,
+          locked_at: lockNow ? nowIso : null,
+        })
+        .eq("user_id", params.ownerId)
+        .eq("id", resolvedCharId);
+
+      if (charUpdateErr) {
+        throw new ProviderError({
+          provider: "supabase",
+          code: "UNKNOWN_ERROR",
+          retryable: false,
+          message: `Failed to update character approval lock: ${sanitizeSecrets(charUpdateErr.message)}`,
+        });
+      }
+    }
+
+    // Independent per-character project identity lock (NEVER auto-locks other unselected characters!)
+    if (lockNow) {
+      existingLocks.add(resolvedSlug);
+    } else {
+      existingLocks.delete(resolvedSlug);
+    }
+    const lockedCharacterSlugs = [...existingLocks];
+
+    await admin
+      .from("projects")
       .update({
-        design_status: isOfficial ? "approved" : params.decision,
-        identity_locked: lockNow,
-        locked_at: lockNow ? nowIso : null,
+        packaging: {
+          ...pkg,
+          lockedCharacterSlugs,
+        },
       })
       .eq("user_id", params.ownerId)
-      .eq("id", params.characterId);
+      .eq("id", params.projectId);
 
-    if (charUpdateErr) {
-      throw new ProviderError({
-        provider: "supabase",
-        code: "UNKNOWN_ERROR",
-        retryable: false,
-        message: `Failed to update character approval lock: ${sanitizeSecrets(charUpdateErr.message)}`,
-      });
+    // Sync normalized `project_cast_members` row when migration 000008 is applied
+    const { error: pcmErr } = await admin
+      .from("project_cast_members")
+      .update({
+        identity_locked: lockNow,
+        locked_at: lockNow ? nowIso : null,
+        approved_at: params.decision === "approved" ? nowIso : null,
+      })
+      .eq("user_id", params.ownerId)
+      .eq("project_id", params.projectId)
+      .eq("character_slug", resolvedSlug);
+    if (pcmErr && !isMissingTableError(pcmErr)) {
+      console.warn(
+        `[SHAA CastLock] Non-fatal project_cast_members lock warning: ${sanitizeSecrets(pcmErr.message)}`
+      );
     }
 
     const { data: appRow, error: appErr } = await admin
@@ -910,10 +1224,10 @@ export class SupabaseCreativeStore implements CreativeStore {
       .insert({
         user_id: params.ownerId,
         project_id: params.projectId,
-        character_id: params.characterId,
+        character_id: resolvedCharId,
         approval_type: "stage4_character_design",
         status: params.decision,
-        feedback_notes: params.feedbackNotes,
+        feedback_notes: params.feedbackNotes || `Character lock (${resolvedSlug}): ${params.decision}`,
         decided_at: nowIso,
       })
       .select("id, status, feedback_notes, decided_at")
@@ -932,12 +1246,223 @@ export class SupabaseCreativeStore implements CreativeStore {
       approval: {
         id: String(appRow.id),
         approvalType: "stage4_character_design",
-        characterId: params.characterId,
+        characterId: resolvedCharId,
         status: params.decision,
         feedbackNotes: String(appRow.feedback_notes ?? ""),
         decidedAt: typeof appRow.decided_at === "string" ? appRow.decided_at : nowIso,
       },
       characterLocked: lockNow,
+      lockedCharacterSlugs,
+    };
+  }
+
+  async updateProjectCast(
+    ownerId: string,
+    input: UpdateProjectCastInput
+  ): Promise<ProjectSummaryRecord> {
+    const admin = this.requireAdmin();
+    const { data: existing, error: fetchErr } = await admin
+      .from("projects")
+      .select("*")
+      .eq("user_id", ownerId)
+      .eq("id", input.projectId)
+      .maybeSingle();
+
+    if (fetchErr || !existing) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: "Project not found for verified studio owner.",
+      });
+    }
+
+    const pkg = asPackaging(existing.packaging);
+    const { presenterSlug, mainCastSlugs } = resolveEffectiveCastSelection({
+      presenterSlug: input.presenterSlug,
+      mainCastSlugs: input.mainCastSlugs,
+    });
+    const nextExport =
+      input.targetResolution ??
+      (existing.target_resolution === "720p" ? "720p" : "1080p");
+    const nextGen = normalizeGenerationResolution(
+      input.generationResolution ??
+        existing.generation_resolution ??
+        pkg.generationResolution,
+      nextExport
+    );
+    const existingLocks = Array.isArray(pkg.lockedCharacterSlugs)
+      ? pkg.lockedCharacterSlugs.map((s) => String(s).trim().toLowerCase())
+      : [];
+    const retainedLocks = existingLocks.filter(
+      (s) => mainCastSlugs.includes(s) || s === presenterSlug
+    );
+
+    const legacyFallbackPresenter: MascotSlug =
+      presenterSlug ??
+      (mainCastSlugs.find((s) => s === "neoz" || s === "vara" || s === "yuji") as
+        | MascotSlug
+        | undefined) ??
+      "neoz";
+
+    const nextPackaging = {
+      ...pkg,
+      generationResolution: nextGen,
+      presenterMode: presenterSlug === null ? "none" : "mascot",
+      presenterSlug,
+      mainCastSlugs,
+      lockedCharacterSlugs: [...new Set(retainedLocks)],
+    };
+
+    let { data: updated, error: updErr } = await admin
+      .from("projects")
+      .update({
+        presenter_slug: presenterSlug,
+        target_resolution: nextExport,
+        generation_resolution: nextGen,
+        main_cast_slugs: mainCastSlugs,
+        packaging: nextPackaging,
+      })
+      .eq("user_id", ownerId)
+      .eq("id", input.projectId)
+      .select("*")
+      .single();
+
+    if (
+      updErr &&
+      (isMissingColumnError(updErr, /generation_resolution|main_cast_slugs/i) ||
+        isNotNullPresenterError(updErr))
+    ) {
+      const retry = await admin
+        .from("projects")
+        .update({
+          presenter_slug: presenterSlug ?? legacyFallbackPresenter,
+          target_resolution: nextExport,
+          packaging: nextPackaging,
+        })
+        .eq("user_id", ownerId)
+        .eq("id", input.projectId)
+        .select("*")
+        .single();
+      updated = retry.data;
+      updErr = retry.error;
+    }
+
+    if (updErr || !updated) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to update project cast: ${sanitizeSecrets(updErr?.message ?? "No row")}`,
+      });
+    }
+
+    // Best-effort normalized `project_cast_members` sync (when migration 000008 is applied)
+    const { error: delErr } = await admin
+      .from("project_cast_members")
+      .delete()
+      .eq("user_id", ownerId)
+      .eq("project_id", input.projectId);
+    if (!delErr) {
+      const nowIso = new Date().toISOString();
+      await admin.from("project_cast_members").insert(
+        mainCastSlugs.map((slug, idx) => ({
+          user_id: ownerId,
+          project_id: input.projectId,
+          character_slug: slug,
+          role: idx === 0 ? "lead" : "supporting",
+          is_presenter: presenterSlug === slug,
+          identity_locked: retainedLocks.includes(slug),
+          locked_at: retainedLocks.includes(slug) ? nowIso : null,
+        }))
+      );
+    }
+
+    return mapProjectRow(updated as Record<string, unknown>);
+  }
+
+  async updateSceneCharacterAssignments(
+    ownerId: string,
+    input: UpdateSceneCharacterAssignmentsInput
+  ): Promise<{
+    sceneId: string;
+    characterSlugs: string[];
+    assignments: SceneCharacterAssignment[];
+  }> {
+    const admin = this.requireAdmin();
+    const { data: sceneRow, error: sceneErr } = await admin
+      .from("scenes")
+      .select("id, acting_direction")
+      .eq("user_id", ownerId)
+      .eq("project_id", input.projectId)
+      .eq("id", input.sceneId)
+      .maybeSingle();
+
+    if (sceneErr || !sceneRow) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: "Scene not found for this project and verified owner.",
+      });
+    }
+
+    const dedupMap = new Map<string, SceneCharacterAssignment>();
+    for (const item of input.assignments) {
+      const normSlug = item.characterSlug.trim().toLowerCase();
+      dedupMap.set(normSlug, { ...item, characterSlug: normSlug });
+    }
+    const cleanAssignments = [...dedupMap.values()];
+    const characterSlugs = cleanAssignments.map((a) => a.characterSlug);
+    const acting = asPackaging(sceneRow.acting_direction);
+
+    const { error: updErr } = await admin
+      .from("scenes")
+      .update({
+        acting_direction: {
+          ...acting,
+          characterSlugs,
+          characterAssignments: cleanAssignments,
+        },
+      })
+      .eq("user_id", ownerId)
+      .eq("id", input.sceneId);
+
+    if (updErr) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to save scene character assignments: ${sanitizeSecrets(updErr.message)}`,
+      });
+    }
+
+    // Best-effort sync to normalized `scene_character_assignments` table (post-000008)
+    const { error: delErr } = await admin
+      .from("scene_character_assignments")
+      .delete()
+      .eq("user_id", ownerId)
+      .eq("scene_id", input.sceneId);
+    if (!delErr) {
+      await admin.from("scene_character_assignments").insert(
+        cleanAssignments.map((a) => ({
+          user_id: ownerId,
+          project_id: input.projectId,
+          scene_id: input.sceneId,
+          character_id: a.characterId ?? null,
+          character_slug: a.characterSlug,
+          scene_role: a.role ?? "supporting",
+          acting_direction: a.actingNotes ?? "",
+          interaction_notes: a.interactionNotes ?? "",
+          reference_storage_path: a.referencePath ?? null,
+        }))
+      );
+    }
+
+    return {
+      sceneId: input.sceneId,
+      characterSlugs,
+      assignments: cleanAssignments,
     };
   }
 }
@@ -945,11 +1470,51 @@ export class SupabaseCreativeStore implements CreativeStore {
 export async function loadCreatePageSnapshot(ownerId: string): Promise<{
   series: SeriesSummaryRecord[];
   projects: ProjectSummaryRecord[];
+  selectableCharacters: SelectableCharacterCardData[];
+  activeVideoProvider: VideoProviderId;
+  activeVideoProviderStatus: MediaProviderStatus;
 }> {
-  const supabase = await createSupabaseServerClient();
-  if (!supabase) return { series: [], projects: [] };
+  const defaultOfficialCards: SelectableCharacterCardData[] = OFFICIAL_MASCOTS.map(
+    (m) => ({
+      slug: m.slug,
+      characterId: null,
+      name: m.name,
+      isOfficialMascot: true,
+      role: "protagonist",
+      personalitySummary: m.personality.id.join(", "),
+      visualSummary: `${m.visual.hair} · ${m.visual.outfit} · ${m.visual.eyes}`,
+      accentColor: m.accentHex,
+      referenceStoragePath: null,
+      referenceSignedUrl: null,
+      voiceApproved: false,
+      voiceStatusLabel: "Voice Approval Diperlukan",
+      voiceProfileId: null,
+      providerVoiceId: null,
+      identityLocked: false,
+      lockedAt: null,
+      designStatus: "approved",
+    })
+  );
 
-  const [seriesRes, projectsRes, episodesRes] = await Promise.all([
+  const supabase = await createSupabaseServerClient();
+  if (!supabase) {
+    return {
+      series: [],
+      projects: [],
+      selectableCharacters: defaultOfficialCards,
+      activeVideoProvider: "kiosapi",
+      activeVideoProviderStatus: "primary_active",
+    };
+  }
+
+  const [
+    seriesRes,
+    projectsRes,
+    episodesRes,
+    providerStateRes,
+    mascotRefs,
+    voiceSnap,
+  ] = await Promise.all([
     supabase
       .from("series")
       .select("*")
@@ -967,7 +1532,26 @@ export async function loadCreatePageSnapshot(ownerId: string): Promise<{
       .select("id, project_id, episode_number, title")
       .eq("user_id", ownerId)
       .limit(50),
+    supabase
+      .from("media_provider_state")
+      .select("active_provider, status")
+      .eq("user_id", ownerId)
+      .eq("domain", "video")
+      .maybeSingle(),
+    getOfficialMascotsWithReferences(ownerId).catch(() => []),
+    loadVoiceStudioState(ownerId).catch(() => null),
   ]);
+
+  const activeVideoProvider: VideoProviderId =
+    !providerStateRes.error && providerStateRes.data?.active_provider === "kiosapi_id"
+      ? "kiosapi_id"
+      : "kiosapi";
+  const activeVideoProviderStatus: MediaProviderStatus =
+    !providerStateRes.error &&
+    (providerStateRes.data?.status === "fallback_active" ||
+      providerStateRes.data?.status === "degraded")
+      ? providerStateRes.data.status
+      : "primary_active";
 
   const series =
     !seriesRes.error && Array.isArray(seriesRes.data)
@@ -994,7 +1578,49 @@ export async function loadCreatePageSnapshot(ownerId: string): Promise<{
         )
       : [];
 
-  return { series, projects };
+  const refBySlug = new Map(mascotRefs.map((m) => [m.slug, m]));
+  const voiceBySlug = new Map(
+    (voiceSnap?.mascotBible ?? []).map((v) => [v.characterSlug.toLowerCase(), v])
+  );
+
+  const selectableCharacters: SelectableCharacterCardData[] = OFFICIAL_MASCOTS.map(
+    (m) => {
+      const ref = refBySlug.get(m.slug);
+      const vb = voiceBySlug.get(m.slug);
+      const voiceApproved = Boolean(
+        vb && vb.approvedStatus === "approved" && vb.isLocked && vb.approvedVoiceId
+      );
+      return {
+        slug: m.slug,
+        characterId: ref?.characterId ?? null,
+        name: m.name,
+        isOfficialMascot: true,
+        role: "protagonist",
+        personalitySummary: m.personality.id.join(", "),
+        visualSummary: `${m.visual.hair} · ${m.visual.outfit} · ${m.visual.eyes}`,
+        accentColor: m.accentHex,
+        referenceStoragePath: ref?.referencePath ?? null,
+        referenceSignedUrl: ref?.referenceSignedUrl ?? null,
+        voiceApproved,
+        voiceStatusLabel: voiceApproved
+          ? `Voice Terkunci (${vb?.approvedVoiceId})`
+          : "Belum Disetujui (Voice Bible)",
+        voiceProfileId: voiceApproved && vb ? `${vb.characterSlug}:v${vb.voiceVersion}` : null,
+        providerVoiceId: voiceApproved ? (vb?.approvedVoiceId ?? null) : null,
+        identityLocked: Boolean(ref?.identityLocked),
+        lockedAt: ref?.referenceUpdatedAt ?? null,
+        designStatus: "approved",
+      };
+    }
+  );
+
+  return {
+    series,
+    projects,
+    selectableCharacters,
+    activeVideoProvider,
+    activeVideoProviderStatus,
+  };
 }
 
 export async function loadCreativeReviewSnapshot(
@@ -1002,7 +1628,12 @@ export async function loadCreativeReviewSnapshot(
   requestedProjectId?: string | null
 ): Promise<CreativeReviewSnapshot> {
   const deepseekConfigured = Boolean(getDeepSeekConfig()?.apiKey);
-  const { projects } = await loadCreatePageSnapshot(ownerId);
+  const {
+    projects,
+    selectableCharacters,
+    activeVideoProvider,
+    activeVideoProviderStatus,
+  } = await loadCreatePageSnapshot(ownerId);
 
   const selectedProject =
     (requestedProjectId
@@ -1020,11 +1651,14 @@ export async function loadCreativeReviewSnapshot(
       researchSources: [],
       environments: [],
       characters: [],
+      castMembers: [],
       scenes: [],
       creativeApproval: null,
       characterApprovals: [],
       allCharactersApproved: true,
       costEstimate: null,
+      activeVideoProvider,
+      activeVideoProviderStatus,
       deepseekConfigured,
     };
   }
@@ -1039,11 +1673,14 @@ export async function loadCreativeReviewSnapshot(
       researchSources: [],
       environments: [],
       characters: [],
+      castMembers: [],
       scenes: [],
       creativeApproval: null,
       characterApprovals: [],
       allCharactersApproved: true,
       costEstimate: null,
+      activeVideoProvider,
+      activeVideoProviderStatus,
       deepseekConfigured,
     };
   }
@@ -1233,6 +1870,60 @@ export async function loadCreativeReviewSnapshot(
               ? (s.acting_direction as Record<string, unknown>)
               : {};
           const envId = typeof s.environment_id === "string" ? s.environment_id : null;
+          const rawExplicitSlugs = Array.isArray(acting.characterSlugs)
+            ? acting.characterSlugs.map((v) => String(v).trim().toLowerCase()).filter(Boolean)
+            : [];
+          const rawAssignments: SceneCharacterAssignment[] = Array.isArray(
+            acting.characterAssignments
+          )
+            ? (acting.characterAssignments as Array<Record<string, unknown>>)
+                .map((a) => ({
+                  characterSlug: String(a.characterSlug ?? "").trim().toLowerCase(),
+                  characterId: typeof a.characterId === "string" ? a.characterId : null,
+                  role: (a.role === "lead" ||
+                  a.role === "supporting" ||
+                  a.role === "cameo" ||
+                  a.role === "presenter" ||
+                  a.role === "narrator"
+                    ? a.role
+                    : "supporting") as SceneCharacterAssignment["role"],
+                  actingNotes: typeof a.actingNotes === "string" ? a.actingNotes : "",
+                  interactionNotes:
+                    typeof a.interactionNotes === "string" ? a.interactionNotes : "",
+                  voiceProfileId:
+                    typeof a.voiceProfileId === "string" ? a.voiceProfileId : null,
+                  referencePath:
+                    typeof a.referencePath === "string" ? a.referencePath : null,
+                }))
+                .filter((a) => a.characterSlug.length > 0)
+            : [];
+          const dialogueLines = Array.isArray(s.dialogue_lines)
+            ? (s.dialogue_lines as SceneWithStoryboardsRecord["dialogueLines"])
+            : [];
+          const { mainCastSlugs: projCast, presenterSlug: projPres } =
+            resolveEffectiveCastSelection({
+              presenterSlug: selectedProject.presenterSlug,
+              mainCastSlugs: selectedProject.mainCastSlugs,
+            });
+          const mergedSlugs = [
+            ...new Set([
+              ...rawExplicitSlugs,
+              ...rawAssignments.map((a) => a.characterSlug),
+              ...dialogueLines.map((d) => String(d.speakerSlug ?? "").trim().toLowerCase()),
+            ].filter(Boolean)),
+          ];
+          const finalSceneSlugs =
+            mergedSlugs.length > 0 ? mergedSlugs : [projPres ?? projCast[0] ?? "neoz"];
+          const finalAssignments: SceneCharacterAssignment[] =
+            rawAssignments.length > 0
+              ? rawAssignments
+              : finalSceneSlugs.map((slug, sIdx) => ({
+                  characterSlug: slug,
+                  role: sIdx === 0 ? "lead" : "supporting",
+                  actingNotes: "",
+                  interactionNotes: "",
+                }));
+
           return {
             id,
             sceneNumber: Math.max(1, Math.round(toNum(s.scene_number, 1))),
@@ -1244,14 +1935,14 @@ export async function loadCreativeReviewSnapshot(
             promptVisual: String(s.prompt_visual ?? ""),
             cameraDirection: String(s.camera_direction ?? ""),
             actingDirection: acting,
-            dialogueLines: Array.isArray(s.dialogue_lines)
-              ? (s.dialogue_lines as SceneWithStoryboardsRecord["dialogueLines"])
-              : [],
+            dialogueLines,
             audioDirection:
               s.audio_direction && typeof s.audio_direction === "object"
                 ? (s.audio_direction as Record<string, unknown>)
                 : {},
             continuityNotes: String(s.continuity_notes ?? ""),
+            characterSlugs: finalSceneSlugs,
+            characterAssignments: finalAssignments,
             inputMode: String(s.input_mode ?? "images"),
             status: String(s.status ?? "planned"),
             storyboards: sbByScene.get(id) ?? [],
@@ -1289,9 +1980,100 @@ export async function loadCreativeReviewSnapshot(
     (a) => a.approvalType === "stage4_character_design"
   );
 
+  const { presenterSlug: activePresenter, mainCastSlugs: activeMainCast } =
+    resolveEffectiveCastSelection({
+      presenterSlug: selectedProject.presenterSlug,
+      mainCastSlugs: selectedProject.mainCastSlugs,
+    });
+  const projectLockedSet = new Set(
+    (selectedProject.lockedCharacterSlugs ?? []).map((s) => s.toLowerCase())
+  );
+  const selectableBySlug = new Map(selectableCharacters.map((c) => [c.slug, c]));
+  const dbCharBySlug = new Map(characters.map((c) => [c.slug.toLowerCase(), c]));
+
+  const officialCastCards: ProjectCastMemberRecord[] = OFFICIAL_MASCOTS.map((m) => {
+    const card = selectableBySlug.get(m.slug);
+    const dbChar = dbCharBySlug.get(m.slug);
+    const selectedInMainCast = activeMainCast.includes(m.slug);
+    const isPresenter = activePresenter === m.slug;
+    const projectIdentityLocked = projectLockedSet.has(m.slug);
+    return {
+      slug: m.slug,
+      characterId: dbChar?.id ?? card?.characterId ?? null,
+      name: m.name,
+      isOfficialMascot: true,
+      role: isPresenter ? "presenter" : "protagonist",
+      personalitySummary: m.personality.id.join(", "),
+      visualSummary: `${m.visual.hair} · ${m.visual.outfit} · ${m.visual.eyes}`,
+      accentColor: m.accentHex,
+      referenceStoragePath: card?.referenceStoragePath ?? null,
+      referenceSignedUrl: card?.referenceSignedUrl ?? null,
+      voiceApproved: Boolean(card?.voiceApproved),
+      voiceStatusLabel: card?.voiceStatusLabel ?? "Belum Disetujui (Voice Bible)",
+      voiceProfileId: card?.voiceProfileId ?? null,
+      providerVoiceId: card?.providerVoiceId ?? null,
+      identityLocked: Boolean(dbChar?.identityLocked ?? card?.identityLocked),
+      lockedAt: dbChar?.lockedAt ?? card?.lockedAt ?? null,
+      designStatus: "approved",
+      selectedInMainCast,
+      isPresenter,
+      projectIdentityLocked,
+      projectLockedAt: projectIdentityLocked ? (dbChar?.lockedAt ?? null) : null,
+    };
+  });
+
   const nonMascotChars = characters.filter((c) => !c.isOfficialMascot);
-  const allCharactersApproved = nonMascotChars.every(
+  const customCastCards: ProjectCastMemberRecord[] = nonMascotChars.map((c) => {
+    const slug = c.slug.toLowerCase();
+    return {
+      slug,
+      characterId: c.id,
+      name: c.name,
+      isOfficialMascot: false,
+      role: c.role,
+      personalitySummary: c.personalitySpec || c.description,
+      visualSummary: `${c.hairSpec} · ${c.outfitSpec} · ${c.eyeSpec}`,
+      accentColor: c.accentColor,
+      referenceStoragePath: null,
+      referenceSignedUrl: null,
+      voiceApproved: false,
+      voiceStatusLabel: "Assign NPC Voice di Voice Studio",
+      voiceProfileId: null,
+      providerVoiceId: null,
+      identityLocked: c.identityLocked,
+      lockedAt: c.lockedAt,
+      designStatus: c.designStatus,
+      selectedInMainCast: activeMainCast.includes(slug),
+      isPresenter: false,
+      projectIdentityLocked: c.identityLocked || projectLockedSet.has(slug),
+      projectLockedAt: c.lockedAt,
+    };
+  });
+
+  const castMembers: ProjectCastMemberRecord[] = [
+    ...officialCastCards,
+    ...customCastCards,
+  ];
+  // Check custom series characters (preserves official mascot helper access without auto-locking unselected)
+  const usedInScenesSet = new Set(
+    scenes.flatMap((s) => s.characterSlugs ?? [])
+  );
+  const relevantNonMascot = nonMascotChars.filter(
+    (c) =>
+      activeMainCast.includes(c.slug.toLowerCase()) ||
+      usedInScenesSet.has(c.slug.toLowerCase()) ||
+      scenes.length === 0
+  );
+  const allCharactersApproved = relevantNonMascot.every(
     (c) => c.designStatus === "approved" && c.identityLocked
+  );
+
+  // Keep reference to getOfficialMascot cleanly for fallback labeling
+  const fallbackLeadSlug =
+    activePresenter ?? activeMainCast[0] ?? getOfficialMascot("neoz").slug;
+  const effectiveGenRes = normalizeGenerationResolution(
+    selectedProject.generationResolution,
+    selectedProject.targetResolution
   );
 
   let costEstimate: CreativeReviewSnapshot["costEstimate"] = null;
@@ -1305,7 +2087,10 @@ export async function loadCreativeReviewSnapshot(
       cameraDirection: s.cameraDirection,
       environmentLock: s.environmentName ?? "",
       continuityNotes: s.continuityNotes,
-      characterSlugs: [selectedProject.presenterSlug],
+      characterSlugs:
+        s.characterSlugs && s.characterSlugs.length > 0
+          ? s.characterSlugs
+          : [fallbackLeadSlug],
       dialogueCues: s.dialogueLines.map((d) => ({
         id: d.id,
         speakerSlug: d.speakerSlug,
@@ -1336,11 +2121,13 @@ export async function loadCreativeReviewSnapshot(
       runKey: selectedProject.id,
       targetDurationSeconds: selectedProject.targetDurationSeconds,
       exportResolution: selectedProject.targetResolution,
+      generationResolution: effectiveGenRes,
       scenes: mappedForPlan,
     });
     costEstimate = estimatePhase4ProductionCosts({
       clips: planned.clips,
       exportResolution: selectedProject.targetResolution,
+      generationResolution: effectiveGenRes,
       audioMode: "voice_bible_tts_mix",
     });
   }
@@ -1353,11 +2140,14 @@ export async function loadCreativeReviewSnapshot(
     researchSources,
     environments,
     characters,
+    castMembers,
     scenes,
     creativeApproval,
     characterApprovals,
     allCharactersApproved,
     costEstimate,
+    activeVideoProvider,
+    activeVideoProviderStatus,
     deepseekConfigured,
   };
 }

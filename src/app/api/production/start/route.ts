@@ -136,6 +136,7 @@ export async function POST(request: NextRequest) {
         storySummary: snapshot.project.storySummary,
         targetDurationSeconds: snapshot.project.targetDurationSeconds,
         exportResolution: snapshot.project.targetResolution,
+        generationResolution: snapshot.project.generationResolution,
         aspectRatio: snapshot.project.aspectRatio,
         dialogueLanguage: snapshot.project.dialogueLanguage,
         audioMode,

@@ -59,6 +59,7 @@ export async function POST(request: NextRequest) {
       ownerId: auth.ownerId,
       projectId: parsed.data.projectId,
       characterId: parsed.data.characterId,
+      characterSlug: parsed.data.characterSlug,
       decision: parsed.data.decision,
       feedbackNotes: parsed.data.feedbackNotes,
     });

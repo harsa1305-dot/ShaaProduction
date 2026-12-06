@@ -3,15 +3,18 @@ import {
   calculateKiosApiIdTtsCostIdr,
   calculateKiosApiIdVideoCostIdr,
   calculateMiniMaxClipCostUsd,
+  CENTRALIZED_VIDEO_PRICING,
+  COST_SCENARIOS_SEPARATION_NOTE_ID,
+  defaultGenerationResolutionForExport,
   KIOSAPI_ID_TTS_IDR_PER_1K_CHARS,
-  KIOSAPI_ID_VIDEO_IDR_PER_SECOND,
-  mapExportToKiosApiIdVideoOption,
-  mapExportToMiniMaxNativeResolution,
-  MINIMAX_H3_USD_PER_SECOND,
+  resolveVideoResolutionPlan,
   roundIdr,
   roundUsd,
   type KiosApiIdTtsModelId,
   type TargetExportResolution,
+  type VideoConversionMethod,
+  type VideoConversionType,
+  type VideoGenerationResolution,
 } from "@/lib/providers/cost-calculator";
 import { ProviderError } from "@/lib/providers/errors";
 import {
@@ -100,6 +103,11 @@ export interface PlanEpisodeClipsInput {
   runKey: string;
   targetDurationSeconds: number;
   exportResolution: TargetExportResolution;
+  /**
+   * Explicit AI generation resolution (`768P` | `2K`), strictly decoupled from `exportResolution`.
+   * If omitted (legacy callers), defaults to `768P` for `720p` export or `2K` for `1080p` export.
+   */
+  generationResolution?: VideoGenerationResolution;
   preferredClipSeconds?: number;
   scenes: CreativeSceneInput[];
 }
@@ -110,8 +118,15 @@ export interface PlanEpisodeClipsResult {
   targetDurationSeconds: number;
   durationDeltaSeconds: number;
   matchesTargetDuration: boolean;
+  generationResolution: VideoGenerationResolution;
   nativeResolution: "768P" | "2K";
+  exportResolution: TargetExportResolution;
   kiosApiIdOption: "768p" | "2k";
+  conversionType: VideoConversionType;
+  conversionMethod: VideoConversionMethod;
+  conversionLabel: string;
+  isUpscaled: boolean;
+  scalingMethod: "lanczos";
   resolutionDisclosure: string;
 }
 
@@ -130,10 +145,14 @@ export function planEpisodeClips(input: PlanEpisodeClipsInput): PlanEpisodeClips
   }
 
   const sortedScenes = [...input.scenes].sort((a, b) => a.sceneNumber - b.sceneNumber);
-  const primaryRes = mapExportToMiniMaxNativeResolution(input.exportResolution, false);
-  const secondaryRes = mapExportToKiosApiIdVideoOption(input.exportResolution, false);
-  const nativeResolution: "768P" | "2K" =
-    primaryRes.nativeResolution === "768P" ? "768P" : "2K";
+  const generationResolution: VideoGenerationResolution =
+    input.generationResolution ??
+    defaultGenerationResolutionForExport(input.exportResolution);
+  const resPlan = resolveVideoResolutionPlan(
+    generationResolution,
+    input.exportResolution
+  );
+  const nativeResolution: "768P" | "2K" = resPlan.generationResolution;
 
   const clips: PlannedClipSpec[] = [];
   let runningOffset = 0;
@@ -182,7 +201,7 @@ export function planEpisodeClips(input: PlanEpisodeClipsInput): PlanEpisodeClips
       const estimatedCostUsd = calculateMiniMaxClipCostUsd(durationSeconds, nativeResolution);
       const estimatedCostIdr = calculateKiosApiIdVideoCostIdr({
         durationSeconds,
-        option: secondaryRes.option,
+        option: resPlan.kiosApiIdOption,
       }).netIdr;
 
       const partSuffix =
@@ -233,19 +252,28 @@ export function planEpisodeClips(input: PlanEpisodeClipsInput): PlanEpisodeClips
     targetDurationSeconds: input.targetDurationSeconds,
     durationDeltaSeconds,
     matchesTargetDuration: durationDeltaSeconds === 0,
+    generationResolution: resPlan.generationResolution,
     nativeResolution,
-    kiosApiIdOption: secondaryRes.option,
-    resolutionDisclosure: `${primaryRes.honestDisclosure} Secondary fallback: ${secondaryRes.honestDisclosure}`,
+    exportResolution: input.exportResolution,
+    kiosApiIdOption: resPlan.kiosApiIdOption,
+    conversionType: resPlan.conversionType,
+    conversionMethod: resPlan.conversionMethod,
+    conversionLabel: resPlan.conversionLabel,
+    isUpscaled: resPlan.isUpscaled,
+    scalingMethod: resPlan.scalingMethod,
+    resolutionDisclosure: resPlan.honestDisclosure,
   };
 }
 
 /**
- * Computes itemized pre-production cost estimate with STRICT USD vs IDR separation.
- * Uses ONLY verified repository tariff constants — NEVER invents prices or FX rates.
+ * Computes itemized pre-production cost estimate with STRICT USD vs IDR separation
+ * and explicit `generationResolution` decoupling from `exportResolution`.
+ * Uses ONLY centralized verified tariff constants — NEVER invents prices or FX rates.
  */
 export function estimatePhase4ProductionCosts(params: {
   clips: PlannedClipSpec[];
   exportResolution: TargetExportResolution;
+  generationResolution?: VideoGenerationResolution;
   audioMode: ProductionAudioMode;
   ttsModelId?: KiosApiIdTtsModelId;
   estimatedPromptTokens?: number;
@@ -257,10 +285,14 @@ export function estimatePhase4ProductionCosts(params: {
       ? "minimax/speech-2.8-hd"
       : "minimax/speech-2.8-turbo";
 
-  const primaryRes = mapExportToMiniMaxNativeResolution(params.exportResolution, false);
-  const secondaryRes = mapExportToKiosApiIdVideoOption(params.exportResolution, false);
-  const nativeResolution: "768P" | "2K" =
-    primaryRes.nativeResolution === "768P" ? "768P" : "2K";
+  const generationResolution: VideoGenerationResolution =
+    params.generationResolution ??
+    defaultGenerationResolutionForExport(params.exportResolution);
+  const resPlan = resolveVideoResolutionPlan(
+    generationResolution,
+    params.exportResolution
+  );
+  const nativeResolution: "768P" | "2K" = resPlan.generationResolution;
 
   let totalDurationSeconds = 0;
   let totalDialogueChars = 0;
@@ -284,7 +316,7 @@ export function estimatePhase4ProductionCosts(params: {
     videoPrimaryUsd += calculateMiniMaxClipCostUsd(clip.durationSeconds, nativeResolution);
     videoFallbackIdr += calculateKiosApiIdVideoCostIdr({
       durationSeconds: clip.durationSeconds,
-      option: secondaryRes.option,
+      option: resPlan.kiosApiIdOption,
       discountPct: params.kiosApiIdDiscountPct,
     }).netIdr;
 
@@ -319,16 +351,22 @@ export function estimatePhase4ProductionCosts(params: {
 
   return {
     exportResolution: params.exportResolution,
+    generationResolution: resPlan.generationResolution,
     nativeResolution,
-    kiosApiIdOption: secondaryRes.option,
-    resolutionDisclosure: `${primaryRes.honestDisclosure} (Source ${nativeResolution} → Export ${params.exportResolution} @ 24 FPS; never claimed as native ${params.exportResolution}).`,
+    kiosApiIdOption: resPlan.kiosApiIdOption,
+    conversionType: resPlan.conversionType,
+    conversionMethod: resPlan.conversionMethod,
+    conversionLabel: resPlan.conversionLabel,
+    isUpscaled: resPlan.isUpscaled,
+    scalingMethod: resPlan.scalingMethod,
+    resolutionDisclosure: resPlan.honestDisclosure,
     totalDurationSeconds,
     clipCount: params.clips.length,
     ttsModelId,
     totalDialogueChars,
     usd: {
       videoPrimaryUsd,
-      videoRatePerSecUsd: MINIMAX_H3_USD_PER_SECOND[nativeResolution],
+      videoRatePerSecUsd: CENTRALIZED_VIDEO_PRICING.kiosapi.perSecond[nativeResolution],
       voiceUsd: 0,
       processingLlmUsd,
       processingImageUsd,
@@ -338,7 +376,7 @@ export function estimatePhase4ProductionCosts(params: {
     },
     idr: {
       videoFallbackIdr,
-      videoRatePerSecIdr: KIOSAPI_ID_VIDEO_IDR_PER_SECOND[secondaryRes.option],
+      videoRatePerSecIdr: CENTRALIZED_VIDEO_PRICING.kiosapi_id.perSecond[nativeResolution],
       voiceTtsIdr,
       voiceRatePer1kCharsIdr: KIOSAPI_ID_TTS_IDR_PER_1K_CHARS[ttsModelId],
       localFfmpegIdr: 0,
@@ -346,8 +384,10 @@ export function estimatePhase4ProductionCosts(params: {
       subtotalWhenFallbackActiveIdr,
       currency: "IDR",
     },
+    scenariosSummed: false,
+    costScenariosNote: COST_SCENARIOS_SEPARATION_NOTE_ID,
     exchangeRateNote:
-      "USD (KiosAPI.com / Sumopod) and IDR (Kiosapi.id) are strictly separated with ZERO invented exchange rate conversion.",
+      "USD (KiosAPI.com / Sumopod) and IDR (Kiosapi.id) are strictly separated alternative routing scenarios with ZERO invented exchange rate conversion.",
   };
 }
 

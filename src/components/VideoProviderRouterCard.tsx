@@ -11,6 +11,7 @@ import {
   XCircle,
 } from "lucide-react";
 import type { UiLanguage } from "@/lib/i18n/types";
+import { resolveVideoProviderLabels } from "@/lib/video/provider-labels";
 import type {
   MediaProviderStateRecord,
   VideoProviderDashboardSnapshot,
@@ -55,8 +56,8 @@ export function VideoProviderRouterCard({
   } | null>(null);
 
   const state: MediaProviderStateRecord = snapshot.state;
-  const isFallbackActive =
-    state.status === "fallback_active" || state.activeProvider === "kiosapi_id";
+  const labels = resolveVideoProviderLabels(state, lang);
+  const isFallbackActive = labels.isFallbackActive;
 
   const handleConfirmReactivate = async () => {
     if (!confirmChecked) return;
@@ -151,21 +152,12 @@ export function VideoProviderRouterCard({
                 ) : (
                   <CheckCircle2 className="h-3 w-3" />
                 )}
-                <span>
-                  {isFallbackActive
-                    ? isId
-                      ? "Fallback Aktif (Kiosapi.id)"
-                      : "Fallback Active (Kiosapi.id)"
-                    : isId
-                      ? "Primary Aktif (KiosAPI.com)"
-                      : "Primary Active (KiosAPI.com)"}
-                </span>
+                <span>{labels.activeBadgeText}</span>
               </span>
             </div>
-            <p className="text-xs text-gray-400 mt-1">
-              {isId
-                ? "KiosAPI.com (USD) adalah provider utama. Fallback ke Kiosapi.id (IDR) hanya aktif otomatis saat KiosAPI.com mengembalikan respons resmi saldo/kredit habis, dan tidak pernah otomatis kembali sebelum aktivasi ulang manual oleh owner."
-                : "KiosAPI.com (USD) is the primary provider. Fallback to Kiosapi.id (IDR) activates ONLY on official KiosAPI.com insufficient balance responses and stays sticky until explicit manual owner reactivation."}
+            <p className="text-xs text-gray-400 mt-1">{labels.routingExplanation}</p>
+            <p className="text-[11px] text-[#FBBF24] mt-0.5">
+              {labels.costSeparationExplanation}
             </p>
           </div>
         </div>
@@ -188,14 +180,12 @@ export function VideoProviderRouterCard({
 
       {/* Active / Primary / Secondary Summary Grid */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 text-xs">
-        <div className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-1.5">
+        <div className="rounded-xl bg-[#090A0F] border border-[#E11D48]/35 p-4 space-y-1.5">
           <p className="text-[11px] uppercase tracking-wider text-gray-400 font-semibold">
-            {isId ? "Provider Aktif" : "Active Provider"}
+            {labels.activeHeading}
           </p>
           <p className="text-sm font-extrabold text-white">
-            {state.activeProvider === "kiosapi_id"
-              ? "Kiosapi.id · MiniMax H3"
-              : "KiosAPI.com · MiniMax H3"}
+            {labels.activeDisplayName} · MiniMax H3
           </p>
           <p className="font-mono text-[11px] text-[#FBBF24]">
             {state.activeProvider === "kiosapi_id"
@@ -205,19 +195,41 @@ export function VideoProviderRouterCard({
         </div>
 
         <div className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-1.5">
-          <p className="text-[11px] uppercase tracking-wider text-gray-400 font-semibold">
-            {isId ? "Primary Provider" : "Primary Provider"}
-          </p>
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-[11px] uppercase tracking-wider text-gray-400 font-semibold">
+              {labels.primaryRoleLabel}
+            </p>
+            <span
+              className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                !isFallbackActive
+                  ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+                  : "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/35"
+              }`}
+            >
+              {labels.primaryStatusBadge}
+            </span>
+          </div>
           <p className="text-sm font-bold text-white">KiosAPI.com · MiniMax H3</p>
           <p className="font-mono text-[11px] text-gray-400">
-            POST /v1/videos · 4–15s · 480P/768P/2K · USD
+            POST /v1/videos · 4–15s · 768P/2K · USD
           </p>
         </div>
 
         <div className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-1.5">
-          <p className="text-[11px] uppercase tracking-wider text-gray-400 font-semibold">
-            {isId ? "Secondary Fallback" : "Secondary Fallback"}
-          </p>
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-[11px] uppercase tracking-wider text-gray-400 font-semibold">
+              {labels.secondaryRoleLabel}
+            </p>
+            <span
+              className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                isFallbackActive
+                  ? "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/35"
+                  : "bg-white/[0.04] text-gray-300 border-white/10"
+              }`}
+            >
+              {labels.secondaryStatusBadge}
+            </span>
+          </div>
           <p className="text-sm font-bold text-white">Kiosapi.id · MiniMax H3</p>
           <p className="font-mono text-[11px] text-gray-400">
             POST /v1/videos/generations · 4–12s · 768p/2k · IDR

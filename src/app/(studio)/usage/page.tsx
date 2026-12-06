@@ -1,5 +1,7 @@
 import { Coins, Receipt } from "lucide-react";
+import { ProviderBalanceMonitorCard } from "@/components/ProviderBalanceMonitorCard";
 import { VideoProviderRouterCard } from "@/components/VideoProviderRouterCard";
+import { loadProviderBalanceMonitorSnapshot } from "@/lib/billing";
 import { getServerI18n } from "@/lib/i18n/server";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import {
@@ -79,10 +81,11 @@ function formatUsd(value: number): string {
 
 export default async function UsageAndCostPage() {
   const owner = await requireOwnerSession();
-  const [settings, costs, videoRouterSnapshot] = await Promise.all([
+  const [settings, costs, videoRouterSnapshot, balanceSnapshot] = await Promise.all([
     getOwnerStudioSettings(owner.id),
     loadActualCostTotals(owner.id),
     loadVideoProviderDashboardSnapshot(owner.id),
+    loadProviderBalanceMonitorSnapshot(owner.id),
   ]);
   const { lang, t } = await getServerI18n(settings.uiLanguage);
 
@@ -129,6 +132,9 @@ export default async function UsageAndCostPage() {
           </div>
         ))}
       </section>
+
+      {/* Provider Balance & Budget Monitor (Live Kiosapi.id IDR + Manual USD Snapshots) */}
+      <ProviderBalanceMonitorCard lang={lang} initialSnapshot={balanceSnapshot} />
 
       {/* Phase 3 Dual Video Provider Status & Separated USD / IDR Cost Overview */}
       <VideoProviderRouterCard lang={lang} initialSnapshot={videoRouterSnapshot} />

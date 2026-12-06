@@ -35,6 +35,8 @@ import type {
   ProductionRoomSnapshot,
   ProductionTimelineRecord,
 } from "@/lib/production/types";
+import { resolveVideoResolutionPlan } from "@/lib/providers/cost-calculator";
+import { resolveVideoProviderLabels } from "@/lib/video/provider-labels";
 import { TimelineEditor } from "./TimelineEditor";
 
 interface ProductionRoomClientProps {
@@ -525,9 +527,15 @@ export function ProductionRoomClient({
           }`}
         >
           <Film className="h-3.5 w-3.5" />
-          {snapshot.activeVideoProvider === "kiosapi_id"
-            ? "Active: Kiosapi.id (IDR Fallback)"
-            : "Active: KiosAPI.com (USD Primary)"}
+          {
+            resolveVideoProviderLabels(
+              {
+                activeProvider: snapshot.activeVideoProvider,
+                status: snapshot.activeVideoProviderStatus,
+              },
+              lang
+            ).activeBadgeText
+          }
         </span>
         <span
           className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border ${
@@ -676,19 +684,60 @@ export function ProductionRoomClient({
               )}
             </div>
 
+            {snapshot.project && (() => {
+              const effGenRes =
+                snapshot.project.generationResolution ??
+                (snapshot.project.targetResolution === "720p" ? "768P" : "2K");
+              const effCast = snapshot.project.mainCastSlugs ?? [
+                snapshot.project.presenterSlug ?? "neoz",
+              ];
+              const plan = resolveVideoResolutionPlan(
+                effGenRes,
+                snapshot.project.targetResolution
+              );
+              return (
+                <div className="rounded-xl bg-[#090A0F] border border-white/8 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <span className="font-mono text-gray-300">
+                    Cast ({effCast.length}):{" "}
+                    <strong className="text-white">{effCast.join(", ")}</strong> ·
+                    Presenter:{" "}
+                    <strong className="text-[#FBBF24]">
+                      {snapshot.project.presenterSlug ??
+                        (isId ? "Tanpa Presenter" : "None")}
+                    </strong>
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                      plan.isUpscaled
+                        ? "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/40"
+                        : "bg-white/[0.05] text-gray-300 border-white/10"
+                    }`}
+                  >
+                    {plan.conversionLabel}
+                  </span>
+                </div>
+              );
+            })()}
+
             {snapshot.project && (
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                 <div className="rounded-xl bg-[#090A0F] border border-white/8 p-3">
                   <span className="text-[10px] text-gray-400 block">
-                    {isId ? "Target Resolusi" : "Export Resolution"}
+                    {isId ? "Gen → Export Resolusi" : "Gen → Export Res"}
                   </span>
                   <span className="font-mono font-bold text-white">
-                    {snapshot.project.targetResolution} · 24 FPS
+                    {snapshot.project.generationResolution ??
+                      (snapshot.project.targetResolution === "720p" ? "768P" : "2K")}{" "}
+                    → {snapshot.project.targetResolution.toUpperCase()} · 24 FPS
                   </span>
                   <span className="text-[10px] text-gray-500 block mt-0.5">
-                    {snapshot.project.targetResolution === "1080p"
-                      ? "2K → 1080p downscale"
-                      : "768P → 720p downscale"}
+                    {
+                      resolveVideoResolutionPlan(
+                        snapshot.project.generationResolution ??
+                          (snapshot.project.targetResolution === "720p" ? "768P" : "2K"),
+                        snapshot.project.targetResolution
+                      ).conversionLabel
+                    }
                   </span>
                 </div>
                 <div className="rounded-xl bg-[#090A0F] border border-white/8 p-3">
@@ -954,47 +1003,89 @@ export function ProductionRoomClient({
                   : "Separated Cost Estimate (USD vs IDR — Zero Invented FX)"}
               </h3>
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-              <div className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-2">
-                <p className="font-bold text-white">Subtotal USD (KiosAPI.com Primary)</p>
-                <p className="text-2xl font-extrabold font-mono text-white">
-                  {formatUsd(snapshot.estimate?.usd.subtotalUsd ?? 0)}
-                </p>
-                <div className="space-y-1 text-[11px] text-gray-400 font-mono">
-                  <p>
-                    Video Primary: {formatUsd(snapshot.estimate?.usd.videoPrimaryUsd ?? 0)}{" "}
-                    (768P $0.096/s · 2K $0.156/s)
-                  </p>
-                  <p>
-                    Processing (LLM):{" "}
-                    {formatUsd(snapshot.estimate?.usd.processingLlmUsd ?? 0)}
-                  </p>
-                  <p>Local FFmpeg Worker: $0.0000</p>
-                </div>
-              </div>
-              <div className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-2">
-                <p className="font-bold text-white">Subtotal IDR (Kiosapi.id Fallback & Voice)</p>
-                <p className="text-2xl font-extrabold font-mono text-[#FBBF24]">
-                  {formatIdr(
-                    snapshot.activeVideoProvider === "kiosapi_id"
-                      ? (snapshot.estimate?.idr.subtotalWhenFallbackActiveIdr ?? 0)
-                      : (snapshot.estimate?.idr.subtotalWhenPrimaryActiveIdr ?? 0)
-                  )}
-                </p>
-                <div className="space-y-1 text-[11px] text-gray-400 font-mono">
-                  <p>
-                    Voice TTS (IDR): {formatIdr(snapshot.estimate?.idr.voiceTtsIdr ?? 0)}{" "}
-                    (Turbo Rp 2.500/1k · HD Rp 4.000/1k)
-                  </p>
-                  <p>
-                    Fallback Video Ref:{" "}
-                    {formatIdr(snapshot.estimate?.idr.videoFallbackIdr ?? 0)} (768p Rp
-                    2.500/s · 2k Rp 4.000/s)
-                  </p>
-                  <p>Local FFmpeg Worker: Rp 0</p>
-                </div>
-              </div>
-            </div>
+            {(() => {
+              const pLabels = resolveVideoProviderLabels(
+                {
+                  activeProvider: snapshot.activeVideoProvider,
+                  status: snapshot.activeVideoProviderStatus,
+                },
+                lang
+              );
+              return (
+                <>
+                  <div className="rounded-lg bg-[#090A0F] border border-white/8 px-3.5 py-2 text-[11px] text-gray-300 space-y-0.5">
+                    <p>
+                      <strong className="text-white">{pLabels.activeHeading}:</strong>{" "}
+                      <span className="text-[#FBBF24] font-semibold">
+                        {pLabels.activeDisplayName} ({pLabels.activeCurrency})
+                      </span>
+                    </p>
+                    <p className="text-gray-400">{pLabels.routingExplanation}</p>
+                    <p className="text-[#FBBF24]">{pLabels.costSeparationExplanation}</p>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                    <div className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="font-bold text-white">
+                          {pLabels.primaryRoleLabel} · KiosAPI.com (USD)
+                        </p>
+                        <span className="text-[10px] font-mono text-emerald-300">
+                          {pLabels.primaryStatusBadge}
+                        </span>
+                      </div>
+                      <p className="text-2xl font-extrabold font-mono text-white">
+                        {formatUsd(snapshot.estimate?.usd.subtotalUsd ?? 0)}
+                      </p>
+                      <div className="space-y-1 text-[11px] text-gray-400 font-mono">
+                        <p>
+                          Video ({snapshot.estimate?.generationResolution ?? "2K"}):{" "}
+                          {formatUsd(snapshot.estimate?.usd.videoPrimaryUsd ?? 0)} ($
+                          {(snapshot.estimate?.usd.videoRatePerSecUsd ?? 0.156).toFixed(3)}/s)
+                        </p>
+                        <p>
+                          Processing (LLM):{" "}
+                          {formatUsd(snapshot.estimate?.usd.processingLlmUsd ?? 0)}
+                        </p>
+                        <p>Local FFmpeg Worker: $0.0000</p>
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="font-bold text-white">
+                          {pLabels.secondaryRoleLabel} · Kiosapi.id (IDR)
+                        </p>
+                        <span className="text-[10px] font-mono text-[#FBBF24]">
+                          {pLabels.secondaryStatusBadge}
+                        </span>
+                      </div>
+                      <p className="text-2xl font-extrabold font-mono text-[#FBBF24]">
+                        {formatIdr(
+                          snapshot.activeVideoProvider === "kiosapi_id"
+                            ? (snapshot.estimate?.idr.subtotalWhenFallbackActiveIdr ?? 0)
+                            : (snapshot.estimate?.idr.videoFallbackIdr ?? 0)
+                        )}
+                      </p>
+                      <div className="space-y-1 text-[11px] text-gray-400 font-mono">
+                        <p>
+                          Voice TTS (IDR):{" "}
+                          {formatIdr(snapshot.estimate?.idr.voiceTtsIdr ?? 0)} (Turbo Rp
+                          2.500/1k · HD Rp 4.000/1k)
+                        </p>
+                        <p>
+                          Video ({snapshot.estimate?.kiosApiIdOption ?? "2k"}):{" "}
+                          {formatIdr(snapshot.estimate?.idr.videoFallbackIdr ?? 0)} (Rp{" "}
+                          {(
+                            snapshot.estimate?.idr.videoRatePerSecIdr ?? 4000
+                          ).toLocaleString("id-ID")}
+                          /s)
+                        </p>
+                        <p>Local FFmpeg Worker: Rp 0</p>
+                      </div>
+                    </div>
+                  </div>
+                </>
+              );
+            })()}
             <p className="text-[11px] text-gray-400">
               {snapshot.estimate?.resolutionDisclosure ??
                 (isId

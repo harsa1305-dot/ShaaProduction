@@ -30,6 +30,9 @@ export default async function CreateNewAnimePage() {
         lang={lang}
         initialSeries={createSnapshot.series}
         initialProjects={createSnapshot.projects}
+        selectableCharacters={createSnapshot.selectableCharacters}
+        activeVideoProvider={createSnapshot.activeVideoProvider}
+        activeVideoProviderStatus={createSnapshot.activeVideoProviderStatus}
       />
     </div>
   );

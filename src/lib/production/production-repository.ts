@@ -1,5 +1,9 @@
 import { sanitizeSecrets } from "@/lib/env";
 import { OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
+import {
+  normalizeGenerationResolution,
+  type VideoGenerationResolution,
+} from "@/lib/providers/cost-calculator";
 import { ProviderError } from "@/lib/providers/errors";
 import {
   createSupabaseAdminClient,
@@ -1167,9 +1171,7 @@ export async function loadProductionRoomSnapshot(
       .maybeSingle(),
     supabase
       .from("projects")
-      .select(
-        "id, series_id, stage, title, idea_prompt, genres, platform, presenter_slug, dialogue_language, aspect_ratio, target_resolution, target_duration_seconds"
-      )
+      .select("*")
       .eq("user_id", verifiedOwnerId)
       .order("updated_at", { ascending: false })
       .limit(25),
@@ -1218,6 +1220,15 @@ export async function loadProductionRoomSnapshot(
     (row) => {
       const pid = String(row.id);
       const ep = epByProjectId.get(pid);
+      const exportRes = row.target_resolution === "720p" ? "720p" : "1080p";
+      const pkg =
+        row.packaging && typeof row.packaging === "object"
+          ? (row.packaging as Record<string, unknown>)
+          : {};
+      const genRes: VideoGenerationResolution = normalizeGenerationResolution(
+        row.generation_resolution ?? pkg.generationResolution,
+        exportRes
+      );
       return {
         id: pid,
         title: String(row.title ?? ""),
@@ -1226,7 +1237,8 @@ export async function loadProductionRoomSnapshot(
           ep && ep.episode_number !== undefined && ep.episode_number !== null
             ? Math.round(toNum(ep.episode_number, 1))
             : null,
-        targetResolution: row.target_resolution === "720p" ? "720p" : "1080p",
+        generationResolution: genRes,
+        targetResolution: exportRes,
         targetDurationSeconds: Math.max(4, Math.round(toNum(row.target_duration_seconds, 24))),
       };
     }
@@ -1252,15 +1264,33 @@ export async function loadProductionRoomSnapshot(
   const pRow = selectedRawProject;
   const projectId = String(pRow.id);
   const seriesId = typeof pRow.series_id === "string" ? pRow.series_id : null;
-  const presenterSlug: MascotSlug =
-    pRow.presenter_slug === "vara" || pRow.presenter_slug === "yuji"
+  const pPkg =
+    pRow.packaging && typeof pRow.packaging === "object"
+      ? (pRow.packaging as Record<string, unknown>)
+      : {};
+  const noPresenterFlag = pPkg.presenterMode === "none" || pPkg.presenterSlug === null;
+  const rawPresenter =
+    pRow.presenter_slug === "neoz" ||
+    pRow.presenter_slug === "vara" ||
+    pRow.presenter_slug === "yuji"
       ? pRow.presenter_slug
-      : "neoz";
+      : null;
+  const presenterSlug: MascotSlug | null = noPresenterFlag ? null : rawPresenter;
+  const rawMainCast = Array.isArray(pRow.main_cast_slugs) && pRow.main_cast_slugs.length > 0
+    ? pRow.main_cast_slugs.map((v) => String(v).trim().toLowerCase()).filter(Boolean)
+    : Array.isArray(pPkg.mainCastSlugs) && pPkg.mainCastSlugs.length > 0
+      ? pPkg.mainCastSlugs.map((v) => String(v).trim().toLowerCase()).filter(Boolean)
+      : [presenterSlug ?? "neoz"];
+  const mainCastSlugs = [...new Set(rawMainCast)];
   const dialogueLanguage: ProductionLanguage =
     pRow.dialogue_language === "en" ? "en" : "id";
   const aspectRatio: ProductionAspectRatio =
     pRow.aspect_ratio === "9:16" ? "9:16" : "16:9";
   const targetResolution = pRow.target_resolution === "720p" ? "720p" : "1080p";
+  const generationResolution: VideoGenerationResolution = normalizeGenerationResolution(
+    pRow.generation_resolution ?? pPkg.generationResolution,
+    targetResolution
+  );
   const targetDurationSeconds = Math.max(
     4,
     Math.round(toNum(pRow.target_duration_seconds, 24))
@@ -1366,7 +1396,9 @@ export async function loadProductionRoomSnapshot(
           const dialogueCues: DialogueCueInput[] = rawCues.map((c, idx) => {
             const obj =
               c && typeof c === "object" ? (c as Record<string, unknown>) : {};
-            const speaker = String(obj.speaker ?? obj.speakerSlug ?? presenterSlug);
+            const speaker = String(
+              obj.speaker ?? obj.speakerSlug ?? presenterSlug ?? mainCastSlugs[0] ?? "neoz"
+            );
             return {
               id: String(obj.id ?? `s${s.scene_number}-line-${idx + 1}`),
               speakerSlug: speaker.toLowerCase(),
@@ -1397,8 +1429,28 @@ export async function loadProductionRoomSnapshot(
             (envId ? envNameById.get(envId) : "") ||
             (typeof acting.environmentName === "string" ? acting.environmentName : "");
           const explicitSlugs = Array.isArray(acting.characterSlugs)
-            ? acting.characterSlugs.map((v) => String(v).toLowerCase())
+            ? acting.characterSlugs.map((v) => String(v).trim().toLowerCase()).filter(Boolean)
             : [];
+          const assignmentSlugs = Array.isArray(acting.characterAssignments)
+            ? (acting.characterAssignments as Array<Record<string, unknown>>)
+                .map((a) => String(a.characterSlug ?? "").trim().toLowerCase())
+                .filter(Boolean)
+            : [];
+          const dialogueSlugs = dialogueCues
+            .map((d) => d.speakerSlug.trim().toLowerCase())
+            .filter(Boolean);
+          const resolvedSceneSlugs =
+            explicitSlugs.length > 0 || assignmentSlugs.length > 0 || dialogueSlugs.length > 0
+              ? [...new Set([...explicitSlugs, ...assignmentSlugs, ...dialogueSlugs])]
+              : [presenterSlug ?? mainCastSlugs[0] ?? "neoz"];
+          const refPathBySlug = new Map(
+            characters
+              .filter((c) => Boolean(c.referenceStoragePath))
+              .map((c) => [c.slug.toLowerCase(), c.referenceStoragePath!])
+          );
+          const sceneRefPaths = resolvedSceneSlugs
+            .map((slug) => refPathBySlug.get(slug))
+            .filter((p): p is string => Boolean(p));
           return {
             sceneId,
             sceneNumber: Math.max(1, Math.round(toNum(s.scene_number, 1))),
@@ -1408,13 +1460,8 @@ export async function loadProductionRoomSnapshot(
             cameraDirection: String(s.camera_direction ?? ""),
             environmentLock: envLock,
             continuityNotes: String(s.continuity_notes ?? ""),
-            characterSlugs: [
-              ...new Set([
-                presenterSlug,
-                ...explicitSlugs,
-                ...dialogueCues.map((d) => d.speakerSlug),
-              ]),
-            ],
+            characterSlugs: resolvedSceneSlugs,
+            referenceImagePaths: sceneRefPaths,
             storyboards: storyboardsBySceneId.get(sceneId) ?? [],
             dialogueCues,
             audioDirection: {
@@ -1516,6 +1563,8 @@ export async function loadProductionRoomSnapshot(
     }
   }
 
+  const effectiveGenerationResolution: VideoGenerationResolution =
+    activeRun?.nativeResolution ?? generationResolution;
   const audioMode: ProductionAudioMode = activeRun?.audioMode ?? "minimax_h3_native";
   const plannedForEstimate: PlannedClipSpec[] =
     scenes.length > 0
@@ -1523,6 +1572,7 @@ export async function loadProductionRoomSnapshot(
           runKey: activeRun?.id ?? projectId,
           targetDurationSeconds,
           exportResolution: targetResolution,
+          generationResolution: effectiveGenerationResolution,
           scenes,
         }).clips
       : [];
@@ -1532,6 +1582,7 @@ export async function loadProductionRoomSnapshot(
       ? estimatePhase4ProductionCosts({
           clips: plannedForEstimate,
           exportResolution: targetResolution,
+          generationResolution: effectiveGenerationResolution,
           audioMode,
         })
       : null;
@@ -1621,8 +1672,10 @@ export async function loadProductionRoomSnapshot(
       genres,
       platform: String(pRow.platform ?? "youtube"),
       presenterSlug,
+      mainCastSlugs,
       dialogueLanguage,
       aspectRatio,
+      generationResolution: effectiveGenerationResolution,
       targetResolution,
       targetDurationSeconds,
     },

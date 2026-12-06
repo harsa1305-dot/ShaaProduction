@@ -16,19 +16,23 @@ import {
   getOwnerStudioSettings,
   requireOwnerSession,
 } from "@/lib/supabase/studio-service";
+import { ProviderBalanceMonitorCard } from "@/components/ProviderBalanceMonitorCard";
 import { ProviderVerificationCard } from "@/components/ProviderVerificationCard";
 import { SettingsClientPanel } from "@/components/SettingsClientPanel";
 import { VideoProviderRouterCard } from "@/components/VideoProviderRouterCard";
+import { loadProviderBalanceMonitorSnapshot } from "@/lib/billing";
 import { loadVideoProviderDashboardSnapshot } from "@/lib/video/video-repository";
 
 export default async function SettingsPage() {
   const owner = await requireOwnerSession();
-  const [settings, mascots, infra, videoRouterSnapshot] = await Promise.all([
-    getOwnerStudioSettings(owner.id),
-    getOfficialMascotsWithReferences(owner.id),
-    checkSupabaseInfrastructure(),
-    loadVideoProviderDashboardSnapshot(owner.id),
-  ]);
+  const [settings, mascots, infra, videoRouterSnapshot, balanceSnapshot] =
+    await Promise.all([
+      getOwnerStudioSettings(owner.id),
+      getOfficialMascotsWithReferences(owner.id),
+      checkSupabaseInfrastructure(),
+      loadVideoProviderDashboardSnapshot(owner.id),
+      loadProviderBalanceMonitorSnapshot(owner.id),
+    ]);
 
   const { lang, t } = await getServerI18n(
     infra.schemaMigrated ? settings.uiLanguage : undefined
@@ -56,6 +60,9 @@ export default async function SettingsPage() {
         mascots={mascots}
         schemaMigrated={infra.schemaMigrated}
       />
+
+      {/* Provider Balance & Budget Monitor (Live Kiosapi.id IDR + Manual USD Snapshots) */}
+      <ProviderBalanceMonitorCard lang={lang} initialSnapshot={balanceSnapshot} />
 
       {/* Phase 3 Dual Video Provider Router Management (KiosAPI.com Primary + Kiosapi.id Fallback) */}
       <VideoProviderRouterCard lang={lang} initialSnapshot={videoRouterSnapshot} />
@@ -126,7 +133,11 @@ export default async function SettingsPage() {
                           : "bg-rose-500/15 text-rose-300"
                       }`}
                     >
-                      {item.configured && item.valid ? t.common.ready : t.common.missing}
+                      {item.configured && item.valid
+                        ? item.isSecret
+                          ? "Configured, not verified"
+                          : t.common.ready
+                        : "Not configured"}
                     </span>
                   </td>
                   <td className="py-3 pl-4 font-mono text-gray-400">

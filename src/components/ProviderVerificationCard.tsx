@@ -9,9 +9,11 @@ import {
   Volume2,
   XCircle,
 } from "lucide-react";
+import type { ProviderConnectionStatus, ProviderEnvKeyDiagnosis } from "@/lib/env";
 import type { UiLanguage } from "@/lib/i18n/types";
 import type {
   AudioCapabilityStatus,
+  KiosApiIdVerificationResult,
   KiosApiVerificationResult,
   SumopodVerificationResult,
 } from "@/lib/providers";
@@ -19,8 +21,17 @@ import type {
 interface VerifyResponsePayload {
   verifiedAt: string;
   billedCostUsd: number;
+  billedCostIdr?: number;
+  runtimeEnvironment?: string;
+  connectionStatuses?: {
+    sumopod: ProviderConnectionStatus;
+    kiosapi: ProviderConnectionStatus;
+    kiosapi_id: ProviderConnectionStatus;
+  };
+  kiosapiIdDiagnosis?: ProviderEnvKeyDiagnosis;
   sumopod: SumopodVerificationResult;
   kiosapi: KiosApiVerificationResult;
+  kiosapiId?: KiosApiIdVerificationResult;
   audioCapabilities: AudioCapabilityStatus;
 }
 
@@ -245,6 +256,50 @@ export function ProviderVerificationCard({
               <p className="text-rose-300 leading-relaxed">{result.kiosapi.error.message}</p>
             )}
           </div>
+
+          {/* Kiosapi.id Card (5-state connection status + KIOS_ID_API_KEY diagnosis) */}
+          {result.kiosapiId && (
+            <div className="lg:col-span-2 rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-white">
+                  Kiosapi.id · Provider Cadangan Video &amp; Primary Voice (IDR)
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                    result.connectionStatuses?.kiosapi_id === "verified"
+                      ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+                      : result.connectionStatuses?.kiosapi_id === "provider_unavailable"
+                        ? "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/40"
+                        : "bg-rose-500/15 text-rose-300 border-rose-500/40"
+                  }`}
+                >
+                  {result.connectionStatuses?.kiosapi_id ??
+                    (result.kiosapiId.ok ? "verified" : "provider_unavailable")}
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-x-5 gap-y-1 text-gray-400 font-mono text-[11px]">
+                <span>Base URL: {result.kiosapiId.baseUrl}</span>
+                <span>Env: KIOS_ID_API_KEY ({result.runtimeEnvironment ?? "local"})</span>
+                <span>Latency: {result.kiosapiId.durationMs}ms</span>
+                {result.kiosapiId.balance && (
+                  <span className="text-[#FBBF24]">
+                    Saldo: Rp{" "}
+                    {Math.round(result.kiosapiId.balance.balanceRupiah).toLocaleString("id-ID")}
+                  </span>
+                )}
+              </div>
+              {result.kiosapiId.error && (
+                <p className="text-rose-300 leading-relaxed">
+                  {result.kiosapiId.error.message}
+                </p>
+              )}
+              {result.kiosapiIdDiagnosis?.ownerActionHint && !result.kiosapiId.ok && (
+                <p className="text-[11px] text-[#FBBF24] leading-relaxed">
+                  {result.kiosapiIdDiagnosis.ownerActionHint}
+                </p>
+              )}
+            </div>
+          )}
         </div>
       )}
 

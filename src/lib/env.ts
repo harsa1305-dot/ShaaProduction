@@ -81,12 +81,179 @@ export interface EnvItemStatus {
   issue?: string;
 }
 
+export type RuntimeEnvironmentKind =
+  | "local"
+  | "vercel_preview"
+  | "vercel_production"
+  | "unknown";
+
+export type ProviderConnectionStatus =
+  | "not_configured"
+  | "configured_not_verified"
+  | "verified"
+  | "unauthorized"
+  | "provider_unavailable";
+
+export const KIOS_ID_WRONG_ENV_ALIASES = [
+  "KIOSAPI_API_KEY",
+  "KIOSAPI_ID_API_KEY",
+  "KIOS_API_KEY",
+] as const;
+
+export interface ProviderEnvKeyDiagnosis {
+  expectedKey: "KIOS_ID_API_KEY";
+  configured: boolean;
+  validFormat: boolean;
+  connectionStatus: "not_configured" | "configured_not_verified";
+  environment: RuntimeEnvironmentKind;
+  /** Misnamed env var keys present in runtime (names only — NEVER values, NEVER used as fallback!). */
+  wrongAliasesDetected: string[];
+  summary: string;
+  ownerActionHint: string | null;
+}
+
+export function detectRuntimeEnvironment(
+  source: Record<string, string | undefined> = process.env
+): RuntimeEnvironmentKind {
+  const vercelEnv = (source.VERCEL_ENV ?? "").trim().toLowerCase();
+  if (vercelEnv === "production") return "vercel_production";
+  if (vercelEnv === "preview") return "vercel_preview";
+  if (vercelEnv === "development") return "local";
+  if ((source.VERCEL ?? "").trim() === "1") return "unknown";
+  return "local";
+}
+
+/**
+ * Classifies provider connectivity strictly into the 5 canonical states:
+ * `not_configured` | `configured_not_verified` | `verified` | `unauthorized` | `provider_unavailable`.
+ */
+export function classifyProviderConnectionStatus(params: {
+  configured: boolean;
+  verifiedAttempted?: boolean;
+  ok?: boolean;
+  httpStatus?: number | null;
+  errorCode?: string | null;
+}): ProviderConnectionStatus {
+  if (!params.configured) return "not_configured";
+  if (!params.verifiedAttempted) return "configured_not_verified";
+  if (params.ok) return "verified";
+  if (
+    params.httpStatus === 401 ||
+    params.httpStatus === 403 ||
+    params.errorCode === "AUTH_ERROR"
+  ) {
+    return "unauthorized";
+  }
+  return "provider_unavailable";
+}
+
+/**
+ * Audits canonical `KIOS_ID_API_KEY` availability without ever exposing key values
+ * or silently falling back to misnamed aliases like `KIOSAPI_API_KEY` / `KIOSAPI_ID_API_KEY`.
+ */
+export function diagnoseKiosApiIdEnvKey(
+  source: Record<string, string | undefined> = process.env
+): ProviderEnvKeyDiagnosis {
+  const environment = detectRuntimeEnvironment(source);
+  const rawVal = (source.KIOS_ID_API_KEY ?? "").trim();
+  const configured = rawVal.length > 0;
+  const validFormat = rawVal.length >= 12;
+
+  const wrongAliasesDetected: string[] = [];
+  for (const alias of KIOS_ID_WRONG_ENV_ALIASES) {
+    if ((source[alias] ?? "").trim().length > 0) {
+      wrongAliasesDetected.push(alias);
+    }
+  }
+
+  if (configured && validFormat) {
+    const aliasNote =
+      wrongAliasesDetected.length > 0
+        ? ` Catatan: terdeteksi variabel tidak terpakai (${wrongAliasesDetected.join(", ")}); aplikasi hanya membaca KIOS_ID_API_KEY.`
+        : "";
+    return {
+      expectedKey: "KIOS_ID_API_KEY",
+      configured: true,
+      validFormat: true,
+      connectionStatus: "configured_not_verified",
+      environment,
+      wrongAliasesDetected,
+      summary: `KIOS_ID_API_KEY terkonfigurasi di ${environment} (belum diverifikasi ke API Kiosapi.id).${aliasNote}`,
+      ownerActionHint:
+        "Klik tombol 'Uji Koneksi' atau 'Refresh Now' (gratis Rp 0) untuk memverifikasi status aktif key.",
+    };
+  }
+
+  if (configured && !validFormat) {
+    return {
+      expectedKey: "KIOS_ID_API_KEY",
+      configured: true,
+      validFormat: false,
+      connectionStatus: "not_configured",
+      environment,
+      wrongAliasesDetected,
+      summary: `KIOS_ID_API_KEY terdeteksi di ${environment}, namun format/panjang terlalu pendek (< 12 karakter).`,
+      ownerActionHint:
+        environment === "local"
+          ? "Periksa nilai KIOS_ID_API_KEY di file .env.local lalu restart server lokal."
+          : "Perbarui nilai KIOS_ID_API_KEY di Vercel Project Settings → Environment Variables lalu redeploy.",
+    };
+  }
+
+  const aliasHint =
+    wrongAliasesDetected.length > 0
+      ? ` Ditemukan variabel dengan nama berbeda: ${wrongAliasesDetected.join(", ")}. Aplikasi mempertahankan nama resmi KIOS_ID_API_KEY dan tidak pernah memakai alias.`
+      : "";
+
+  if (environment === "vercel_preview") {
+    return {
+      expectedKey: "KIOS_ID_API_KEY",
+      configured: false,
+      validFormat: false,
+      connectionStatus: "not_configured",
+      environment,
+      wrongAliasesDetected,
+      summary: `KIOS_ID_API_KEY belum tersedia pada runtime Vercel Preview.${aliasHint}`,
+      ownerActionHint:
+        "Buka Vercel Project Settings → Environment Variables → tambahkan KIOS_ID_API_KEY dengan target Preview (dan Production saat siap), lalu lakukan Redeploy Preview agar runtime membaca variabel baru.",
+    };
+  }
+
+  if (environment === "vercel_production") {
+    return {
+      expectedKey: "KIOS_ID_API_KEY",
+      configured: false,
+      validFormat: false,
+      connectionStatus: "not_configured",
+      environment,
+      wrongAliasesDetected,
+      summary: `KIOS_ID_API_KEY belum tersedia pada runtime Vercel Production.${aliasHint}`,
+      ownerActionHint:
+        "Buka Vercel Project Settings → Environment Variables → tambahkan KIOS_ID_API_KEY untuk Production lalu redeploy.",
+    };
+  }
+
+  return {
+    expectedKey: "KIOS_ID_API_KEY",
+    configured: false,
+    validFormat: false,
+    connectionStatus: "not_configured",
+    environment,
+    wrongAliasesDetected,
+    summary: `KIOS_ID_API_KEY belum dikonfigurasi pada environment lokal (.env.local).${aliasHint}`,
+    ownerActionHint:
+      "Tambahkan KIOS_ID_API_KEY=<kunci_kiosapi_id> di .env.local (dan di Vercel Project Settings → Environment Variables → Preview untuk deployment Preview) lalu restart/redeploy.",
+  };
+}
+
 export interface StudioConfigStatus {
   allReady: boolean;
   supabaseReady: boolean;
   deepseekReady: boolean;
   minimaxReady: boolean;
   kiosapiIdReady: boolean;
+  runtimeEnvironment: RuntimeEnvironmentKind;
+  kiosapiIdDiagnosis: ProviderEnvKeyDiagnosis;
   items: EnvItemStatus[];
   endpoints: {
     sumopodBaseUrl: string;
@@ -328,12 +495,17 @@ export function getStudioConfigStatus(
     .filter((i) => i.group === "kiosapi_id")
     .every((i) => i.configured && i.valid);
 
+  const runtimeEnvironment = detectRuntimeEnvironment(source);
+  const kiosapiIdDiagnosis = diagnoseKiosApiIdEnvKey(source);
+
   return {
     allReady: supabaseReady && deepseekReady && minimaxReady,
     supabaseReady,
     deepseekReady,
     minimaxReady,
     kiosapiIdReady,
+    runtimeEnvironment,
+    kiosapiIdDiagnosis,
     items,
     endpoints: {
       sumopodBaseUrl: PROVIDER_ENDPOINTS.sumopod.baseUrl,

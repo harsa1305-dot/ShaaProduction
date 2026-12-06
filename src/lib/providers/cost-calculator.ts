@@ -21,13 +21,201 @@
  */
 
 export type MiniMaxNativeResolution = "480P" | "768P" | "2K";
+export type VideoGenerationResolution = "768P" | "2K";
 export type TargetExportResolution = "720p" | "1080p";
+export type VideoConversionType = "downscale" | "upscale";
+export type VideoConversionMethod =
+  | "downscale_2k_to_1080p"
+  | "downscale_768p_to_720p"
+  | "upscale_768p_to_1080p"
+  | "downscale_2k_to_720p";
 
 export const MINIMAX_H3_USD_PER_SECOND: Record<MiniMaxNativeResolution, number> = {
   "480P": 0.0456,
   "768P": 0.096,
   "2K": 0.156,
 };
+
+/**
+ * Single centralized verified video & voice pricing source of truth.
+ * UI calculators, Clip Planner, backend estimates, Production Plans, Provider Router,
+ * Budget Forecasts, and Cost Tracking MUST all consume this config.
+ * USD (KiosAPI.com) and IDR (Kiosapi.id) represent two alternative routing scenarios
+ * and are NEVER summed together.
+ */
+export const CENTRALIZED_VIDEO_PRICING = {
+  kiosapi: {
+    provider: "kiosapi" as const,
+    displayName: "KiosAPI.com",
+    roleLabel: "Provider Utama",
+    currency: "USD" as const,
+    perSecond: {
+      "768P": 0.096,
+      "2K": 0.156,
+    } as Record<VideoGenerationResolution, number>,
+  },
+  kiosapi_id: {
+    provider: "kiosapi_id" as const,
+    displayName: "Kiosapi.id",
+    roleLabel: "Provider Cadangan",
+    currency: "IDR" as const,
+    perSecond: {
+      "768P": 2500,
+      "2K": 4000,
+    } as Record<VideoGenerationResolution, number>,
+    optionKey: {
+      "768P": "768p" as const,
+      "2K": "2k" as const,
+    },
+  },
+  kiosapi_id_tts: {
+    provider: "kiosapi_id" as const,
+    currency: "IDR" as const,
+    per1kChars: {
+      "minimax/speech-2.8-turbo": 2500,
+      "minimax/speech-2.8-hd": 4000,
+    } as const,
+  },
+} as const;
+
+export const COST_SCENARIOS_SEPARATION_NOTE_ID =
+  "Biaya aktual hanya mengikuti provider yang memproses job. Kedua estimasi tidak dijumlahkan.";
+
+export const COST_SCENARIOS_SEPARATION_NOTE_EN =
+  "Actual cost follows only the provider that processes each job. Both estimates are alternatives and are never summed.";
+
+export function defaultGenerationResolutionForExport(
+  exportResolution: TargetExportResolution
+): VideoGenerationResolution {
+  return exportResolution === "720p" ? "768P" : "2K";
+}
+
+export function normalizeGenerationResolution(
+  raw: unknown,
+  fallbackExportResolution: TargetExportResolution = "1080p"
+): VideoGenerationResolution {
+  if (raw === "768P" || raw === "768p") return "768P";
+  if (raw === "2K" || raw === "2k") return "2K";
+  return defaultGenerationResolutionForExport(fallbackExportResolution);
+}
+
+export function toKiosApiIdVideoOption(
+  generationResolution: VideoGenerationResolution
+): "768p" | "2k" {
+  return generationResolution === "768P" ? "768p" : "2k";
+}
+
+export interface ResolvedVideoResolutionPlan {
+  generationResolution: VideoGenerationResolution;
+  exportResolution: TargetExportResolution;
+  exportResolutionLabel: "720P" | "1080P";
+  kiosApiIdOption: "768p" | "2k";
+  isNativeExactMatch: false;
+  isUpscaled: boolean;
+  conversionType: VideoConversionType;
+  conversionMethod: VideoConversionMethod;
+  scalingMethod: "lanczos";
+  conversionLabel: string;
+  honestDisclosure: string;
+  primaryRatePerSecUsd: number;
+  fallbackRatePerSecIdr: number;
+}
+
+/**
+ * Decouples AI Generation Resolution (`768P` | `2K`) from Final Export Resolution (`720p` | `1080p`).
+ * Final Export Resolution NEVER silently changes generation rate or provider billing.
+ *
+ * Supported mappings:
+ * - `768P -> 720p`: Downscaled 720P — Native Source 768P (downscale)
+ * - `2K   -> 1080p`: Downscaled 1080P — Native Source 2K (downscale)
+ * - `768P -> 1080p`: Upscaled 1080P — Native Source 768P (upscale — NEVER claimed as native 1080P!)
+ * - `2K   -> 720p`: Downscaled 720P — Native Source 2K (downscale)
+ */
+export function resolveVideoResolutionPlan(
+  generationResolution: VideoGenerationResolution,
+  exportResolution: TargetExportResolution
+): ResolvedVideoResolutionPlan {
+  const kiosApiIdOption = toKiosApiIdVideoOption(generationResolution);
+  const primaryRatePerSecUsd = CENTRALIZED_VIDEO_PRICING.kiosapi.perSecond[generationResolution];
+  const fallbackRatePerSecIdr =
+    CENTRALIZED_VIDEO_PRICING.kiosapi_id.perSecond[generationResolution];
+  const exportResolutionLabel: "720P" | "1080P" =
+    exportResolution === "720p" ? "720P" : "1080P";
+
+  if (generationResolution === "768P" && exportResolution === "720p") {
+    const conversionLabel = "Downscaled 720P — Native Source 768P";
+    return {
+      generationResolution,
+      exportResolution,
+      exportResolutionLabel,
+      kiosApiIdOption,
+      isNativeExactMatch: false,
+      isUpscaled: false,
+      conversionType: "downscale",
+      conversionMethod: "downscale_768p_to_720p",
+      scalingMethod: "lanczos",
+      conversionLabel,
+      honestDisclosure: `${conversionLabel}. AI video renders natively at 768P (24 FPS) and is downscaled cleanly to 720P via FFmpeg Lanczos.`,
+      primaryRatePerSecUsd,
+      fallbackRatePerSecIdr,
+    };
+  }
+
+  if (generationResolution === "768P" && exportResolution === "1080p") {
+    const conversionLabel = "Upscaled 1080P — Native Source 768P";
+    return {
+      generationResolution,
+      exportResolution,
+      exportResolutionLabel,
+      kiosApiIdOption,
+      isNativeExactMatch: false,
+      isUpscaled: true,
+      conversionType: "upscale",
+      conversionMethod: "upscale_768p_to_1080p",
+      scalingMethod: "lanczos",
+      conversionLabel,
+      honestDisclosure: `${conversionLabel}. AI video renders natively at 768P (24 FPS) and is upscaled to 1080P via FFmpeg Lanczos (NOT native 1080P source; billed strictly at 768P generation rate).`,
+      primaryRatePerSecUsd,
+      fallbackRatePerSecIdr,
+    };
+  }
+
+  if (generationResolution === "2K" && exportResolution === "720p") {
+    const conversionLabel = "Downscaled 720P — Native Source 2K";
+    return {
+      generationResolution,
+      exportResolution,
+      exportResolutionLabel,
+      kiosApiIdOption,
+      isNativeExactMatch: false,
+      isUpscaled: false,
+      conversionType: "downscale",
+      conversionMethod: "downscale_2k_to_720p",
+      scalingMethod: "lanczos",
+      conversionLabel,
+      honestDisclosure: `${conversionLabel}. AI video renders natively at 2K (24 FPS) and is downscaled to 720P via FFmpeg Lanczos (billed strictly at 2K generation rate).`,
+      primaryRatePerSecUsd,
+      fallbackRatePerSecIdr,
+    };
+  }
+
+  const conversionLabel = "Downscaled 1080P — Native Source 2K";
+  return {
+    generationResolution: "2K",
+    exportResolution: "1080p",
+    exportResolutionLabel: "1080P",
+    kiosApiIdOption: "2k",
+    isNativeExactMatch: false,
+    isUpscaled: false,
+    conversionType: "downscale",
+    conversionMethod: "downscale_2k_to_1080p",
+    scalingMethod: "lanczos",
+    conversionLabel,
+    honestDisclosure: `${conversionLabel}. AI video renders natively at 2K (24 FPS) and is downscaled cleanly to 1080P via FFmpeg Lanczos (NOT native 1080P source).`,
+    primaryRatePerSecUsd,
+    fallbackRatePerSecIdr,
+  };
+}
 
 export const KIOSAPI_IMAGE_USD_PER_IMAGE: Record<string, number> = {
   "gpt-image-2": 0.008,
@@ -80,7 +268,7 @@ export function mapExportToMiniMaxNativeResolution(
       isNativeExactMatch: false,
       conversionMethod: "upscale_768p_to_1080p",
       honestDisclosure:
-        "Economy mode: MiniMax-H3 renders natively at 768P (24 FPS) and is upscaled to 1080p via FFmpeg (not native 1080p source).",
+        "Upscaled 1080P — Native Source 768P. Economy mode: MiniMax-H3 renders natively at 768P (24 FPS) and is upscaled to 1080p via FFmpeg (not native 1080p source).",
     };
   }
 
@@ -152,6 +340,8 @@ export interface ProductionEstimateInput {
   /** Target clip duration in seconds (MiniMax-H3 supports 4..15s; default 6s for dynamic anime pacing). */
   averageClipSeconds?: number;
   exportResolution: TargetExportResolution;
+  /** Optional explicit AI generation resolution (`768P` | `2K`). Decoupled from `exportResolution`. */
+  generationResolution?: VideoGenerationResolution;
   preferEconomy768p?: boolean;
   /** Number of new character sheet / reference / thumbnail images to generate via KiosAPI `auto` group. */
   imageGenerationsCount?: number;
@@ -195,16 +385,36 @@ export function estimateEpisodeProductionCost(
   const clipLen = Math.min(15, Math.max(4, Math.round(input.averageClipSeconds ?? 6)));
   const clipCount = Math.ceil(totalSeconds / clipLen);
 
-  const resolutionMapping = mapExportToMiniMaxNativeResolution(
-    input.exportResolution,
-    Boolean(input.preferEconomy768p)
-  );
+  const resolvedGen: VideoGenerationResolution =
+    input.generationResolution ??
+    (input.exportResolution === "720p"
+      ? "768P"
+      : input.preferEconomy768p
+        ? "768P"
+        : "2K");
+  const resolvedPlan = resolveVideoResolutionPlan(resolvedGen, input.exportResolution);
+  const resolutionMapping: ResolutionMappingResult =
+    resolvedPlan.conversionMethod === "downscale_2k_to_720p"
+      ? {
+          exportResolution: input.exportResolution,
+          nativeResolution: resolvedPlan.generationResolution,
+          isNativeExactMatch: false,
+          conversionMethod: "downscale_768p_to_720p",
+          honestDisclosure: resolvedPlan.honestDisclosure,
+        }
+      : {
+          exportResolution: input.exportResolution,
+          nativeResolution: resolvedPlan.generationResolution,
+          isNativeExactMatch: false,
+          conversionMethod: resolvedPlan.conversionMethod,
+          honestDisclosure: resolvedPlan.honestDisclosure,
+        };
   const videoRatePerSecondUsd =
-    MINIMAX_H3_USD_PER_SECOND[resolutionMapping.nativeResolution];
+    MINIMAX_H3_USD_PER_SECOND[resolvedPlan.generationResolution];
 
   const videoGenerationCostUsd = calculateMiniMaxClipCostUsd(
     totalSeconds,
-    resolutionMapping.nativeResolution
+    resolvedPlan.generationResolution
   );
 
   // Confirmed Audio Strategy: MiniMax-H3 native stereo audio is bundled into video cost ($0 separate voice/music/sfx charge)
@@ -460,6 +670,96 @@ export function estimateVoiceAuditionBatchIdr(params: {
     hdCostIdr: hdCalc.netIdr,
     totalEstimatedIdr: roundIdr(turboCalc.netIdr + hdCalc.netIdr),
     currency: "IDR",
+  };
+}
+
+export interface AlternativeVideoScenarioCost {
+  durationSeconds: number;
+  generationResolution: VideoGenerationResolution;
+  exportResolution: TargetExportResolution;
+  resolutionPlan: ResolvedVideoResolutionPlan;
+  estimatedClipCount: number;
+  minClipCount: number;
+  maxClipCount: number;
+  primaryScenarioUsd: {
+    provider: "kiosapi";
+    label: string;
+    currency: "USD";
+    ratePerSecUsd: number;
+    totalUsd: number;
+  };
+  fallbackScenarioIdr: {
+    provider: "kiosapi_id";
+    label: string;
+    currency: "IDR";
+    option: KiosApiIdVideoOption;
+    ratePerSecIdr: number;
+    grossIdr: number;
+    discountPct: number;
+    totalIdr: number;
+  };
+  /** Always false: primary USD and fallback IDR are alternative routing scenarios, NEVER summed. */
+  summed: false;
+  costScenariosNote: string;
+}
+
+/**
+ * Single centralized video scenario estimator consumed by `/create`, `/review`,
+ * `/production`, and Budget Forecasts. Pricing depends strictly on `generationResolution`
+ * (`768P` | `2K`) — changing `exportResolution` NEVER alters video generation cost.
+ */
+export function calculateAlternativeVideoScenarioCosts(params: {
+  durationSeconds: number;
+  generationResolution: VideoGenerationResolution;
+  exportResolution: TargetExportResolution;
+  preferredClipSeconds?: number;
+  kiosApiIdDiscountPct?: number;
+}): AlternativeVideoScenarioCost {
+  if (!Number.isFinite(params.durationSeconds) || params.durationSeconds < 0) {
+    throw new Error(`Invalid durationSeconds: ${params.durationSeconds}`);
+  }
+  const durationSeconds = Math.round(params.durationSeconds);
+  const plan = resolveVideoResolutionPlan(
+    params.generationResolution,
+    params.exportResolution
+  );
+  const clipTarget = Math.max(4, Math.min(12, Math.round(params.preferredClipSeconds ?? 6)));
+  const estimatedClipCount = durationSeconds > 0 ? Math.max(1, Math.ceil(durationSeconds / clipTarget)) : 0;
+  const minClipCount = durationSeconds > 0 ? Math.ceil(durationSeconds / 12) : 0;
+  const maxClipCount = durationSeconds >= 4 ? Math.floor(durationSeconds / 4) : durationSeconds > 0 ? 1 : 0;
+
+  const totalUsd = roundUsd(durationSeconds * plan.primaryRatePerSecUsd);
+  const grossIdr = roundIdr(durationSeconds * plan.fallbackRatePerSecIdr);
+  const discountPct = clampDiscountPct(params.kiosApiIdDiscountPct);
+  const totalIdr = roundIdr(grossIdr * (1 - discountPct / 100));
+
+  return {
+    durationSeconds,
+    generationResolution: params.generationResolution,
+    exportResolution: params.exportResolution,
+    resolutionPlan: plan,
+    estimatedClipCount,
+    minClipCount,
+    maxClipCount,
+    primaryScenarioUsd: {
+      provider: "kiosapi",
+      label: "Provider Utama — KiosAPI.com",
+      currency: "USD",
+      ratePerSecUsd: plan.primaryRatePerSecUsd,
+      totalUsd,
+    },
+    fallbackScenarioIdr: {
+      provider: "kiosapi_id",
+      label: "Provider Cadangan — Kiosapi.id",
+      currency: "IDR",
+      option: plan.kiosApiIdOption,
+      ratePerSecIdr: plan.fallbackRatePerSecIdr,
+      grossIdr,
+      discountPct,
+      totalIdr,
+    },
+    summed: false,
+    costScenariosNote: COST_SCENARIOS_SEPARATION_NOTE_ID,
   };
 }
 

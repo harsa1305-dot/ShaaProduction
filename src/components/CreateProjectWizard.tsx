@@ -19,15 +19,25 @@ import {
 import {
   AVAILABLE_GENRES,
   type ProjectSummaryRecord,
+  type SelectableCharacterCardData,
   type SeriesSummaryRecord,
 } from "@/lib/creative/types";
 import type { UiLanguage } from "@/lib/i18n/types";
 import { OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
+import {
+  calculateAlternativeVideoScenarioCosts,
+  type VideoGenerationResolution,
+} from "@/lib/providers/cost-calculator";
+import { resolveVideoProviderLabels } from "@/lib/video/provider-labels";
+import type { MediaProviderStatus, VideoProviderId } from "@/lib/video/types";
 
 interface CreateProjectWizardProps {
   lang: UiLanguage;
   initialSeries: SeriesSummaryRecord[];
   initialProjects: ProjectSummaryRecord[];
+  selectableCharacters?: SelectableCharacterCardData[];
+  activeVideoProvider?: VideoProviderId;
+  activeVideoProviderStatus?: MediaProviderStatus;
 }
 
 interface SourceDraft {
@@ -49,18 +59,43 @@ function formatIdr(n: number): string {
   return `Rp ${Math.round(n).toLocaleString("id-ID")}`;
 }
 
-function estimateClipCount(durationSec: number): number {
-  const clamped = Math.max(4, Math.round(durationSec));
-  return Math.max(1, Math.ceil(clamped / 12));
-}
-
 export function CreateProjectWizard({
   lang,
   initialSeries,
   initialProjects,
+  selectableCharacters,
+  activeVideoProvider = "kiosapi",
+  activeVideoProviderStatus = "primary_active",
 }: CreateProjectWizardProps) {
   const isId = lang === "id";
   const router = useRouter();
+  const providerLabels = resolveVideoProviderLabels(
+    { activeProvider: activeVideoProvider, status: activeVideoProviderStatus },
+    lang
+  );
+
+  const mascotCards: SelectableCharacterCardData[] =
+    selectableCharacters && selectableCharacters.length > 0
+      ? selectableCharacters
+      : OFFICIAL_MASCOTS.map((m) => ({
+          slug: m.slug,
+          characterId: null,
+          name: m.name,
+          isOfficialMascot: true,
+          role: "protagonist",
+          personalitySummary: m.personality[lang].join(", "),
+          visualSummary: `${m.visual.hair} · ${m.visual.outfit} · ${m.visual.eyes}`,
+          accentColor: m.accentHex,
+          referenceStoragePath: null,
+          referenceSignedUrl: null,
+          voiceApproved: false,
+          voiceStatusLabel: isId ? "Belum Disetujui (Voice Bible)" : "Voice Approval Pending",
+          voiceProfileId: null,
+          providerVoiceId: null,
+          identityLocked: false,
+          lockedAt: null,
+          designStatus: "approved",
+        }));
 
   const [contentType, setContentType] = useState<"entertainment" | "informational">(
     "entertainment"
@@ -71,9 +106,7 @@ export function CreateProjectWizard({
   const [platform, setPlatform] = useState<
     "youtube" | "tiktok" | "short" | "youtube_teaser"
   >("youtube");
-  const [seriesMode, setSeriesMode] = useState<"new" | "existing">(
-    initialSeries.length > 0 ? "new" : "new"
-  );
+  const [seriesMode, setSeriesMode] = useState<"new" | "existing">("new");
   const [existingSeriesId, setExistingSeriesId] = useState<string>(
     initialSeries[0]?.id ?? ""
   );
@@ -81,13 +114,58 @@ export function CreateProjectWizard({
   const [targetEpisodes, setTargetEpisodes] = useState(1);
   const [episodeNumber, setEpisodeNumber] = useState(1);
   const [episodeTitle, setEpisodeTitle] = useState("");
-  const [presenterSlug, setPresenterSlug] = useState<MascotSlug>("neoz");
+  /** Optional presenter (`null` = tanpa presenter / pure ensemble cast). */
+  const [presenterSlug, setPresenterSlug] = useState<MascotSlug | null>("neoz");
+  /** Multi-character Main Cast selection (1..12 characters). */
+  const [mainCastSlugs, setMainCastSlugs] = useState<string[]>(["neoz"]);
+  /** Independent per-character identity locks (unselected characters are NEVER auto-locked). */
+  const [lockedCharacterSlugs, setLockedCharacterSlugs] = useState<string[]>([]);
+  const [customCastInput, setCustomCastInput] = useState("");
   const [dialogueLanguage, setDialogueLanguage] = useState<"id" | "en">("id");
   const [aspectRatio, setAspectRatio] = useState<"16:9" | "9:16">("16:9");
+  /** Decoupled AI generation resolution (`768P` | `2K`). */
+  const [generationResolution, setGenerationResolution] =
+    useState<VideoGenerationResolution>("768P");
+  /** Final FFmpeg export resolution (`720p` | `1080p`). NEVER alters generation cost. */
   const [targetResolution, setTargetResolution] = useState<"1080p" | "720p">("1080p");
-  const [targetDurationSeconds, setTargetDurationSeconds] = useState(24);
+  const [targetDurationSeconds, setTargetDurationSeconds] = useState(30);
   const [endingType, setEndingType] = useState<"complete" | "open">("complete");
   const [sources, setSources] = useState<SourceDraft[]>([]);
+
+  const toggleMainCast = (slug: string) => {
+    const norm = slug.trim().toLowerCase();
+    setMainCastSlugs((prev) => {
+      if (prev.includes(norm)) {
+        if (prev.length <= 1) return prev; // enforce >= 1 main cast member
+        setLockedCharacterSlugs((locks) => locks.filter((l) => l !== norm));
+        return prev.filter((s) => s !== norm);
+      }
+      if (prev.length >= 12) return prev;
+      return [...prev, norm];
+    });
+  };
+
+  const toggleCharacterLock = (slug: string) => {
+    const norm = slug.trim().toLowerCase();
+    if (!mainCastSlugs.includes(norm)) return;
+    setLockedCharacterSlugs((prev) =>
+      prev.includes(norm) ? prev.filter((s) => s !== norm) : [...prev, norm]
+    );
+  };
+
+  const addCustomCastMember = () => {
+    const slug = customCastInput
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 50);
+    if (slug.length < 2) return;
+    setMainCastSlugs((prev) =>
+      prev.includes(slug) || prev.length >= 12 ? prev : [...prev, slug]
+    );
+    setCustomCastInput("");
+  };
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -148,13 +226,20 @@ export function CreateProjectWizard({
     setSources((prev) => prev.filter((row) => row.id !== id));
   };
 
-  // Live separated USD (KiosAPI.com) & IDR (Kiosapi.id) estimate — ZERO invented FX!
-  const safeDuration = Math.max(12, Math.min(900, Math.round(targetDurationSeconds || 24)));
-  const estClips = estimateClipCount(safeDuration);
-  const rateUsdPerSec = targetResolution === "1080p" ? 0.156 : 0.096;
-  const rateIdrPerSec = targetResolution === "1080p" ? 4000 : 2500;
-  const estPrimaryUsd = safeDuration * rateUsdPerSec;
-  const estFallbackIdr = safeDuration * rateIdrPerSec;
+  // Single centralized pricing calculator — strictly uses `generationResolution` (NEVER altered by export!)
+  const safeDuration = Math.max(12, Math.min(900, Math.round(targetDurationSeconds || 30)));
+  const scenarioCost = calculateAlternativeVideoScenarioCosts({
+    durationSeconds: safeDuration,
+    generationResolution,
+    exportResolution: targetResolution,
+    preferredClipSeconds: 6,
+  });
+  const resPlan = scenarioCost.resolutionPlan;
+  const estClips = scenarioCost.minClipCount;
+  const rateUsdPerSec = scenarioCost.primaryScenarioUsd.ratePerSecUsd;
+  const rateIdrPerSec = scenarioCost.fallbackScenarioIdr.ratePerSecIdr;
+  const estPrimaryUsd = scenarioCost.primaryScenarioUsd.totalUsd;
+  const estFallbackIdr = scenarioCost.fallbackScenarioIdr.totalIdr;
 
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -222,8 +307,11 @@ export function CreateProjectWizard({
         episodeTitle:
           episodeTitle.trim().length >= 2 ? episodeTitle.trim() : undefined,
         presenterSlug,
+        mainCastSlugs,
+        lockedCharacterSlugs,
         dialogueLanguage,
         aspectRatio,
+        generationResolution,
         targetResolution,
         targetDurationSeconds: safeDuration,
         endingType,
@@ -757,57 +845,235 @@ export function CreateProjectWizard({
               </div>
             </section>
 
-            {/* Official Presenter Mascot (Immutable Identity) */}
-            <section className="studio-card rounded-2xl p-6 space-y-4">
+            {/* 3. Multi-Character Main Cast + Optional Presenter + Independent Identity Lock */}
+            <section className="studio-card rounded-2xl p-6 space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Lock className="h-4 w-4 text-[#F59E0B]" />
-                  <h2 className="text-base font-bold text-white">
-                    {isId
-                      ? "3. Presenter Utama Resmi (Identitas Terkunci)"
-                      : "3. Official Lead Presenter (Locked Identity)"}
-                  </h2>
+                  <div>
+                    <h2 className="text-base font-bold text-white">
+                      {isId
+                        ? "3. Main Cast (Multi-Karakter) & Presenter Opsional"
+                        : "3. Main Cast (Multi-Character) & Optional Presenter"}
+                    </h2>
+                    <p className="text-[11px] text-gray-400">
+                      {isId
+                        ? "Pilih 1 atau lebih karakter utama. Identitas Neoz, Vara, dan Yuji dilindungi; kunci identitas dapat diaktifkan terpisah per karakter terpilih."
+                        : "Select 1 or more main cast characters. Neoz, Vara, and Yuji canonical identities stay protected; identity lock is independent per selected character."}
+                    </p>
+                  </div>
                 </div>
-                <span className="text-[11px] font-mono text-emerald-300">
-                  IMMUTABLE MASCOTS
+                <span className="px-2.5 py-1 rounded-full text-[11px] font-mono font-bold bg-[#E11D48]/15 text-white border border-[#E11D48]/40">
+                  {isId ? `Dipilih: ${mainCastSlugs.length}` : `Selected: ${mainCastSlugs.length}`}
                 </span>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-                {OFFICIAL_MASCOTS.map((m) => {
-                  const selected = presenterSlug === m.slug;
+              {/* Selectable Official Mascot Cards */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 text-xs">
+                {mascotCards.map((card) => {
+                  const selected = mainCastSlugs.includes(card.slug);
+                  const projectLocked = lockedCharacterSlugs.includes(card.slug);
+                  const isPres = presenterSlug === card.slug;
                   return (
+                    <div
+                      key={card.slug}
+                      className={`rounded-xl p-3.5 border flex flex-col justify-between gap-3 transition-colors ${
+                        selected
+                          ? "bg-white/[0.07] border-[#E11D48] text-white"
+                          : "bg-[#090A0F] border-white/10 text-gray-300"
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => toggleMainCast(card.slug)}
+                        className="text-left space-y-2.5 cursor-pointer"
+                      >
+                        {/* Reference Image Thumbnail */}
+                        <div className="aspect-[16/10] w-full rounded-lg bg-[#14161D] border border-white/8 overflow-hidden flex items-center justify-center relative">
+                          {card.referenceSignedUrl ? (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img
+                              src={card.referenceSignedUrl}
+                              alt={`${card.name} reference`}
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <div
+                              className="h-10 w-10 rounded-lg flex items-center justify-center font-black text-xs text-white border border-white/15"
+                              style={{ backgroundColor: `${card.accentColor}33` }}
+                            >
+                              {card.name.slice(0, 2).toUpperCase()}
+                            </div>
+                          )}
+                          <span
+                            className={`absolute top-1.5 right-1.5 px-2 py-0.5 rounded-full text-[9px] font-mono font-bold border ${
+                              selected
+                                ? "bg-[#E11D48] border-[#E11D48] text-white"
+                                : "bg-[#090A0F]/90 border-white/15 text-gray-400"
+                            }`}
+                          >
+                            {selected ? (isId ? "DIPILIH" : "SELECTED") : isId ? "TIDAK DIPILIH" : "UNSELECTED"}
+                          </span>
+                          {isPres && (
+                            <span className="absolute top-1.5 left-1.5 px-2 py-0.5 rounded-full text-[9px] font-mono font-bold bg-[#F59E0B] text-[#090A0F]">
+                              PRESENTER
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="font-extrabold text-sm flex items-center gap-1.5 text-white">
+                            <span
+                              className="h-2.5 w-2.5 rounded-full inline-block shrink-0"
+                              style={{ backgroundColor: card.accentColor }}
+                            />
+                            {card.name}
+                          </span>
+                          <span
+                            className={`text-[10px] font-mono ${
+                              card.voiceApproved ? "text-emerald-300" : "text-[#FBBF24]"
+                            }`}
+                          >
+                            {card.voiceApproved ? "Voice OK" : "Voice Pending"}
+                          </span>
+                        </div>
+
+                        <p className="text-[11px] text-gray-300 line-clamp-2 leading-snug">
+                          {card.personalitySummary}
+                        </p>
+                        <p className="text-[10px] text-gray-500 line-clamp-2">
+                          {card.visualSummary}
+                        </p>
+                      </button>
+
+                      {/* Independent Per-Character Identity Lock (never auto-locks unselected!) */}
+                      <div className="pt-2 border-t border-white/8 flex items-center justify-between gap-2 text-[10px]">
+                        <span
+                          className={`font-mono ${
+                            projectLocked
+                              ? "text-emerald-300"
+                              : card.identityLocked
+                                ? "text-sky-300"
+                                : "text-gray-500"
+                          }`}
+                        >
+                          {projectLocked
+                            ? "Project Lock: ON"
+                            : card.identityLocked
+                              ? "Ref Lock: Ready"
+                              : "Unlocked"}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={!selected}
+                          onClick={() => toggleCharacterLock(card.slug)}
+                          className={`px-2 py-1 rounded-md font-semibold border cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
+                            projectLocked
+                              ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-200"
+                              : "bg-white/[0.05] border-white/12 text-gray-200 hover:border-white/30"
+                          }`}
+                        >
+                          {projectLocked
+                            ? isId
+                              ? "Terkunci"
+                              : "Locked"
+                            : isId
+                              ? "Kunci Cast"
+                              : "Lock Cast"}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Optional Custom Original / NPC Cast Member */}
+              <div className="rounded-xl bg-[#090A0F] border border-white/8 p-3.5 space-y-2.5 text-xs">
+                <p className="font-semibold text-gray-200">
+                  {isId
+                    ? "Tambah Karakter Original / NPC ke Main Cast (opsional)"
+                    : "Add Original / NPC Character to Main Cast (optional)"}
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="text"
+                    maxLength={50}
+                    value={customCastInput}
+                    onChange={(e) => setCustomCastInput(e.target.value)}
+                    placeholder={
+                      isId
+                        ? "Contoh: kairo_detektif atau sora_mentor"
+                        : "Example: kairo_detective or sora_mentor"
+                    }
+                    className="flex-1 min-w-[180px] rounded-lg bg-[#14161D] border border-white/12 px-3 py-1.5 text-white placeholder:text-gray-500 font-mono text-[11px]"
+                  />
+                  <button
+                    type="button"
+                    onClick={addCustomCastMember}
+                    className="inline-flex items-center gap-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] px-3 py-1.5 text-[11px] font-semibold text-white cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>{isId ? "Tambah" : "Add"}</span>
+                  </button>
+                </div>
+                {mainCastSlugs.some((s) => !["neoz", "vara", "yuji"].includes(s)) && (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {mainCastSlugs
+                      .filter((s) => !["neoz", "vara", "yuji"].includes(s))
+                      .map((slug) => (
+                        <span
+                          key={slug}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-sky-500/15 border border-sky-500/35 text-sky-200 font-mono text-[11px]"
+                        >
+                          {slug}
+                          <button
+                            type="button"
+                            onClick={() => toggleMainCast(slug)}
+                            className="text-rose-300 hover:text-white cursor-pointer"
+                            aria-label={`Remove ${slug}`}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Separate Optional Presenter Selector (1 mascot OR null = Tanpa Presenter) */}
+              <div className="space-y-2 text-xs pt-2 border-t border-white/8">
+                <span className="font-semibold text-gray-200 block">
+                  {isId
+                    ? "Presenter Episode (Opsional — terpisah dari Main Cast)"
+                    : "Episode Presenter (Optional — decoupled from Main Cast)"}
+                </span>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPresenterSlug(null)}
+                    className={`rounded-lg py-2 px-3 text-[11px] font-semibold border cursor-pointer ${
+                      presenterSlug === null
+                        ? "bg-[#F59E0B]/20 border-[#F59E0B] text-[#FBBF24]"
+                        : "bg-[#090A0F] border-white/10 text-gray-300 hover:border-white/25"
+                    }`}
+                  >
+                    {isId ? "Tanpa Presenter" : "No Presenter"}
+                  </button>
+                  {OFFICIAL_MASCOTS.map((m) => (
                     <button
                       key={m.slug}
                       type="button"
                       onClick={() => setPresenterSlug(m.slug)}
-                      className={`text-left rounded-xl p-4 border transition-colors cursor-pointer space-y-2 ${
-                        selected
-                          ? "bg-white/[0.08] border-[#E11D48] text-white"
+                      className={`rounded-lg py-2 px-3 text-[11px] font-semibold border cursor-pointer ${
+                        presenterSlug === m.slug
+                          ? "bg-[#E11D48] border-[#E11D48] text-white"
                           : "bg-[#090A0F] border-white/10 text-gray-300 hover:border-white/25"
                       }`}
                     >
-                      <div className="flex items-center justify-between">
-                        <span className="font-extrabold text-sm flex items-center gap-2">
-                          <span
-                            className="h-2.5 w-2.5 rounded-full inline-block"
-                            style={{ backgroundColor: m.accentHex }}
-                          />
-                          {m.name}
-                        </span>
-                        <span className="text-[10px] font-mono text-emerald-300">
-                          {selected ? "ACTIVE" : "LOCKED"}
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-gray-400 leading-relaxed">
-                        {m.tagline[lang]}
-                      </p>
-                      <p className="text-[10px] font-mono text-gray-500">
-                        {m.accentLabel[lang]}
-                      </p>
+                      {m.name}
                     </button>
-                  );
-                })}
+                  ))}
+                </div>
               </div>
             </section>
           </div>
@@ -864,7 +1130,7 @@ export function CreateProjectWizard({
                   : "Dialogue & subtitle language is decoupled from dashboard UI language."}
               </p>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-3">
                 <div className="space-y-1.5">
                   <span className="font-semibold text-gray-200 block">Aspect Ratio</span>
                   <div className="grid grid-cols-2 gap-1.5">
@@ -885,33 +1151,80 @@ export function CreateProjectWizard({
                   </div>
                 </div>
 
+                {/* Decoupled Generation Resolution (determines billing rate!) */}
                 <div className="space-y-1.5">
                   <span className="font-semibold text-gray-200 block">
-                    {isId ? "Resolusi Export" : "Export Res"}
+                    {isId
+                      ? "Generation Resolution (Tarif AI)"
+                      : "Generation Resolution (AI Rate)"}
                   </span>
                   <div className="grid grid-cols-2 gap-1.5">
-                    {(["1080p", "720p"] as const).map((res) => (
+                    {(
+                      [
+                        { id: "768P", sub: "$0.096/s · Rp2.500/s" },
+                        { id: "2K", sub: "$0.156/s · Rp4.000/s" },
+                      ] as const
+                    ).map((g) => (
                       <button
-                        key={res}
+                        key={g.id}
                         type="button"
-                        onClick={() => setTargetResolution(res)}
-                        className={`rounded-lg py-2 font-mono font-bold border cursor-pointer ${
-                          targetResolution === res
+                        onClick={() => setGenerationResolution(g.id)}
+                        className={`rounded-lg py-2 px-2 font-mono border cursor-pointer text-center ${
+                          generationResolution === g.id
                             ? "bg-[#E11D48] border-[#E11D48] text-white"
                             : "bg-[#090A0F] border-white/10 text-gray-300"
                         }`}
                       >
-                        {res}
+                        <span className="font-bold block">{g.id}</span>
+                        <span className="text-[9px] opacity-85 block">{g.sub}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Independent Final Export Resolution (NEVER alters AI rate!) */}
+                <div className="space-y-1.5">
+                  <span className="font-semibold text-gray-200 block">
+                    {isId
+                      ? "Final Export Resolution (FFmpeg — tidak ubah tarif)"
+                      : "Final Export Resolution (FFmpeg — never alters rate)"}
+                  </span>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {(
+                      [
+                        { id: "720p", label: "720P" },
+                        { id: "1080p", label: "1080P" },
+                      ] as const
+                    ).map((res) => (
+                      <button
+                        key={res.id}
+                        type="button"
+                        onClick={() => setTargetResolution(res.id)}
+                        className={`rounded-lg py-2 font-mono font-bold border cursor-pointer ${
+                          targetResolution === res.id
+                            ? "bg-white/[0.15] border-[#F59E0B] text-[#FBBF24]"
+                            : "bg-[#090A0F] border-white/10 text-gray-300"
+                        }`}
+                      >
+                        {res.label}
                       </button>
                     ))}
                   </div>
                 </div>
               </div>
-              <p className="text-[11px] text-gray-500 font-mono">
-                {targetResolution === "1080p"
-                  ? "Source 2K → 1080p Lanczos downscale @ 24 FPS"
-                  : "Source 768P → 720p Lanczos downscale @ 24 FPS"}
-              </p>
+
+              <div
+                className={`rounded-lg px-3 py-2 text-[11px] border ${
+                  resPlan.isUpscaled
+                    ? "bg-[#F59E0B]/12 border-[#F59E0B]/40 text-[#FBBF24]"
+                    : "bg-[#090A0F] border-white/8 text-gray-300"
+                }`}
+              >
+                <p className="font-bold">{resPlan.conversionLabel}</p>
+                <p className="text-[10px] opacity-85 font-mono mt-0.5">
+                  {generationResolution} → {resPlan.exportResolutionLabel} ({resPlan.conversionType} · Lanczos @ 24 FPS)
+                </p>
+              </div>
 
               {/* Duration */}
               <div className="space-y-2">
@@ -958,42 +1271,59 @@ export function CreateProjectWizard({
               </div>
             </section>
 
-            {/* Separated USD & IDR Cost Estimate Card */}
+            {/* Separated USD & IDR Alternative Routing Scenarios Card */}
             <section className="studio-card rounded-2xl p-6 space-y-3 text-xs border border-[#F59E0B]/25">
-              <div className="flex items-center gap-2 font-bold text-white text-sm">
-                <Coins className="h-4 w-4 text-[#F59E0B]" />
-                <span>
-                  {isId ? "Estimasi Video Terpisah" : "Separated Video Estimate"}
-                </span>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-bold text-white text-sm">
+                  <Coins className="h-4 w-4 text-[#F59E0B]" />
+                  <span>
+                    {isId ? "Estimasi Skenario Provider" : "Alternative Provider Estimates"}
+                  </span>
+                </div>
+              </div>
+              <div className="rounded-lg bg-white/[0.04] border border-white/10 px-3 py-1.5 text-[10px] font-semibold text-emerald-300">
+                {providerLabels.activeHeading}:{" "}
+                <strong className="text-white">{providerLabels.activeDisplayName}</strong>{" "}
+                ({providerLabels.activeCurrency})
               </div>
               <div className="rounded-xl bg-[#090A0F] border border-white/10 p-3.5 space-y-1">
-                <p className="text-[11px] text-gray-400">
-                  Primary · KiosAPI.com (USD)
-                </p>
+                <div className="flex items-center justify-between gap-1 text-[10px]">
+                  <span className="text-gray-300 font-semibold">
+                    {providerLabels.primaryRoleLabel} · KiosAPI.com (USD)
+                  </span>
+                  <span className="text-emerald-300 font-mono">
+                    {providerLabels.primaryStatusBadge}
+                  </span>
+                </div>
                 <p className="text-lg font-extrabold font-mono text-white">
                   {formatUsd(estPrimaryUsd)}
                 </p>
                 <p className="text-[10px] font-mono text-gray-500">
-                  {safeDuration}s × ${rateUsdPerSec.toFixed(3)}/s (
-                  {targetResolution === "1080p" ? "2K" : "768P"})
+                  {safeDuration}s × ${rateUsdPerSec.toFixed(3)}/s (Gen {generationResolution})
                 </p>
               </div>
               <div className="rounded-xl bg-[#090A0F] border border-white/10 p-3.5 space-y-1">
-                <p className="text-[11px] text-gray-400">
-                  Secondary Fallback · Kiosapi.id (IDR)
-                </p>
+                <div className="flex items-center justify-between gap-1 text-[10px]">
+                  <span className="text-gray-300 font-semibold">
+                    {providerLabels.secondaryRoleLabel} · Kiosapi.id (IDR)
+                  </span>
+                  <span className="text-[#FBBF24] font-mono">
+                    {providerLabels.secondaryStatusBadge}
+                  </span>
+                </div>
                 <p className="text-lg font-extrabold font-mono text-[#FBBF24]">
                   {formatIdr(estFallbackIdr)}
                 </p>
                 <p className="text-[10px] font-mono text-gray-500">
-                  {safeDuration}s × Rp {rateIdrPerSec.toLocaleString("id-ID")}/s (
-                  {targetResolution === "1080p" ? "2k" : "768p"})
+                  {safeDuration}s × Rp {rateIdrPerSec.toLocaleString("id-ID")}/s (Gen{" "}
+                  {resPlan.kiosApiIdOption})
                 </p>
               </div>
-              <p className="text-[11px] text-gray-500 leading-relaxed">
-                {isId
-                  ? "USD & IDR selalu dipisah tanpa kurs fiktif. Menyimpan proyek tidak menagih saldo apapun ($0.00 / Rp 0)."
-                  : "USD & IDR stay strictly separated with zero invented FX. Creating a project costs $0.00 / Rp 0."}
+              <p className="text-[10px] text-gray-400 leading-relaxed">
+                {providerLabels.routingExplanation}
+              </p>
+              <p className="text-[10px] text-[#FBBF24] leading-relaxed">
+                {providerLabels.costSeparationExplanation}
               </p>
 
               <button
@@ -1062,9 +1392,12 @@ export function CreateProjectWizard({
                     {proj.ideaPrompt}
                   </p>
                   <p className="text-[10px] font-mono text-gray-500">
-                    {proj.contentType} · {proj.platform} · {proj.aspectRatio} ·{" "}
-                    {proj.targetResolution} · {proj.targetDurationSeconds}s ·{" "}
-                    {proj.dialogueLanguage.toUpperCase()} · {proj.presenterSlug}
+                    {proj.contentType} · {proj.platform} · {proj.aspectRatio} · Gen{" "}
+                    {proj.generationResolution ?? (proj.targetResolution === "720p" ? "768P" : "2K")}{" "}
+                    → {proj.targetResolution.toUpperCase()} · {proj.targetDurationSeconds}s ·{" "}
+                    {proj.dialogueLanguage.toUpperCase()} · cast:{" "}
+                    {(proj.mainCastSlugs ?? [proj.presenterSlug ?? "neoz"]).join(", ")} ·
+                    presenter: {proj.presenterSlug ?? "none"}
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2 pt-2 border-t border-white/8">

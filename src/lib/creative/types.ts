@@ -1,6 +1,8 @@
 import { z } from "zod";
 import type { MascotSlug } from "@/lib/mascots/official-mascots";
 import type { DualCurrencyProductionEstimate } from "@/lib/production/types";
+import type { VideoGenerationResolution } from "@/lib/providers/cost-calculator";
+import type { MediaProviderStatus, VideoProviderId } from "@/lib/video/types";
 
 export const AVAILABLE_GENRES = [
   "Action",
@@ -30,6 +32,28 @@ export const informationalSourceInputSchema = z
   })
   .strict();
 
+export const sceneCharacterAssignmentSchema = z
+  .object({
+    characterSlug: z
+      .string()
+      .trim()
+      .min(1)
+      .max(60)
+      .regex(/^[a-z0-9_-]+$/i, "Slug karakter hanya boleh huruf, angka, _ atau -"),
+    characterId: z.string().uuid().nullable().optional(),
+    role: z
+      .enum(["lead", "supporting", "cameo", "presenter", "narrator"])
+      .optional()
+      .default("supporting"),
+    actingNotes: z.string().trim().max(300).optional().default(""),
+    interactionNotes: z.string().trim().max(300).optional().default(""),
+    voiceProfileId: z.string().trim().max(120).nullable().optional(),
+    referencePath: z.string().trim().max(400).nullable().optional(),
+  })
+  .strict();
+
+export type SceneCharacterAssignment = z.infer<typeof sceneCharacterAssignmentSchema>;
+
 export const createProjectInputSchema = z
   .object({
     title: z.string().trim().min(3, "Judul proyek minimal 3 karakter").max(140),
@@ -45,9 +69,31 @@ export const createProjectInputSchema = z
     targetEpisodes: z.number().int().min(1).max(100).default(1),
     episodeNumber: z.number().int().min(1).max(100).default(1),
     episodeTitle: z.string().trim().min(2).max(140).optional(),
-    presenterSlug: z.enum(["neoz", "vara", "yuji"]).default("neoz"),
+    /** Optional presenter mascot (`null` = tanpa presenter / pure ensemble cast). */
+    presenterSlug: z.enum(["neoz", "vara", "yuji"]).nullable().default("neoz"),
+    /** Multi-character Main Cast selection (official mascots &/or custom slugs). */
+    mainCastSlugs: z
+      .array(
+        z
+          .string()
+          .trim()
+          .min(2)
+          .max(60)
+          .regex(/^[a-z0-9_-]+$/i, "Slug karakter tidak valid")
+      )
+      .min(1, "Pilih minimal 1 karakter untuk Main Cast")
+      .max(12, "Maksimal 12 karakter Main Cast per proyek")
+      .optional(),
+    /** Optional per-character independent identity lock slugs chosen at creation. */
+    lockedCharacterSlugs: z
+      .array(z.string().trim().min(2).max(60))
+      .max(12)
+      .optional(),
     dialogueLanguage: z.enum(["id", "en"]).default("id"),
     aspectRatio: z.enum(["16:9", "9:16"]).default("16:9"),
+    /** Decoupled AI video generation resolution (`768P` | `2K`). */
+    generationResolution: z.enum(["768P", "2K"]).optional(),
+    /** Final FFmpeg export resolution (`720p` | `1080p`). NEVER alters generation rate. */
     targetResolution: z.enum(["720p", "1080p"]).default("1080p"),
     targetDurationSeconds: z.number().int().min(12).max(900).default(24),
     endingType: z.enum(["complete", "open"]).default("complete"),
@@ -73,9 +119,54 @@ export const createProjectInputSchema = z
         message: "Nomor episode tidak boleh melebihi target total episode serial.",
       });
     }
+    if (val.presenterSlug === null && (!val.mainCastSlugs || val.mainCastSlugs.length === 0)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["mainCastSlugs"],
+        message: "Saat tanpa presenter, wajib memilih minimal 1 karakter di Main Cast.",
+      });
+    }
   });
 
 export type CreateProjectInput = z.infer<typeof createProjectInputSchema>;
+
+/**
+ * Resolves normalized `presenterSlug` (`null` allowed) and deduplicated `mainCastSlugs`
+ * while preserving 100% backward compatibility with legacy single-character payloads.
+ */
+export function resolveEffectiveCastSelection(input: {
+  presenterSlug?: MascotSlug | null;
+  mainCastSlugs?: string[] | null;
+}): {
+  presenterSlug: MascotSlug | null;
+  mainCastSlugs: string[];
+} {
+  const presenterSlug: MascotSlug | null =
+    input.presenterSlug === "neoz" ||
+    input.presenterSlug === "vara" ||
+    input.presenterSlug === "yuji"
+      ? input.presenterSlug
+      : null;
+
+  const cleanedCast = Array.isArray(input.mainCastSlugs)
+    ? [
+        ...new Set(
+          input.mainCastSlugs
+            .map((s) => String(s).trim().toLowerCase())
+            .filter((s) => s.length >= 2)
+        ),
+      ]
+    : [];
+
+  if (cleanedCast.length > 0) {
+    return { presenterSlug, mainCastSlugs: cleanedCast };
+  }
+
+  return {
+    presenterSlug: presenterSlug ?? (input.presenterSlug === null ? null : "neoz"),
+    mainCastSlugs: [presenterSlug ?? "neoz"],
+  };
+}
 
 /**
  * Strictly validated Zod schema for Stage 2 DeepSeek V4.1 Flash structured JSON output.
@@ -129,6 +220,11 @@ export const structuredSceneSchema = z.object({
   }),
   continuityNotes: z.string().trim().max(600).default(""),
   characterSlugs: z.array(z.string().trim().min(1).max(60)).min(1).max(10),
+  characterAssignments: z
+    .array(sceneCharacterAssignmentSchema)
+    .max(12)
+    .optional()
+    .default([]),
   inputMode: z.enum(["images", "input_reference", "text"]).default("images"),
   storyboards: z.array(structuredStoryboardPanelSchema).min(1).max(6),
 });
@@ -222,11 +318,91 @@ export const creativeApprovalRequestSchema = z
 export const characterApprovalRequestSchema = z
   .object({
     projectId: z.string().uuid(),
-    characterId: z.string().uuid(),
+    characterId: z.string().uuid().optional(),
+    characterSlug: z
+      .string()
+      .trim()
+      .min(2)
+      .max(60)
+      .regex(/^[a-z0-9_-]+$/i)
+      .optional(),
     decision: z.enum(["approved", "revision_requested"]),
     feedbackNotes: z.string().trim().max(1000).optional().default(""),
   })
+  .strict()
+  .superRefine((val, ctx) => {
+    if (!val.characterId && !val.characterSlug) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["characterId"],
+        message: "characterId atau characterSlug wajib diisi.",
+      });
+    }
+  });
+
+export const updateProjectCastSchema = z
+  .object({
+    projectId: z.string().uuid(),
+    presenterSlug: z.enum(["neoz", "vara", "yuji"]).nullable(),
+    mainCastSlugs: z
+      .array(
+        z
+          .string()
+          .trim()
+          .min(2)
+          .max(60)
+          .regex(/^[a-z0-9_-]+$/i)
+      )
+      .min(1, "Pilih minimal 1 karakter Main Cast")
+      .max(12, "Maksimal 12 karakter Main Cast"),
+    generationResolution: z.enum(["768P", "2K"]).optional(),
+    targetResolution: z.enum(["720p", "1080p"]).optional(),
+  })
   .strict();
+
+export type UpdateProjectCastInput = z.infer<typeof updateProjectCastSchema>;
+
+export const updateSceneCharacterAssignmentsSchema = z
+  .object({
+    projectId: z.string().uuid(),
+    sceneId: z.string().uuid(),
+    assignments: z
+      .array(sceneCharacterAssignmentSchema)
+      .min(1, "Setiap adegan minimal memiliki 1 karakter")
+      .max(12),
+  })
+  .strict();
+
+export type UpdateSceneCharacterAssignmentsInput = z.infer<
+  typeof updateSceneCharacterAssignmentsSchema
+>;
+
+export interface SelectableCharacterCardData {
+  slug: string;
+  characterId: string | null;
+  name: string;
+  isOfficialMascot: boolean;
+  role: string;
+  personalitySummary: string;
+  visualSummary: string;
+  accentColor: string;
+  referenceStoragePath: string | null;
+  referenceSignedUrl: string | null;
+  voiceApproved: boolean;
+  voiceStatusLabel: string;
+  voiceProfileId: string | null;
+  providerVoiceId: string | null;
+  identityLocked: boolean;
+  lockedAt: string | null;
+  designStatus: "draft" | "pending_approval" | "approved" | "revision_requested";
+}
+
+export interface ProjectCastMemberRecord extends SelectableCharacterCardData {
+  selectedInMainCast: boolean;
+  isPresenter: boolean;
+  projectIdentityLocked: boolean;
+  projectLockedAt: string | null;
+}
 
 export interface SeriesSummaryRecord {
   id: string;
@@ -237,9 +413,10 @@ export interface SeriesSummaryRecord {
   targetEpisodes: number;
   completedEpisodes: number;
   status: "draft" | "active" | "completed" | "archived";
-  presenterSlug: MascotSlug;
+  presenterSlug: MascotSlug | null;
   dialogueLanguage: "id" | "en";
   aspectRatio: "16:9" | "9:16";
+  generationResolution?: VideoGenerationResolution;
   targetResolution: "720p" | "1080p";
   endingType: "complete" | "open";
 }
@@ -256,9 +433,16 @@ export interface ProjectSummaryRecord {
   contentType: "entertainment" | "informational";
   genres: string[];
   platform: "youtube" | "tiktok" | "short" | "youtube_teaser";
-  presenterSlug: MascotSlug;
+  /** Optional presenter mascot (`null` = tanpa presenter). */
+  presenterSlug: MascotSlug | null;
+  /** Selected Main Cast character slugs (backward-compatible with legacy single presenter). */
+  mainCastSlugs?: string[];
+  /** Independently locked character slugs for this project (unselected stay unlocked). */
+  lockedCharacterSlugs?: string[];
   dialogueLanguage: "id" | "en";
   aspectRatio: "16:9" | "9:16";
+  /** Decoupled AI generation resolution (`768P` | `2K`). */
+  generationResolution?: VideoGenerationResolution;
   targetResolution: "720p" | "1080p";
   targetDurationSeconds: number;
   endingType: "complete" | "open";
@@ -348,6 +532,8 @@ export interface SceneWithStoryboardsRecord {
   }>;
   audioDirection: Record<string, unknown>;
   continuityNotes: string;
+  characterSlugs?: string[];
+  characterAssignments?: SceneCharacterAssignment[];
   inputMode: string;
   status: string;
   storyboards: Array<{
@@ -376,10 +562,13 @@ export interface CreativeReviewSnapshot {
   researchSources: ResearchSourceRecord[];
   environments: EnvironmentRecord[];
   characters: CharacterBibleRecord[];
+  castMembers?: ProjectCastMemberRecord[];
   scenes: SceneWithStoryboardsRecord[];
   creativeApproval: StageApprovalSummary | null;
   characterApprovals: StageApprovalSummary[];
   allCharactersApproved: boolean;
   costEstimate: DualCurrencyProductionEstimate | null;
+  activeVideoProvider?: VideoProviderId;
+  activeVideoProviderStatus?: MediaProviderStatus;
   deepseekConfigured: boolean;
 }

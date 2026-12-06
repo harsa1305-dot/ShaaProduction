@@ -1,5 +1,10 @@
 import { ProviderError } from "@/lib/providers/errors";
-import { roundIdr, roundUsd, type TargetExportResolution } from "@/lib/providers/cost-calculator";
+import {
+  roundIdr,
+  roundUsd,
+  type TargetExportResolution,
+  type VideoGenerationResolution,
+} from "@/lib/providers/cost-calculator";
 import type { VideoProviderRouter } from "@/lib/video/video-router";
 import {
   PAID_VIDEO_GENERATION_ENABLED,
@@ -247,6 +252,8 @@ export interface CreatePlannedRunInput {
   storySummary: string;
   targetDurationSeconds: number;
   exportResolution: TargetExportResolution;
+  /** Explicit AI generation resolution (`768P` | `2K`), decoupled from `exportResolution`. */
+  generationResolution?: VideoGenerationResolution;
   aspectRatio: ProductionAspectRatio;
   dialogueLanguage: ProductionLanguage;
   audioMode: ProductionAudioMode;
@@ -479,6 +486,7 @@ export class ProductionOrchestrator {
       runKey: input.runKey,
       targetDurationSeconds: input.targetDurationSeconds,
       exportResolution: input.exportResolution,
+      generationResolution: input.generationResolution,
       preferredClipSeconds: input.preferredClipSeconds,
       scenes: input.scenes,
     });
@@ -486,6 +494,7 @@ export class ProductionOrchestrator {
     const estimate = estimatePhase4ProductionCosts({
       clips: plan.clips,
       exportResolution: input.exportResolution,
+      generationResolution: plan.generationResolution,
       audioMode: input.audioMode,
     });
 

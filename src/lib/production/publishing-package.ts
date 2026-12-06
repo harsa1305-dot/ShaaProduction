@@ -39,7 +39,7 @@ export function buildPublishingPackage(params: {
   episodeNumber?: number | null;
   storySummary: string;
   genres: string[];
-  presenterSlug: MascotSlug;
+  presenterSlug: MascotSlug | null;
   language: ProductionLanguage;
   clips: Array<
     Pick<
@@ -151,7 +151,10 @@ export function buildPublishingPackage(params: {
   const frameStoragePath =
     params.finalExportStoragePath ?? firstArchivedClip?.storagePath ?? null;
 
-  const presenter = getOfficialMascot(params.presenterSlug);
+  const presenter = params.presenterSlug
+    ? getOfficialMascot(params.presenterSlug)
+    : null;
+  const accentHex = presenter?.accentHex ?? "#E11D48";
   const teaserTitle = isId
     ? `Teaser 30s · ${cleanTitle}${episodeLabel ? ` (${episodeLabel})` : ""}`
     : `30s Teaser · ${cleanTitle}${episodeLabel ? ` (${episodeLabel})` : ""}`;
@@ -176,7 +179,7 @@ export function buildPublishingPackage(params: {
       frameTimestampSeconds: ordered[0] ? Math.min(2, ordered[0].durationSeconds / 2) : 0,
       headlineText: cleanTitle.slice(0, 48),
       subtitleBadge: episodeLabel ? episodeLabel.slice(0, 32) : "SHAA PRODUCTIONS",
-      accentHex: presenter.accentHex,
+      accentHex,
       paidImageGenerationUsed: false,
     },
     tiktokTeaser30s: {

@@ -1,5 +1,10 @@
-import { getOfficialMascot, OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
+import {
+  getOfficialMascot,
+  OFFICIAL_MASCOTS,
+  type MascotSlug,
+} from "@/lib/mascots/official-mascots";
 import { splitDurationIntoDualProviderClips } from "@/lib/production/clip-planner";
+import { normalizeGenerationResolution } from "@/lib/providers/cost-calculator";
 import { ProviderError } from "@/lib/providers/errors";
 import {
   buildStudioSystemPrefix,
@@ -8,12 +13,67 @@ import {
   type SumopodDeepSeekAdapter,
 } from "@/lib/providers/sumopod-deepseek";
 import {
+  resolveEffectiveCastSelection,
   structuredStoryOutputSchema,
   type ProjectSummaryRecord,
+  type SceneCharacterAssignment,
   type StructuredStoryOutput,
 } from "./types";
 
 const OFFICIAL_MASCOT_SLUGS = new Set<string>(OFFICIAL_MASCOTS.map((m) => m.slug));
+
+function isMascotSlug(slug: string): slug is MascotSlug {
+  return slug === "neoz" || slug === "vara" || slug === "yuji";
+}
+
+function getCharacterDisplayName(slug: string): string {
+  const norm = slug.trim().toLowerCase();
+  if (isMascotSlug(norm)) return getOfficialMascot(norm).name;
+  return norm
+    .split(/[_-]+/)
+    .filter(Boolean)
+    .map((p) => p.charAt(0).toUpperCase() + p.slice(1))
+    .join(" ");
+}
+
+/**
+ * Rich inter-character relationship directives injected into DeepSeek prompts
+ * whenever multiple canonical mascots appear together (never just a flat name list!).
+ */
+function buildCastDynamicsGuidance(selectedSlugs: string[]): string[] {
+  const set = new Set(selectedSlugs.map((s) => s.toLowerCase()));
+  const notes: string[] = [];
+
+  if (set.has("neoz") && set.has("vara")) {
+    notes.push(
+      "Neoz & Vara: Neoz is calm, analytical, and quietly protective; Vara balances him with warm elegance, perceptive empathy, and subtle teasing that softens his guarded posture."
+    );
+  }
+  if (set.has("neoz") && set.has("yuji")) {
+    notes.push(
+      "Neoz & Yuji: Classic deadpan-vs-chaos duo — Yuji jumps headfirst with mischievous energy and witty commentary while Neoz anchors strategy and reins in impulsive gambits."
+    );
+  }
+  if (set.has("vara") && set.has("yuji")) {
+    notes.push(
+      "Vara & Yuji: Warm older-sister composure meeting sparkling comedic energy — Vara redirects Yuji's chaotic intuition into clever breakthroughs."
+    );
+  }
+  if (set.has("neoz") && set.has("vara") && set.has("yuji")) {
+    notes.push(
+      "Full Trio (Neoz + Vara + Yuji): Give each distinct dramatic weight — Neoz drives strategy/tension, Vara drives emotional clarity/synthesis, Yuji drives momentum/comic relief and unexpected observations."
+    );
+  }
+
+  const customSlugs = selectedSlugs.filter((s) => !isMascotSlug(s.toLowerCase()));
+  if (customSlugs.length > 0) {
+    notes.push(
+      `Custom/Original Cast (${customSlugs.join(", ")}): Give each custom cast member a distinct voice, motivation, and meaningful interaction with the active cast.`
+    );
+  }
+
+  return notes;
+}
 
 /**
  * Strips or rejects any attempt by an LLM response to overwrite canonical official mascots
@@ -60,10 +120,33 @@ export function normalizeStorySceneDurations(
         endSec: Math.round(end * 100) / 100,
       };
     });
+    const normalizedSlugs = [
+      ...new Set(scene.characterSlugs.map((s) => s.trim().toLowerCase()).filter(Boolean)),
+    ];
+    const normalizedAssignments: SceneCharacterAssignment[] =
+      scene.characterAssignments && scene.characterAssignments.length > 0
+        ? scene.characterAssignments.map((a) => ({
+            ...a,
+            characterSlug: a.characterSlug.trim().toLowerCase(),
+          }))
+        : normalizedSlugs.map((slug, sIdx) => ({
+            characterSlug: slug,
+            role: sIdx === 0 ? "lead" : "supporting",
+            actingNotes: scene.actingDirection.expression,
+            interactionNotes:
+              normalizedSlugs.length > 1
+                ? `Interacts naturally with ${normalizedSlugs
+                    .filter((other) => other !== slug)
+                    .map(getCharacterDisplayName)
+                    .join(", ")}`
+                : "Solo focus beat",
+          }));
     return {
       ...scene,
       sceneNumber: idx + 1,
       durationSeconds: dur,
+      characterSlugs: normalizedSlugs.length > 0 ? normalizedSlugs : ["neoz"],
+      characterAssignments: normalizedAssignments,
       dialogueLines: safeDialogue,
     };
   });
@@ -89,6 +172,13 @@ export function buildCreativeStoryMessages(params: {
   project: ProjectSummaryRecord;
   previousEpisodeSummaries?: string[];
   revisionFeedback?: string;
+  customCharacterProfiles?: Array<{
+    slug: string;
+    name: string;
+    role?: string;
+    personalitySpec?: string;
+    visualSummary?: string;
+  }>;
   verifiedSources?: Array<{
     title: string;
     sourceUrl: string;
@@ -101,7 +191,39 @@ export function buildCreativeStoryMessages(params: {
     params.project.targetDurationSeconds,
     params.project.targetDurationSeconds <= 60 ? 6 : 8
   );
-  const presenter = getOfficialMascot(params.project.presenterSlug);
+  const { presenterSlug, mainCastSlugs } = resolveEffectiveCastSelection({
+    presenterSlug: params.project.presenterSlug,
+    mainCastSlugs: params.project.mainCastSlugs,
+  });
+  const presenter = presenterSlug ? getOfficialMascot(presenterSlug) : null;
+  const effectiveGenRes = normalizeGenerationResolution(
+    params.project.generationResolution,
+    params.project.targetResolution
+  );
+  const allAllowedSlugs = [
+    ...new Set([...(presenterSlug ? [presenterSlug] : []), ...mainCastSlugs]),
+  ];
+  const customBySlug = new Map(
+    (params.customCharacterProfiles ?? []).map((c) => [c.slug.trim().toLowerCase(), c])
+  );
+  const castProfilesBlock = allAllowedSlugs
+    .map((slug) => {
+      if (isMascotSlug(slug)) {
+        const m = getOfficialMascot(slug);
+        const roleTag =
+          presenterSlug === slug && mainCastSlugs.includes(slug)
+            ? "Presenter + Main Cast (Official Locked Mascot)"
+            : presenterSlug === slug
+              ? "Presenter Host (Official Locked Mascot)"
+              : "Main Cast (Official Locked Mascot)";
+        return `- ${m.name} (slug: '${m.slug}', ${roleTag}, ${m.gender}): Personality="${m.personality.en.join(", ")}" | Visual=hair(${m.visual.hair}); outfit(${m.visual.outfit}); eyes(${m.visual.eyes}); accent(${m.accentHex}) | Aura="${m.tagline.en}"`;
+      }
+      const custom = customBySlug.get(slug);
+      return `- ${custom?.name ?? getCharacterDisplayName(slug)} (slug: '${slug}', Main Cast Custom, role: ${custom?.role ?? "supporting"}): Personality="${custom?.personalitySpec ?? "Distinct original persona matching story tone"}" | Visual="${custom?.visualSummary ?? "Consistent anime design locked once approved"}"`;
+    })
+    .join("\n");
+  const dynamicsNotes = buildCastDynamicsGuidance(allAllowedSlugs);
+
   const continuity = compactSeriesContinuity({
     seriesTitle: params.project.seriesTitle ?? params.project.title,
     genres: params.project.genres,
@@ -113,7 +235,14 @@ export function buildCreativeStoryMessages(params: {
   const taskDirective = [
     "Generate a complete, production-ready anime episode Creative Package as STRICT JSON matching the requested schema.",
     `Each scene durationSeconds MUST be an integer between 4 and 12 (recommended breakdown: [${targetClips.join(", ")}] seconds totaling ${params.project.targetDurationSeconds}s).`,
-    "NEVER put neoz, vara, or yuji inside newCharacters — reference them strictly by slug ('neoz', 'vara', 'yuji') using their official canonical designs.",
+    "NEVER put neoz, vara, or yuji inside newCharacters — reference them strictly by slug ('neoz', 'vara', 'yuji') using their official canonical designs without altering hair, outfit, eyes, or personality.",
+    `CAST DISCIPLINE: Use ONLY the selected Main Cast${presenter ? " and Presenter" : ""} (${allAllowedSlugs.join(", ")}) for official mascots — NEVER inject unselected official mascots into scenes or dialogue.`,
+    allAllowedSlugs.length > 1
+      ? "MULTI-CHARACTER DIRECTION: Write authentic back-and-forth character interactions, contrasting reactions, and selective per-scene character assignments (1 to N characters per scene as the drama requires — do NOT dump every character passively into every scene). Populate `characterAssignments` per scene with `characterSlug`, `role`, `actingNotes`, and `interactionNotes`."
+      : "SOLO CHARACTER DIRECTION: Focus deeply on expressive solo acting, visual storytelling, camera dynamics, and populate `characterAssignments` accurately.",
+    presenter
+      ? `PRESENTER MODE: ${presenter.name} (${presenter.slug}) acts as the designated Presenter/Host framing the episode cleanly.`
+      : "NO-PRESENTER MODE: There is NO host/presenter framing — tell the story directly through natural in-world narrative and Main Cast interactions.",
     params.project.contentType === "informational"
       ? "INFORMATIONAL MODE: Base factual claims ONLY on verified sources provided by the owner. NEVER fabricate URLs or unverified citations."
       : "ENTERTAINMENT MODE: Craft compelling hook, conflict, plot twist, emotional climax, and satisfying ending.",
@@ -140,15 +269,22 @@ export function buildCreativeStoryMessages(params: {
     `Project Title: ${params.project.title}`,
     `Episode: ${params.project.episodeNumber ?? 1}${params.project.episodeTitle ? ` — ${params.project.episodeTitle}` : ""}`,
     `Content Type: ${params.project.contentType} | Platform: ${params.project.platform}`,
-    `Aspect Ratio: ${params.project.aspectRatio} | Export Resolution: ${params.project.targetResolution} @ 24 FPS`,
+    `Aspect Ratio: ${params.project.aspectRatio} | Generation Resolution: ${effectiveGenRes} | Final Export Resolution: ${params.project.targetResolution} @ 24 FPS`,
     `Target Duration: ${params.project.targetDurationSeconds}s (${targetClips.length} scenes recommended: ${targetClips.join("+")}s)`,
-    `Locked Presenter Mascot: ${presenter.name} (${presenter.slug})`,
+    `Optional Presenter: ${presenter ? `${presenter.name} (${presenter.slug})` : "None (Tanpa Presenter — Pure Narrative)"}`,
+    `Selected Main Cast (${mainCastSlugs.length}): ${mainCastSlugs.join(", ")}`,
+    `Character Profiles (Canonical Visual & Personality Specs — DO NOT ALTER OFFICIAL MASCOTS):\n${castProfilesBlock}`,
+    dynamicsNotes.length > 0
+      ? `Character Relationship & Interaction Dynamics:\n${dynamicsNotes.map((d) => `- ${d}`).join("\n")}`
+      : "",
     `Owner Idea Prompt:\n${params.project.ideaPrompt}`,
     sourcesText,
     revisionText,
     "",
-    "Return ONLY a JSON object with keys: title, synopsis, hook, storyOutline, conflict, plotTwist, climax, ending, researchSources[], newCharacters[], environments[], scenes[] (each with sceneNumber, title, durationSeconds 4..12, environmentName, promptVisual, cameraDirection, actingDirection{expression,posture,pacing}, dialogueLines[{id,speakerSlug,speakerName,text,startSec,endSec,emotion,faceSafeZone}], audioDirection{mood,bgmCue,sfxCues[],ambientCue,nativeAudioEnabled}, subtitleDirection{position,speakerStyled,notes}, continuityNotes, characterSlugs[], inputMode, storyboards[{panelOrder,shotType,framingNotes,actionDescription}]).",
-  ].join("\n");
+    "Return ONLY a JSON object with keys: title, synopsis, hook, storyOutline, conflict, plotTwist, climax, ending, researchSources[], newCharacters[], environments[], scenes[] (each with sceneNumber, title, durationSeconds 4..12, environmentName, promptVisual, cameraDirection, actingDirection{expression,posture,pacing}, dialogueLines[{id,speakerSlug,speakerName,text,startSec,endSec,emotion,faceSafeZone}], audioDirection{mood,bgmCue,sfxCues[],ambientCue,nativeAudioEnabled}, subtitleDirection{position,speakerStyled,notes}, continuityNotes, characterSlugs[], characterAssignments[{characterSlug,role,actingNotes,interactionNotes}], inputMode, storyboards[{panelOrder,shotType,framingNotes,actionDescription}]).",
+  ]
+    .filter(Boolean)
+    .join("\n");
 
   return [
     { role: "system", content: buildStudioSystemPrefix(taskDirective) },
@@ -158,8 +294,9 @@ export function buildCreativeStoryMessages(params: {
 
 /**
  * Generates a $0.00 deterministic structured blueprint derived strictly from the owner's
- * project prompt & settings (clearly marked `generationSource: "draft_template"` — NEVER
- * claimed as live DeepSeek AI output!). Useful for offline/zero-cost Stage 2–7 testing.
+ * project prompt, optional presenter, and selected multi-character `mainCastSlugs`.
+ * Clearly marked `generationSource: "draft_template"` — NEVER claimed as live DeepSeek AI output!
+ * Strictly NEVER injects unselected official mascots into scenes or dialogue.
  */
 export function buildZeroCostDraftStoryTemplate(params: {
   project: ProjectSummaryRecord;
@@ -179,12 +316,15 @@ export function buildZeroCostDraftStoryTemplate(params: {
     project.targetDurationSeconds,
     project.targetDurationSeconds <= 36 ? 6 : 10
   );
-  const presenter = getOfficialMascot(project.presenterSlug);
-  const castOrder: MascotSlug[] = [
-    project.presenterSlug,
-    ...(["neoz", "vara", "yuji"] as MascotSlug[]).filter((s) => s !== project.presenterSlug),
-  ];
-
+  const { presenterSlug, mainCastSlugs } = resolveEffectiveCastSelection({
+    presenterSlug: project.presenterSlug,
+    mainCastSlugs: project.mainCastSlugs,
+  });
+  const presenter = presenterSlug ? getOfficialMascot(presenterSlug) : null;
+  const activeCastOrder = [...mainCastSlugs];
+  const primaryLeadSlug = activeCastOrder[0] ?? presenterSlug ?? "neoz";
+  const primaryLeadName = getCharacterDisplayName(primaryLeadSlug);
+  const allCastNames = activeCastOrder.map(getCharacterDisplayName);
   const envName =
     project.contentType === "informational"
       ? "SHAA Dark Observatory Studio"
@@ -195,96 +335,190 @@ export function buildZeroCostDraftStoryTemplate(params: {
     : "";
 
   const scenes: StructuredStoryOutput["scenes"] = chunks.map((dur, idx) => {
-    const speakerSlug = castOrder[idx % castOrder.length]!;
-    const speaker = getOfficialMascot(speakerSlug);
-    const beatRole =
-      idx === 0
-        ? "Hook"
-        : idx === chunks.length - 1
-          ? project.endingType === "open"
-            ? "Open Cliffhanger"
-            : "Resolution"
-          : idx === Math.floor(chunks.length / 2)
-            ? "Climax Twist"
-            : `Development ${idx}`;
+    const isFirst = idx === 0;
+    const isLast = idx === chunks.length - 1;
+    const isClimax = idx === Math.floor(chunks.length / 2) && chunks.length >= 3;
+
+    // Selectively assign 1..N characters per scene (never dumping unselected mascots!)
+    let sceneSlugs: string[];
+    if (activeCastOrder.length === 1) {
+      sceneSlugs =
+        isFirst && presenterSlug && presenterSlug !== primaryLeadSlug
+          ? [presenterSlug, primaryLeadSlug]
+          : [primaryLeadSlug];
+    } else if (isFirst) {
+      sceneSlugs = presenterSlug
+        ? [...new Set([presenterSlug, primaryLeadSlug])]
+        : [primaryLeadSlug];
+    } else if (isClimax || isLast) {
+      sceneSlugs = [...activeCastOrder];
+    } else {
+      const a = activeCastOrder[idx % activeCastOrder.length]!;
+      const b = activeCastOrder[(idx + 1) % activeCastOrder.length]!;
+      sceneSlugs = [...new Set([a, b])];
+    }
+
+    const leadSlug = sceneSlugs[0]!;
+    const leadName = getCharacterDisplayName(leadSlug);
+    const partnerSlug = sceneSlugs.length > 1 ? sceneSlugs[1]! : null;
+    const partnerName = partnerSlug ? getCharacterDisplayName(partnerSlug) : null;
+    const leadAura = isMascotSlug(leadSlug)
+      ? getOfficialMascot(leadSlug).tagline.en
+      : "Distinct expressive anime focus";
+
+    const beatRole = isFirst
+      ? "Hook"
+      : isLast
+        ? project.endingType === "open"
+          ? "Open Cliffhanger"
+          : "Resolution"
+        : isClimax
+          ? "Climax Twist"
+          : `Development ${idx}`;
 
     const sceneTitle = isId
       ? `Adegan ${idx + 1}: ${beatRole}`
       : `Scene ${idx + 1}: ${beatRole}`;
 
-    const lineText = isId
-      ? idx === 0
+    const primaryLine = isId
+      ? isFirst
         ? `${project.title} — mari kita lihat apa yang sebenarnya terjadi di sini.`
-        : idx === chunks.length - 1
+        : isLast
           ? project.endingType === "open"
             ? "Ini baru permulaan... babak berikutnya menunggu kita."
             : "Semuanya akhirnya terjawab dengan jelas."
           : `Fokus pada inti cerita: ${project.ideaPrompt.slice(0, 90)}.`
-      : idx === 0
+      : isFirst
         ? `${project.title} — let's uncover what is really happening here.`
-        : idx === chunks.length - 1
+        : isLast
           ? project.endingType === "open"
             ? "This is only the beginning... the next chapter awaits."
             : "Everything finally clicks into place."
           : `Stay focused on the core beat: ${project.ideaPrompt.slice(0, 90)}.`;
+
+    const partnerLine =
+      partnerName && dur >= 5
+        ? isId
+          ? isClimax
+            ? `${leadName}, tunggu — aku baru sadar ada sudut pandang lain di sini!`
+            : `Setuju, ${leadName}. Ayo kita selesaikan bersama.`
+          : isClimax
+            ? `${leadName}, wait — I just realized there's another angle here!`
+            : `Agreed, ${leadName}. Let's move forward together.`
+        : null;
+
+    const firstEnd = partnerLine
+      ? Math.min(dur * 0.48, Math.max(1.8, dur / 2 - 0.3))
+      : Math.min(dur - 0.4, Math.max(2.2, dur * 0.72));
+
+    const dialogueLines: StructuredStoryOutput["scenes"][number]["dialogueLines"] = [
+      {
+        id: `s${idx + 1}-l1`,
+        speakerSlug: leadSlug,
+        speakerName: leadName,
+        text: primaryLine,
+        startSec: 0.4,
+        endSec: Math.round(firstEnd * 100) / 100,
+        emotion: isClimax ? "intense" : "focused",
+        faceSafeZone: "bottom_safe",
+      },
+    ];
+
+    if (partnerSlug && partnerName && partnerLine) {
+      const pStart = Math.min(dur - 1.2, Math.round((firstEnd + 0.25) * 100) / 100);
+      const pEnd = Math.min(dur - 0.25, Math.max(pStart + 0.8, dur * 0.92));
+      dialogueLines.push({
+        id: `s${idx + 1}-l2`,
+        speakerSlug: partnerSlug,
+        speakerName: partnerName,
+        text: partnerLine,
+        startSec: pStart,
+        endSec: Math.round(pEnd * 100) / 100,
+        emotion: isClimax ? "surprised" : "warm",
+        faceSafeZone: "bottom_safe",
+      });
+    }
+
+    const characterAssignments: SceneCharacterAssignment[] = sceneSlugs.map(
+      (slug, sIdx) => ({
+        characterSlug: slug,
+        role:
+          presenterSlug === slug && isFirst
+            ? "presenter"
+            : sIdx === 0
+              ? "lead"
+              : "supporting",
+        actingNotes: isMascotSlug(slug)
+          ? `${getOfficialMascot(slug).name}: ${getOfficialMascot(slug).tagline.en}`
+          : `${getCharacterDisplayName(slug)}: expressive reaction matching ${beatRole}`,
+        interactionNotes:
+          sceneSlugs.length > 1
+            ? `Active dialogue & eye-line exchange with ${sceneSlugs
+                .filter((o) => o !== slug)
+                .map(getCharacterDisplayName)
+                .join(", ")}`
+            : "Focused solo character beat",
+      })
+    );
+
+    const castSceneLabel = sceneSlugs.map(getCharacterDisplayName).join(" & ");
 
     return {
       sceneNumber: idx + 1,
       title: sceneTitle,
       durationSeconds: dur,
       environmentName: envName,
-      promptVisual: `24 FPS cinematic anime frame for '${project.title}' (${beatRole}). ${speaker.name} acts expressively in ${envName}. Prompt basis: ${project.ideaPrompt.slice(0, 260)}.${revisionNote}`,
-      cameraDirection:
-        idx === 0
-          ? "Slow cinematic establishing push-in, shallow depth of field"
-          : idx % 2 === 1
-            ? "Medium over-the-shoulder two-shot with subtle handheld motion"
-            : "Dynamic dramatic pan with rim lighting highlight",
+      promptVisual: `24 FPS cinematic anime frame for '${project.title}' (${beatRole}). ${castSceneLabel} ${
+        sceneSlugs.length > 1 ? "interact dynamically" : "acts expressively"
+      } in ${envName}. Prompt basis: ${project.ideaPrompt.slice(0, 260)}.${revisionNote}`,
+      cameraDirection: isFirst
+        ? "Slow cinematic establishing push-in, shallow depth of field"
+        : sceneSlugs.length > 1
+          ? "Medium over-the-shoulder two-shot with reactive camera drift"
+          : "Dynamic dramatic pan with rim lighting highlight",
       actingDirection: {
-        expression: `${speaker.name} canonical aura (${speaker.tagline.en})`,
-        posture: idx === 0 ? "Composed arrival" : "Active expressive gesture",
+        expression: `${leadName} canonical aura (${leadAura})`,
+        posture:
+          sceneSlugs.length > 1
+            ? `${castSceneLabel} engaged in natural eye-line & reactive staging`
+            : isFirst
+              ? "Composed arrival"
+              : "Active expressive gesture",
         pacing: `${dur}s continuous cinematic anime beat`,
       },
-      dialogueLines: [
-        {
-          id: `s${idx + 1}-l1`,
-          speakerSlug,
-          speakerName: speaker.name,
-          text: lineText,
-          startSec: 0.6,
-          endSec: Math.min(dur - 0.4, Math.max(2.2, dur * 0.72)),
-          emotion: idx === Math.floor(chunks.length / 2) ? "intense" : "focused",
-          faceSafeZone: "bottom_safe",
-        },
-      ],
+      dialogueLines,
       audioDirection: {
         mood: project.genres[0]?.toLowerCase() ?? "cinematic",
         bgmCue: `Dark cinematic anime underscore (${project.genres.join("/")})`,
-        sfxCues: idx === 0 ? ["cinematic_whoosh"] : ["ambient_transition"],
+        sfxCues: isFirst ? ["cinematic_whoosh"] : ["ambient_transition"],
         ambientCue: `${envName} subtle room/wind tone`,
         nativeAudioEnabled: true,
       },
       subtitleDirection: {
         position: "bottom_safe",
         speakerStyled: true,
-        notes: `Speaker-coded .ass style (${speaker.name})`,
+        notes: `Speaker-coded .ass style (${castSceneLabel})`,
       },
-      continuityNotes: `Preserve ${speaker.name} canonical design and ${envName} lighting from previous beat.`,
-      characterSlugs:
-        idx === 0 ? [presenter.slug] : [...new Set([presenter.slug, speakerSlug])],
-      inputMode: idx === 0 ? "images" : "input_reference",
+      continuityNotes: `Preserve ${castSceneLabel} canonical identity lock and ${envName} lighting from previous beat.`,
+      characterSlugs: sceneSlugs,
+      characterAssignments,
+      inputMode: isFirst ? "images" : "input_reference",
       storyboards: [
         {
           panelOrder: 1,
-          shotType: idx === 0 ? "Wide Establishing" : "Medium Shot",
+          shotType: isFirst
+            ? "Wide Establishing"
+            : sceneSlugs.length > 1
+              ? "Two-Shot Medium"
+              : "Medium Shot",
           framingNotes: `${project.aspectRatio} rule-of-thirds, headroom safe for subtitles`,
-          actionDescription: `${speaker.name} initiates ${beatRole.toLowerCase()} beat inside ${envName}.`,
+          actionDescription: `${castSceneLabel} initiates ${beatRole.toLowerCase()} beat inside ${envName}.`,
         },
         {
           panelOrder: 2,
           shotType: "Close-Up Reaction",
           framingNotes: "Eyes on upper third, clear lip/face lighting",
-          actionDescription: `${speaker.name} delivers key dialogue and transitions toward next clip.`,
+          actionDescription: `${partnerName ?? leadName} delivers key reaction/dialogue and transitions toward next clip.`,
         },
       ],
     };
@@ -299,22 +533,43 @@ export function buildZeroCostDraftStoryTemplate(params: {
     verified: src.verified ?? true,
   }));
 
+  const ensembleText =
+    allCastNames.length === 1
+      ? primaryLeadName
+      : allCastNames.length === 2
+        ? `${allCastNames[0]} dan ${allCastNames[1]}`
+        : `${allCastNames.slice(0, -1).join(", ")}, dan ${allCastNames[allCastNames.length - 1]}`;
+  const ensembleTextEn =
+    allCastNames.length === 1
+      ? primaryLeadName
+      : allCastNames.length === 2
+        ? `${allCastNames[0]} and ${allCastNames[1]}`
+        : `${allCastNames.slice(0, -1).join(", ")}, and ${allCastNames[allCastNames.length - 1]}`;
+
   const raw: StructuredStoryOutput = {
     title: project.episodeTitle?.trim() || project.title,
     synopsis: `${project.ideaPrompt.trim()}${revisionNote}`.slice(0, 1180),
-    hook: isId
-      ? `Pembukaan langsung oleh ${presenter.name} memperkenalkan premis '${project.title}'.`
-      : `Immediate cold open led by ${presenter.name} introducing '${project.title}'.`,
-    storyOutline: `${project.ideaPrompt.trim()} (${chunks.length} scenes, ${project.targetDurationSeconds}s total, ${project.genres.join(", ")}).${revisionNote}`,
+    hook: presenter
+      ? isId
+        ? `Pembukaan langsung oleh presenter ${presenter.name} memperkenalkan premis '${project.title}'.`
+        : `Immediate cold open hosted by ${presenter.name} introducing '${project.title}'.`
+      : isId
+        ? `Pembukaan naratif langsung (tanpa presenter) bersama ${primaryLeadName} dalam premis '${project.title}'.`
+        : `Direct narrative cold open (no presenter) with ${primaryLeadName} in '${project.title}'.`,
+    storyOutline: `${project.ideaPrompt.trim()} (${chunks.length} scenes, ${project.targetDurationSeconds}s total, cast: ${allCastNames.join(", ")}, genres: ${project.genres.join(", ")}).${revisionNote}`,
     conflict: isId
-      ? `Tantangan utama dari premis '${project.title}' menguji ${presenter.name} dan tim SHAA.`
-      : `The core tension of '${project.title}' challenges ${presenter.name} and the SHAA cast.`,
+      ? `Tantangan utama dari premis '${project.title}' menguji ${ensembleText}.`
+      : `The core tension of '${project.title}' challenges ${ensembleTextEn}.`,
     plotTwist: isId
       ? "Titik balik pertengahan episode membuka perspektif baru sebelum klimaks."
       : "Mid-episode turning point reveals an unexpected perspective before the climax.",
     climax: isId
-      ? `Puncak dramatis ${project.title} menyatukan Neoz, Vara, dan Yuji.`
-      : `The dramatic climax of ${project.title} brings Neoz, Vara, and Yuji together.`,
+      ? allCastNames.length > 1
+        ? `Puncak dramatis ${project.title} menyatukan ${ensembleText}.`
+        : `Puncak dramatis ${project.title} menuntut keputusan terbesar dari ${primaryLeadName}.`
+      : allCastNames.length > 1
+        ? `The dramatic climax of ${project.title} brings ${ensembleTextEn} together.`
+        : `The dramatic climax of ${project.title} puts ${primaryLeadName} to the ultimate test.`,
     ending:
       project.endingType === "open"
         ? isId
@@ -329,7 +584,7 @@ export function buildZeroCostDraftStoryTemplate(params: {
       {
         name: envName,
         architectureSpec: "Modern cinematic anime interior/rooftop with clean geometric depth",
-        layoutSpec: "Foreground focal lane, midground presenter mark, wide skyline backdrop",
+        layoutSpec: "Foreground focal lane, midground cast blocking marks, wide skyline backdrop",
         propsSpec: "Subtle studio console / railing, atmospheric particles",
         lightingSpec: "High-contrast dark key with #E11D48 crimson and #F59E0B warm rim accents",
         colorPalette: "#090A0F obsidian, #17181F slate, #E11D48 crimson, #F59E0B gold",

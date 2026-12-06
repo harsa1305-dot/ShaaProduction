@@ -22,8 +22,18 @@ import {
   UserCheck,
   XCircle,
 } from "lucide-react";
-import type { CreativeReviewSnapshot } from "@/lib/creative/types";
+import {
+  resolveEffectiveCastSelection,
+  type CreativeReviewSnapshot,
+} from "@/lib/creative/types";
 import type { UiLanguage } from "@/lib/i18n/types";
+import { OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
+import {
+  normalizeGenerationResolution,
+  resolveVideoResolutionPlan,
+  type VideoGenerationResolution,
+} from "@/lib/providers/cost-calculator";
+import { resolveVideoProviderLabels } from "@/lib/video/provider-labels";
 
 interface CreativeReviewClientProps {
   lang: UiLanguage;
@@ -76,6 +86,183 @@ export function CreativeReviewClient({
   // Stage 4 Character Approval controls
   const [charBusyId, setCharBusyId] = useState<string | null>(null);
   const [charFeedbackById, setCharFeedbackById] = useState<Record<string, string>>({});
+
+  // Multi-Character Cast, Optional Presenter & Decoupled Resolution Editor
+  const initialCast = project
+    ? resolveEffectiveCastSelection({
+        presenterSlug: project.presenterSlug,
+        mainCastSlugs: project.mainCastSlugs,
+      })
+    : { presenterSlug: null as MascotSlug | null, mainCastSlugs: ["neoz"] };
+  const [editPresenter, setEditPresenter] = useState<MascotSlug | null>(
+    initialCast.presenterSlug
+  );
+  const [editMainCast, setEditMainCast] = useState<string[]>(initialCast.mainCastSlugs);
+  const [editGenRes, setEditGenRes] = useState<VideoGenerationResolution>(
+    project
+      ? normalizeGenerationResolution(
+          project.generationResolution,
+          project.targetResolution
+        )
+      : "768P"
+  );
+  const [editExportRes, setEditExportRes] = useState<"720p" | "1080p">(
+    project?.targetResolution ?? "1080p"
+  );
+  const [savingCast, setSavingCast] = useState(false);
+
+  // Per-Scene Character Assignment Editor state
+  const [sceneSlugsDraft, setSceneSlugsDraft] = useState<Record<string, string[]>>(() => {
+    const map: Record<string, string[]> = {};
+    for (const s of initialSnapshot.scenes) {
+      map[s.id] = s.characterSlugs && s.characterSlugs.length > 0
+        ? [...s.characterSlugs]
+        : [initialCast.mainCastSlugs[0] ?? "neoz"];
+    }
+    return map;
+  });
+  const [sceneAssignBusyId, setSceneAssignBusyId] = useState<string | null>(null);
+
+  const providerLabels = resolveVideoProviderLabels(
+    {
+      activeProvider: initialSnapshot.activeVideoProvider ?? "kiosapi",
+      status: initialSnapshot.activeVideoProviderStatus ?? "primary_active",
+    },
+    lang
+  );
+  const activeResPlan = resolveVideoResolutionPlan(editGenRes, editExportRes);
+
+  const handleSaveProjectCast = async () => {
+    if (!project || editMainCast.length === 0) return;
+    setSavingCast(true);
+    setBanner(null);
+    try {
+      const res = await fetch("/api/creative/cast", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          projectId: project.id,
+          presenterSlug: editPresenter,
+          mainCastSlugs: editMainCast,
+          generationResolution: editGenRes,
+          targetResolution: editExportRes,
+        }),
+      });
+      const data = (await res.json()) as { saved?: boolean; error?: string };
+      if (!res.ok || !data.saved) {
+        setBanner({ tone: "err", text: data.error ?? "Failed to update project cast." });
+        return;
+      }
+      setBanner({
+        tone: "ok",
+        text: isId
+          ? `Main Cast (${editMainCast.join(", ")}), Presenter (${editPresenter ?? "Tanpa Presenter"}), dan resolusi (${editGenRes} → ${editExportRes.toUpperCase()}) tersimpan ($0.00 / Rp 0).`
+          : `Main Cast (${editMainCast.join(", ")}), Presenter (${editPresenter ?? "None"}), and resolution (${editGenRes} → ${editExportRes.toUpperCase()}) saved ($0.00 / Rp 0).`,
+      });
+      router.refresh();
+    } catch (err) {
+      setBanner({
+        tone: "err",
+        text: err instanceof Error ? err.message : "Network error.",
+      });
+    } finally {
+      setSavingCast(false);
+    }
+  };
+
+  const handleSaveSceneAssignment = async (sceneId: string, sceneNumber: number) => {
+    if (!project) return;
+    const chosen = sceneSlugsDraft[sceneId] ?? [];
+    if (chosen.length === 0) {
+      setBanner({
+        tone: "warn",
+        text: isId
+          ? `Scene ${sceneNumber} wajib memiliki minimal 1 karakter.`
+          : `Scene ${sceneNumber} requires at least 1 character.`,
+      });
+      return;
+    }
+    setSceneAssignBusyId(sceneId);
+    setBanner(null);
+    try {
+      const res = await fetch("/api/creative/scenes/assign", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          projectId: project.id,
+          sceneId,
+          assignments: chosen.map((slug, idx) => ({
+            characterSlug: slug,
+            role: idx === 0 ? "lead" : "supporting",
+            actingNotes: "",
+            interactionNotes:
+              chosen.length > 1 ? `Interacts with ${chosen.filter((o) => o !== slug).join(", ")}` : "Solo beat",
+          })),
+        }),
+      });
+      const data = (await res.json()) as { saved?: boolean; error?: string };
+      if (!res.ok || !data.saved) {
+        setBanner({ tone: "err", text: data.error ?? "Failed to save scene characters." });
+        return;
+      }
+      setBanner({
+        tone: "ok",
+        text: isId
+          ? `Karakter Scene ${sceneNumber} diperbarui: ${chosen.join(", ")} ($0.00).`
+          : `Scene ${sceneNumber} characters updated: ${chosen.join(", ")} ($0.00).`,
+      });
+      router.refresh();
+    } catch (err) {
+      setBanner({
+        tone: "err",
+        text: err instanceof Error ? err.message : "Network error.",
+      });
+    } finally {
+      setSceneAssignBusyId(null);
+    }
+  };
+
+  const handleLockCharacterBySlug = async (
+    slug: string,
+    name: string,
+    characterId: string | null
+  ) => {
+    if (!project) return;
+    setCharBusyId(slug);
+    setBanner(null);
+    try {
+      const res = await fetch("/api/creative/characters/approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          projectId: project.id,
+          ...(characterId ? { characterId } : {}),
+          characterSlug: slug,
+          decision: "approved",
+          feedbackNotes: `Independent project identity lock for ${name}`,
+        }),
+      });
+      const data = (await res.json()) as { saved?: boolean; error?: string };
+      if (!res.ok || !data.saved) {
+        setBanner({ tone: "err", text: data.error ?? "Failed to lock character identity." });
+        return;
+      }
+      setBanner({
+        tone: "ok",
+        text: isId
+          ? `Identitas "${name}" terkunci secara independen untuk proyek ini (karakter lain tidak otomatis terkunci).`
+          : `"${name}" identity independently locked for this project (unselected characters stay untouched).`,
+      });
+      router.refresh();
+    } catch (err) {
+      setBanner({
+        tone: "err",
+        text: err instanceof Error ? err.message : "Network error.",
+      });
+    } finally {
+      setCharBusyId(null);
+    }
+  };
 
   // Shared feedback banner
   const [banner, setBanner] = useState<{
@@ -275,6 +462,14 @@ export function CreativeReviewClient({
 
   const officialMascots = initialSnapshot.characters.filter((c) => c.isOfficialMascot);
   const seriesCharacters = initialSnapshot.characters.filter((c) => !c.isOfficialMascot);
+  const castPoolSlugs = [
+    ...new Set([
+      ...editMainCast,
+      ...(editPresenter ? [editPresenter] : []),
+      ...seriesCharacters.map((c) => c.slug.toLowerCase()),
+      ...OFFICIAL_MASCOTS.map((m) => m.slug),
+    ]),
+  ];
 
   return (
     <div className="space-y-6">
@@ -413,11 +608,26 @@ export function CreativeReviewClient({
                 </p>
                 <p className="text-[11px] font-mono text-gray-400 pt-1">
                   {project.contentType} · {project.genres.join(", ")} · {project.platform} ·{" "}
-                  {project.aspectRatio} · {project.targetResolution} ·{" "}
+                  {project.aspectRatio} · Gen {editGenRes} → {editExportRes.toUpperCase()} ·{" "}
                   {project.targetDurationSeconds}s · lang:{" "}
-                  {project.dialogueLanguage.toUpperCase()} · presenter:{" "}
-                  {project.presenterSlug}
+                  {project.dialogueLanguage.toUpperCase()} · cast:{" "}
+                  {editMainCast.join(", ")} · presenter:{" "}
+                  {editPresenter ?? (isId ? "Tanpa Presenter" : "None")}
                 </p>
+                <div className="flex flex-wrap items-center gap-2 pt-1.5 text-[10px]">
+                  <span
+                    className={`px-2 py-0.5 rounded-full font-semibold border ${
+                      activeResPlan.isUpscaled
+                        ? "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/40"
+                        : "bg-white/[0.05] text-gray-300 border-white/12"
+                    }`}
+                  >
+                    {activeResPlan.conversionLabel}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full font-semibold border bg-emerald-500/12 text-emerald-300 border-emerald-500/30">
+                    {providerLabels.activeBadgeText}
+                  </span>
+                </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <span className="px-2.5 py-1 rounded-full text-[11px] font-mono uppercase bg-white/[0.06] border border-white/12 text-gray-200">
@@ -436,6 +646,115 @@ export function CreativeReviewClient({
                       : `Draft Template ($0.00) · v${initialSnapshot.currentScript.version}`}
                   </span>
                 )}
+              </div>
+            </div>
+
+            {/* Main Cast, Optional Presenter & Decoupled Resolution Controls */}
+            <div className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-white">
+                  {isId
+                    ? `Main Cast (${editMainCast.length}), Presenter Opsional & Resolusi`
+                    : `Main Cast (${editMainCast.length}), Optional Presenter & Resolutions`}
+                </span>
+                <button
+                  type="button"
+                  disabled={savingCast}
+                  onClick={() => void handleSaveProjectCast()}
+                  className="rounded-lg bg-white/[0.08] hover:bg-[#E11D48] disabled:opacity-50 px-3 py-1.5 text-[11px] font-bold text-white transition-colors cursor-pointer"
+                >
+                  {savingCast
+                    ? "..."
+                    : isId
+                      ? "Simpan Cast & Resolusi ($0.00)"
+                      : "Save Cast & Resolution ($0.00)"}
+                </button>
+              </div>
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+                <div className="space-y-1.5">
+                  <span className="text-[10px] uppercase tracking-wider text-gray-400 font-semibold block">
+                    Main Cast (Multi-select)
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {castPoolSlugs.map((slug) => {
+                      const active = editMainCast.includes(slug);
+                      return (
+                        <button
+                          key={slug}
+                          type="button"
+                          onClick={() =>
+                            setEditMainCast((prev) =>
+                              prev.includes(slug)
+                                ? prev.length > 1
+                                  ? prev.filter((s) => s !== slug)
+                                  : prev
+                                : [...prev, slug]
+                            )
+                          }
+                          className={`px-2.5 py-1 rounded-md font-mono text-[11px] border cursor-pointer ${
+                            active
+                              ? "bg-[#E11D48] border-[#E11D48] text-white font-bold"
+                              : "bg-[#14161D] border-white/10 text-gray-400 hover:text-white"
+                          }`}
+                        >
+                          {slug}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <span className="text-[10px] uppercase tracking-wider text-gray-400 font-semibold block">
+                    {isId ? "Presenter (Opsional)" : "Presenter (Optional)"}
+                  </span>
+                  <select
+                    value={editPresenter ?? ""}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setEditPresenter(
+                        v === "neoz" || v === "vara" || v === "yuji" ? v : null
+                      );
+                    }}
+                    className="w-full rounded-lg bg-[#14161D] border border-white/12 px-2.5 py-1.5 text-white text-[11px]"
+                  >
+                    <option value="">{isId ? "Tanpa Presenter" : "No Presenter"}</option>
+                    <option value="neoz">NEOZ</option>
+                    <option value="vara">VARA</option>
+                    <option value="yuji">YUJI</option>
+                  </select>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-1">
+                    <span className="text-[10px] uppercase tracking-wider text-gray-400 font-semibold block">
+                      Gen Res
+                    </span>
+                    <select
+                      value={editGenRes}
+                      onChange={(e) =>
+                        setEditGenRes(e.target.value === "768P" ? "768P" : "2K")
+                      }
+                      className="w-full rounded-lg bg-[#14161D] border border-white/12 px-2 py-1.5 text-white font-mono text-[11px]"
+                    >
+                      <option value="768P">768P</option>
+                      <option value="2K">2K</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <span className="text-[10px] uppercase tracking-wider text-gray-400 font-semibold block">
+                      Export Res
+                    </span>
+                    <select
+                      value={editExportRes}
+                      onChange={(e) =>
+                        setEditExportRes(e.target.value === "720p" ? "720p" : "1080p")
+                      }
+                      className="w-full rounded-lg bg-[#14161D] border border-white/12 px-2 py-1.5 text-white font-mono text-[11px]"
+                    >
+                      <option value="720p">720P</option>
+                      <option value="1080p">1080P</option>
+                    </select>
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -761,6 +1080,59 @@ export function CreativeReviewClient({
                             </div>
                           </div>
 
+                          {/* Per-Scene Character Assignment Editor (1..N characters) */}
+                          <div className="rounded-lg bg-[#14161D] border border-white/8 p-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-[10px] uppercase tracking-wider text-gray-400 font-semibold mr-1">
+                                {isId ? "Cast Adegan:" : "Scene Cast:"}
+                              </span>
+                              {castPoolSlugs.map((slug) => {
+                                const assigned = (
+                                  sceneSlugsDraft[scene.id] ?? scene.characterSlugs ?? []
+                                ).includes(slug);
+                                return (
+                                  <button
+                                    key={slug}
+                                    type="button"
+                                    onClick={() =>
+                                      setSceneSlugsDraft((prev) => {
+                                        const cur =
+                                          prev[scene.id] ?? scene.characterSlugs ?? [];
+                                        const next = cur.includes(slug)
+                                          ? cur.length > 1
+                                            ? cur.filter((x) => x !== slug)
+                                            : cur
+                                          : [...cur, slug];
+                                        return { ...prev, [scene.id]: next };
+                                      })
+                                    }
+                                    className={`px-2 py-0.5 rounded font-mono text-[10px] border cursor-pointer ${
+                                      assigned
+                                        ? "bg-[#F59E0B]/20 border-[#F59E0B]/50 text-[#FBBF24] font-bold"
+                                        : "bg-[#090A0F] border-white/10 text-gray-500 hover:text-gray-200"
+                                    }`}
+                                  >
+                                    {slug}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <button
+                              type="button"
+                              disabled={sceneAssignBusyId === scene.id}
+                              onClick={() =>
+                                void handleSaveSceneAssignment(scene.id, scene.sceneNumber)
+                              }
+                              className="px-2.5 py-1 rounded-md bg-white/[0.08] hover:bg-emerald-600 text-[10px] font-semibold text-white cursor-pointer disabled:opacity-45"
+                            >
+                              {sceneAssignBusyId === scene.id
+                                ? "..."
+                                : isId
+                                  ? "Simpan Cast Scene"
+                                  : "Save Scene Cast"}
+                            </button>
+                          </div>
+
                           {/* Dialogue lines */}
                           {scene.dialogueLines.length > 0 && (
                             <div className="space-y-1.5 pt-1">
@@ -912,38 +1284,122 @@ export function CreativeReviewClient({
               </span>
             </div>
 
-            {/* Official Mascots (Immutable) */}
+            {/* Official Mascots (Immutable Canonical Spec + Independent Project Lock) */}
             <div className="space-y-2.5">
               <p className="text-xs font-bold text-gray-200 flex items-center gap-1.5">
                 <Lock className="h-3.5 w-3.5 text-emerald-400" />
                 {isId
-                  ? "Maskot Resmi SHAA Productions (Identitas Permanen & Tidak Dapat Ditimpa LLM)"
-                  : "Official SHAA Productions Mascots (Permanent Identities Protected from LLM Overwrites)"}
+                  ? "Maskot Resmi SHAA Productions (Identitas Permanen & Independent Per-Character Project Lock)"
+                  : "Official SHAA Productions Mascots (Protected Identities & Independent Per-Character Lock)"}
               </p>
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 text-xs">
-                {officialMascots.map((m) => (
-                  <div
-                    key={m.id}
-                    className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-2"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-extrabold text-sm text-white flex items-center gap-2">
-                        <span
-                          className="h-2.5 w-2.5 rounded-full inline-block"
-                          style={{ backgroundColor: m.accentColor }}
-                        />
-                        {m.name}
-                      </span>
-                      <span className="text-[10px] font-mono text-emerald-300">
-                        OFFICIAL · LOCKED
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-gray-300">{m.personalitySpec}</p>
-                    <p className="text-[11px] text-gray-500">
-                      {m.hairSpec} · {m.eyeSpec} · {m.outfitSpec}
-                    </p>
-                  </div>
-                ))}
+                {(initialSnapshot.castMembers?.filter((c) => c.isOfficialMascot) ?? []).length > 0
+                  ? (initialSnapshot.castMembers ?? [])
+                      .filter((c) => c.isOfficialMascot)
+                      .map((m) => (
+                        <div
+                          key={m.slug}
+                          className={`rounded-xl bg-[#090A0F] border p-4 space-y-2.5 ${
+                            m.selectedInMainCast
+                              ? "border-[#E11D48]/50"
+                              : "border-white/8 opacity-75"
+                          }`}
+                        >
+                          <div className="aspect-[16/9] w-full rounded-lg bg-[#14161D] border border-white/8 overflow-hidden flex items-center justify-center">
+                            {m.referenceSignedUrl ? (
+                              // eslint-disable-next-line @next/next/no-img-element
+                              <img
+                                src={m.referenceSignedUrl}
+                                alt={`${m.name} reference`}
+                                className="h-full w-full object-cover"
+                              />
+                            ) : (
+                              <span
+                                className="h-10 w-10 rounded-lg flex items-center justify-center font-black text-white text-xs"
+                                style={{ backgroundColor: `${m.accentColor}33` }}
+                              >
+                                {m.name.slice(0, 2).toUpperCase()}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="font-extrabold text-sm text-white flex items-center gap-2">
+                              <span
+                                className="h-2.5 w-2.5 rounded-full inline-block"
+                                style={{ backgroundColor: m.accentColor }}
+                              />
+                              {m.name}
+                            </span>
+                            <span
+                              className={`text-[10px] font-mono ${
+                                m.selectedInMainCast ? "text-[#FBBF24]" : "text-gray-500"
+                              }`}
+                            >
+                              {m.selectedInMainCast
+                                ? m.isPresenter
+                                  ? "CAST + PRESENTER"
+                                  : "IN MAIN CAST"
+                                : "TIDAK DIPILIH"}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-gray-300">{m.personalitySummary}</p>
+                          <p className="text-[10px] text-gray-500">{m.visualSummary}</p>
+                          <div className="flex items-center justify-between gap-2 pt-2 border-t border-white/8 text-[10px]">
+                            <span
+                              className={`font-mono ${
+                                m.voiceApproved ? "text-emerald-300" : "text-[#FBBF24]"
+                              }`}
+                            >
+                              {m.voiceApproved ? "Voice Locked" : "Voice Pending"}
+                            </span>
+                            {m.projectIdentityLocked ? (
+                              <span className="text-emerald-300 font-mono font-bold">
+                                PROJECT LOCKED
+                              </span>
+                            ) : m.selectedInMainCast ? (
+                              <button
+                                type="button"
+                                disabled={charBusyId === m.slug}
+                                onClick={() =>
+                                  void handleLockCharacterBySlug(
+                                    m.slug,
+                                    m.name,
+                                    m.characterId
+                                  )
+                                }
+                                className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer disabled:opacity-45"
+                              >
+                                {charBusyId === m.slug ? "..." : "Lock Identitas"}
+                              </button>
+                            ) : (
+                              <span className="text-gray-500 font-mono">Not auto-locked</span>
+                            )}
+                          </div>
+                        </div>
+                      ))
+                  : officialMascots.map((m) => (
+                      <div
+                        key={m.id}
+                        className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-2"
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="font-extrabold text-sm text-white flex items-center gap-2">
+                            <span
+                              className="h-2.5 w-2.5 rounded-full inline-block"
+                              style={{ backgroundColor: m.accentColor }}
+                            />
+                            {m.name}
+                          </span>
+                          <span className="text-[10px] font-mono text-emerald-300">
+                            OFFICIAL · CANONICAL
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-gray-300">{m.personalitySpec}</p>
+                        <p className="text-[11px] text-gray-500">
+                          {m.hairSpec} · {m.eyeSpec} · {m.outfitSpec}
+                        </p>
+                      </div>
+                    ))}
               </div>
             </div>
 
@@ -1105,26 +1561,32 @@ export function CreativeReviewClient({
             {/* Separated USD/IDR Cost Estimate & CTA to Stage 5 Production Room */}
             <div className="pt-4 border-t border-white/10 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
               {initialSnapshot.costEstimate ? (
-                <div className="flex flex-wrap items-center gap-4 text-xs font-mono">
-                  <span className="inline-flex items-center gap-1.5 text-gray-300">
-                    <Coins className="h-4 w-4 text-[#F59E0B]" />
-                    USD Primary:{" "}
-                    <strong className="text-white">
-                      {formatUsd(initialSnapshot.costEstimate.usd.subtotalUsd)}
-                    </strong>
-                  </span>
-                  <span className="text-gray-300">
-                    IDR Fallback Ref:{" "}
-                    <strong className="text-[#FBBF24]">
-                      {formatIdr(
-                        initialSnapshot.costEstimate.idr.subtotalWhenFallbackActiveIdr
-                      )}
-                    </strong>
-                  </span>
-                  <span className="text-gray-400">
-                    ({initialSnapshot.costEstimate.clipCount} clips ·{" "}
-                    {initialSnapshot.costEstimate.totalDurationSeconds}s)
-                  </span>
+                <div className="space-y-1 text-xs">
+                  <div className="flex flex-wrap items-center gap-4 font-mono">
+                    <span className="inline-flex items-center gap-1.5 text-gray-300">
+                      <Coins className="h-4 w-4 text-[#F59E0B]" />
+                      {providerLabels.primaryRoleLabel} (USD):{" "}
+                      <strong className="text-white">
+                        {formatUsd(initialSnapshot.costEstimate.usd.subtotalUsd)}
+                      </strong>
+                    </span>
+                    <span className="text-gray-300">
+                      {providerLabels.secondaryRoleLabel} (IDR):{" "}
+                      <strong className="text-[#FBBF24]">
+                        {formatIdr(
+                          initialSnapshot.costEstimate.idr.subtotalWhenFallbackActiveIdr
+                        )}
+                      </strong>
+                    </span>
+                    <span className="text-gray-400">
+                      ({initialSnapshot.costEstimate.clipCount} clips ·{" "}
+                      {initialSnapshot.costEstimate.totalDurationSeconds}s ·{" "}
+                      {initialSnapshot.costEstimate.conversionLabel})
+                    </span>
+                  </div>
+                  <p className="text-[10px] text-[#FBBF24]">
+                    {providerLabels.costSeparationExplanation}
+                  </p>
                 </div>
               ) : (
                 <p className="text-xs text-gray-400">
