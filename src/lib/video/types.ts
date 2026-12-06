@@ -85,20 +85,35 @@ export interface UnifiedVideoJobInput {
   sceneId?: string | null;
 }
 
+export interface VideoProviderCostCompletenessMeta {
+  loadedRowCount: number;
+  totalRowCount: number | null;
+  isTruncated: boolean;
+  isComplete: boolean;
+  source: "rpc_aggregate" | "paginated_scan" | "unavailable";
+  /** True when `jobCount` comes from exact database `COUNT(*)` rather than capped `recentJobs` (25). */
+  jobCountIsExact: boolean;
+}
+
 export interface VideoProviderCostSummary {
   usd: {
     totalActualUsd: number;
     totalEstimatedUsd: number;
     videoActualUsd: number;
+    /** Exact lifetime USD video job count (or capped `recentJobCount` when `meta.jobCountIsExact === false`). */
     jobCount: number;
+    recentJobCount?: number;
   };
   idr: {
     totalActualIdr: number;
     totalEstimatedIdr: number;
     videoActualIdr: number;
     voiceActualIdr: number;
+    /** Exact lifetime IDR video job count (or capped `recentJobCount` when `meta.jobCountIsExact === false`). */
     jobCount: number;
+    recentJobCount?: number;
   };
+  meta?: VideoProviderCostCompletenessMeta;
 }
 
 export interface VideoProviderDashboardSnapshot {

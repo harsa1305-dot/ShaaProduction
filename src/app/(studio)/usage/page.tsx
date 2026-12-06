@@ -1,85 +1,51 @@
-import { Coins, Receipt } from "lucide-react";
+import { AlertTriangle, Coins, Receipt } from "lucide-react";
 import { ProviderBalanceMonitorLazy } from "@/components/ProviderBalanceMonitorLazy";
 import { VideoProviderRouterCard } from "@/components/VideoProviderRouterCard";
 import { loadProviderBalanceMonitorSnapshot } from "@/lib/billing";
 import { getServerI18n } from "@/lib/i18n/server";
 import {
   getOwnerStudioSettings,
-  loadOwnerCostRecords,
+  loadOwnerCostLedgerSummary,
   requireOwnerSession,
+  summarizeUsdActualCostsByCategory,
 } from "@/lib/supabase/studio-service";
 import { loadVideoProviderDashboardSnapshot } from "@/lib/video/video-repository";
-
-type CostTotals = {
-  video: number;
-  voice: number;
-  music: number;
-  sfx: number;
-  processing: number;
-  total: number;
-};
-
-async function loadActualCostTotals(ownerId: string): Promise<CostTotals> {
-  const empty: CostTotals = {
-    video: 0,
-    voice: 0,
-    music: 0,
-    sfx: 0,
-    processing: 0,
-    total: 0,
-  };
-
-  const rows = await loadOwnerCostRecords(ownerId);
-
-  for (const row of rows) {
-    if (row.currency !== "USD") continue;
-    if (row.record_type !== "actual" && row.record_type !== "refund") continue;
-    const sign = row.record_type === "refund" ? -1 : 1;
-    const amount = Number(row.total_cost_usd ?? 0) * sign;
-
-    switch (row.category) {
-      case "video_generation":
-        empty.video += amount;
-        break;
-      case "voice_generation":
-        empty.voice += amount;
-        break;
-      case "music":
-        empty.music += amount;
-        break;
-      case "sfx":
-        empty.sfx += amount;
-        break;
-      default:
-        empty.processing += amount;
-        break;
-    }
-    empty.total += amount;
-  }
-
-  return {
-    video: Math.max(0, empty.video),
-    voice: Math.max(0, empty.voice),
-    music: Math.max(0, empty.music),
-    sfx: Math.max(0, empty.sfx),
-    processing: Math.max(0, empty.processing),
-    total: Math.max(0, empty.total),
-  };
-}
 
 function formatUsd(value: number): string {
   return `$${value.toFixed(4)}`;
 }
 
+function formatRowScope(
+  loaded: number,
+  total: number | null,
+  lang: "id" | "en"
+): string {
+  const locale = lang === "id" ? "id-ID" : "en-US";
+  if (total !== null) {
+    return lang === "id"
+      ? `${loaded.toLocaleString(locale)} dari ${total.toLocaleString(locale)} baris`
+      : `${loaded.toLocaleString(locale)} of ${total.toLocaleString(locale)} rows`;
+  }
+  return lang === "id"
+    ? `${loaded.toLocaleString(locale)} baris (total tidak diketahui)`
+    : `${loaded.toLocaleString(locale)} rows (total unknown)`;
+}
+
 export default async function UsageAndCostPage() {
   const owner = await requireOwnerSession();
-  const [settings, costs, videoRouterSnapshot, balanceSnapshot] = await Promise.all([
-    getOwnerStudioSettings(owner.id),
-    loadActualCostTotals(owner.id),
-    loadVideoProviderDashboardSnapshot(owner.id),
-    loadProviderBalanceMonitorSnapshot(owner.id),
-  ]);
+  const [settings, ledgerSummary, videoRouterSnapshot, balanceSnapshot] =
+    await Promise.all([
+      getOwnerStudioSettings(owner.id),
+      loadOwnerCostLedgerSummary(owner.id),
+      loadVideoProviderDashboardSnapshot(owner.id),
+      loadProviderBalanceMonitorSnapshot(owner.id),
+    ]);
+  const costs = summarizeUsdActualCostsByCategory(ledgerSummary);
+  const isPartial = costs.isTruncated || !costs.isComplete;
   const { lang, t } = await getServerI18n(settings.uiLanguage);
+  const isId = lang === "id";
+  const locale = isId ? "id-ID" : "en-US";
+  const scopeText = formatRowScope(costs.loadedRowCount, costs.totalRowCount, lang);
 
   const cards = [
     { label: t.usage.cards.videoCost, value: costs.video, highlight: false },
@@ -87,20 +53,53 @@ export default async function UsageAndCostPage() {
     { label: t.usage.cards.musicCost, value: costs.music, highlight: false },
     { label: t.usage.cards.sfxCost, value: costs.sfx, highlight: false },
     { label: t.usage.cards.processingCost, value: costs.processing, highlight: false },
-    { label: t.usage.cards.totalCost, value: costs.total, highlight: true },
+    {
+      label: isPartial
+        ? `${t.usage.cards.totalCost} (${isId ? "Parsial" : "Partial"})`
+        : t.usage.cards.totalCost,
+      value: costs.total,
+      highlight: true,
+    },
   ];
 
   return (
     <div className="space-y-8">
       <header className="space-y-1.5">
-        <p className="text-xs font-semibold uppercase tracking-[0.2em] text-[#F59E0B]">
-          Cost Ledger · {t.brand.name}
-        </p>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <p className="text-xs font-semibold uppercase tracking-[0.2em] text-[#F59E0B]">
+            Cost Ledger · {t.brand.name}
+          </p>
+          {isPartial ? (
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-[#F59E0B]/15 text-[#FBBF24] border border-[#F59E0B]/40">
+              {isId ? `Parsial · ${scopeText}` : `Partial · ${scopeText}`}
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-emerald-500/12 text-emerald-300 border border-emerald-500/30">
+              {isId
+                ? `Total Lifetime · ${costs.loadedRowCount.toLocaleString(locale)} baris`
+                : `Lifetime Total · ${costs.loadedRowCount.toLocaleString(locale)} rows`}
+            </span>
+          )}
+        </div>
         <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-white">
           {t.usage.title}
         </h1>
         <p className="text-sm text-gray-400 max-w-3xl">{t.usage.subtitle}</p>
       </header>
+
+      {isPartial && (
+        <div
+          role="alert"
+          className="rounded-2xl bg-[#F59E0B]/12 border border-[#F59E0B]/40 px-4 py-3 text-xs text-[#FBBF24] flex items-start gap-2.5"
+        >
+          <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+          <p className="leading-relaxed">
+            {isId
+              ? `Parsial: hanya ${scopeText} cost_records yang berhasil dimuat. Angka di bawah BUKAN Total Lifetime penuh.`
+              : `Partial summary: only ${scopeText} from cost_records were loaded. Figures below are NOT complete Lifetime totals.`}
+          </p>
+        </div>
+      )}
 
       <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
         {cards.map((card) => (
@@ -110,13 +109,20 @@ export default async function UsageAndCostPage() {
               card.highlight ? "border-[#E11D48]/45" : ""
             }`}
           >
-            <div className="flex items-center justify-between text-xs text-gray-400">
-              <span>{card.label}</span>
-              <Coins
-                className={`h-4 w-4 ${
-                  card.highlight ? "text-[#E11D48]" : "text-[#F59E0B]"
-                }`}
-              />
+            <div className="flex items-center justify-between gap-2 text-xs text-gray-400">
+              <span className="truncate">{card.label}</span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {isPartial && !card.highlight && (
+                  <span className="px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold bg-[#F59E0B]/15 text-[#FBBF24] border border-[#F59E0B]/35">
+                    {isId ? "Parsial" : "Partial"}
+                  </span>
+                )}
+                <Coins
+                  className={`h-4 w-4 ${
+                    card.highlight ? "text-[#E11D48]" : "text-[#F59E0B]"
+                  }`}
+                />
+              </div>
             </div>
             <p className="text-2xl font-extrabold font-mono text-white">
               {formatUsd(card.value)}

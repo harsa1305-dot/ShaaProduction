@@ -93,6 +93,10 @@ export interface SumopodCostHistoryStats {
   totalHistoricalSpendUsd: number;
   totalHistoricalTokens: number;
   averageCostPerCallUsd: number | null;
+  loadedRowCount?: number;
+  totalRowCount?: number | null;
+  isTruncated?: boolean;
+  isComplete?: boolean;
 }
 
 export interface ProviderBalanceSnapshotStore {
@@ -146,6 +150,9 @@ export interface ProviderBudgetForecast {
 
 export interface SumopodUsageEstimate {
   sufficientHistory: boolean;
+  isIncompleteHistory?: boolean;
+  loadedRowCount?: number;
+  totalRowCount?: number | null;
   statusText: string;
   sampleCount: number;
   totalHistoricalSpendUsd: number;
@@ -332,6 +339,30 @@ export function computeSumopodUsageEstimate(params: {
   history: SumopodCostHistoryStats;
 }): SumopodUsageEstimate {
   const { history, aiBalanceUsd } = params;
+  const loadedRows = history.loadedRowCount ?? history.actualCallCount;
+  const totalRows = history.totalRowCount ?? null;
+
+  // Never compute remaining-run predictions from incomplete or truncated Sumopod history.
+  if (history.isTruncated === true || history.isComplete === false) {
+    const scopeLabel =
+      totalRows !== null
+        ? `${loadedRows.toLocaleString("id-ID")} dari ${totalRows.toLocaleString("id-ID")} baris`
+        : `${loadedRows.toLocaleString("id-ID")} baris (total tidak diketahui)`;
+    return {
+      sufficientHistory: false,
+      isIncompleteHistory: true,
+      loadedRowCount: loadedRows,
+      totalRowCount: totalRows,
+      statusText: "Insufficient usage history",
+      sampleCount: history.actualCallCount,
+      totalHistoricalSpendUsd: roundUsd(history.totalHistoricalSpendUsd),
+      totalHistoricalTokens: history.totalHistoricalTokens,
+      averageCostPerCallUsd: null,
+      estimatedRemainingCallsFromAiBalance: null,
+      note: `Parsial (${scopeLabel}): histori aktual DeepSeek di \`cost_records\` belum lengkap. Estimasi sisa generasi dinonaktifkan agar tidak menampilkan prediksi yang seolah akurat.`,
+    };
+  }
+
   if (
     history.actualCallCount < 1 ||
     !history.averageCostPerCallUsd ||
@@ -339,6 +370,9 @@ export function computeSumopodUsageEstimate(params: {
   ) {
     return {
       sufficientHistory: false,
+      isIncompleteHistory: false,
+      loadedRowCount: loadedRows,
+      totalRowCount: totalRows ?? loadedRows,
       statusText: "Insufficient usage history",
       sampleCount: history.actualCallCount,
       totalHistoricalSpendUsd: roundUsd(history.totalHistoricalSpendUsd),
@@ -356,13 +390,16 @@ export function computeSumopodUsageEstimate(params: {
 
   return {
     sufficientHistory: true,
+    isIncompleteHistory: false,
+    loadedRowCount: loadedRows,
+    totalRowCount: totalRows ?? loadedRows,
     statusText: `Rata-rata $${history.averageCostPerCallUsd.toFixed(6)}/generasi (${history.actualCallCount} call aktual)`,
     sampleCount: history.actualCallCount,
     totalHistoricalSpendUsd: roundUsd(history.totalHistoricalSpendUsd),
     totalHistoricalTokens: history.totalHistoricalTokens,
     averageCostPerCallUsd: roundUsd(history.averageCostPerCallUsd),
     estimatedRemainingCallsFromAiBalance: remaining,
-    note: "Estimasi berdasarkan histori aktual `cost_records` DeepSeek (AI Balance saja; tidak menghitung Main Billing Credit VPS/domain).",
+    note: "Estimasi berdasarkan histori aktual lengkap `cost_records` DeepSeek (AI Balance saja; tidak menghitung Main Billing Credit VPS/domain).",
   };
 }
 

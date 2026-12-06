@@ -8,7 +8,10 @@ import {
   createSupabaseAdminClient,
   createSupabaseServerClient,
 } from "@/lib/supabase/server";
-import { loadOwnerCostRecords } from "@/lib/supabase/studio-service";
+import {
+  loadOwnerCostLedgerSummary,
+  type OwnerCostLedgerSummary,
+} from "@/lib/supabase/studio-service";
 import {
   buildDefaultMediaProviderState,
   PAID_VIDEO_GENERATION_ENABLED,
@@ -512,18 +515,122 @@ export function createServerVideoProviderRouter(): VideoProviderRouter {
  * and separated USD / IDR cost summaries using authenticated SELECT-only RLS queries.
  * Gracefully degrades to safe primary_active defaults before Phase 3 SQL is applied.
  */
+/**
+ * Pure aggregator transforming an `OwnerCostLedgerSummary` + exact database video job counts
+ * into `VideoProviderCostSummary` using integer-scaled micro-USD (`1e6`) & IDR cents (`1e2`).
+ * Preserves existing booking semantics (`refund` subtracts, `estimate` separated from `actual`).
+ */
+export function summarizeVideoProviderCosts(
+  summary: OwnerCostLedgerSummary,
+  jobCounts: {
+    usdExactCount: number | null;
+    idrExactCount: number | null;
+    usdRecentCount: number;
+    idrRecentCount: number;
+  }
+): VideoProviderCostSummary {
+  const jobCountIsExact =
+    typeof jobCounts.usdExactCount === "number" &&
+    Number.isFinite(jobCounts.usdExactCount) &&
+    jobCounts.usdExactCount >= 0 &&
+    typeof jobCounts.idrExactCount === "number" &&
+    Number.isFinite(jobCounts.idrExactCount) &&
+    jobCounts.idrExactCount >= 0;
+
+  let usdActualMicro = 0;
+  let usdEstimatedMicro = 0;
+  let usdVideoActualMicro = 0;
+  let idrActualCents = 0;
+  let idrEstimatedCents = 0;
+  let idrVideoActualCents = 0;
+  let idrVoiceActualCents = 0;
+
+  for (const bucket of summary.buckets) {
+    const sign = bucket.recordType === "refund" ? -1 : 1;
+
+    if (bucket.currency === "USD") {
+      const micro = Math.round(toNumber(bucket.totalCostUsd, 0) * 1_000_000) * sign;
+      if (bucket.recordType === "estimate") {
+        usdEstimatedMicro += micro;
+      } else {
+        usdActualMicro += micro;
+        if (bucket.category === "video_generation") {
+          usdVideoActualMicro += micro;
+        }
+      }
+    } else {
+      const cents = Math.round(toNumber(bucket.totalCostIdr, 0) * 100) * sign;
+      if (bucket.recordType === "estimate") {
+        idrEstimatedCents += cents;
+      } else {
+        idrActualCents += cents;
+        if (bucket.category === "video_generation") {
+          idrVideoActualCents += cents;
+        } else if (bucket.category === "voice_generation") {
+          idrVoiceActualCents += cents;
+        }
+      }
+    }
+  }
+
+  return {
+    usd: {
+      totalActualUsd: Math.max(0, Math.round(usdActualMicro) / 1_000_000),
+      totalEstimatedUsd: Math.max(0, Math.round(usdEstimatedMicro) / 1_000_000),
+      videoActualUsd: Math.max(0, Math.round(usdVideoActualMicro) / 1_000_000),
+      jobCount: jobCountIsExact
+        ? Math.round(jobCounts.usdExactCount as number)
+        : jobCounts.usdRecentCount,
+      recentJobCount: jobCounts.usdRecentCount,
+    },
+    idr: {
+      totalActualIdr: Math.max(0, Math.round(idrActualCents) / 100),
+      totalEstimatedIdr: Math.max(0, Math.round(idrEstimatedCents) / 100),
+      videoActualIdr: Math.max(0, Math.round(idrVideoActualCents) / 100),
+      voiceActualIdr: Math.max(0, Math.round(idrVoiceActualCents) / 100),
+      jobCount: jobCountIsExact
+        ? Math.round(jobCounts.idrExactCount as number)
+        : jobCounts.idrRecentCount,
+      recentJobCount: jobCounts.idrRecentCount,
+    },
+    meta: {
+      loadedRowCount: summary.loadedRowCount,
+      totalRowCount: summary.totalRowCount,
+      isTruncated: summary.isTruncated,
+      isComplete: summary.isComplete,
+      source: summary.source,
+      jobCountIsExact,
+    },
+  };
+}
+
 export async function loadVideoProviderDashboardSnapshot(
   verifiedOwnerId: string
 ): Promise<VideoProviderDashboardSnapshot> {
   const defaultState = buildDefaultMediaProviderState(verifiedOwnerId);
   const emptyCosts: VideoProviderCostSummary = {
-    usd: { totalActualUsd: 0, totalEstimatedUsd: 0, videoActualUsd: 0, jobCount: 0 },
+    usd: {
+      totalActualUsd: 0,
+      totalEstimatedUsd: 0,
+      videoActualUsd: 0,
+      jobCount: 0,
+      recentJobCount: 0,
+    },
     idr: {
       totalActualIdr: 0,
       totalEstimatedIdr: 0,
       videoActualIdr: 0,
       voiceActualIdr: 0,
       jobCount: 0,
+      recentJobCount: 0,
+    },
+    meta: {
+      loadedRowCount: 0,
+      totalRowCount: null,
+      isTruncated: false,
+      isComplete: false,
+      source: "unavailable",
+      jobCountIsExact: false,
     },
   };
 
@@ -542,23 +649,35 @@ export async function loadVideoProviderDashboardSnapshot(
   const VIDEO_JOB_DASHBOARD_SELECT =
     "id, user_id, project_id, production_job_id, scene_id, idempotency_key, provider, model_id, provider_task_id, status, currency, estimated_cost, actual_cost, output_url, storage_bucket, storage_path, error_code, error_message, billing_recorded, attempt_count, created_at, updated_at, completed_at";
 
-  const [stateRes, jobsRes, costRows] = await Promise.all([
-    supabase
-      .from("media_provider_state")
-      .select(
-        "id, user_id, domain, active_provider, primary_provider, fallback_provider, fallback_reason, activated_at, last_verified_at, manual_reactivated_at, status, created_at, updated_at"
-      )
-      .eq("user_id", verifiedOwnerId)
-      .eq("domain", "video")
-      .maybeSingle(),
-    supabase
-      .from("video_provider_jobs")
-      .select(VIDEO_JOB_DASHBOARD_SELECT)
-      .eq("user_id", verifiedOwnerId)
-      .order("created_at", { ascending: false })
-      .limit(25),
-    loadOwnerCostRecords(verifiedOwnerId),
-  ]);
+  const [stateRes, jobsRes, usdJobCountRes, idrJobCountRes, costSummary] =
+    await Promise.all([
+      supabase
+        .from("media_provider_state")
+        .select(
+          "id, user_id, domain, active_provider, primary_provider, fallback_provider, fallback_reason, activated_at, last_verified_at, manual_reactivated_at, status, created_at, updated_at"
+        )
+        .eq("user_id", verifiedOwnerId)
+        .eq("domain", "video")
+        .maybeSingle(),
+      supabase
+        .from("video_provider_jobs")
+        .select(VIDEO_JOB_DASHBOARD_SELECT)
+        .eq("user_id", verifiedOwnerId)
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: false })
+        .limit(25),
+      supabase
+        .from("video_provider_jobs")
+        .select("id", { head: true, count: "exact" })
+        .eq("user_id", verifiedOwnerId)
+        .eq("currency", "USD"),
+      supabase
+        .from("video_provider_jobs")
+        .select("id", { head: true, count: "exact" })
+        .eq("user_id", verifiedOwnerId)
+        .eq("currency", "IDR"),
+      loadOwnerCostLedgerSummary(verifiedOwnerId),
+    ]);
 
   const providerStateTableReady = !stateRes.error;
   const videoJobsTableReady = !jobsRes.error;
@@ -573,60 +692,28 @@ export async function loadVideoProviderDashboardSnapshot(
       ? jobsRes.data.map((row) => mapVideoJobRow(row as Record<string, unknown>))
       : [];
 
-  const costs: VideoProviderCostSummary = {
-    usd: { totalActualUsd: 0, totalEstimatedUsd: 0, videoActualUsd: 0, jobCount: 0 },
-    idr: {
-      totalActualIdr: 0,
-      totalEstimatedIdr: 0,
-      videoActualIdr: 0,
-      voiceActualIdr: 0,
-      jobCount: 0,
-    },
-  };
-
+  let usdRecentCount = 0;
+  let idrRecentCount = 0;
   for (const job of recentJobs) {
-    if (job.currency === "USD") costs.usd.jobCount += 1;
-    else costs.idr.jobCount += 1;
+    if (job.currency === "USD") usdRecentCount += 1;
+    else idrRecentCount += 1;
   }
 
-  if (Array.isArray(costRows)) {
-    for (const row of costRows) {
-      const currency = row.currency === "IDR" ? "IDR" : "USD";
-      const sign = row.record_type === "refund" ? -1 : 1;
+  const usdExactCount =
+    !usdJobCountRes.error && typeof usdJobCountRes.count === "number"
+      ? usdJobCountRes.count
+      : null;
+  const idrExactCount =
+    !idrJobCountRes.error && typeof idrJobCountRes.count === "number"
+      ? idrJobCountRes.count
+      : null;
 
-      if (currency === "USD") {
-        const amount = toNumber(row.total_cost_usd, 0) * sign;
-        if (row.record_type === "estimate") {
-          costs.usd.totalEstimatedUsd += amount;
-        } else {
-          costs.usd.totalActualUsd += amount;
-          if (row.category === "video_generation") {
-            costs.usd.videoActualUsd += amount;
-          }
-        }
-      } else {
-        const amount = toNumber(row.total_cost_idr, 0) * sign;
-        if (row.record_type === "estimate") {
-          costs.idr.totalEstimatedIdr += amount;
-        } else {
-          costs.idr.totalActualIdr += amount;
-          if (row.category === "video_generation") {
-            costs.idr.videoActualIdr += amount;
-          } else if (row.category === "voice_generation") {
-            costs.idr.voiceActualIdr += amount;
-          }
-        }
-      }
-    }
-  }
-
-  costs.usd.totalActualUsd = Math.max(0, Math.round(costs.usd.totalActualUsd * 1_000_000) / 1_000_000);
-  costs.usd.totalEstimatedUsd = Math.max(0, Math.round(costs.usd.totalEstimatedUsd * 1_000_000) / 1_000_000);
-  costs.usd.videoActualUsd = Math.max(0, Math.round(costs.usd.videoActualUsd * 1_000_000) / 1_000_000);
-  costs.idr.totalActualIdr = Math.max(0, Math.round(costs.idr.totalActualIdr * 100) / 100);
-  costs.idr.totalEstimatedIdr = Math.max(0, Math.round(costs.idr.totalEstimatedIdr * 100) / 100);
-  costs.idr.videoActualIdr = Math.max(0, Math.round(costs.idr.videoActualIdr * 100) / 100);
-  costs.idr.voiceActualIdr = Math.max(0, Math.round(costs.idr.voiceActualIdr * 100) / 100);
+  const costs = summarizeVideoProviderCosts(costSummary, {
+    usdExactCount,
+    idrExactCount,
+    usdRecentCount,
+    idrRecentCount,
+  });
 
   return {
     paidVideoGenerationEnabled: PAID_VIDEO_GENERATION_ENABLED,

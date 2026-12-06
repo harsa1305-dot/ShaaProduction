@@ -666,19 +666,44 @@ export function ProviderBalanceMonitorCard({
               </p>
             </div>
 
-            <div className="rounded-lg bg-[#14161D]/60 border border-white/6 px-2.5 py-2 text-[10px] space-y-0.5">
-              <p className="font-semibold text-gray-300">
-                {isId ? "Estimasi Histori DeepSeek:" : "Historical DeepSeek Estimate:"}{" "}
-                <span className="font-mono text-[#FBBF24]">
-                  {snapshot.sumopod.usageEstimate.statusText}
-                </span>
-              </p>
-              {snapshot.sumopod.usageEstimate.estimatedRemainingCallsFromAiBalance !==
-                null && (
-                <p className="text-gray-400 font-mono">
-                  ~{snapshot.sumopod.usageEstimate.estimatedRemainingCallsFromAiBalance}{" "}
-                  {isId ? "generasi tersisa (AI Balance)" : "est. runs left (AI Balance)"}
+            <div className="rounded-lg bg-[#14161D]/60 border border-white/6 px-2.5 py-2 text-[10px] space-y-1">
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <p className="font-semibold text-gray-300">
+                  {isId ? "Estimasi Histori DeepSeek:" : "Historical DeepSeek Estimate:"}{" "}
+                  <span className="font-mono text-[#FBBF24]">
+                    {snapshot.sumopod.usageEstimate.statusText}
+                  </span>
                 </p>
+                {snapshot.sumopod.usageEstimate.isIncompleteHistory && (
+                  <span className="px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold bg-[#F59E0B]/15 text-[#FBBF24] border border-[#F59E0B]/35">
+                    {isId ? "Parsial" : "Partial"}
+                    {typeof snapshot.sumopod.usageEstimate.loadedRowCount === "number"
+                      ? ` (${snapshot.sumopod.usageEstimate.loadedRowCount.toLocaleString(
+                          isId ? "id-ID" : "en-US"
+                        )}/${
+                          snapshot.sumopod.usageEstimate.totalRowCount !== null &&
+                          snapshot.sumopod.usageEstimate.totalRowCount !== undefined
+                            ? snapshot.sumopod.usageEstimate.totalRowCount.toLocaleString(
+                                isId ? "id-ID" : "en-US"
+                              )
+                            : "?"
+                        })`
+                      : ""}
+                  </span>
+                )}
+              </div>
+              {snapshot.sumopod.usageEstimate.isIncompleteHistory ? (
+                <p className="text-[#FBBF24] leading-relaxed">
+                  {snapshot.sumopod.usageEstimate.note}
+                </p>
+              ) : (
+                snapshot.sumopod.usageEstimate.estimatedRemainingCallsFromAiBalance !==
+                  null && (
+                  <p className="text-gray-400 font-mono">
+                    ~{snapshot.sumopod.usageEstimate.estimatedRemainingCallsFromAiBalance}{" "}
+                    {isId ? "generasi tersisa (AI Balance)" : "est. runs left (AI Balance)"}
+                  </p>
+                )
               )}
             </div>
 

@@ -295,57 +295,120 @@ export function VideoProviderRouterCard({
         </div>
 
         {/* Strictly Separated USD & IDR Cost Telemetry */}
-        <div className="rounded-xl bg-[#090A0F] border border-white/8 p-4 space-y-2.5">
-          <div className="flex items-center gap-2 font-bold text-white">
-            <Coins className="h-4 w-4 text-[#F59E0B]" />
-            <span>
-              {isId
-                ? "Informasi Biaya Terpisah (USD vs IDR)"
-                : "Separated Cost Telemetry (USD vs IDR)"}
-            </span>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className="rounded-lg bg-[#17181F] border border-white/8 p-3 space-y-1">
-              <p className="text-[11px] font-semibold text-gray-400">
-                KiosAPI.com (USD)
-              </p>
-              <p className="text-base font-extrabold font-mono text-white">
-                {formatUsd(snapshot.costs.usd.totalActualUsd)}
-              </p>
-              <p className="text-[11px] text-gray-400">
-                {isId ? "Video aktual:" : "Video actual:"}{" "}
-                <span className="font-mono text-gray-200">
-                  {formatUsd(snapshot.costs.usd.videoActualUsd)}
-                </span>
-              </p>
-              <p className="text-[11px] text-gray-500">
-                768P $0.096/s · 2K $0.156/s
-              </p>
-            </div>
+        {(() => {
+          const costMeta = snapshot.costs.meta;
+          const isCostPartial = Boolean(
+            costMeta && (costMeta.isTruncated || !costMeta.isComplete)
+          );
+          const jobCountIsExact = costMeta ? costMeta.jobCountIsExact : true;
+          const locale = isId ? "id-ID" : "en-US";
+          const rowScope = costMeta
+            ? costMeta.totalRowCount !== null
+              ? isId
+                ? `${costMeta.loadedRowCount.toLocaleString(locale)} dari ${costMeta.totalRowCount.toLocaleString(locale)} baris`
+                : `${costMeta.loadedRowCount.toLocaleString(locale)} of ${costMeta.totalRowCount.toLocaleString(locale)} rows`
+              : isId
+                ? `${costMeta.loadedRowCount.toLocaleString(locale)} baris (total tidak diketahui)`
+                : `${costMeta.loadedRowCount.toLocaleString(locale)} rows (total unknown)`
+            : null;
 
-            <div className="rounded-lg bg-[#17181F] border border-white/8 p-3 space-y-1">
-              <p className="text-[11px] font-semibold text-gray-400">
-                Kiosapi.id (IDR)
-              </p>
-              <p className="text-base font-extrabold font-mono text-[#FBBF24]">
-                {formatIdr(snapshot.costs.idr.totalActualIdr)}
-              </p>
-              <p className="text-[11px] text-gray-400">
-                {isId ? "Video:" : "Video:"}{" "}
-                <span className="font-mono text-gray-200">
-                  {formatIdr(snapshot.costs.idr.videoActualIdr)}
-                </span>{" "}
-                · {isId ? "Suara:" : "Voice:"}{" "}
-                <span className="font-mono text-gray-200">
-                  {formatIdr(snapshot.costs.idr.voiceActualIdr)}
-                </span>
-              </p>
-              <p className="text-[11px] text-gray-500">
-                768p Rp 2.500/s · 2k Rp 4.000/s
-              </p>
+          return (
+            <div className="rounded-xl bg-[#090A0F] border border-white/8 p-4 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-bold text-white">
+                  <Coins className="h-4 w-4 text-[#F59E0B]" />
+                  <span>
+                    {isId
+                      ? "Informasi Biaya Terpisah (USD vs IDR)"
+                      : "Separated Cost Telemetry (USD vs IDR)"}
+                  </span>
+                </div>
+                {costMeta && isCostPartial && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-[#F59E0B]/15 text-[#FBBF24] border border-[#F59E0B]/40">
+                    {isId ? `Parsial · ${rowScope}` : `Partial · ${rowScope}`}
+                  </span>
+                )}
+                {costMeta && !isCostPartial && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-emerald-500/12 text-emerald-300 border border-emerald-500/30">
+                    {isId
+                      ? `Lifetime · ${costMeta.loadedRowCount.toLocaleString(locale)} baris`
+                      : `Lifetime · ${costMeta.loadedRowCount.toLocaleString(locale)} rows`}
+                  </span>
+                )}
+              </div>
+
+              {isCostPartial && rowScope && (
+                <p className="rounded-lg bg-[#F59E0B]/10 border border-[#F59E0B]/35 px-2.5 py-1.5 text-[11px] text-[#FBBF24]">
+                  {isId
+                    ? `Parsial: menampilkan ${rowScope} cost_records (bukan Total Lifetime penuh).`
+                    : `Partial: showing ${rowScope} from cost_records (not complete Lifetime totals).`}
+                </p>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="rounded-lg bg-[#17181F] border border-white/8 p-3 space-y-1">
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-gray-400">
+                    <span>
+                      KiosAPI.com (USD){" "}
+                      {isCostPartial ? (isId ? "· Parsial" : "· Partial") : ""}
+                    </span>
+                    <span className="font-mono text-[10px] text-gray-300">
+                      {jobCountIsExact
+                        ? `${snapshot.costs.usd.jobCount.toLocaleString(locale)} ${isId ? "job total" : "total jobs"}`
+                        : isId
+                          ? `Parsial: ${snapshot.costs.usd.jobCount} job terbaru (maks 25)`
+                          : `Partial: ${snapshot.costs.usd.jobCount} recent jobs (max 25)`}
+                    </span>
+                  </div>
+                  <p className="text-base font-extrabold font-mono text-white">
+                    {formatUsd(snapshot.costs.usd.totalActualUsd)}
+                  </p>
+                  <p className="text-[11px] text-gray-400">
+                    {isId ? "Video aktual:" : "Video actual:"}{" "}
+                    <span className="font-mono text-gray-200">
+                      {formatUsd(snapshot.costs.usd.videoActualUsd)}
+                    </span>
+                  </p>
+                  <p className="text-[11px] text-gray-500">
+                    768P $0.096/s · 2K $0.156/s
+                  </p>
+                </div>
+
+                <div className="rounded-lg bg-[#17181F] border border-white/8 p-3 space-y-1">
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-gray-400">
+                    <span>
+                      Kiosapi.id (IDR){" "}
+                      {isCostPartial ? (isId ? "· Parsial" : "· Partial") : ""}
+                    </span>
+                    <span className="font-mono text-[10px] text-gray-300">
+                      {jobCountIsExact
+                        ? `${snapshot.costs.idr.jobCount.toLocaleString(locale)} ${isId ? "job total" : "total jobs"}`
+                        : isId
+                          ? `Parsial: ${snapshot.costs.idr.jobCount} job terbaru (maks 25)`
+                          : `Partial: ${snapshot.costs.idr.jobCount} recent jobs (max 25)`}
+                    </span>
+                  </div>
+                  <p className="text-base font-extrabold font-mono text-[#FBBF24]">
+                    {formatIdr(snapshot.costs.idr.totalActualIdr)}
+                  </p>
+                  <p className="text-[11px] text-gray-400">
+                    {isId ? "Video:" : "Video:"}{" "}
+                    <span className="font-mono text-gray-200">
+                      {formatIdr(snapshot.costs.idr.videoActualIdr)}
+                    </span>{" "}
+                    · {isId ? "Suara:" : "Voice:"}{" "}
+                    <span className="font-mono text-gray-200">
+                      {formatIdr(snapshot.costs.idr.voiceActualIdr)}
+                    </span>
+                  </p>
+                  <p className="text-[11px] text-gray-500">
+                    768p Rp 2.500/s · 2k Rp 4.000/s
+                  </p>
+                </div>
+              </div>
             </div>
-          </div>
-        </div>
+          );
+        })()}
       </div>
 
       {/* Feedback Banner */}

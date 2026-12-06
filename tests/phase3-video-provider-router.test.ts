@@ -524,6 +524,10 @@ function makeApiQueryBuilder(table: string, role: "authenticated" | "service_rol
     return [];
   };
 
+  let selectHead = false;
+  let selectCount: string | undefined;
+  let pageRange: [number, number] | null = null;
+
   const finalize = async (mode: "many" | "single" | "maybeSingle" = "many") => {
     if (
       role === "authenticated" &&
@@ -545,7 +549,12 @@ function makeApiQueryBuilder(table: string, role: "authenticated" | "service_rol
       if (mode === "maybeSingle") {
         return { data: rows[0] ?? null, error: null };
       }
-      return { data: rows, error: null };
+      const sliced = pageRange ? rows.slice(pageRange[0], pageRange[1] + 1) : rows;
+      return {
+        data: selectHead ? null : sliced,
+        error: null,
+        count: selectCount === "exact" ? rows.length : null,
+      };
     }
 
     if (pendingOp === "insert" && pendingPayload) {
@@ -570,8 +579,10 @@ function makeApiQueryBuilder(table: string, role: "authenticated" | "service_rol
   };
 
   const builder = {
-    select: (_cols?: string) => {
+    select: (_cols?: string, opts?: { head?: boolean; count?: string }) => {
       void _cols;
+      selectHead = Boolean(opts?.head);
+      selectCount = opts?.count;
       return builder;
     },
     insert: (payload: Record<string, unknown>) => {
@@ -589,6 +600,10 @@ function makeApiQueryBuilder(table: string, role: "authenticated" | "service_rol
       return builder;
     },
     order: () => builder,
+    range: (from: number, to: number) => {
+      pageRange = [from, to];
+      return builder;
+    },
     limit: () => builder,
     single: () => finalize("single"),
     maybeSingle: () => finalize("maybeSingle"),

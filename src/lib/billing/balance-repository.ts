@@ -1,3 +1,4 @@
+import { cache } from "react";
 import { getKiosApiIdConfig, sanitizeSecrets } from "@/lib/env";
 import { createKiosApiIdAdapter } from "@/lib/providers/kiosapi-id";
 import { ProviderError } from "@/lib/providers/errors";
@@ -5,7 +6,11 @@ import {
   createSupabaseAdminClient,
   createSupabaseServerClient,
 } from "@/lib/supabase/server";
-import { loadOwnerCostRecords } from "@/lib/supabase/studio-service";
+import {
+  fetchPaginatedCostRecords,
+  tryLoadOwnerCostLedgerRpc,
+  type OwnerCostRecordsPageResult,
+} from "@/lib/supabase/studio-service";
 import {
   ProviderBalanceMonitorService,
   type ProviderBalanceMonitorSnapshot,
@@ -77,6 +82,7 @@ export class SupabaseBalanceSnapshotStore implements ProviderBalanceSnapshotStor
       .select("*")
       .eq("user_id", ownerId)
       .order("captured_at", { ascending: false })
+      .order("id", { ascending: false })
       .limit(12);
 
     if (error) {
@@ -142,35 +148,103 @@ export class SupabaseBalanceSnapshotStore implements ProviderBalanceSnapshotStor
     return { persisted: true, tableReady: true };
   }
 
-  async loadSumopodCostHistory(ownerId: string): Promise<SumopodCostHistoryStats> {
-    const empty: SumopodCostHistoryStats = {
+  async loadSumopodCostHistory(
+    ownerId: string,
+    options?: { pageSize?: number; maxPages?: number }
+  ): Promise<SumopodCostHistoryStats> {
+    const unavailable: SumopodCostHistoryStats = {
       actualCallCount: 0,
       totalHistoricalSpendUsd: 0,
       totalHistoricalTokens: 0,
       averageCostPerCallUsd: null,
+      loadedRowCount: 0,
+      totalRowCount: null,
+      isTruncated: false,
+      isComplete: false,
     };
 
-    const rows = await loadOwnerCostRecords(ownerId);
-    const data = rows
-      .filter(
-        (r) =>
-          r.provider === "sumopod" &&
-          r.category === "llm_brain" &&
-          r.record_type === "actual" &&
-          r.currency === "USD"
-      )
-      .slice(0, 500);
+    // Tier 1 (when optional migration 000010 RPC exists & no custom test pagination options):
+    // Reuses the single per-request SQL-grouped RPC call shared with `/usage` and `video-repository`.
+    if (!options) {
+      const rpcSummary = await tryLoadOwnerCostLedgerRpc(ownerId);
+      if (rpcSummary && rpcSummary.isComplete && !rpcSummary.isTruncated) {
+        const sumopodBucket = rpcSummary.buckets.find(
+          (b) =>
+            b.provider === "sumopod" &&
+            b.category === "llm_brain" &&
+            b.recordType === "actual" &&
+            b.currency === "USD"
+        );
+        if (!sumopodBucket || sumopodBucket.rowCount === 0) {
+          return {
+            actualCallCount: 0,
+            totalHistoricalSpendUsd: 0,
+            totalHistoricalTokens: 0,
+            averageCostPerCallUsd: null,
+            loadedRowCount: 0,
+            totalRowCount: 0,
+            isTruncated: false,
+            isComplete: true,
+          };
+        }
+        const validCalls = sumopodBucket.validUsdRowCount;
+        const totalSpend = sumopodBucket.totalCostUsd;
+        return {
+          actualCallCount: validCalls,
+          totalHistoricalSpendUsd: totalSpend,
+          totalHistoricalTokens: sumopodBucket.totalRoundedPositiveUnits,
+          averageCostPerCallUsd:
+            validCalls > 0 && totalSpend > 0 ? totalSpend / validCalls : null,
+          loadedRowCount: sumopodBucket.rowCount,
+          totalRowCount: sumopodBucket.rowCount,
+          isTruncated: false,
+          isComplete: true,
+        };
+      }
+    }
 
-    if (data.length === 0) return empty;
+    // Tier 2 (pre-RPC fallback): apply ALL filters directly in PostgreSQL BEFORE ordering & pagination
+    // so Sumopod records can NEVER be displaced by thousands of KiosAPI / voice / estimate rows.
+    const pageResult = options
+      ? await (async () => {
+          const supabase = await createSupabaseServerClient();
+          if (!supabase) return null;
+          return fetchPaginatedCostRecords(supabase, ownerId, {
+            filter: {
+              provider: "sumopod",
+              category: "llm_brain",
+              recordTypes: ["actual"],
+              currency: "USD",
+            },
+            pageSize: options.pageSize,
+            maxPages: options.maxPages,
+          });
+        })()
+      : await loadOwnerSumopodCostRecords(ownerId);
 
-    let totalSpend = 0;
+    if (!pageResult) return unavailable;
+
+    if (pageResult.rows.length === 0) {
+      return {
+        actualCallCount: 0,
+        totalHistoricalSpendUsd: 0,
+        totalHistoricalTokens: 0,
+        averageCostPerCallUsd: null,
+        loadedRowCount: 0,
+        totalRowCount: pageResult.totalRowCount,
+        isTruncated: pageResult.isTruncated,
+        isComplete: pageResult.isComplete,
+      };
+    }
+
+    let totalSpendMicro = 0;
     let totalTokens = 0;
     let validCalls = 0;
-    for (const r of data) {
+    for (const r of pageResult.rows) {
       const cost = Number(r.total_cost_usd ?? 0);
       const units = Number(r.units ?? 0);
       if (Number.isFinite(cost) && cost >= 0) {
-        totalSpend += cost;
+        totalSpendMicro += Math.round(cost * 1_000_000);
         validCalls += 1;
       }
       if (Number.isFinite(units) && units > 0) {
@@ -178,14 +252,39 @@ export class SupabaseBalanceSnapshotStore implements ProviderBalanceSnapshotStor
       }
     }
 
+    const totalSpend = Math.round(totalSpendMicro) / 1_000_000;
+    const isComplete = pageResult.isComplete && !pageResult.isTruncated;
+
     return {
       actualCallCount: validCalls,
       totalHistoricalSpendUsd: totalSpend,
       totalHistoricalTokens: totalTokens,
-      averageCostPerCallUsd: validCalls > 0 && totalSpend > 0 ? totalSpend / validCalls : null,
+      // Refuse to publish an average per call when history is known to be incomplete/truncated.
+      averageCostPerCallUsd:
+        isComplete && validCalls > 0 && totalSpend > 0 ? totalSpend / validCalls : null,
+      loadedRowCount: pageResult.loadedRowCount,
+      totalRowCount: pageResult.totalRowCount,
+      isTruncated: pageResult.isTruncated,
+      isComplete,
     };
   }
 }
+
+const loadOwnerSumopodCostRecords = cache(
+  async (ownerId: string): Promise<OwnerCostRecordsPageResult | null> => {
+    const supabase = await createSupabaseServerClient();
+    if (!supabase) return null;
+
+    return fetchPaginatedCostRecords(supabase, ownerId, {
+      filter: {
+        provider: "sumopod",
+        category: "llm_brain",
+        recordTypes: ["actual"],
+        currency: "USD",
+      },
+    });
+  }
+);
 
 export function createServerBalanceMonitorService(): ProviderBalanceMonitorService {
   return new ProviderBalanceMonitorService({

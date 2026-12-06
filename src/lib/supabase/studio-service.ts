@@ -577,7 +577,11 @@ export const getOwnerStudioSettings = cache(
   }
 );
 
+export const COST_LEDGER_DEFAULT_PAGE_SIZE = 1000;
+export const COST_LEDGER_DEFAULT_MAX_PAGES = 100;
+
 export interface OwnerCostRecordRow {
+  id?: string;
   provider: string;
   category: string;
   record_type: string;
@@ -585,28 +589,515 @@ export interface OwnerCostRecordRow {
   total_cost_usd: number | string | null;
   total_cost_idr: number | string | null;
   units: number | string | null;
+  created_at?: string;
+}
+
+export interface OwnerCostLedgerFilter {
+  provider?: string;
+  category?: string;
+  recordTypes?: readonly ("estimate" | "actual" | "refund")[];
+  currency?: "USD" | "IDR";
+}
+
+export interface OwnerCostRecordsPaginationOptions {
+  filter?: OwnerCostLedgerFilter;
+  pageSize?: number;
+  maxPages?: number;
+}
+
+export interface OwnerCostRecordsPageResult {
+  rows: OwnerCostRecordRow[];
+  loadedRowCount: number;
+  totalRowCount: number | null;
+  isTruncated: boolean;
+  isComplete: boolean;
+  pagesFetched: number;
+  deduplicatedCount: number;
+  queryError: string | null;
+}
+
+export interface OwnerCostLedgerBucket {
+  provider: string;
+  category: string;
+  recordType: "estimate" | "actual" | "refund";
+  currency: "USD" | "IDR";
+  rowCount: number;
+  validUsdRowCount: number;
+  totalCostUsd: number;
+  totalCostIdr: number;
+  totalUnits: number;
+  totalRoundedPositiveUnits: number;
+}
+
+export type CostLedgerDataSource = "rpc_aggregate" | "paginated_scan" | "unavailable";
+
+export interface CostLedgerCompletenessMeta {
+  loadedRowCount: number;
+  totalRowCount: number | null;
+  isTruncated: boolean;
+  isComplete: boolean;
+  source: CostLedgerDataSource;
+}
+
+export interface OwnerCostLedgerSummary extends CostLedgerCompletenessMeta {
+  buckets: OwnerCostLedgerBucket[];
+  pagesFetched: number;
+  deduplicatedCount: number;
+  queryError: string | null;
+}
+
+export interface UsdActualCategoryTotals extends CostLedgerCompletenessMeta {
+  video: number;
+  voice: number;
+  music: number;
+  sfx: number;
+  processing: number;
+  total: number;
+}
+
+const USD_SCALE = 1_000_000;
+const IDR_SCALE = 100;
+const UNITS_SCALE = 10_000;
+
+function toFiniteNumber(val: unknown, fallback = 0): number {
+  if (val === null || val === undefined || val === "") return fallback;
+  const n = typeof val === "number" ? val : Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function toMicroUsd(val: unknown): number {
+  return Math.round(toFiniteNumber(val, 0) * USD_SCALE);
+}
+
+function toIdrCents(val: unknown): number {
+  return Math.round(toFiniteNumber(val, 0) * IDR_SCALE);
+}
+
+function fromMicroUsd(micro: number): number {
+  return Math.round(micro) / USD_SCALE;
+}
+
+function fromIdrCents(cents: number): number {
+  return Math.round(cents) / IDR_SCALE;
+}
+
+function isMissingRpcError(err: { code?: unknown; message?: unknown } | null): boolean {
+  if (!err) return false;
+  const code = typeof err.code === "string" ? err.code : "";
+  const msg = typeof err.message === "string" ? err.message : "";
+  return (
+    code === "42883" ||
+    code === "PGRST202" ||
+    /could not find the function|function .* does not exist/i.test(msg)
+  );
 }
 
 /**
- * Per-request deduplicated loader for the owner's `cost_records` ledger using the
- * authenticated RLS client (`React.cache()` — strictly single-request, zero cross-request sharing).
- * Prevents `/usage` (3× → 1×) and `/settings` (2× → 1×) from querying `cost_records` repeatedly.
+ * Pure aggregator converting raw `cost_records` rows into exact grouped buckets
+ * using integer-scaled micro-USD (`1e6`) and IDR cents (`1e2`) arithmetic so summing
+ * thousands of rows never introduces floating-point drift.
+ */
+export function aggregateCostRecordRowsToBuckets(
+  rows: readonly OwnerCostRecordRow[]
+): OwnerCostLedgerBucket[] {
+  const map = new Map<
+    string,
+    {
+      provider: string;
+      category: string;
+      recordType: "estimate" | "actual" | "refund";
+      currency: "USD" | "IDR";
+      rowCount: number;
+      validUsdRowCount: number;
+      usdMicro: number;
+      idrCents: number;
+      unitsScaled: number;
+      roundedPositiveUnits: number;
+    }
+  >();
+
+  for (const row of rows) {
+    const provider = String(row.provider ?? "").trim() || "unknown";
+    const category = String(row.category ?? "").trim() || "processing";
+    const recordType: "estimate" | "actual" | "refund" =
+      row.record_type === "estimate" || row.record_type === "refund"
+        ? row.record_type
+        : "actual";
+    const currency: "USD" | "IDR" = row.currency === "IDR" ? "IDR" : "USD";
+    const key = `${provider}|${category}|${recordType}|${currency}`;
+
+    let acc = map.get(key);
+    if (!acc) {
+      acc = {
+        provider,
+        category,
+        recordType,
+        currency,
+        rowCount: 0,
+        validUsdRowCount: 0,
+        usdMicro: 0,
+        idrCents: 0,
+        unitsScaled: 0,
+        roundedPositiveUnits: 0,
+      };
+      map.set(key, acc);
+    }
+
+    acc.rowCount += 1;
+    const rawUsd = toFiniteNumber(row.total_cost_usd, Number.NaN);
+    if (Number.isFinite(rawUsd) && rawUsd >= 0) {
+      acc.validUsdRowCount += 1;
+      acc.usdMicro += Math.round(rawUsd * USD_SCALE);
+    } else if (Number.isFinite(rawUsd)) {
+      acc.usdMicro += Math.round(rawUsd * USD_SCALE);
+    }
+
+    acc.idrCents += toIdrCents(row.total_cost_idr);
+
+    const rawUnits = toFiniteNumber(row.units, 0);
+    acc.unitsScaled += Math.round(rawUnits * UNITS_SCALE);
+    if (rawUnits > 0) {
+      acc.roundedPositiveUnits += Math.round(rawUnits);
+    }
+  }
+
+  return Array.from(map.values()).map((acc) => ({
+    provider: acc.provider,
+    category: acc.category,
+    recordType: acc.recordType,
+    currency: acc.currency,
+    rowCount: acc.rowCount,
+    validUsdRowCount: acc.validUsdRowCount,
+    totalCostUsd: fromMicroUsd(acc.usdMicro),
+    totalCostIdr: fromIdrCents(acc.idrCents),
+    totalUnits: Math.round(acc.unitsScaled) / UNITS_SCALE,
+    totalRoundedPositiveUnits: acc.roundedPositiveUnits,
+  }));
+}
+
+/**
+ * Computes exact USD `actual` (minus `refund`) totals by category from an
+ * `OwnerCostLedgerSummary` while propagating `loadedRowCount`, `totalRowCount`,
+ * `isTruncated`, and `isComplete` so UI never presents partial sums as lifetime totals.
+ */
+export function summarizeUsdActualCostsByCategory(
+  summary: OwnerCostLedgerSummary
+): UsdActualCategoryTotals {
+  let videoMicro = 0;
+  let voiceMicro = 0;
+  let musicMicro = 0;
+  let sfxMicro = 0;
+  let processingMicro = 0;
+  let totalMicro = 0;
+
+  for (const bucket of summary.buckets) {
+    if (bucket.currency !== "USD") continue;
+    if (bucket.recordType !== "actual" && bucket.recordType !== "refund") continue;
+    const sign = bucket.recordType === "refund" ? -1 : 1;
+    const delta = toMicroUsd(bucket.totalCostUsd) * sign;
+
+    switch (bucket.category) {
+      case "video_generation":
+        videoMicro += delta;
+        break;
+      case "voice_generation":
+        voiceMicro += delta;
+        break;
+      case "music":
+        musicMicro += delta;
+        break;
+      case "sfx":
+        sfxMicro += delta;
+        break;
+      default:
+        processingMicro += delta;
+        break;
+    }
+    totalMicro += delta;
+  }
+
+  return {
+    video: Math.max(0, fromMicroUsd(videoMicro)),
+    voice: Math.max(0, fromMicroUsd(voiceMicro)),
+    music: Math.max(0, fromMicroUsd(musicMicro)),
+    sfx: Math.max(0, fromMicroUsd(sfxMicro)),
+    processing: Math.max(0, fromMicroUsd(processingMicro)),
+    total: Math.max(0, fromMicroUsd(totalMicro)),
+    loadedRowCount: summary.loadedRowCount,
+    totalRowCount: summary.totalRowCount,
+    isTruncated: summary.isTruncated,
+    isComplete: summary.isComplete,
+    source: summary.source,
+  };
+}
+
+/**
+ * Deterministic, DB-filtered, deduplicated paginator for `public.cost_records`.
+ * - Applies `user_id` and all optional predicates (`provider`, `category`, `record_type`,
+ *   `currency`) directly in PostgreSQL BEFORE `.order()` and `.range()`.
+ * - Orders deterministically by `(created_at ASC, id ASC)` so concurrent appends to the
+ *   immutable ledger never shift earlier page offsets.
+ * - Deduplicates every row strictly by `id` (zero double counting).
+ * - Uses `{ count: "exact" }` on page 0 and advances by `batch.length` so hosted PostgREST
+ *   `max_rows` caps (commonly 1,000) never silently truncate totals.
+ */
+export async function fetchPaginatedCostRecords(
+  supabase: NonNullable<Awaited<ReturnType<typeof createSupabaseServerClient>>>,
+  ownerId: string,
+  options: OwnerCostRecordsPaginationOptions = {}
+): Promise<OwnerCostRecordsPageResult> {
+  const pageSize = Math.max(
+    1,
+    Math.min(5000, Math.round(options.pageSize ?? COST_LEDGER_DEFAULT_PAGE_SIZE))
+  );
+  const maxPages = Math.max(
+    1,
+    Math.min(1000, Math.round(options.maxPages ?? COST_LEDGER_DEFAULT_MAX_PAGES))
+  );
+  const filter = options.filter;
+
+  const rows: OwnerCostRecordRow[] = [];
+  const seenIds = new Set<string>();
+  let totalRowCount: number | null = null;
+  let offset = 0;
+  let pagesFetched = 0;
+  let deduplicatedCount = 0;
+  let queryError: string | null = null;
+  let hitMaxPages = false;
+  let stoppedEarly = false;
+
+  const columns =
+    "id, provider, category, record_type, currency, total_cost_usd, total_cost_idr, units, created_at";
+
+  while (pagesFetched < maxPages) {
+    let query =
+      pagesFetched === 0
+        ? supabase.from("cost_records").select(columns, { count: "exact" })
+        : supabase.from("cost_records").select(columns);
+
+    query = query.eq("user_id", ownerId);
+    if (filter?.provider) {
+      query = query.eq("provider", filter.provider);
+    }
+    if (filter?.category) {
+      query = query.eq("category", filter.category);
+    }
+    if (filter?.currency) {
+      query = query.eq("currency", filter.currency);
+    }
+    if (filter?.recordTypes && filter.recordTypes.length === 1) {
+      query = query.eq("record_type", filter.recordTypes[0]);
+    } else if (filter?.recordTypes && filter.recordTypes.length > 1) {
+      query = query.in("record_type", [...filter.recordTypes]);
+    }
+
+    const { data, error, count } = await query
+      .order("created_at", { ascending: true })
+      .order("id", { ascending: true })
+      .range(offset, offset + pageSize - 1);
+
+    if (error || !Array.isArray(data)) {
+      queryError = sanitizeSecrets(
+        error?.message ?? "Unexpected non-array response from public.cost_records."
+      );
+      break;
+    }
+
+    if (pagesFetched === 0 && typeof count === "number" && Number.isFinite(count) && count >= 0) {
+      totalRowCount = Math.round(count);
+    }
+
+    pagesFetched += 1;
+
+    if (data.length === 0) {
+      if (totalRowCount !== null && rows.length < totalRowCount) {
+        stoppedEarly = true;
+      }
+      break;
+    }
+
+    for (const raw of data as OwnerCostRecordRow[]) {
+      if (typeof raw.id === "string" && raw.id.length > 0) {
+        if (seenIds.has(raw.id)) {
+          deduplicatedCount += 1;
+          continue;
+        }
+        seenIds.add(raw.id);
+      }
+      rows.push(raw);
+    }
+
+    offset += data.length;
+
+    if (totalRowCount !== null) {
+      if (offset >= totalRowCount) {
+        break;
+      }
+    } else if (data.length < pageSize) {
+      break;
+    }
+
+    if (pagesFetched >= maxPages) {
+      hitMaxPages = true;
+      break;
+    }
+  }
+
+  const shortfall =
+    totalRowCount !== null &&
+    rows.length < totalRowCount &&
+    offset < totalRowCount;
+  const isTruncated = Boolean(queryError || hitMaxPages || stoppedEarly || shortfall);
+  const isComplete = !isTruncated;
+
+  return {
+    rows,
+    loadedRowCount: rows.length,
+    totalRowCount: totalRowCount ?? (isComplete ? rows.length : null),
+    isTruncated,
+    isComplete,
+    pagesFetched,
+    deduplicatedCount,
+    queryError,
+  };
+}
+
+/**
+ * Attempts database-side exact lifetime aggregation via `public.get_owner_cost_ledger_summary()`
+ * (`SECURITY INVOKER` + RLS, scoped strictly to `auth.uid()`).
+ * Deduplicated per SSR request via `React.cache()`. Returns `null` when optional
+ * migration `20261206000010_phase4_cost_ledger_summary_rpc.sql` has not yet been applied.
+ */
+export const tryLoadOwnerCostLedgerRpc = cache(
+  async (ownerId: string): Promise<OwnerCostLedgerSummary | null> => {
+    // Scoped strictly to `(select auth.uid())` + RLS inside PostgreSQL; `ownerId` keys React.cache().
+    if (!ownerId) return null;
+    const supabase = await createSupabaseServerClient();
+    if (!supabase || typeof supabase.rpc !== "function") return null;
+
+    const { data, error } = await supabase.rpc("get_owner_cost_ledger_summary");
+    if (error) {
+      if (isMissingRpcError(error)) {
+        return null;
+      }
+      return null;
+    }
+    if (!Array.isArray(data)) return null;
+
+    let totalRows = 0;
+    const buckets: OwnerCostLedgerBucket[] = [];
+
+    for (const raw of data as Array<Record<string, unknown>>) {
+      const rowCount = Math.max(0, Math.round(toFiniteNumber(raw.row_count, 0)));
+      const validUsdRowCount = Math.max(
+        0,
+        Math.round(toFiniteNumber(raw.valid_usd_row_count, rowCount))
+      );
+      totalRows += rowCount;
+      buckets.push({
+        provider: String(raw.provider ?? "").trim() || "unknown",
+        category: String(raw.category ?? "").trim() || "processing",
+        recordType:
+          raw.record_type === "estimate" || raw.record_type === "refund"
+            ? raw.record_type
+            : "actual",
+        currency: raw.currency === "IDR" ? "IDR" : "USD",
+        rowCount,
+        validUsdRowCount,
+        totalCostUsd: fromMicroUsd(toMicroUsd(raw.total_cost_usd)),
+        totalCostIdr: fromIdrCents(toIdrCents(raw.total_cost_idr)),
+        totalUnits:
+          Math.round(toFiniteNumber(raw.total_units, 0) * UNITS_SCALE) / UNITS_SCALE,
+        totalRoundedPositiveUnits: Math.max(
+          0,
+          Math.round(
+            toFiniteNumber(
+              raw.total_rounded_positive_units,
+              toFiniteNumber(raw.total_units, 0)
+            )
+          )
+        ),
+      });
+    }
+
+    return {
+      source: "rpc_aggregate",
+      buckets,
+      loadedRowCount: totalRows,
+      totalRowCount: totalRows,
+      isTruncated: false,
+      isComplete: true,
+      pagesFetched: 1,
+      deduplicatedCount: 0,
+      queryError: null,
+    };
+  }
+);
+
+/**
+ * Per-request deduplicated loader for ALL owner `cost_records` rows using deterministic
+ * `(created_at ASC, id ASC)` pagination, exact row count, and `id` deduplication.
+ * Strictly single-request via `React.cache()` (zero cross-request sharing, RLS preserved).
  */
 export const loadOwnerCostRecords = cache(
-  async (ownerId: string): Promise<OwnerCostRecordRow[]> => {
+  async (ownerId: string): Promise<OwnerCostRecordsPageResult> => {
     const supabase = await createSupabaseServerClient();
-    if (!supabase) return [];
+    if (!supabase) {
+      return {
+        rows: [],
+        loadedRowCount: 0,
+        totalRowCount: null,
+        isTruncated: false,
+        isComplete: false,
+        pagesFetched: 0,
+        deduplicatedCount: 0,
+        queryError: "Supabase server client is not configured.",
+      };
+    }
 
-    const { data, error } = await supabase
-      .from("cost_records")
-      .select(
-        "provider, category, record_type, currency, total_cost_usd, total_cost_idr, units"
-      )
-      .eq("user_id", ownerId)
-      .limit(2000);
+    return fetchPaginatedCostRecords(supabase, ownerId);
+  }
+);
 
-    if (error || !Array.isArray(data)) return [];
-    return data as OwnerCostRecordRow[];
+/**
+ * Per-request deduplicated exact lifetime summary of `public.cost_records`.
+ * Uses database-side RPC `get_owner_cost_ledger_summary()` when available (1 tiny round-trip),
+ * falling back seamlessly to deterministic paginated scan (`loadOwnerCostRecords`).
+ * Shared across `/usage`, `video-repository.ts`, and `getStudioDashboardSummary` in 1 request.
+ */
+export const loadOwnerCostLedgerSummary = cache(
+  async (ownerId: string): Promise<OwnerCostLedgerSummary> => {
+    const rpcSummary = await tryLoadOwnerCostLedgerRpc(ownerId);
+    if (rpcSummary) {
+      return rpcSummary;
+    }
+
+    const pageResult = await loadOwnerCostRecords(ownerId);
+    if (!pageResult.isComplete && pageResult.loadedRowCount === 0 && !pageResult.isTruncated) {
+      return {
+        source: "unavailable",
+        buckets: [],
+        loadedRowCount: 0,
+        totalRowCount: null,
+        isTruncated: false,
+        isComplete: false,
+        pagesFetched: 0,
+        deduplicatedCount: 0,
+        queryError: pageResult.queryError,
+      };
+    }
+
+    return {
+      source: "paginated_scan",
+      buckets: aggregateCostRecordRowsToBuckets(pageResult.rows),
+      loadedRowCount: pageResult.loadedRowCount,
+      totalRowCount: pageResult.totalRowCount,
+      isTruncated: pageResult.isTruncated,
+      isComplete: pageResult.isComplete,
+      pagesFetched: pageResult.pagesFetched,
+      deduplicatedCount: pageResult.deduplicatedCount,
+      queryError: pageResult.queryError,
+    };
   }
 );
 
@@ -736,7 +1227,7 @@ export async function getStudioDashboardSummary(
     };
   }
 
-  const [infra, seriesRes, projectsRes, mascotsRes, costRows] = await Promise.all([
+  const [infra, seriesRes, projectsRes, mascotsRes, costSummary] = await Promise.all([
     checkSupabaseInfrastructure(),
     supabase
       .from("series")
@@ -755,7 +1246,7 @@ export async function getStudioDashboardSummary(
       .eq("user_id", ownerId)
       .eq("is_official_mascot", true)
       .eq("identity_locked", true),
-    includeCostTotal ? loadOwnerCostRecords(ownerId) : Promise.resolve([]),
+    includeCostTotal ? loadOwnerCostLedgerSummary(ownerId) : Promise.resolve(null),
   ]);
 
   if (!infra.schemaMigrated) {
@@ -771,11 +1262,9 @@ export async function getStudioDashboardSummary(
   }
 
   const activeSeries = seriesRes.data;
-  const totalSpentUsd = costRows.reduce((sum, row) => {
-    if (row.record_type !== "actual" && row.record_type !== "refund") return sum;
-    const val = Number(row.total_cost_usd ?? 0);
-    return row.record_type === "refund" ? sum - val : sum + val;
-  }, 0);
+  const totalSpentUsd = costSummary
+    ? summarizeUsdActualCostsByCategory(costSummary).total
+    : 0;
 
   return {
     activeSeriesTitle: activeSeries?.title ?? null,
