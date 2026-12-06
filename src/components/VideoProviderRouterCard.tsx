@@ -178,11 +178,11 @@ export function VideoProviderRouterCard({
         </span>
       </div>
 
-      {!snapshot.providerStateTableReady && (
+      {(!snapshot.providerStateTableReady || !snapshot.videoJobsTableReady) && (
         <div className="rounded-xl bg-[#F59E0B]/10 border border-[#F59E0B]/30 px-4 py-3 text-xs text-[#FBBF24] leading-relaxed">
           {isId
-            ? "Migrasi SQL Phase 3 (`20261206000005_phase3_video_provider_router.sql`) belum dijalankan di Supabase. Menampilkan konfigurasi default Primary Aktif (KiosAPI.com)."
-            : "Phase 3 SQL migration (`20261206000005_phase3_video_provider_router.sql`) has not been executed in Supabase yet. Showing default Primary Active (KiosAPI.com) state."}
+            ? "Sebagian atau seluruh tabel Phase 3 (`20261206000005_phase3_video_provider_router.sql`) belum tersedia di Supabase. Menampilkan status default/degraded secara aman tanpa request video otomatis."
+            : "One or more Phase 3 tables (`20261206000005_phase3_video_provider_router.sql`) are not available in Supabase yet. Showing safe default/degraded state without automatic video requests."}
         </div>
       )}
 
@@ -381,9 +381,13 @@ export function VideoProviderRouterCard({
             >
               <RefreshCw className="h-3.5 w-3.5" />
               <span>
-                {isId
-                  ? "Aktifkan Ulang Primary KiosAPI.com"
-                  : "Reactivate Primary KiosAPI.com"}
+                {isFallbackActive
+                  ? isId
+                    ? "Aktifkan Ulang Primary KiosAPI.com"
+                    : "Reactivate Primary KiosAPI.com"
+                  : isId
+                    ? "Verifikasi Ulang KiosAPI.com ($0.00)"
+                    : "Re-verify KiosAPI.com ($0.00)"}
               </span>
             </button>
           )}

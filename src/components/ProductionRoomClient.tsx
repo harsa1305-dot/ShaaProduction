@@ -5,6 +5,7 @@ import Link from "next/link";
 import {
   AlertTriangle,
   Archive,
+  ArrowRight,
   CheckCircle2,
   ClipboardCheck,
   Coins,
@@ -17,6 +18,7 @@ import {
   Mic,
   Pause,
   Play,
+  RefreshCw,
   RotateCcw,
   Share2,
   ShieldCheck,
@@ -76,10 +78,12 @@ export function ProductionRoomClient({
 
   // Stage 5 — 5-Checkpoint Production Approval Gate state
   const [gateCreative, setGateCreative] = useState(
-    Boolean(initialSnapshot.approval?.creativeApproved)
+    Boolean(initialSnapshot.approval?.creativeApproved) ||
+      initialSnapshot.stage3CreativeApprovalStatus === "approved"
   );
   const [gateCharacter, setGateCharacter] = useState(
-    Boolean(initialSnapshot.approval?.characterDesignApproved)
+    Boolean(initialSnapshot.approval?.characterDesignApproved) ||
+      initialSnapshot.stage4CharactersApproved
   );
   const [gateVoice, setGateVoice] = useState(
     Boolean(initialSnapshot.approval?.voiceAssignmentApproved)
@@ -95,6 +99,20 @@ export function ProductionRoomClient({
   );
   const [submittingApproval, setSubmittingApproval] = useState(false);
   const [creatingPlan, setCreatingPlan] = useState(false);
+  const [dispatchingMode, setDispatchingMode] = useState<
+    "dispatch_live" | "retry_failed" | null
+  >(null);
+  const [subLang, setSubLang] = useState<"id" | "en">(
+    initialSnapshot.project?.dialogueLanguage ?? "id"
+  );
+  const [loadingSubPreview, setLoadingSubPreview] = useState(false);
+  const [subtitlePreview, setSubtitlePreview] = useState<{
+    language: "id" | "en";
+    cueCount: number;
+    byteLength: number;
+    suggestedStoragePath: string;
+    content: string;
+  } | null>(null);
   const [actionBanner, setActionBanner] = useState<{
     tone: "ok" | "warn" | "err";
     text: string;
@@ -226,6 +244,125 @@ export function ProductionRoomClient({
     }
   };
 
+  const handleDispatchLiveAttempt = async (mode: "dispatch_live" | "retry_failed") => {
+    if (!snapshot.project) return;
+    setDispatchingMode(mode);
+    setActionBanner(null);
+    try {
+      const res = await fetch("/api/production/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          projectId: snapshot.project.id,
+          productionRunId: snapshot.activeRun?.id ?? null,
+          mode,
+          audioMode: snapshot.activeRun?.audioMode ?? "minimax_h3_native",
+        }),
+      });
+      const data = (await res.json()) as {
+        code?: string;
+        error?: string;
+      };
+      if (res.status === 409 && data.code === "PAID_GENERATION_DISABLED") {
+        setActionBanner({
+          tone: "warn",
+          text: isId
+            ? "Terkunci oleh server (`PAID_VIDEO_GENERATION_ENABLED=false`, HTTP 409). Nol panggilan KiosAPI.com / Kiosapi.id dilakukan ($0.00 / Rp 0)."
+            : data.error ??
+              "Blocked at server boundary (`PAID_VIDEO_GENERATION_ENABLED=false`, HTTP 409). Zero paid calls made.",
+        });
+      } else if (!res.ok) {
+        setActionBanner({
+          tone: "err",
+          text: data.error ?? `Dispatch rejected (HTTP ${res.status}).`,
+        });
+      } else {
+        setActionBanner({
+          tone: "ok",
+          text: isId ? "Permintaan dispatch klip berhasil." : "Clip dispatch completed.",
+        });
+      }
+    } catch (err) {
+      setActionBanner({
+        tone: "err",
+        text: err instanceof Error ? err.message : "Network error.",
+      });
+    } finally {
+      setDispatchingMode(null);
+    }
+  };
+
+  const handleGenerateSubtitlePreview = async () => {
+    if (!snapshot.project) return;
+    setLoadingSubPreview(true);
+    setActionBanner(null);
+    try {
+      const res = await fetch("/api/production/subtitles", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          projectId: snapshot.project.id,
+          language: subLang,
+          includeSpeakerPrefix: false,
+        }),
+      });
+      const data = (await res.json()) as {
+        language?: "id" | "en";
+        cueCount?: number;
+        byteLength?: number;
+        suggestedStoragePath?: string;
+        content?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.content) {
+        setActionBanner({
+          tone: "warn",
+          text: data.error ?? "Failed to generate .ass subtitle preview.",
+        });
+        return;
+      }
+      setSubtitlePreview({
+        language: data.language === "en" ? "en" : "id",
+        cueCount: data.cueCount ?? 0,
+        byteLength: data.byteLength ?? data.content.length,
+        suggestedStoragePath: data.suggestedStoragePath ?? "subtitles.ass",
+        content: data.content,
+      });
+      setActionBanner({
+        tone: "ok",
+        text: isId
+          ? `Pratinjau subtitle anime .ass (${(data.language ?? subLang).toUpperCase()}, ${data.cueCount ?? 0} cue) siap — $0.00 / Rp 0.`
+          : `Anime .ass subtitle preview (${(data.language ?? subLang).toUpperCase()}, ${data.cueCount ?? 0} cues) generated — $0.00 / Rp 0.`,
+      });
+    } catch (err) {
+      setActionBanner({
+        tone: "err",
+        text: err instanceof Error ? err.message : "Network error.",
+      });
+    } finally {
+      setLoadingSubPreview(false);
+    }
+  };
+
+  const handleDownloadSubtitleBlob = () => {
+    if (!subtitlePreview || !snapshot.project) return;
+    const blob = new Blob([subtitlePreview.content], {
+      type: "text/plain;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const safeSlug = snapshot.project.title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "") || "shaa-episode";
+    a.href = url;
+    a.download = `${safeSlug}-${subtitlePreview.language}.ass`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
   const handleLoadSignedVideo = async (download = false) => {
     if (!snapshot.finalVideoAsset) return;
     setLoadingSignedUrl(true);
@@ -288,6 +425,88 @@ export function ProductionRoomClient({
 
   return (
     <div className="space-y-6">
+      {/* Workflow Breadcrumb & Quick Links */}
+      <nav
+        aria-label="Studio workflow"
+        className="flex flex-wrap items-center gap-2 text-[11px] font-semibold"
+      >
+        <Link
+          href="/create"
+          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/[0.04] border border-white/10 text-gray-300 hover:text-white hover:border-white/25 transition-colors"
+        >
+          1. Create (/create)
+        </Link>
+        <ArrowRight className="h-3 w-3 text-gray-500" />
+        <Link
+          href={
+            snapshot.project
+              ? `/review?project=${encodeURIComponent(snapshot.project.id)}`
+              : "/review"
+          }
+          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/[0.04] border border-white/10 text-gray-300 hover:text-white hover:border-white/25 transition-colors"
+        >
+          2–4. Creative Review (/review)
+        </Link>
+        <ArrowRight className="h-3 w-3 text-gray-500" />
+        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#E11D48]/20 border border-[#E11D48]/50 text-white">
+          <Cpu className="h-3 w-3 text-[#E11D48]" />
+          5–7. Production Room (/production)
+        </span>
+        <div className="ml-auto flex flex-wrap gap-2">
+          <Link
+            href="/usage"
+            className="px-2.5 py-1 rounded-full bg-white/[0.03] border border-white/10 text-gray-400 hover:text-white transition-colors"
+          >
+            Usage
+          </Link>
+          <Link
+            href="/settings"
+            className="px-2.5 py-1 rounded-full bg-white/[0.03] border border-white/10 text-gray-400 hover:text-white transition-colors"
+          >
+            Settings
+          </Link>
+        </div>
+      </nav>
+
+      {/* Multi-Project Switcher */}
+      {snapshot.availableProjects.length > 0 && (
+        <section className="studio-card rounded-2xl p-4 space-y-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-bold text-gray-200 flex items-center gap-2">
+              <Film className="h-3.5 w-3.5 text-[#E11D48]" />
+              {isId ? "Pilih Proyek:" : "Select Project:"}
+            </span>
+            <Link
+              href="/create"
+              className="text-[11px] font-semibold text-[#FBBF24] hover:underline"
+            >
+              + {isId ? "Proyek Baru" : "New Project"}
+            </Link>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {snapshot.availableProjects.map((p) => {
+              const isCurrent = snapshot.project?.id === p.id;
+              return (
+                <Link
+                  key={p.id}
+                  href={`/production?project=${encodeURIComponent(p.id)}`}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
+                    isCurrent
+                      ? "bg-[#E11D48] border-[#E11D48] text-white"
+                      : "bg-[#090A0F] border-white/10 text-gray-300 hover:text-white hover:border-white/25"
+                  }`}
+                >
+                  {p.title}
+                  {p.episodeNumber
+                    ? ` · EP ${String(p.episodeNumber).padStart(2, "0")}`
+                    : ""}
+                </Link>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Global Safety & Pipeline Status Strip */}
       <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
         <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/[0.04] border border-white/10 text-gray-200">
@@ -417,7 +636,36 @@ export function ProductionRoomClient({
                       : "Complete Stages 1–4 in Create New Anime and Creative Review to populate episode title, story summary, storyboards, and 4–12s clips."}
                 </p>
               </div>
-              {!snapshot.project && (
+              {snapshot.project ? (
+                <div className="flex flex-wrap items-center gap-2 shrink-0 text-[11px] font-semibold">
+                  <span
+                    className={`px-2.5 py-1 rounded-full border ${
+                      snapshot.stage3CreativeApprovalStatus === "approved"
+                        ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+                        : "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/35"
+                    }`}
+                  >
+                    Stage 3: {snapshot.stage3CreativeApprovalStatus}
+                  </span>
+                  <span
+                    className={`px-2.5 py-1 rounded-full border ${
+                      snapshot.stage4CharactersApproved
+                        ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+                        : "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/35"
+                    }`}
+                  >
+                    {snapshot.stage4CharactersApproved
+                      ? "Stage 4 Cast: Locked"
+                      : "Stage 4 Cast: Pending"}
+                  </span>
+                  <Link
+                    href={`/review?project=${encodeURIComponent(snapshot.project.id)}`}
+                    className="px-3 py-1 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 text-gray-200 transition-colors"
+                  >
+                    {isId ? "Edit di /review" : "Edit in /review"}
+                  </Link>
+                </div>
+              ) : (
                 <Link
                   href="/create"
                   className="inline-flex items-center gap-2 rounded-xl bg-[#E11D48] hover:bg-[#F43F5E] px-4 py-2 text-xs font-bold text-white shrink-0"
@@ -564,30 +812,109 @@ export function ProductionRoomClient({
             )}
           </section>
 
-          {/* Scenes & Dual-Provider 4–12s Clip Breakdown */}
+          {/* Scenes & Dual-Provider 4–12s Clip Breakdown + Zero-Cost .ass Subtitle Preview */}
           {snapshot.scenes.length > 0 && (
             <section className="studio-card rounded-2xl p-6 space-y-4">
-              <div className="flex items-center gap-2">
-                <Subtitles className="h-4 w-4 text-[#E11D48]" />
-                <h3 className="text-base font-bold text-white">
-                  {isId
-                    ? `Daftar Scene, Audio & Subtitle Direction (${snapshot.scenes.length} Scene)`
-                    : `Scenes, Audio & Subtitle Direction (${snapshot.scenes.length} Scenes)`}
-                </h3>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Subtitles className="h-4 w-4 text-[#E11D48]" />
+                  <h3 className="text-base font-bold text-white">
+                    {isId
+                      ? `Daftar Scene, Storyboard, Audio & Subtitle Direction (${snapshot.scenes.length} Scene)`
+                      : `Scenes, Storyboards, Audio & Subtitle Direction (${snapshot.scenes.length} Scenes)`}
+                  </h3>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <select
+                    aria-label="Subtitle language"
+                    value={subLang}
+                    onChange={(e) => setSubLang(e.target.value === "en" ? "en" : "id")}
+                    className="rounded-lg bg-[#090A0F] border border-white/12 px-2.5 py-1.5 text-[11px] text-white font-mono"
+                  >
+                    <option value="id">ID (.ass)</option>
+                    <option value="en">EN (.ass)</option>
+                  </select>
+                  <button
+                    type="button"
+                    disabled={loadingSubPreview}
+                    onClick={() => void handleGenerateSubtitlePreview()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] border border-white/15 px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer"
+                  >
+                    <Subtitles className="h-3.5 w-3.5 text-[#F59E0B]" />
+                    <span>
+                      {loadingSubPreview
+                        ? isId
+                          ? "Membuat .ass..."
+                          : "Building .ass..."
+                        : isId
+                          ? "Preview Subtitle .ass ($0.00)"
+                          : "Preview .ass Subtitle ($0.00)"}
+                    </span>
+                  </button>
+                </div>
               </div>
+
+              {subtitlePreview && (
+                <div className="rounded-xl bg-[#090A0F] border border-[#F59E0B]/35 p-4 space-y-2.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] text-[#FBBF24]">
+                      ASS ({subtitlePreview.language.toUpperCase()}) ·{" "}
+                      {subtitlePreview.cueCount} cue · {subtitlePreview.byteLength} bytes ·
+                      $0.00
+                    </span>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void copyText("ass", subtitlePreview.content)}
+                        className="inline-flex items-center gap-1 rounded-md bg-white/[0.06] hover:bg-white/[0.12] px-2.5 py-1 text-[11px] text-gray-200 cursor-pointer"
+                      >
+                        <Copy className="h-3 w-3" />
+                        <span>{copiedKey === "ass" ? "Copied" : "Copy .ass"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDownloadSubtitleBlob}
+                        className="inline-flex items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1 text-[11px] font-bold text-white cursor-pointer"
+                      >
+                        <Download className="h-3 w-3" />
+                        <span>Download .ass</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSubtitlePreview(null)}
+                        className="rounded-md bg-white/[0.05] px-2 py-1 text-[11px] text-gray-400 hover:text-white cursor-pointer"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  </div>
+                  <pre className="max-h-56 overflow-auto rounded-lg bg-[#050609] border border-white/8 p-3 font-mono text-[10px] text-gray-300 leading-relaxed whitespace-pre-wrap">
+                    {subtitlePreview.content}
+                  </pre>
+                </div>
+              )}
+
               <div className="space-y-2.5 text-xs">
                 {snapshot.scenes.map((s) => (
                   <div
                     key={s.sceneId}
-                    className="rounded-xl bg-[#090A0F] border border-white/8 p-4 space-y-1.5"
+                    className="rounded-xl bg-[#090A0F] border border-white/8 p-4 space-y-2"
                   >
                     <div className="flex flex-wrap justify-between gap-2">
                       <span className="font-bold text-white">
                         Scene {s.sceneNumber}: {s.title}
+                        {s.environmentLock ? (
+                          <span className="ml-2 text-[10px] font-normal text-gray-400">
+                            · {s.environmentLock}
+                          </span>
+                        ) : null}
                       </span>
                       <span className="font-mono text-[#FBBF24]">
                         {s.durationSeconds}s · {s.dialogueCues.length}{" "}
                         {isId ? "dialog" : "lines"}
+                        {s.storyboards && s.storyboards.length > 0
+                          ? ` · ${s.storyboards.length} panel`
+                          : ""}
                       </span>
                     </div>
                     <p className="text-gray-400">{s.promptVisual}</p>
@@ -596,6 +923,21 @@ export function ProductionRoomClient({
                       LUFS · Subtitle: {s.subtitleDirection.language.toUpperCase()} (.ass,{" "}
                       {s.subtitleDirection.position})
                     </p>
+                    {s.storyboards && s.storyboards.length > 0 && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-1">
+                        {s.storyboards.map((p) => (
+                          <div
+                            key={`${s.sceneId}-p${p.panelOrder}`}
+                            className="rounded-lg bg-[#14161D] border border-white/8 p-2 text-[10px] space-y-0.5"
+                          >
+                            <p className="font-mono text-[#E11D48] font-bold">
+                              PANEL #{p.panelOrder} · {p.shotType}
+                            </p>
+                            <p className="text-gray-300">{p.actionDescription}</p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -891,6 +1233,49 @@ export function ProductionRoomClient({
                     </span>
                   </div>
                 </div>
+
+                {/* Stage 6 Server-Gated Dispatch Controls (honestly reflects PAID_VIDEO_GENERATION_ENABLED=false) */}
+                <div className="pt-3 border-t border-white/8 flex flex-wrap items-center gap-2.5 text-xs">
+                  <button
+                    type="button"
+                    disabled={dispatchingMode !== null}
+                    onClick={() => void handleDispatchLiveAttempt("dispatch_live")}
+                    className="inline-flex items-center gap-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-[#F59E0B]/40 px-3.5 py-2 text-xs font-bold text-[#FBBF24] cursor-pointer"
+                  >
+                    <Lock className="h-3.5 w-3.5" />
+                    <span>
+                      {dispatchingMode === "dispatch_live"
+                        ? isId
+                          ? "Memeriksa Gate Server..."
+                          : "Checking Server Gate..."
+                        : isId
+                          ? "Dispatch Live Clips (Locked OFF)"
+                          : "Dispatch Live Clips (Locked OFF)"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={dispatchingMode !== null}
+                    onClick={() => void handleDispatchLiveAttempt("retry_failed")}
+                    className="inline-flex items-center gap-2 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/12 px-3.5 py-2 text-xs font-semibold text-gray-200 cursor-pointer"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${
+                        dispatchingMode === "retry_failed" ? "animate-spin" : ""
+                      }`}
+                    />
+                    <span>
+                      {isId
+                        ? "Retry Failed Clips Only (Locked OFF)"
+                        : "Retry Failed Clips Only (Locked OFF)"}
+                    </span>
+                  </button>
+                  <span className="text-[11px] text-gray-500">
+                    {isId
+                      ? "Tombol terhubung langsung ke POST /api/production/start; server menolak dengan HTTP 409 saat PAID_VIDEO_GENERATION_ENABLED=false."
+                      : "Wired directly to POST /api/production/start; server enforces HTTP 409 while PAID_VIDEO_GENERATION_ENABLED=false."}
+                  </span>
+                </div>
               </>
             )}
           </section>
@@ -971,6 +1356,10 @@ export function ProductionRoomClient({
             <div className="rounded-xl bg-[#090A0F] border border-white/8 p-3.5 font-mono text-[11px] text-gray-300 space-y-1">
               <p># 1. Cek FFmpeg & konfigurasi worker ($0.00):</p>
               <p className="text-[#FBBF24]">npm run worker:ffmpeg</p>
+              <p className="pt-1"># 2. Self-test runtime worker lokal tanpa FFmpeg ($0.00):</p>
+              <p className="text-emerald-300">npm run worker:ffmpeg:test</p>
+              <p className="pt-1"># 3. Proses 1 job / polling tiap 10 detik (setelah FFmpeg & migration siap):</p>
+              <p className="text-sky-300">npm run worker:ffmpeg:once   # atau: npm run worker:ffmpeg:poll</p>
               <p className="pt-1 text-gray-500">
                 Output: 24 FPS · -14 LUFS · Watermark sudut ShaaProduction · Teks tengah
                 2–5s akhir (tanpa end card) · Bucket privat exports

@@ -110,7 +110,7 @@ export async function POST(request: NextRequest) {
     // Always verify persistent Stage 5 Production Approval on server
     await orchestrator.assertServerApprovalGate(auth.ownerId, projectId);
 
-    const snapshot = await loadProductionRoomSnapshot(auth.ownerId);
+    const snapshot = await loadProductionRoomSnapshot(auth.ownerId, projectId);
     if (!snapshot.project || snapshot.project.id !== projectId) {
       return NextResponse.json(
         { error: "Project not found for verified studio owner.", code: "VALIDATION_ERROR" },

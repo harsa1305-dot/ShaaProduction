@@ -1076,7 +1076,8 @@ export function createServerProductionOrchestrator(): ProductionOrchestrator {
  * is applied OR when the owner has not created a project yet. Never runs paid calls or creates jobs.
  */
 export async function loadProductionRoomSnapshot(
-  verifiedOwnerId: string
+  verifiedOwnerId: string,
+  requestedProjectId?: string | null
 ): Promise<ProductionRoomSnapshot> {
   const [ffmpegInfo, mascotsWithRefs, voiceSnap] = await Promise.all([
     checkFfmpegAvailability(),
@@ -1124,6 +1125,9 @@ export async function loadProductionRoomSnapshot(
     ffmpegAvailable: ffmpegInfo.available,
     ffmpegVersion: ffmpegInfo.versionLine,
     ffmpegInstallHint: FFMPEG_WINDOWS_INSTALL_HINT,
+    availableProjects: [],
+    stage3CreativeApprovalStatus: "pending",
+    stage4CharactersApproved: true,
     project: null,
     scenes: [],
     characters,
@@ -1154,7 +1158,7 @@ export async function loadProductionRoomSnapshot(
   const supabase = await createSupabaseServerClient();
   if (!supabase) return baseEmpty;
 
-  const [providerStateRes, projectRes, runsRes] = await Promise.all([
+  const [providerStateRes, projectsListRes, allEpisodesRes, runsRes] = await Promise.all([
     supabase
       .from("media_provider_state")
       .select("active_provider, status")
@@ -1164,19 +1168,23 @@ export async function loadProductionRoomSnapshot(
     supabase
       .from("projects")
       .select(
-        "id, title, idea_prompt, genres, platform, presenter_slug, dialogue_language, aspect_ratio, target_resolution, target_duration_seconds"
+        "id, series_id, stage, title, idea_prompt, genres, platform, presenter_slug, dialogue_language, aspect_ratio, target_resolution, target_duration_seconds"
       )
       .eq("user_id", verifiedOwnerId)
       .order("updated_at", { ascending: false })
-      .limit(1)
-      .maybeSingle(),
+      .limit(25),
+    supabase
+      .from("episodes")
+      .select("id, project_id, episode_number, title, synopsis")
+      .eq("user_id", verifiedOwnerId)
+      .order("episode_number", { ascending: true })
+      .limit(60),
     supabase
       .from("production_runs")
       .select("*")
       .eq("user_id", verifiedOwnerId)
       .order("created_at", { ascending: false })
-      .limit(1)
-      .maybeSingle(),
+      .limit(25),
   ]);
 
   const phase4TablesReady = !runsRes.error;
@@ -1191,17 +1199,59 @@ export async function loadProductionRoomSnapshot(
       ? providerStateRes.data.status
       : "primary_active";
 
-  if (projectRes.error || !projectRes.data) {
+  const rawProjects =
+    !projectsListRes.error && Array.isArray(projectsListRes.data)
+      ? (projectsListRes.data as Array<Record<string, unknown>>)
+      : [];
+
+  const epByProjectId = new Map<string, Record<string, unknown>>();
+  if (!allEpisodesRes.error && Array.isArray(allEpisodesRes.data)) {
+    for (const row of allEpisodesRes.data as Array<Record<string, unknown>>) {
+      const pid = typeof row.project_id === "string" ? row.project_id : null;
+      if (pid && !epByProjectId.has(pid)) {
+        epByProjectId.set(pid, row);
+      }
+    }
+  }
+
+  const availableProjects: ProductionRoomSnapshot["availableProjects"] = rawProjects.map(
+    (row) => {
+      const pid = String(row.id);
+      const ep = epByProjectId.get(pid);
+      return {
+        id: pid,
+        title: String(row.title ?? ""),
+        stage: String(row.stage ?? "create"),
+        episodeNumber:
+          ep && ep.episode_number !== undefined && ep.episode_number !== null
+            ? Math.round(toNum(ep.episode_number, 1))
+            : null,
+        targetResolution: row.target_resolution === "720p" ? "720p" : "1080p",
+        targetDurationSeconds: Math.max(4, Math.round(toNum(row.target_duration_seconds, 24))),
+      };
+    }
+  );
+
+  const selectedRawProject =
+    (requestedProjectId
+      ? rawProjects.find((r) => String(r.id) === requestedProjectId)
+      : null) ??
+    rawProjects[0] ??
+    null;
+
+  if (!selectedRawProject) {
     return {
       ...baseEmpty,
+      availableProjects,
       phase4TablesReady,
       activeVideoProvider,
       activeVideoProviderStatus,
     };
   }
 
-  const pRow = projectRes.data as Record<string, unknown>;
+  const pRow = selectedRawProject;
   const projectId = String(pRow.id);
+  const seriesId = typeof pRow.series_id === "string" ? pRow.series_id : null;
   const presenterSlug: MascotSlug =
     pRow.presenter_slug === "vara" || pRow.presenter_slug === "yuji"
       ? pRow.presenter_slug
@@ -1216,43 +1266,102 @@ export async function loadProductionRoomSnapshot(
     Math.round(toNum(pRow.target_duration_seconds, 24))
   );
 
-  const [episodeRes, scenesRes, approvalRes] = await Promise.all([
-    supabase
-      .from("episodes")
-      .select("id, episode_number, title, synopsis")
-      .eq("user_id", verifiedOwnerId)
-      .eq("project_id", projectId)
-      .order("episode_number", { ascending: true })
-      .limit(1)
-      .maybeSingle(),
-    supabase
-      .from("scenes")
-      .select(
-        "id, scene_number, title, duration_seconds, prompt_visual, camera_direction, dialogue_lines, audio_direction, continuity_notes"
-      )
-      .eq("user_id", verifiedOwnerId)
-      .eq("project_id", projectId)
-      .order("scene_number", { ascending: true }),
-    supabase
-      .from("approvals")
-      .select("*")
-      .eq("user_id", verifiedOwnerId)
-      .eq("project_id", projectId)
-      .eq("approval_type", "stage5_production_start")
-      .order("created_at", { ascending: false })
-      .limit(1)
-      .maybeSingle(),
-  ]);
+  const [scenesRes, storyboardsRes, environmentsRes, approvalsRes, seriesCharsRes] =
+    await Promise.all([
+      supabase
+        .from("scenes")
+        .select(
+          "id, scene_number, title, duration_seconds, environment_id, prompt_visual, camera_direction, acting_direction, dialogue_lines, audio_direction, continuity_notes"
+        )
+        .eq("user_id", verifiedOwnerId)
+        .eq("project_id", projectId)
+        .order("scene_number", { ascending: true }),
+      supabase
+        .from("storyboards")
+        .select("scene_id, panel_order, shot_type, framing_notes, action_description")
+        .eq("user_id", verifiedOwnerId)
+        .eq("project_id", projectId)
+        .order("panel_order", { ascending: true }),
+      supabase
+        .from("environments")
+        .select("id, name")
+        .eq("user_id", verifiedOwnerId)
+        .eq("project_id", projectId),
+      supabase
+        .from("approvals")
+        .select("*")
+        .eq("user_id", verifiedOwnerId)
+        .eq("project_id", projectId)
+        .in("approval_type", ["stage3_creative", "stage5_production_start"])
+        .order("created_at", { ascending: false })
+        .limit(15),
+      seriesId
+        ? supabase
+            .from("characters")
+            .select(
+              "slug, name, is_official_mascot, hair_spec, outfit_spec, accent_color, design_status, identity_locked"
+            )
+            .eq("user_id", verifiedOwnerId)
+            .eq("series_id", seriesId)
+            .eq("is_official_mascot", false)
+        : Promise.resolve({ data: [], error: null }),
+    ]);
 
-  const epRow =
-    !episodeRes.error && episodeRes.data
-      ? (episodeRes.data as Record<string, unknown>)
-      : null;
+  const epRow = epByProjectId.get(projectId) ?? null;
+
+  const envNameById = new Map<string, string>();
+  if (!environmentsRes.error && Array.isArray(environmentsRes.data)) {
+    for (const e of environmentsRes.data as Array<Record<string, unknown>>) {
+      envNameById.set(String(e.id), String(e.name ?? ""));
+    }
+  }
+
+  const storyboardsBySceneId = new Map<
+    string,
+    NonNullable<CreativeSceneInput["storyboards"]>
+  >();
+  if (!storyboardsRes.error && Array.isArray(storyboardsRes.data)) {
+    for (const p of storyboardsRes.data as Array<Record<string, unknown>>) {
+      const sid = String(p.scene_id);
+      const list = storyboardsBySceneId.get(sid) ?? [];
+      list.push({
+        panelOrder: Math.max(1, Math.round(toNum(p.panel_order, 1))),
+        shotType: String(p.shot_type ?? ""),
+        framingNotes: String(p.framing_notes ?? ""),
+        actionDescription: String(p.action_description ?? ""),
+      });
+      storyboardsBySceneId.set(sid, list);
+    }
+  }
+
+  const approvalRows =
+    !approvalsRes.error && Array.isArray(approvalsRes.data)
+      ? (approvalsRes.data as Array<Record<string, unknown>>)
+      : [];
+  const latestStage5ApprovalRow =
+    approvalRows.find((r) => r.approval_type === "stage5_production_start") ?? null;
+  const latestStage3ApprovalRow =
+    approvalRows.find((r) => r.approval_type === "stage3_creative") ?? null;
+  const stage3CreativeApprovalStatus: ProductionRoomSnapshot["stage3CreativeApprovalStatus"] =
+    latestStage3ApprovalRow?.status === "approved" ||
+    latestStage3ApprovalRow?.status === "revision_requested" ||
+    latestStage3ApprovalRow?.status === "rejected"
+      ? latestStage3ApprovalRow.status
+      : "pending";
+
+  const seriesNonMascotRows =
+    !seriesCharsRes.error && Array.isArray(seriesCharsRes.data)
+      ? (seriesCharsRes.data as Array<Record<string, unknown>>)
+      : [];
+  const stage4CharactersApproved = seriesNonMascotRows.every(
+    (c) => c.design_status === "approved" && Boolean(c.identity_locked)
+  );
 
   const scenes: CreativeSceneInput[] =
     !scenesRes.error && Array.isArray(scenesRes.data)
       ? scenesRes.data.map((raw) => {
           const s = raw as Record<string, unknown>;
+          const sceneId = String(s.id);
           const rawCues = Array.isArray(s.dialogue_lines) ? s.dialogue_lines : [];
           const dialogueCues: DialogueCueInput[] = rawCues.map((c, idx) => {
             const obj =
@@ -1267,27 +1376,46 @@ export async function loadProductionRoomSnapshot(
               startSec: toNum(obj.startSec, idx * 2),
               endSec: toNum(obj.endSec, idx * 2 + 1.8),
               emotion: typeof obj.emotion === "string" ? obj.emotion : undefined,
+              faceSafeZone:
+                obj.faceSafeZone === "lower_occupied" ? "lower_occupied" : "bottom_safe",
             };
           });
           const ad =
             s.audio_direction && typeof s.audio_direction === "object"
               ? (s.audio_direction as Record<string, unknown>)
               : {};
+          const acting =
+            s.acting_direction && typeof s.acting_direction === "object"
+              ? (s.acting_direction as Record<string, unknown>)
+              : {};
+          const subDir =
+            acting.subtitleDirection && typeof acting.subtitleDirection === "object"
+              ? (acting.subtitleDirection as Record<string, unknown>)
+              : {};
+          const envId = typeof s.environment_id === "string" ? s.environment_id : null;
+          const envLock =
+            (envId ? envNameById.get(envId) : "") ||
+            (typeof acting.environmentName === "string" ? acting.environmentName : "");
+          const explicitSlugs = Array.isArray(acting.characterSlugs)
+            ? acting.characterSlugs.map((v) => String(v).toLowerCase())
+            : [];
           return {
-            sceneId: String(s.id),
+            sceneId,
             sceneNumber: Math.max(1, Math.round(toNum(s.scene_number, 1))),
             title: String(s.title ?? `Scene ${s.scene_number}`),
             durationSeconds: Math.max(4, Math.round(toNum(s.duration_seconds, 6))),
             promptVisual: String(s.prompt_visual ?? pRow.idea_prompt ?? ""),
             cameraDirection: String(s.camera_direction ?? ""),
-            environmentLock: "",
+            environmentLock: envLock,
             continuityNotes: String(s.continuity_notes ?? ""),
             characterSlugs: [
               ...new Set([
                 presenterSlug,
+                ...explicitSlugs,
                 ...dialogueCues.map((d) => d.speakerSlug),
               ]),
             ],
+            storyboards: storyboardsBySceneId.get(sceneId) ?? [],
             dialogueCues,
             audioDirection: {
               mood: typeof ad.mood === "string" ? ad.mood : "cinematic",
@@ -1300,18 +1428,21 @@ export async function loadProductionRoomSnapshot(
             subtitleDirection: {
               enabled: true,
               language: dialogueLanguage,
-              position: "bottom_safe",
-              speakerStyled: true,
-              notes: "",
+              position: subDir.position === "top_safe" ? "top_safe" : "bottom_safe",
+              speakerStyled: subDir.speakerStyled !== false,
+              notes: typeof subDir.notes === "string" ? subDir.notes : "",
             },
           };
         })
       : [];
 
-  const activeRun =
-    phase4TablesReady && runsRes.data
-      ? mapRunRow(runsRes.data as Record<string, unknown>)
+  const matchedRunRow =
+    phase4TablesReady && Array.isArray(runsRes.data)
+      ? ((runsRes.data as Array<Record<string, unknown>>).find(
+          (r) => String(r.project_id) === projectId
+        ) ?? null)
       : null;
+  const activeRun = matchedRunRow ? mapRunRow(matchedRunRow) : null;
 
   let clips: ProductionClipRecord[] = [];
   let timeline: ProductionTimelineRecord | null = null;
@@ -1412,6 +1543,28 @@ export async function loadProductionRoomSnapshot(
     audioMode,
   });
 
+  const combinedCharacters: CharacterReferenceSummary[] = [
+    ...characters,
+    ...seriesNonMascotRows.map((c) => {
+      const slug = String(c.slug ?? "").toLowerCase();
+      const binding = voicePlan.lockedBindings[slug];
+      return {
+        slug,
+        name: String(c.name ?? slug),
+        isOfficialMascot: false,
+        identityLocked: c.design_status === "approved" && Boolean(c.identity_locked),
+        visualSummary: `${String(c.hair_spec ?? "")} · ${String(c.outfit_spec ?? "")}`,
+        accentHex: String(c.accent_color ?? "#38BDF8"),
+        referenceStoragePath: null,
+        referenceSignedUrl: null,
+        voiceApproved: Boolean(binding),
+        voiceProfileId: binding?.voiceProfileId ?? null,
+        providerVoiceId: binding?.providerVoiceId ?? null,
+        voiceModelId: binding?.modelId ?? null,
+      };
+    }),
+  ];
+
   const syncPlan = buildAudioSyncPlan({
     audioMode,
     clips: plannedForEstimate,
@@ -1453,6 +1606,9 @@ export async function loadProductionRoomSnapshot(
     ffmpegAvailable: ffmpegInfo.available,
     ffmpegVersion: ffmpegInfo.versionLine,
     ffmpegInstallHint: FFMPEG_WINDOWS_INSTALL_HINT,
+    availableProjects,
+    stage3CreativeApprovalStatus,
+    stage4CharactersApproved,
     project: {
       id: projectId,
       title: String(pRow.title ?? ""),
@@ -1471,11 +1627,10 @@ export async function loadProductionRoomSnapshot(
       targetDurationSeconds,
     },
     scenes,
-    characters,
-    approval:
-      !approvalRes.error && approvalRes.data
-        ? mapApprovalRow(approvalRes.data as Record<string, unknown>)
-        : null,
+    characters: combinedCharacters,
+    approval: latestStage5ApprovalRow
+      ? mapApprovalRow(latestStage5ApprovalRow)
+      : null,
     estimate,
     activeRun,
     clips,

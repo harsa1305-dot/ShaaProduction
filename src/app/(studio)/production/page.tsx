@@ -6,11 +6,25 @@ import {
   requireOwnerSession,
 } from "@/lib/supabase/studio-service";
 
-export default async function ProductionRoomPage() {
-  const owner = await requireOwnerSession();
+interface ProductionRoomPageProps {
+  searchParams: Promise<{ project?: string }>;
+}
+
+export default async function ProductionRoomPage({
+  searchParams,
+}: ProductionRoomPageProps) {
+  const [owner, resolvedParams] = await Promise.all([
+    requireOwnerSession(),
+    searchParams,
+  ]);
+  const requestedProjectId =
+    typeof resolvedParams.project === "string" && resolvedParams.project.trim().length > 0
+      ? resolvedParams.project.trim()
+      : null;
+
   const [settings, snapshot] = await Promise.all([
     getOwnerStudioSettings(owner.id),
-    loadProductionRoomSnapshot(owner.id),
+    loadProductionRoomSnapshot(owner.id, requestedProjectId),
   ]);
   const { lang, t } = await getServerI18n(settings.uiLanguage);
 
@@ -26,7 +40,11 @@ export default async function ProductionRoomPage() {
         <p className="text-sm text-gray-400 max-w-3xl">{t.production.subtitle}</p>
       </header>
 
-      <ProductionRoomClient lang={lang} initialSnapshot={snapshot} />
+      <ProductionRoomClient
+        key={snapshot.project?.id ?? "no-project"}
+        lang={lang}
+        initialSnapshot={snapshot}
+      />
     </div>
   );
 }

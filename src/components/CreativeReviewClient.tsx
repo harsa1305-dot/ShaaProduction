@@ -1,0 +1,1155 @@
+"use client";
+
+import { useState } from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import {
+  AlertTriangle,
+  ArrowRight,
+  BookOpen,
+  CheckCircle2,
+  Clapperboard,
+  Coins,
+  Cpu,
+  ExternalLink,
+  Film,
+  Layers,
+  Lock,
+  MapPin,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  UserCheck,
+  XCircle,
+} from "lucide-react";
+import type { CreativeReviewSnapshot } from "@/lib/creative/types";
+import type { UiLanguage } from "@/lib/i18n/types";
+
+interface CreativeReviewClientProps {
+  lang: UiLanguage;
+  initialSnapshot: CreativeReviewSnapshot;
+}
+
+function formatUsd(n: number): string {
+  return `$${n.toFixed(4)}`;
+}
+
+function formatIdr(n: number): string {
+  return `Rp ${Math.round(n).toLocaleString("id-ID")}`;
+}
+
+function approvalBadgeClass(status: string | null | undefined): string {
+  switch (status) {
+    case "approved":
+      return "bg-emerald-500/15 text-emerald-300 border-emerald-500/35";
+    case "revision_requested":
+      return "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/40";
+    case "rejected":
+      return "bg-rose-500/15 text-rose-300 border-rose-500/40";
+    default:
+      return "bg-white/[0.05] text-gray-300 border-white/12";
+  }
+}
+
+export function CreativeReviewClient({
+  lang,
+  initialSnapshot,
+}: CreativeReviewClientProps) {
+  const isId = lang === "id";
+  const router = useRouter();
+  const project = initialSnapshot.selectedProject;
+
+  // Stage 2 generation controls
+  const [executionMode, setExecutionMode] = useState<"draft_template" | "live_deepseek">(
+    "draft_template"
+  );
+  const [confirmDeepSeekCall, setConfirmDeepSeekCall] = useState(false);
+  const [revisionFeedback, setRevisionFeedback] = useState("");
+  const [generating, setGenerating] = useState(false);
+
+  // Stage 3 Creative Review Approval controls
+  const [approvalNotes, setApprovalNotes] = useState(
+    initialSnapshot.creativeApproval?.feedbackNotes ?? ""
+  );
+  const [submittingApproval, setSubmittingApproval] = useState(false);
+
+  // Stage 4 Character Approval controls
+  const [charBusyId, setCharBusyId] = useState<string | null>(null);
+  const [charFeedbackById, setCharFeedbackById] = useState<Record<string, string>>({});
+
+  // Shared feedback banner
+  const [banner, setBanner] = useState<{
+    tone: "ok" | "warn" | "err";
+    text: string;
+  } | null>(null);
+
+  const handleGenerateStory = async () => {
+    if (!project) return;
+    if (executionMode === "live_deepseek" && !confirmDeepSeekCall) {
+      setBanner({
+        tone: "warn",
+        text: isId
+          ? "Centang konfirmasi eksplisit terlebih dahulu sebelum memanggil Sumopod DeepSeek V4.1 Flash."
+          : "Check the explicit confirmation box before calling Sumopod DeepSeek V4.1 Flash.",
+      });
+      return;
+    }
+
+    setGenerating(true);
+    setBanner(null);
+    try {
+      const res = await fetch("/api/creative/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          projectId: project.id,
+          executionMode,
+          confirmDeepSeekCall:
+            executionMode === "live_deepseek" ? confirmDeepSeekCall : false,
+          revisionFeedback: revisionFeedback.trim(),
+          informationalSources: [],
+        }),
+      });
+
+      const data = (await res.json()) as {
+        generated?: boolean;
+        generationSource?: "deepseek" | "draft_template";
+        strippedOfficialSlugs?: string[];
+        billedCostUsd?: number;
+        saved?: {
+          scriptVersion: number;
+          scenesSaved: number;
+          storyboardsSaved: number;
+          environmentsSaved: number;
+          newCharactersSaved: number;
+        };
+        error?: string;
+      };
+
+      if (!res.ok || !data.generated || !data.saved) {
+        setBanner({
+          tone: "err",
+          text:
+            data.error ??
+            (isId
+              ? "Gagal menghasilkan cerita & storyboard."
+              : "Failed to generate story & storyboard."),
+        });
+        return;
+      }
+
+      const strippedNote =
+        data.strippedOfficialSlugs && data.strippedOfficialSlugs.length > 0
+          ? isId
+            ? ` (Identitas resmi dilindungi & tidak ditimpa: ${data.strippedOfficialSlugs.join(", ")}.)`
+            : ` (Official mascots protected & untouched: ${data.strippedOfficialSlugs.join(", ")}.)`
+          : "";
+
+      const sourceLabel =
+        data.generationSource === "deepseek"
+          ? `DeepSeek V4.1 Flash (${formatUsd(data.billedCostUsd ?? 0)})`
+          : "Draft Template ($0.00 / Rp 0)";
+
+      setBanner({
+        tone: "ok",
+        text: isId
+          ? `Script v${data.saved.scriptVersion} tersimpan via ${sourceLabel}: ${data.saved.scenesSaved} scene (4–12s), ${data.saved.storyboardsSaved} panel storyboard, ${data.saved.environmentsSaved} environment, ${data.saved.newCharactersSaved} karakter baru.${strippedNote}`
+          : `Script v${data.saved.scriptVersion} saved via ${sourceLabel}: ${data.saved.scenesSaved} scenes (4–12s), ${data.saved.storyboardsSaved} storyboard panels, ${data.saved.environmentsSaved} environments, ${data.saved.newCharactersSaved} new characters.${strippedNote}`,
+      });
+      setRevisionFeedback("");
+      setConfirmDeepSeekCall(false);
+      router.refresh();
+    } catch (err) {
+      setBanner({
+        tone: "err",
+        text: err instanceof Error ? err.message : "Network error.",
+      });
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const handleCreativeDecision = async (
+    decision: "approved" | "revision_requested" | "rejected"
+  ) => {
+    if (!project) return;
+    setSubmittingApproval(true);
+    setBanner(null);
+    try {
+      const res = await fetch("/api/creative/approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          projectId: project.id,
+          decision,
+          feedbackNotes: approvalNotes.trim(),
+        }),
+      });
+      const data = (await res.json()) as { saved?: boolean; error?: string };
+      if (!res.ok || !data.saved) {
+        setBanner({
+          tone: "err",
+          text: data.error ?? "Failed to save Stage 3 creative approval.",
+        });
+        return;
+      }
+
+      setBanner({
+        tone: decision === "approved" ? "ok" : "warn",
+        text:
+          decision === "approved"
+            ? isId
+              ? "Approval 1 (Stage 3 Creative Review) disetujui & disimpan persisten di Supabase."
+              : "Approval 1 (Stage 3 Creative Review) approved & persisted in Supabase."
+            : decision === "revision_requested"
+              ? isId
+                ? "Status diubah ke Revision Requested. Masukkan catatan revisi pada Stage 2 untuk generate versi berikutnya."
+                : "Marked as Revision Requested. Enter targeted notes in Stage 2 to regenerate the next version."
+              : isId
+                ? "Draft cerita ditandai Rejected di Supabase."
+                : "Story draft marked Rejected in Supabase.",
+      });
+      router.refresh();
+    } catch (err) {
+      setBanner({
+        tone: "err",
+        text: err instanceof Error ? err.message : "Network error.",
+      });
+    } finally {
+      setSubmittingApproval(false);
+    }
+  };
+
+  const handleCharacterDecision = async (
+    characterId: string,
+    characterName: string,
+    decision: "approved" | "revision_requested"
+  ) => {
+    if (!project) return;
+    setCharBusyId(characterId);
+    setBanner(null);
+    try {
+      const res = await fetch("/api/creative/characters/approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          projectId: project.id,
+          characterId,
+          decision,
+          feedbackNotes: (charFeedbackById[characterId] ?? "").trim(),
+        }),
+      });
+      const data = (await res.json()) as {
+        saved?: boolean;
+        characterLocked?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.saved) {
+        setBanner({
+          tone: "err",
+          text: data.error ?? "Failed to save character approval.",
+        });
+        return;
+      }
+      setBanner({
+        tone: decision === "approved" ? "ok" : "warn",
+        text:
+          decision === "approved"
+            ? isId
+              ? `Desain karakter "${characterName}" disetujui & Identity Lock diaktifkan (identity_locked = true).`
+              : `Character "${characterName}" approved & Identity Lock enabled (identity_locked = true).`
+            : isId
+              ? `Permintaan revisi karakter "${characterName}" tersimpan.`
+              : `Revision request recorded for "${characterName}".`,
+      });
+      router.refresh();
+    } catch (err) {
+      setBanner({
+        tone: "err",
+        text: err instanceof Error ? err.message : "Network error.",
+      });
+    } finally {
+      setCharBusyId(null);
+    }
+  };
+
+  const officialMascots = initialSnapshot.characters.filter((c) => c.isOfficialMascot);
+  const seriesCharacters = initialSnapshot.characters.filter((c) => !c.isOfficialMascot);
+
+  return (
+    <div className="space-y-6">
+      {/* Workflow Breadcrumb */}
+      <nav
+        aria-label="Creative workflow"
+        className="flex flex-wrap items-center gap-2 text-[11px] font-semibold"
+      >
+        <Link
+          href="/create"
+          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/[0.04] border border-white/10 text-gray-300 hover:text-white hover:border-white/25 transition-colors"
+        >
+          1. Create (/create)
+        </Link>
+        <ArrowRight className="h-3 w-3 text-gray-500" />
+        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#F59E0B]/20 border border-[#F59E0B]/50 text-[#FBBF24]">
+          <Clapperboard className="h-3 w-3" />
+          2–4. Creative Review (/review)
+        </span>
+        <ArrowRight className="h-3 w-3 text-gray-500" />
+        <Link
+          href={
+            project
+              ? `/production?project=${encodeURIComponent(project.id)}`
+              : "/production"
+          }
+          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/[0.04] border border-white/10 text-gray-300 hover:text-white hover:border-white/25 transition-colors"
+        >
+          5–7. Production Room (/production)
+        </Link>
+      </nav>
+
+      {/* Project Switcher Strip */}
+      {initialSnapshot.projects.length > 0 && (
+        <section className="studio-card rounded-2xl p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="font-bold text-gray-200 flex items-center gap-2">
+              <Film className="h-3.5 w-3.5 text-[#E11D48]" />
+              {isId ? "Pilih Proyek Aktif:" : "Select Active Project:"}
+            </span>
+            <Link
+              href="/create"
+              className="text-[11px] font-semibold text-[#FBBF24] hover:underline"
+            >
+              + {isId ? "Proyek Baru" : "New Project"}
+            </Link>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {initialSnapshot.projects.map((p) => {
+              const active = project?.id === p.id;
+              return (
+                <Link
+                  key={p.id}
+                  href={`/review?project=${encodeURIComponent(p.id)}`}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
+                    active
+                      ? "bg-[#E11D48] border-[#E11D48] text-white"
+                      : "bg-[#090A0F] border-white/10 text-gray-300 hover:text-white hover:border-white/25"
+                  }`}
+                >
+                  {p.title}
+                  {p.episodeNumber
+                    ? ` · EP ${String(p.episodeNumber).padStart(2, "0")}`
+                    : ""}
+                </Link>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Feedback Banner */}
+      {banner && (
+        <div
+          role="status"
+          className={`rounded-xl px-4 py-3 text-xs flex items-start gap-2.5 border ${
+            banner.tone === "ok"
+              ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-200"
+              : banner.tone === "warn"
+                ? "bg-[#F59E0B]/15 border-[#F59E0B]/40 text-[#FBBF24]"
+                : "bg-rose-500/15 border-rose-500/40 text-rose-200"
+          }`}
+        >
+          {banner.tone === "ok" ? (
+            <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+          ) : banner.tone === "warn" ? (
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+          ) : (
+            <XCircle className="h-4 w-4 shrink-0 mt-0.5" />
+          )}
+          <span>{banner.text}</span>
+        </div>
+      )}
+
+      {/* Empty State */}
+      {!project ? (
+        <section className="studio-card rounded-2xl p-8 text-center space-y-4">
+          <Sparkles className="h-8 w-8 text-[#E11D48] mx-auto" />
+          <div className="space-y-1">
+            <h2 className="text-lg font-extrabold text-white">
+              {isId
+                ? "Belum Ada Proyek Anime untuk Direview"
+                : "No Anime Project Available for Review"}
+            </h2>
+            <p className="text-xs sm:text-sm text-gray-400 max-w-xl mx-auto">
+              {isId
+                ? "Buat proyek anime terlebih dahulu di Stage 1 (/create) agar Anda dapat menjalankan Stage 2 Story Generation, Stage 3 Approval 1, dan Stage 4 Creative Bible."
+                : "Create an anime project first in Stage 1 (/create) to run Stage 2 Story Generation, Stage 3 Approval 1, and Stage 4 Creative Bible."}
+            </p>
+          </div>
+          <Link
+            href="/create"
+            className="inline-flex items-center gap-2 rounded-xl bg-[#E11D48] hover:bg-[#F43F5E] px-5 py-2.5 text-xs font-bold text-white transition-colors"
+          >
+            <Sparkles className="h-4 w-4" />
+            <span>{isId ? "Buat Proyek di /create ($0.00)" : "Create Project ($0.00)"}</span>
+          </Link>
+        </section>
+      ) : (
+        <>
+          {/* Selected Project Overview + Stage 2 Story Generation */}
+          <section className="studio-card rounded-2xl p-6 space-y-5">
+            <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4">
+              <div className="space-y-1">
+                <p className="text-[11px] uppercase tracking-wider font-semibold text-[#E11D48]">
+                  Stage 2 · Story, Scenes & Storyboard Generation
+                </p>
+                <h2 className="text-xl font-extrabold text-white">
+                  {project.title}
+                  {project.episodeNumber
+                    ? ` · EP ${String(project.episodeNumber).padStart(2, "0")}`
+                    : ""}
+                </h2>
+                <p className="text-xs text-gray-300 max-w-3xl leading-relaxed">
+                  {project.ideaPrompt}
+                </p>
+                <p className="text-[11px] font-mono text-gray-400 pt-1">
+                  {project.contentType} · {project.genres.join(", ")} · {project.platform} ·{" "}
+                  {project.aspectRatio} · {project.targetResolution} ·{" "}
+                  {project.targetDurationSeconds}s · lang:{" "}
+                  {project.dialogueLanguage.toUpperCase()} · presenter:{" "}
+                  {project.presenterSlug}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <span className="px-2.5 py-1 rounded-full text-[11px] font-mono uppercase bg-white/[0.06] border border-white/12 text-gray-200">
+                  stage: {project.stage}
+                </span>
+                {initialSnapshot.currentScript && (
+                  <span
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
+                      initialSnapshot.currentScript.generationSource === "deepseek"
+                        ? "bg-sky-500/15 text-sky-300 border-sky-500/35"
+                        : "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/35"
+                    }`}
+                  >
+                    {initialSnapshot.currentScript.generationSource === "deepseek"
+                      ? `DeepSeek V4.1 Flash · v${initialSnapshot.currentScript.version}`
+                      : `Draft Template ($0.00) · v${initialSnapshot.currentScript.version}`}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* Execution Mode Toggle */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setExecutionMode("draft_template");
+                  setConfirmDeepSeekCall(false);
+                }}
+                className={`text-left rounded-xl p-4 border transition-colors cursor-pointer space-y-1 ${
+                  executionMode === "draft_template"
+                    ? "bg-emerald-500/12 border-emerald-500/50 text-white"
+                    : "bg-[#090A0F] border-white/10 text-gray-300 hover:border-white/25"
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-bold">Draft Template (Offline Blueprint)</span>
+                  <span className="font-mono text-[11px] text-emerald-300">
+                    $0.00 / Rp 0
+                  </span>
+                </div>
+                <p className="text-[11px] text-gray-400 leading-relaxed">
+                  {isId
+                    ? "Menyusun blueprint cerita, scene 4–12 detik, dialog, & storyboard deterministik murni dari ide Anda tanpa memanggil API berbayar. Ditandai jelas sebagai Draft Template."
+                    : "Builds deterministic story blueprint, 4–12s scenes, dialogue & storyboard strictly from your idea with zero API calls. Honestly labeled as Draft Template."}
+                </p>
+              </button>
+
+              <button
+                type="button"
+                disabled={!initialSnapshot.deepseekConfigured}
+                onClick={() => setExecutionMode("live_deepseek")}
+                className={`text-left rounded-xl p-4 border transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed space-y-1 ${
+                  executionMode === "live_deepseek"
+                    ? "bg-sky-500/12 border-sky-500/55 text-white"
+                    : "bg-[#090A0F] border-white/10 text-gray-300 hover:border-white/25"
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-bold">Sumopod DeepSeek V4.1 Flash</span>
+                  <span className="font-mono text-[11px] text-sky-300">
+                    {initialSnapshot.deepseekConfigured ? "USD · Live API" : "Key Missing"}
+                  </span>
+                </div>
+                <p className="text-[11px] text-gray-400 leading-relaxed">
+                  {isId
+                    ? "AI Brain resmi SHAA Productions (JSON terstruktur tervalidasi Zod + prompt caching). Membutuhkan konfirmasi eksplisit owner sebelum dipanggil."
+                    : "Official SHAA Productions AI Brain (Zod-validated structured JSON + prompt caching). Requires explicit owner confirmation before calling."}
+                </p>
+              </button>
+            </div>
+
+            {executionMode === "live_deepseek" && (
+              <label className="flex items-start gap-2.5 rounded-xl bg-[#090A0F] border border-[#F59E0B]/40 px-4 py-3 text-xs text-[#FBBF24] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={confirmDeepSeekCall}
+                  onChange={(e) => setConfirmDeepSeekCall(e.target.checked)}
+                  className="mt-0.5 accent-[#E11D48]"
+                />
+                <span>
+                  {isId
+                    ? "Saya menyetujui 1 panggilan live Sumopod DeepSeek V4.1 Flash (biaya token USD aktual akan dicatat ke tabel cost_records). Video & Voice berbayar tetap OFF."
+                    : "I explicitly authorize 1 live Sumopod DeepSeek V4.1 Flash request (actual USD token cost will be recorded in cost_records). Paid video & voice stay OFF."}
+                </span>
+              </label>
+            )}
+
+            <div className="space-y-1.5 text-xs">
+              <label
+                htmlFor="revision-feedback"
+                className="font-semibold text-gray-200 block"
+              >
+                {isId
+                  ? "Catatan Revisi / Arahan Khusus (opsional)"
+                  : "Targeted Revision Notes / Direction (optional)"}
+              </label>
+              <textarea
+                id="revision-feedback"
+                rows={2}
+                maxLength={1500}
+                value={revisionFeedback}
+                onChange={(e) => setRevisionFeedback(e.target.value)}
+                placeholder={
+                  isId
+                    ? "Contoh: Perkuat hook 4 detik pertama, tambah interaksi godaan Vara ke Neoz, percepat klimaks..."
+                    : "Example: Strengthen first 4s hook, add Vara teasing Neoz, tighten climax pacing..."
+                }
+                className="w-full rounded-xl bg-[#090A0F] border border-white/12 px-3.5 py-2 text-white placeholder:text-gray-500"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                disabled={
+                  generating ||
+                  (executionMode === "live_deepseek" &&
+                    (!initialSnapshot.deepseekConfigured || !confirmDeepSeekCall))
+                }
+                onClick={() => void handleGenerateStory()}
+                className="inline-flex items-center gap-2 rounded-xl bg-[#E11D48] hover:bg-[#F43F5E] disabled:opacity-45 disabled:cursor-not-allowed px-4 py-2.5 text-xs font-bold text-white transition-colors cursor-pointer"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${generating ? "animate-spin" : ""}`} />
+                <span>
+                  {generating
+                    ? isId
+                      ? "Menyusun Cerita & Storyboard..."
+                      : "Generating Story & Storyboard..."
+                    : initialSnapshot.currentScript
+                      ? executionMode === "live_deepseek"
+                        ? isId
+                          ? "Regenerate via DeepSeek V4.1 Flash (USD)"
+                          : "Regenerate via DeepSeek V4.1 Flash (USD)"
+                        : isId
+                          ? "Regenerate Draft Template ($0.00)"
+                          : "Regenerate Draft Template ($0.00)"
+                      : executionMode === "live_deepseek"
+                        ? isId
+                          ? "Generate via DeepSeek V4.1 Flash (USD)"
+                          : "Generate via DeepSeek V4.1 Flash (USD)"
+                        : isId
+                          ? "Generate Draft Template ($0.00)"
+                          : "Generate Draft Template ($0.00)"}
+                </span>
+              </button>
+              <span className="text-[11px] font-mono text-gray-500">
+                {initialSnapshot.scriptVersionsCount}{" "}
+                {isId ? "versi script tersimpan" : "saved script version(s)"}
+              </span>
+            </div>
+          </section>
+
+          {/* STAGE 3 — CREATIVE REVIEW & APPROVAL 1 */}
+          <section className="studio-card rounded-2xl p-6 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-[#E11D48]" />
+                <h2 className="text-base font-bold text-white">
+                  {isId
+                    ? "Stage 3 · Creative Review & Approval 1 (Cerita, Scene & Storyboard)"
+                    : "Stage 3 · Creative Review & Approval 1 (Story, Scenes & Storyboard)"}
+                </h2>
+              </div>
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border uppercase ${approvalBadgeClass(
+                  initialSnapshot.creativeApproval?.status
+                )}`}
+              >
+                {initialSnapshot.creativeApproval?.status ?? "pending"}
+              </span>
+            </div>
+
+            {!initialSnapshot.currentScript ? (
+              <p className="rounded-xl bg-[#090A0F] border border-white/8 px-4 py-4 text-xs text-gray-400">
+                {isId
+                  ? "Belum ada script untuk proyek ini. Jalankan Stage 2 di atas (gunakan Draft Template $0.00 atau DeepSeek V4.1 Flash) untuk menampilkan struktur cerita, dialog, dan panel storyboard."
+                  : "No script generated yet for this project. Run Stage 2 above ($0.00 Draft Template or DeepSeek V4.1 Flash) to view story structure, dialogue, and storyboard panels."}
+              </p>
+            ) : (
+              <div className="space-y-5">
+                {/* Story Arc Grid */}
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+                  {[
+                    { label: "Hook", value: initialSnapshot.currentScript.hook },
+                    {
+                      label: isId ? "Alur Cerita (Outline)" : "Story Outline",
+                      value: initialSnapshot.currentScript.storyOutline,
+                    },
+                    { label: isId ? "Konflik" : "Conflict", value: initialSnapshot.currentScript.conflict },
+                    { label: "Plot Twist", value: initialSnapshot.currentScript.plotTwist },
+                    { label: isId ? "Klimaks" : "Climax", value: initialSnapshot.currentScript.climax },
+                    { label: "Ending", value: initialSnapshot.currentScript.ending },
+                  ].map((item) => (
+                    <div
+                      key={item.label}
+                      className="rounded-xl bg-[#090A0F] border border-white/8 p-4 space-y-1.5"
+                    >
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-[#FBBF24]">
+                        {item.label}
+                      </p>
+                      <p className="text-gray-200 leading-relaxed whitespace-pre-wrap">
+                        {item.value || "—"}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Isolated Research Sources */}
+                {initialSnapshot.researchSources.length > 0 && (
+                  <div className="rounded-xl bg-[#090A0F] border border-[#F59E0B]/25 p-4 space-y-3 text-xs">
+                    <div className="flex items-center gap-2 font-bold text-[#FBBF24]">
+                      <BookOpen className="h-4 w-4" />
+                      <span>
+                        {isId
+                          ? `Sumber Riset Terisolasi Proyek (${initialSnapshot.researchSources.length})`
+                          : `Project-Isolated Research Sources (${initialSnapshot.researchSources.length})`}
+                      </span>
+                    </div>
+                    <div className="space-y-2.5">
+                      {initialSnapshot.researchSources.map((src) => (
+                        <div
+                          key={src.id}
+                          className="rounded-lg bg-[#14161D] border border-white/8 p-3 space-y-1"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <a
+                              href={src.sourceUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="font-bold text-white hover:text-[#FBBF24] inline-flex items-center gap-1"
+                            >
+                              <span>{src.title}</span>
+                              <ExternalLink className="h-3 w-3" />
+                            </a>
+                            <span className="text-[10px] font-mono text-emerald-300">
+                              {src.verified ? "VERIFIED" : "UNVERIFIED"}
+                              {src.publisher ? ` · ${src.publisher}` : ""}
+                            </span>
+                          </div>
+                          {src.summary && (
+                            <p className="text-[11px] text-gray-400">{src.summary}</p>
+                          )}
+                          {src.keyFacts.length > 0 && (
+                            <ul className="list-disc pl-4 text-[11px] text-gray-300 space-y-0.5">
+                              {src.keyFacts.map((fact) => (
+                                <li key={fact}>{fact}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Ordered Scenes + Dialogue + Storyboard Panels */}
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <h3 className="font-bold text-white flex items-center gap-2">
+                      <Layers className="h-4 w-4 text-[#E11D48]" />
+                      <span>
+                        {isId
+                          ? `Breakdown Scene 4–12 Detik & Storyboard (${initialSnapshot.scenes.length} Scene · ${initialSnapshot.currentScript.estimatedDurationSeconds}s)`
+                          : `4–12s Scene & Storyboard Breakdown (${initialSnapshot.scenes.length} Scenes · ${initialSnapshot.currentScript.estimatedDurationSeconds}s)`}
+                      </span>
+                    </h3>
+                  </div>
+
+                  <div className="space-y-3 text-xs">
+                    {initialSnapshot.scenes.map((scene) => {
+                      const expr = String(scene.actingDirection.expression ?? "");
+                      const posture = String(scene.actingDirection.posture ?? "");
+                      const pacing = String(scene.actingDirection.pacing ?? "");
+                      const mood = String(scene.audioDirection.mood ?? "cinematic");
+                      const bgm = String(scene.audioDirection.bgmCue ?? "");
+                      const ambient = String(scene.audioDirection.ambientCue ?? "");
+                      const sfxList = Array.isArray(scene.audioDirection.sfxCues)
+                        ? scene.audioDirection.sfxCues.map(String)
+                        : [];
+
+                      return (
+                        <div
+                          key={scene.id}
+                          className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-3"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-extrabold text-white text-sm">
+                                Scene {scene.sceneNumber}: {scene.title}
+                              </span>
+                              {scene.environmentName && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.06] text-[10px] text-gray-300">
+                                  <MapPin className="h-2.5 w-2.5 text-[#F59E0B]" />
+                                  {scene.environmentName}
+                                </span>
+                              )}
+                            </div>
+                            <span className="font-mono text-[11px] font-bold text-[#FBBF24]">
+                              {scene.durationSeconds}s · {scene.inputMode} ·{" "}
+                              {scene.storyboards.length} panel
+                            </span>
+                          </div>
+
+                          <p className="text-gray-200 leading-relaxed">
+                            {scene.promptVisual}
+                          </p>
+
+                          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-[11px]">
+                            <div className="rounded-lg bg-[#14161D] border border-white/8 p-2.5 space-y-0.5">
+                              <span className="text-gray-500 font-semibold block">
+                                Camera Direction
+                              </span>
+                              <span className="text-gray-300">
+                                {scene.cameraDirection || "—"}
+                              </span>
+                            </div>
+                            <div className="rounded-lg bg-[#14161D] border border-white/8 p-2.5 space-y-0.5">
+                              <span className="text-gray-500 font-semibold block">
+                                Acting Direction
+                              </span>
+                              <span className="text-gray-300">
+                                {[expr, posture, pacing].filter(Boolean).join(" · ") ||
+                                  "—"}
+                              </span>
+                            </div>
+                            <div className="rounded-lg bg-[#14161D] border border-white/8 p-2.5 space-y-0.5">
+                              <span className="text-gray-500 font-semibold block">
+                                Audio Direction (-14 LUFS)
+                              </span>
+                              <span className="text-gray-300">
+                                {[
+                                  `mood: ${mood}`,
+                                  bgm ? `BGM: ${bgm}` : "",
+                                  sfxList.length ? `SFX: ${sfxList.join(", ")}` : "",
+                                  ambient ? `AMB: ${ambient}` : "",
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </span>
+                            </div>
+                          </div>
+
+                          {/* Dialogue lines */}
+                          {scene.dialogueLines.length > 0 && (
+                            <div className="space-y-1.5 pt-1">
+                              <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                                Dialogue ({project.dialogueLanguage.toUpperCase()})
+                              </p>
+                              <div className="space-y-1">
+                                {scene.dialogueLines.map((line) => (
+                                  <div
+                                    key={line.id}
+                                    className="rounded-lg bg-[#14161D] border border-white/6 px-3 py-1.5 flex flex-wrap items-baseline justify-between gap-2 text-[11px]"
+                                  >
+                                    <div>
+                                      <span className="font-bold text-[#FBBF24]">
+                                        {line.speakerName}
+                                      </span>
+                                      {line.emotion && (
+                                        <span className="text-gray-500 ml-1">
+                                          ({line.emotion})
+                                        </span>
+                                      )}
+                                      <span className="text-gray-200 ml-2">
+                                        “{line.text}”
+                                      </span>
+                                    </div>
+                                    <span className="font-mono text-[10px] text-gray-500">
+                                      {line.startSec.toFixed(1)}s–{line.endSec.toFixed(1)}s
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Storyboard Panels */}
+                          {scene.storyboards.length > 0 && (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-1">
+                              {scene.storyboards.map((panel) => (
+                                <div
+                                  key={panel.id}
+                                  className="rounded-lg bg-[#12131A] border border-white/8 p-2.5 space-y-1 text-[11px]"
+                                >
+                                  <div className="flex items-center justify-between font-mono text-[10px]">
+                                    <span className="text-[#E11D48] font-bold">
+                                      PANEL #{panel.panelOrder}
+                                    </span>
+                                    <span className="text-gray-400">{panel.shotType}</span>
+                                  </div>
+                                  <p className="text-gray-200">{panel.actionDescription}</p>
+                                  <p className="text-gray-500 text-[10px]">
+                                    {panel.framingNotes}
+                                  </p>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Stage 3 Approval Controls */}
+                <div className="pt-4 border-t border-white/10 space-y-3 text-xs">
+                  <label
+                    htmlFor="stage3-notes"
+                    className="font-semibold text-gray-200 block"
+                  >
+                    {isId
+                      ? "Catatan Keputusan Approval 1 (opsional)"
+                      : "Approval 1 Decision Notes (optional)"}
+                  </label>
+                  <textarea
+                    id="stage3-notes"
+                    rows={2}
+                    maxLength={1500}
+                    value={approvalNotes}
+                    onChange={(e) => setApprovalNotes(e.target.value)}
+                    placeholder={
+                      isId
+                        ? "Tulis alasan persetujuan atau detail revisi..."
+                        : "Write approval comments or revision feedback..."
+                    }
+                    className="w-full rounded-xl bg-[#090A0F] border border-white/12 px-3.5 py-2 text-white placeholder:text-gray-500"
+                  />
+                  <div className="flex flex-wrap gap-2.5">
+                    <button
+                      type="button"
+                      disabled={submittingApproval}
+                      onClick={() => void handleCreativeDecision("approved")}
+                      className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 px-4 py-2.5 text-xs font-bold text-white cursor-pointer"
+                    >
+                      <CheckCircle2 className="h-4 w-4" />
+                      <span>
+                        {isId
+                          ? "Approve Story & Storyboard ($0.00)"
+                          : "Approve Story & Storyboard ($0.00)"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={submittingApproval}
+                      onClick={() => void handleCreativeDecision("revision_requested")}
+                      className="inline-flex items-center gap-2 rounded-xl bg-[#F59E0B]/20 hover:bg-[#F59E0B]/30 border border-[#F59E0B]/40 disabled:opacity-45 px-4 py-2.5 text-xs font-bold text-[#FBBF24] cursor-pointer"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      <span>{isId ? "Minta Revisi" : "Request Revision"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={submittingApproval}
+                      onClick={() => void handleCreativeDecision("rejected")}
+                      className="inline-flex items-center gap-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 disabled:opacity-45 px-4 py-2.5 text-xs font-semibold text-rose-200 cursor-pointer"
+                    >
+                      <XCircle className="h-3.5 w-3.5" />
+                      <span>{isId ? "Tolak Draft" : "Reject Draft"}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* STAGE 4 — CREATIVE BIBLE, ENVIRONMENT CONTINUITY & CHARACTER DESIGN APPROVAL GATE */}
+          <section className="studio-card rounded-2xl p-6 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <UserCheck className="h-4 w-4 text-[#F59E0B]" />
+                <h2 className="text-base font-bold text-white">
+                  {isId
+                    ? "Stage 4 · Creative Bible & Character Design Approval Gate"
+                    : "Stage 4 · Creative Bible & Character Design Approval Gate"}
+                </h2>
+              </div>
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
+                  initialSnapshot.allCharactersApproved
+                    ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+                    : "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/40"
+                }`}
+              >
+                {initialSnapshot.allCharactersApproved
+                  ? isId
+                    ? "Semua Karakter Disetujui & Terkunci"
+                    : "All Characters Approved & Locked"
+                  : isId
+                    ? "Menunggu Approval Karakter Baru"
+                    : "New Character Approval Pending"}
+              </span>
+            </div>
+
+            {/* Official Mascots (Immutable) */}
+            <div className="space-y-2.5">
+              <p className="text-xs font-bold text-gray-200 flex items-center gap-1.5">
+                <Lock className="h-3.5 w-3.5 text-emerald-400" />
+                {isId
+                  ? "Maskot Resmi SHAA Productions (Identitas Permanen & Tidak Dapat Ditimpa LLM)"
+                  : "Official SHAA Productions Mascots (Permanent Identities Protected from LLM Overwrites)"}
+              </p>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 text-xs">
+                {officialMascots.map((m) => (
+                  <div
+                    key={m.id}
+                    className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-2"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-extrabold text-sm text-white flex items-center gap-2">
+                        <span
+                          className="h-2.5 w-2.5 rounded-full inline-block"
+                          style={{ backgroundColor: m.accentColor }}
+                        />
+                        {m.name}
+                      </span>
+                      <span className="text-[10px] font-mono text-emerald-300">
+                        OFFICIAL · LOCKED
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-gray-300">{m.personalitySpec}</p>
+                    <p className="text-[11px] text-gray-500">
+                      {m.hairSpec} · {m.eyeSpec} · {m.outfitSpec}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Series-Scoped New Characters requiring approval */}
+            <div className="space-y-2.5">
+              <p className="text-xs font-bold text-gray-200">
+                {isId
+                  ? `Karakter Baru Khusus Serial (${seriesCharacters.length})`
+                  : `Series-Scoped New Characters (${seriesCharacters.length})`}
+              </p>
+              {seriesCharacters.length === 0 ? (
+                <p className="rounded-xl bg-[#090A0F] border border-white/8 px-4 py-3 text-xs text-gray-400">
+                  {isId
+                    ? "Belum ada karakter tambahan selain Neoz, Vara, dan Yuji. Identitas karakter resmi sudah terkunci."
+                    : "No additional characters beyond Neoz, Vara, and Yuji. Official mascot identities are already locked."}
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                  {seriesCharacters.map((ch) => {
+                    const busy = charBusyId === ch.id;
+                    const locked = ch.designStatus === "approved" && ch.identityLocked;
+                    return (
+                      <div
+                        key={ch.id}
+                        className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-3"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-extrabold text-sm text-white flex items-center gap-2">
+                            <span
+                              className="h-2.5 w-2.5 rounded-full inline-block"
+                              style={{ backgroundColor: ch.accentColor }}
+                            />
+                            {ch.name}
+                            <span className="text-[10px] font-mono uppercase text-gray-400">
+                              ({ch.role})
+                            </span>
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-mono uppercase border ${approvalBadgeClass(
+                              ch.designStatus
+                            )}`}
+                          >
+                            {locked ? "LOCKED" : ch.designStatus}
+                          </span>
+                        </div>
+                        <p className="text-gray-300">{ch.description}</p>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] text-gray-400">
+                          <p>
+                            <strong className="text-gray-300">Face:</strong> {ch.faceSpec}
+                          </p>
+                          <p>
+                            <strong className="text-gray-300">Hair:</strong> {ch.hairSpec}
+                          </p>
+                          <p>
+                            <strong className="text-gray-300">Eyes:</strong> {ch.eyeSpec}
+                          </p>
+                          <p>
+                            <strong className="text-gray-300">Outfit:</strong>{" "}
+                            {ch.outfitSpec}
+                          </p>
+                          <p>
+                            <strong className="text-gray-300">Proportions:</strong>{" "}
+                            {ch.bodyProportions}
+                          </p>
+                          <p>
+                            <strong className="text-gray-300">Personality:</strong>{" "}
+                            {ch.personalitySpec}
+                          </p>
+                        </div>
+                        <input
+                          type="text"
+                          value={charFeedbackById[ch.id] ?? ""}
+                          onChange={(e) =>
+                            setCharFeedbackById((prev) => ({
+                              ...prev,
+                              [ch.id]: e.target.value,
+                            }))
+                          }
+                          placeholder={
+                            isId
+                              ? "Catatan desain karakter (opsional)..."
+                              : "Character design notes (optional)..."
+                          }
+                          className="w-full rounded-lg bg-[#14161D] border border-white/10 px-3 py-1.5 text-[11px] text-white placeholder:text-gray-500"
+                        />
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void handleCharacterDecision(ch.id, ch.name, "approved")
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer"
+                          >
+                            <Lock className="h-3 w-3" />
+                            <span>
+                              {isId ? "Approve & Lock Design" : "Approve & Lock Design"}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void handleCharacterDecision(
+                                ch.id,
+                                ch.name,
+                                "revision_requested"
+                              )
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#F59E0B]/20 hover:bg-[#F59E0B]/30 border border-[#F59E0B]/40 disabled:opacity-45 px-3 py-1.5 text-[11px] font-semibold text-[#FBBF24] cursor-pointer"
+                          >
+                            <span>{isId ? "Revisi Desain" : "Request Revision"}</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Environment Continuity Bible */}
+            {initialSnapshot.environments.length > 0 && (
+              <div className="space-y-2.5 pt-2 border-t border-white/8">
+                <p className="text-xs font-bold text-gray-200 flex items-center gap-1.5">
+                  <MapPin className="h-3.5 w-3.5 text-[#F59E0B]" />
+                  {isId
+                    ? `Environment Continuity Bible (${initialSnapshot.environments.length})`
+                    : `Environment Continuity Bible (${initialSnapshot.environments.length})`}
+                </p>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                  {initialSnapshot.environments.map((env) => (
+                    <div
+                      key={env.id}
+                      className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-1.5 text-[11px]"
+                    >
+                      <p className="font-bold text-sm text-white">{env.name}</p>
+                      <p className="text-gray-300">
+                        <strong className="text-gray-400">Architecture:</strong>{" "}
+                        {env.architectureSpec}
+                      </p>
+                      <p className="text-gray-300">
+                        <strong className="text-gray-400">Layout:</strong>{" "}
+                        {env.layoutSpec}
+                      </p>
+                      <p className="text-gray-400">
+                        <strong>Lighting & Palette:</strong> {env.lightingSpec} ·{" "}
+                        {env.colorPalette}
+                      </p>
+                      <p className="text-gray-500 font-mono text-[10px]">
+                        Camera rule: {env.cameraOrientationRules}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Separated USD/IDR Cost Estimate & CTA to Stage 5 Production Room */}
+            <div className="pt-4 border-t border-white/10 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+              {initialSnapshot.costEstimate ? (
+                <div className="flex flex-wrap items-center gap-4 text-xs font-mono">
+                  <span className="inline-flex items-center gap-1.5 text-gray-300">
+                    <Coins className="h-4 w-4 text-[#F59E0B]" />
+                    USD Primary:{" "}
+                    <strong className="text-white">
+                      {formatUsd(initialSnapshot.costEstimate.usd.subtotalUsd)}
+                    </strong>
+                  </span>
+                  <span className="text-gray-300">
+                    IDR Fallback Ref:{" "}
+                    <strong className="text-[#FBBF24]">
+                      {formatIdr(
+                        initialSnapshot.costEstimate.idr.subtotalWhenFallbackActiveIdr
+                      )}
+                    </strong>
+                  </span>
+                  <span className="text-gray-400">
+                    ({initialSnapshot.costEstimate.clipCount} clips ·{" "}
+                    {initialSnapshot.costEstimate.totalDurationSeconds}s)
+                  </span>
+                </div>
+              ) : (
+                <p className="text-xs text-gray-400">
+                  {isId
+                    ? "Generate cerita di Stage 2 untuk menghitung estimasi klip & biaya terpisah USD/IDR."
+                    : "Generate story in Stage 2 to calculate clip breakdown & separated USD/IDR cost estimate."}
+                </p>
+              )}
+
+              <Link
+                href={`/production?project=${encodeURIComponent(project.id)}`}
+                className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#E11D48] hover:bg-[#F43F5E] px-5 py-2.5 text-xs font-extrabold text-white transition-colors shrink-0"
+              >
+                <Cpu className="h-4 w-4" />
+                <span>
+                  {isId
+                    ? "Lanjut ke Stage 5 Production Room"
+                    : "Continue to Stage 5 Production Room"}
+                </span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Link>
+            </div>
+          </section>
+        </>
+      )}
+    </div>
+  );
+}

@@ -17,8 +17,9 @@
 --   4. New table `public.production_publishing_packages` — Derived Creative Flow metadata &
 --      30-second TikTok teaser spec.
 --   5. Additive columns/constraints on `public.approvals`, `public.production_jobs`
---      (parent/child hierarchy + worker lease/locking + `needs_reconciliation`),
---      `public.video_assets`, `public.audio_assets`, `public.subtitles`, and `public.cost_records`.
+--      (parent/child hierarchy + worker lease/locking + `needs_reconciliation` + `kiosapi_id`),
+--      `public.video_assets`, `public.audio_assets`, `public.subtitles`, `public.cost_records`,
+--      and `public.scripts` (`generation_source`).
 --
 --   - Does NOT touch existing data or previous migrations.
 --   - Reuses existing private Storage buckets: `clips`, `audio`, `subtitles`, `exports`,
@@ -41,6 +42,7 @@ begin
   if to_regclass('public.users') is null
     or to_regclass('public.projects') is null
     or to_regclass('public.episodes') is null
+    or to_regclass('public.scripts') is null
     or to_regclass('public.scenes') is null
     or to_regclass('public.characters') is null
     or to_regclass('public.voice_profiles') is null
@@ -421,6 +423,11 @@ alter table public.production_jobs
       'publishing_package'
     )
   ),
+  drop constraint if exists production_jobs_provider_check,
+  drop constraint if exists chk_production_jobs_provider,
+  add constraint chk_production_jobs_provider check (
+    provider in ('sumopod', 'kiosapi', 'kiosapi_id', 'local_ffmpeg', 'cloud_ffmpeg')
+  ),
   drop constraint if exists chk_production_jobs_clip_index,
   add constraint chk_production_jobs_clip_index check (
     clip_index is null or clip_index >= 1
@@ -494,6 +501,16 @@ alter table public.cost_records
 
 create index if not exists idx_cost_records_production_run_id
   on public.cost_records (production_run_id);
+
+-- 6.7 public.scripts: Explicit generation source provenance (never confuse draft_template with DeepSeek)
+alter table public.scripts
+  add column if not exists generation_source text not null default 'deepseek';
+
+alter table public.scripts
+  drop constraint if exists chk_scripts_generation_source,
+  add constraint chk_scripts_generation_source check (
+    generation_source in ('deepseek', 'draft_template', 'manual')
+  );
 
 -- ============================================================================
 -- 7. INTEGRITY & UPDATED_AT TRIGGERS (SECURITY INVOKER, EMPTY search_path)

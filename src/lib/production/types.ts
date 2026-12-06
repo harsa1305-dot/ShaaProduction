@@ -424,6 +424,16 @@ export interface ProductionRoomSnapshot {
   ffmpegAvailable: boolean;
   ffmpegVersion: string | null;
   ffmpegInstallHint: string;
+  availableProjects: Array<{
+    id: string;
+    title: string;
+    stage: string;
+    episodeNumber: number | null;
+    targetResolution: TargetExportResolution;
+    targetDurationSeconds: number;
+  }>;
+  stage3CreativeApprovalStatus: "pending" | "approved" | "revision_requested" | "rejected";
+  stage4CharactersApproved: boolean;
   project: {
     id: string;
     title: string;

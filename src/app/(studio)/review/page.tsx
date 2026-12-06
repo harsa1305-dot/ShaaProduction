@@ -1,5 +1,6 @@
-import { Clapperboard, ShieldCheck, UserCheck } from "lucide-react";
+import { CreativeReviewClient } from "@/components/CreativeReviewClient";
 import { VoiceAuditionStudio } from "@/components/VoiceAuditionStudio";
+import { loadCreativeReviewSnapshot } from "@/lib/creative/creative-repository";
 import { getServerI18n } from "@/lib/i18n/server";
 import {
   getOwnerStudioSettings,
@@ -7,11 +8,26 @@ import {
 } from "@/lib/supabase/studio-service";
 import { loadVoiceStudioState } from "@/lib/voice/voice-repository";
 
-export default async function CreativeReviewPage() {
-  const owner = await requireOwnerSession();
-  const [settings, voiceSnapshot] = await Promise.all([
+interface CreativeReviewPageProps {
+  searchParams: Promise<{ project?: string }>;
+}
+
+export default async function CreativeReviewPage({
+  searchParams,
+}: CreativeReviewPageProps) {
+  const [owner, resolvedParams] = await Promise.all([
+    requireOwnerSession(),
+    searchParams,
+  ]);
+  const requestedProjectId =
+    typeof resolvedParams.project === "string" && resolvedParams.project.trim().length > 0
+      ? resolvedParams.project.trim()
+      : null;
+
+  const [settings, voiceSnapshot, creativeSnapshot] = await Promise.all([
     getOwnerStudioSettings(owner.id),
     loadVoiceStudioState(owner.id),
+    loadCreativeReviewSnapshot(owner.id, requestedProjectId),
   ]);
   const { lang, t } = await getServerI18n(settings.uiLanguage);
 
@@ -27,47 +43,11 @@ export default async function CreativeReviewPage() {
         <p className="text-sm text-gray-400 max-w-3xl">{t.review.subtitle}</p>
       </header>
 
+      {/* Stage 2–4 Creative Flow: Story Generation, Creative Review, Approval 1 & Creative Bible */}
+      <CreativeReviewClient lang={lang} initialSnapshot={creativeSnapshot} />
+
       {/* Phase 2 Voice Engine: Audition Studio, Voice Identity Bible & NPC Voice Assignment */}
       <VoiceAuditionStudio lang={lang} initialSnapshot={voiceSnapshot} />
-
-      <section className="studio-card rounded-2xl p-6 space-y-3">
-        <div className="flex items-center gap-2.5 text-sm font-bold text-[#F59E0B]">
-          <Clapperboard className="h-4 w-4 text-[#E11D48]" />
-          <span>{t.review.phaseNoticeTitle}</span>
-        </div>
-        <p className="text-xs sm:text-sm text-gray-300 leading-relaxed">
-          {t.review.phaseNoticeBody}
-        </p>
-      </section>
-
-      <section className="space-y-4">
-        <h2 className="text-base font-bold text-white">{t.review.gatesTitle}</h2>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-          <div className="studio-card rounded-2xl p-6 space-y-3">
-            <div className="h-10 w-10 rounded-xl bg-[#E11D48]/15 border border-[#E11D48]/35 flex items-center justify-center text-[#E11D48]">
-              <ShieldCheck className="h-5 w-5" />
-            </div>
-            <h3 className="text-base font-bold text-white">
-              {t.review.gates.approval1Title}
-            </h3>
-            <p className="text-xs sm:text-sm text-gray-400 leading-relaxed">
-              {t.review.gates.approval1Desc}
-            </p>
-          </div>
-
-          <div className="studio-card rounded-2xl p-6 space-y-3">
-            <div className="h-10 w-10 rounded-xl bg-[#F59E0B]/15 border border-[#F59E0B]/35 flex items-center justify-center text-[#F59E0B]">
-              <UserCheck className="h-5 w-5" />
-            </div>
-            <h3 className="text-base font-bold text-white">
-              {t.review.gates.characterTitle}
-            </h3>
-            <p className="text-xs sm:text-sm text-gray-400 leading-relaxed">
-              {t.review.gates.characterDesc}
-            </p>
-          </div>
-        </div>
-      </section>
     </div>
   );
 }
