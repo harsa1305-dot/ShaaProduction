@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { getStudioConfigStatus, PROVIDER_ENDPOINTS } from "@/lib/env";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
 import {
   createKiosApiAdapter,
   createSumopodAdapter,
@@ -16,23 +16,10 @@ import {
  * image generation, or video generation ($0.00 cost).
  */
 export async function POST() {
-  const supabase = await createSupabaseServerClient();
-  if (!supabase) {
-    return NextResponse.json(
-      { error: "Supabase configuration is incomplete." },
-      { status: 503 }
-    );
-  }
+  const auth = await requireVerifiedOwnerApi();
+  if (!auth.ok) return auth.response;
 
-  const { data: userData, error: userErr } = await supabase.auth.getUser();
-  if (userErr || !userData.user) {
-    return NextResponse.json(
-      { error: "Unauthorized — studio owner session required." },
-      { status: 401 }
-    );
-  }
-
-  const ownerId = userData.user.id;
+  const ownerId = auth.ownerId;
   const envStatus = getStudioConfigStatus();
 
   let sumopodResult: SumopodVerificationResult;

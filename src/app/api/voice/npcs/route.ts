@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { ProviderError } from "@/lib/providers";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
 import {
   assertNoClientUserIdOverride,
   type CreateNpcVoiceAssignmentInput,
@@ -11,36 +11,8 @@ import {
   removeNpcVoiceAssignment,
 } from "@/lib/voice/voice-repository";
 
-async function requireAuthenticatedOwner(): Promise<
-  { ok: true; ownerId: string } | { ok: false; response: NextResponse }
-> {
-  const supabase = await createSupabaseServerClient();
-  if (!supabase) {
-    return {
-      ok: false,
-      response: NextResponse.json(
-        { error: "Supabase configuration is incomplete." },
-        { status: 503 }
-      ),
-    };
-  }
-
-  const { data, error } = await supabase.auth.getUser();
-  if (error || !data.user) {
-    return {
-      ok: false,
-      response: NextResponse.json(
-        { error: "Unauthorized — studio owner session required." },
-        { status: 401 }
-      ),
-    };
-  }
-
-  return { ok: true, ownerId: data.user.id };
-}
-
 export async function GET() {
-  const auth = await requireAuthenticatedOwner();
+  const auth = await requireVerifiedOwnerApi();
   if (!auth.ok) return auth.response;
 
   const snapshot = await loadVoiceStudioState(auth.ownerId);
@@ -52,7 +24,7 @@ export async function GET() {
 }
 
 export async function POST(request: NextRequest) {
-  const auth = await requireAuthenticatedOwner();
+  const auth = await requireVerifiedOwnerApi();
   if (!auth.ok) return auth.response;
 
   let body: CreateNpcVoiceAssignmentInput;
@@ -81,7 +53,7 @@ export async function POST(request: NextRequest) {
 }
 
 export async function DELETE(request: NextRequest) {
-  const auth = await requireAuthenticatedOwner();
+  const auth = await requireVerifiedOwnerApi();
   if (!auth.ok) return auth.response;
 
   const id = request.nextUrl.searchParams.get("id");

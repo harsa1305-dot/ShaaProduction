@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { ZodError } from "zod";
 import { ProviderError } from "@/lib/providers";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
 import { assertNoClientUserIdOverride } from "@/lib/voice";
 import { saveAuditionEvaluation } from "@/lib/voice/voice-repository";
 
@@ -9,21 +9,8 @@ export async function PATCH(
   request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const supabase = await createSupabaseServerClient();
-  if (!supabase) {
-    return NextResponse.json(
-      { error: "Supabase configuration is incomplete." },
-      { status: 503 }
-    );
-  }
-
-  const { data: userData, error: userErr } = await supabase.auth.getUser();
-  if (userErr || !userData.user) {
-    return NextResponse.json(
-      { error: "Unauthorized — studio owner session required." },
-      { status: 401 }
-    );
-  }
+  const auth = await requireVerifiedOwnerApi();
+  if (!auth.ok) return auth.response;
 
   const { id } = await context.params;
   if (!id || id.trim().length < 4) {
@@ -39,7 +26,7 @@ export async function PATCH(
 
   try {
     assertNoClientUserIdOverride(body);
-    const result = await saveAuditionEvaluation(userData.user.id, id, body);
+    const result = await saveAuditionEvaluation(auth.ownerId, id, body);
     return NextResponse.json(result);
   } catch (err) {
     if (err instanceof ProviderError) {

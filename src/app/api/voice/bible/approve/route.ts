@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { ProviderError } from "@/lib/providers";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
 import { assertNoClientUserIdOverride } from "@/lib/voice";
 import { approveMascotVoiceInBible } from "@/lib/voice/voice-repository";
 
@@ -16,21 +16,8 @@ const approveRequestSchema = z
   .strict();
 
 export async function POST(request: NextRequest) {
-  const supabase = await createSupabaseServerClient();
-  if (!supabase) {
-    return NextResponse.json(
-      { error: "Supabase configuration is incomplete." },
-      { status: 503 }
-    );
-  }
-
-  const { data: userData, error: userErr } = await supabase.auth.getUser();
-  if (userErr || !userData.user) {
-    return NextResponse.json(
-      { error: "Unauthorized — studio owner session required." },
-      { status: 401 }
-    );
-  }
+  const auth = await requireVerifiedOwnerApi();
+  if (!auth.ok) return auth.response;
 
   let json: unknown;
   try {
@@ -60,7 +47,7 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const result = await approveMascotVoiceInBible(userData.user.id, parsed.data);
+    const result = await approveMascotVoiceInBible(auth.ownerId, parsed.data);
     return NextResponse.json(result);
   } catch (err) {
     if (err instanceof ProviderError) {

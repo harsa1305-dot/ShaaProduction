@@ -165,72 +165,207 @@ export async function checkSupabaseInfrastructure(): Promise<SupabaseInfraHealth
   };
 }
 
+export { requireVerifiedOwnerApi, type VerifiedOwnerApiResult } from "./owner-auth";
+
+export interface OwnerBootstrapResult {
+  migrated: boolean;
+  ownerAllowed: boolean;
+  errorCode: "supabase_unconfigured" | "owner_conflict" | "database_error" | null;
+  errorMessage?: string;
+}
+
+function isPostgresUniqueViolation(err: { code?: unknown; message?: unknown }): boolean {
+  const pgCode = typeof err.code === "string" ? err.code : "";
+  const message = typeof err.message === "string" ? err.message : "";
+  return (
+    pgCode === "23505" ||
+    /duplicate key|unique constraint|idx_users_single_owner/i.test(message)
+  );
+}
+
 /**
  * Ensures the single studio owner exists in `public.users`, has `user_settings`,
  * and has the 3 official mascots (Neoz, Vara, Yuji) + baseline voice_profiles seeded.
- * Safe no-op if Phase 1 SQL migration has not been applied yet.
+ *
+ * Security Guarantees:
+ *   - Uses server-only admin client (`service_role`) exclusively for `public.users` writes
+ *     (never uses the `authenticated` client to INSERT/UPSERT `public.users`).
+ *   - Enforces single-owner isolation both in application logic and via PostgreSQL partial
+ *     unique index `idx_users_single_owner` (treats PostgreSQL error `23505` strictly as
+ *     `owner_conflict`, never as success).
+ *   - Fails CLOSED on any database or configuration error (`ownerAllowed: false`).
+ *   - Explicitly verifies every database operation result.
  */
-export async function bootstrapOwnerStudioData(owner: OwnerProfile): Promise<{
-  migrated: boolean;
-  ownerAllowed: boolean;
-}> {
-  const supabase = await createSupabaseServerClient();
+export async function bootstrapOwnerStudioData(
+  owner: OwnerProfile
+): Promise<OwnerBootstrapResult> {
   const admin = createSupabaseAdminClient();
-  if (!supabase || !admin) {
-    return { migrated: false, ownerAllowed: true };
+  if (!admin) {
+    return {
+      migrated: false,
+      ownerAllowed: false,
+      errorCode: "supabase_unconfigured",
+      errorMessage: "Supabase server admin client is not configured.",
+    };
   }
 
-  // Enforce single-owner isolation using server-only admin check
+  // 1. Check registered owner state via server-only admin client (fail-closed on any DB error)
   const { data: existingOwners, error: ownerCheckError } = await admin
     .from("users")
-    .select("id")
-    .limit(2);
+    .select("id, role, is_active")
+    .limit(5);
 
   if (ownerCheckError) {
-    // Migration likely not applied yet
-    return { migrated: false, ownerAllowed: true };
+    return {
+      migrated: false,
+      ownerAllowed: false,
+      errorCode: "database_error",
+      errorMessage: sanitizeSecrets(ownerCheckError.message),
+    };
   }
 
-  if (existingOwners && existingOwners.length > 0) {
-    const isRegisteredOwner = existingOwners.some((row) => row.id === owner.id);
-    if (!isRegisteredOwner) {
-      return { migrated: true, ownerAllowed: false };
+  const registeredRows = existingOwners ?? [];
+
+  if (registeredRows.length > 1) {
+    return {
+      migrated: true,
+      ownerAllowed: false,
+      errorCode: "owner_conflict",
+      errorMessage: "Multiple owner rows detected in public.users.",
+    };
+  }
+
+  if (registeredRows.length === 1) {
+    const registered = registeredRows[0];
+    if (
+      registered.id !== owner.id ||
+      registered.role !== "owner" ||
+      registered.is_active === false
+    ) {
+      return {
+        migrated: true,
+        ownerAllowed: false,
+        errorCode: "owner_conflict",
+        errorMessage: "Authenticated account does not match the registered single owner.",
+      };
+    }
+
+    // Verified owner re-login: update profile display fields strictly via service_role
+    const { data: updatedOwner, error: updateOwnerError } = await admin
+      .from("users")
+      .update({
+        email: owner.email,
+        display_name: owner.displayName,
+        is_active: true,
+      })
+      .eq("id", owner.id)
+      .eq("role", "owner")
+      .select("id, role")
+      .single();
+
+    if (
+      updateOwnerError ||
+      !updatedOwner ||
+      updatedOwner.id !== owner.id ||
+      updatedOwner.role !== "owner"
+    ) {
+      return {
+        migrated: true,
+        ownerAllowed: false,
+        errorCode: "database_error",
+        errorMessage: sanitizeSecrets(
+          updateOwnerError?.message ?? "Failed to update registered owner profile."
+        ),
+      };
+    }
+  } else {
+    // First-ever owner bootstrap: atomic INSERT via service_role guarded by idx_users_single_owner
+    const { data: insertedOwner, error: insertOwnerError } = await admin
+      .from("users")
+      .insert({
+        id: owner.id,
+        email: owner.email,
+        display_name: owner.displayName,
+        role: "owner",
+        is_active: true,
+      })
+      .select("id, role")
+      .single();
+
+    if (insertOwnerError) {
+      if (isPostgresUniqueViolation(insertOwnerError)) {
+        return {
+          migrated: true,
+          ownerAllowed: false,
+          errorCode: "owner_conflict",
+          errorMessage:
+            "Single-owner constraint violation (PostgreSQL 23505): another owner was registered.",
+        };
+      }
+
+      return {
+        migrated: true,
+        ownerAllowed: false,
+        errorCode: "database_error",
+        errorMessage: sanitizeSecrets(insertOwnerError.message),
+      };
+    }
+
+    if (
+      !insertedOwner ||
+      insertedOwner.id !== owner.id ||
+      insertedOwner.role !== "owner"
+    ) {
+      return {
+        migrated: true,
+        ownerAllowed: false,
+        errorCode: "database_error",
+        errorMessage: "Failed to verify newly provisioned owner profile.",
+      };
     }
   }
 
-  // Upsert owner row via RLS-scoped authenticated client
-  await supabase.from("users").upsert(
-    {
-      id: owner.id,
-      email: owner.email,
-      display_name: owner.displayName,
-      role: "owner",
-      is_active: true,
-    },
-    { onConflict: "id" }
-  );
+  // 2. Ensure default user_settings row via service_role
+  const { error: settingsError } = await admin
+    .from("user_settings")
+    .upsert(
+      {
+        user_id: owner.id,
+      },
+      { onConflict: "user_id", ignoreDuplicates: true }
+    );
 
-  // Ensure default user_settings row
-  await supabase.from("user_settings").upsert(
-    {
-      user_id: owner.id,
-    },
-    { onConflict: "user_id", ignoreDuplicates: true }
-  );
+  if (settingsError) {
+    return {
+      migrated: true,
+      ownerAllowed: false,
+      errorCode: "database_error",
+      errorMessage: sanitizeSecrets(settingsError.message),
+    };
+  }
 
-  // Seed canonical official mascots (Neoz, Vara, Yuji) if missing
-  const { data: existingMascots } = await supabase
+  // 3. Seed canonical official mascots (Neoz, Vara, Yuji) if missing
+  const { data: existingMascots, error: mascotsFetchError } = await admin
     .from("characters")
     .select("id, slug")
     .eq("user_id", owner.id)
     .eq("is_official_mascot", true);
+
+  if (mascotsFetchError) {
+    return {
+      migrated: true,
+      ownerAllowed: false,
+      errorCode: "database_error",
+      errorMessage: sanitizeSecrets(mascotsFetchError.message),
+    };
+  }
 
   const existingSlugs = new Set((existingMascots ?? []).map((m) => m.slug));
 
   for (const mascot of OFFICIAL_MASCOTS) {
     if (existingSlugs.has(mascot.slug)) continue;
 
-    const { data: insertedChar } = await supabase
+    const { data: insertedChar, error: insertCharError } = await admin
       .from("characters")
       .insert({
         user_id: owner.id,
@@ -254,41 +389,93 @@ export async function bootstrapOwnerStudioData(owner: OwnerProfile): Promise<{
       .select("id")
       .single();
 
-    if (insertedChar?.id) {
-      // Seed baseline Voice Identity Bible in both ID and EN as DRAFT/UNLOCKED.
-      // Phase 2 Rule: NEVER auto-lock or auto-approve main mascot Voice IDs;
-      // the owner locks the final Kiosapi.id preset only after listening to live samples.
-      const voiceRows = (["id", "en"] as const).map((language) => ({
-        user_id: owner.id,
-        character_id: insertedChar.id,
-        version: 1,
-        is_locked: false,
-        provider: "minimax_speech",
-        provider_voice_id: null,
-        language,
-        pitch: mascot.voiceBaseline.pitch,
-        timbre: mascot.voiceBaseline.timbre,
-        resonance: mascot.voiceBaseline.resonance,
-        articulation: mascot.voiceBaseline.articulation,
-        tempo: mascot.voiceBaseline.tempo,
-        intonation: mascot.voiceBaseline.intonation,
-        characteristics: mascot.voiceBaseline.characteristics,
-        laugh_style: mascot.voiceBaseline.laughStyle,
-        cry_style: mascot.voiceBaseline.cryStyle,
-        shout_style: mascot.voiceBaseline.shoutStyle,
-        whisper_style: mascot.voiceBaseline.whisperStyle,
-        approved_at: null,
-      }));
+    let mascotCharId: string | null = insertedChar?.id ?? null;
 
-      // Writes to voice_profiles use server-only service_role (admin) because
-      // authenticated clients are strictly read-only (SELECT) on voice_profiles.
-      await admin
-        .from("voice_profiles")
-        .upsert(voiceRows, { onConflict: "character_id,version,language", ignoreDuplicates: true });
+    if (insertCharError) {
+      if (isPostgresUniqueViolation(insertCharError)) {
+        const { data: existingChar, error: refetchCharError } = await admin
+          .from("characters")
+          .select("id")
+          .eq("user_id", owner.id)
+          .eq("slug", mascot.slug)
+          .eq("is_official_mascot", true)
+          .maybeSingle();
+
+        if (refetchCharError || !existingChar?.id) {
+          return {
+            migrated: true,
+            ownerAllowed: false,
+            errorCode: "database_error",
+            errorMessage: sanitizeSecrets(
+              refetchCharError?.message ?? `Failed to load mascot '${mascot.slug}'.`
+            ),
+          };
+        }
+        mascotCharId = existingChar.id;
+      } else {
+        return {
+          migrated: true,
+          ownerAllowed: false,
+          errorCode: "database_error",
+          errorMessage: sanitizeSecrets(insertCharError.message),
+        };
+      }
+    }
+
+    if (!mascotCharId) {
+      return {
+        migrated: true,
+        ownerAllowed: false,
+        errorCode: "database_error",
+        errorMessage: `Missing character ID after seeding mascot '${mascot.slug}'.`,
+      };
+    }
+
+    // Seed baseline Voice Identity Bible in both ID and EN as DRAFT/UNLOCKED.
+    // Phase 2 Rule: NEVER auto-lock or auto-approve main mascot Voice IDs;
+    // the owner locks the final Kiosapi.id preset only after listening to live samples.
+    const voiceRows = (["id", "en"] as const).map((language) => ({
+      user_id: owner.id,
+      character_id: mascotCharId,
+      version: 1,
+      is_locked: false,
+      provider: "minimax_speech",
+      provider_voice_id: null,
+      language,
+      pitch: mascot.voiceBaseline.pitch,
+      timbre: mascot.voiceBaseline.timbre,
+      resonance: mascot.voiceBaseline.resonance,
+      articulation: mascot.voiceBaseline.articulation,
+      tempo: mascot.voiceBaseline.tempo,
+      intonation: mascot.voiceBaseline.intonation,
+      characteristics: mascot.voiceBaseline.characteristics,
+      laugh_style: mascot.voiceBaseline.laughStyle,
+      cry_style: mascot.voiceBaseline.cryStyle,
+      shout_style: mascot.voiceBaseline.shoutStyle,
+      whisper_style: mascot.voiceBaseline.whisperStyle,
+      approved_at: null,
+    }));
+
+    // Writes to voice_profiles use server-only service_role (admin) because
+    // authenticated clients are strictly read-only (SELECT) on voice_profiles.
+    const { error: voiceProfileError } = await admin
+      .from("voice_profiles")
+      .upsert(voiceRows, {
+        onConflict: "character_id,version,language",
+        ignoreDuplicates: true,
+      });
+
+    if (voiceProfileError) {
+      return {
+        migrated: true,
+        ownerAllowed: false,
+        errorCode: "database_error",
+        errorMessage: sanitizeSecrets(voiceProfileError.message),
+      };
     }
   }
 
-  return { migrated: true, ownerAllowed: true };
+  return { migrated: true, ownerAllowed: true, errorCode: null };
 }
 
 export async function getOwnerStudioSettings(

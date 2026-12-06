@@ -14,6 +14,7 @@ const MASCOT_CHAR_UUID = "33333333-3333-4333-8333-333333333333";
 
 interface MockDbState {
   sessionUserId: string | null;
+  users: Array<Record<string, unknown>>;
   auditions: Map<string, Record<string, unknown>>;
   playbackSessions: Map<string, Record<string, unknown>>;
   voiceProfiles: Array<Record<string, unknown>>;
@@ -26,6 +27,7 @@ interface MockDbState {
 
 const state: MockDbState = {
   sessionUserId: OWNER_UUID,
+  users: [],
   auditions: new Map(),
   playbackSessions: new Map(),
   voiceProfiles: [],
@@ -45,6 +47,7 @@ function makeQueryBuilder(table: string, role: "authenticated" | "service_role")
   let limitCount: number | null = null;
 
   const getRows = (): Array<Record<string, unknown>> => {
+    if (table === "users") return state.users;
     if (table === "voice_auditions") return Array.from(state.auditions.values());
     if (table === "voice_audition_playback_sessions") {
       return Array.from(state.playbackSessions.values());
@@ -320,6 +323,15 @@ import { POST as postNpc } from "@/app/api/voice/npcs/route";
 describe("Final Security Hardening — Full-Row Voice Version Protection & Server-Verified Playback Sessions", () => {
   beforeEach(() => {
     state.sessionUserId = OWNER_UUID;
+    state.users = [
+      {
+        id: OWNER_UUID,
+        email: "owner@shaa.studio",
+        display_name: "SHAA Studio Owner",
+        role: "owner",
+        is_active: true,
+      },
+    ];
     state.auditions.clear();
     state.playbackSessions.clear();
     state.voiceProfiles = [];

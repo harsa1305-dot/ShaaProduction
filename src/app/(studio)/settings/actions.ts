@@ -43,7 +43,25 @@ export async function updateStudioSettingsAction(
     return { ok: false, message: "Invalid settings input." };
   }
 
-  // Always update fast UI language cookie (strictly UI only; never alters project dialogue_language)
+  const supabase = await createSupabaseServerClient();
+  if (!supabase) {
+    return { ok: false, message: "Supabase client is not configured." };
+  }
+
+  const bootstrap = await bootstrapOwnerStudioData(owner);
+  if (!bootstrap.ownerAllowed) {
+    await supabase.auth.signOut();
+    return {
+      ok: false,
+      message:
+        bootstrap.errorCode === "owner_conflict"
+          ? "Access denied: authenticated account is not the registered studio owner."
+          : "Unable to verify studio owner profile. Settings update rejected.",
+    };
+  }
+
+  // Update fast UI language cookie ONLY after owner verification succeeds
+  // (strictly UI only; never alters project dialogue_language)
   const cookieStore = await cookies();
   cookieStore.set(UI_LANG_COOKIE, parsed.data.uiLanguage, {
     path: "/",
@@ -52,32 +70,27 @@ export async function updateStudioSettingsAction(
     maxAge: 60 * 60 * 24 * 365,
   });
 
-  const supabase = await createSupabaseServerClient();
-  if (supabase) {
-    await bootstrapOwnerStudioData(owner);
-    const { error } = await supabase.from("user_settings").upsert(
-      {
-        user_id: owner.id,
-        ui_language: parsed.data.uiLanguage,
-        default_video_language: parsed.data.defaultVideoLanguage,
-        default_resolution: parsed.data.defaultResolution,
-        default_aspect_ratio: parsed.data.defaultAspectRatio,
-        default_presenter_slug: parsed.data.defaultPresenterSlug,
-        render_worker_mode: parsed.data.renderWorkerMode,
-      },
-      { onConflict: "user_id" }
-    );
+  const { error } = await supabase.from("user_settings").upsert(
+    {
+      user_id: owner.id,
+      ui_language: parsed.data.uiLanguage,
+      default_video_language: parsed.data.defaultVideoLanguage,
+      default_resolution: parsed.data.defaultResolution,
+      default_aspect_ratio: parsed.data.defaultAspectRatio,
+      default_presenter_slug: parsed.data.defaultPresenterSlug,
+      render_worker_mode: parsed.data.renderWorkerMode,
+    },
+    { onConflict: "user_id" }
+  );
 
-    if (error) {
-      revalidatePath("/", "layout");
-      return {
-        ok: true,
-        message:
-          parsed.data.uiLanguage === "en"
-            ? "UI language updated locally. Run the Phase 1 SQL migration to persist studio defaults in Supabase."
-            : "Bahasa antarmuka diperbarui di cookie lokal. Jalankan migrasi SQL Phase 1 untuk menyimpan preferensi ke Supabase.",
-      };
-    }
+  if (error) {
+    return {
+      ok: false,
+      message:
+        parsed.data.uiLanguage === "en"
+          ? "Failed to save studio settings to Supabase."
+          : "Gagal menyimpan pengaturan studio ke Supabase.",
+    };
   }
 
   revalidatePath("/", "layout");
@@ -124,6 +137,16 @@ export async function uploadMascotReferenceAction(
   }
 
   const bootstrap = await bootstrapOwnerStudioData(owner);
+  if (!bootstrap.ownerAllowed) {
+    await supabase.auth.signOut();
+    return {
+      ok: false,
+      message:
+        bootstrap.errorCode === "owner_conflict"
+          ? "Access denied: authenticated account is not the registered studio owner."
+          : "Unable to verify studio owner profile. Mascot upload rejected.",
+    };
+  }
   if (!bootstrap.migrated) {
     return {
       ok: false,

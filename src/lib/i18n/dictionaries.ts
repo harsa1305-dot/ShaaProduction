@@ -31,6 +31,7 @@ export interface StudioDictionary {
     supabaseMissingBody: string;
     invalidCredentials: string;
     ownerMismatch: string;
+    bootstrapFailed: string;
     languageToggleLabel: string;
   };
   common: {
@@ -177,8 +178,8 @@ export const DICTIONARIES: Record<UiLanguage, StudioDictionary> = {
     login: {
       title: "Masuk ke Studio",
       subtitle: "Akses pribadi khusus pemilik SHAA Productions.",
-      emailLabel: "Email Pemilik Studio",
-      emailPlaceholder: "owner@shaaproductions.studio",
+      emailLabel: "Username atau Email Pemilik Studio",
+      emailPlaceholder: "ShaaProduction",
       passwordLabel: "Kata Sandi",
       passwordPlaceholder: "Masukkan kata sandi akun Supabase Anda",
       submit: "Masuk ke Studio",
@@ -188,8 +189,10 @@ export const DICTIONARIES: Record<UiLanguage, StudioDictionary> = {
       supabaseMissingTitle: "Konfigurasi Supabase Belum Lengkap",
       supabaseMissingBody:
         "Pastikan SUPABASE_URL dan SUPABASE_PUBLISHABLE_KEY terisi dengan benar pada .env.local sebelum masuk.",
-      invalidCredentials: "Email atau kata sandi tidak valid. Periksa kembali kredensial Supabase Auth Anda.",
+      invalidCredentials: "Username, email, atau kata sandi tidak valid. Periksa kembali kredensial akun pemilik Anda.",
       ownerMismatch: "Akses ditolak: akun ini bukan pemilik terdaftar studio pribadi ini.",
+      bootstrapFailed:
+        "Verifikasi profil pemilik gagal karena gangguan database. Akses ditolak demi keamanan.",
       languageToggleLabel: "Bahasa Antarmuka",
     },
     common: {
@@ -362,8 +365,8 @@ export const DICTIONARIES: Record<UiLanguage, StudioDictionary> = {
     login: {
       title: "Studio Sign In",
       subtitle: "Private owner-only access to SHAA Productions.",
-      emailLabel: "Studio Owner Email",
-      emailPlaceholder: "owner@shaaproductions.studio",
+      emailLabel: "Studio Owner Username or Email",
+      emailPlaceholder: "ShaaProduction",
       passwordLabel: "Password",
       passwordPlaceholder: "Enter your Supabase Auth password",
       submit: "Enter Studio",
@@ -373,8 +376,10 @@ export const DICTIONARIES: Record<UiLanguage, StudioDictionary> = {
       supabaseMissingTitle: "Supabase Configuration Incomplete",
       supabaseMissingBody:
         "Ensure SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY are set properly in .env.local before signing in.",
-      invalidCredentials: "Invalid email or password. Please verify your Supabase Auth credentials.",
+      invalidCredentials: "Invalid username, email, or password. Please verify your Supabase Auth credentials.",
       ownerMismatch: "Access denied: this account is not the registered single owner of this private studio.",
+      bootstrapFailed:
+        "Owner profile verification failed due to a database error. Access denied for security.",
       languageToggleLabel: "Interface Language",
     },
     common: {

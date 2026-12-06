@@ -34,7 +34,11 @@ export function LoginForm({
 
   const effectiveError =
     state.error ??
-    (initialError === "owner_mismatch" ? "owner_mismatch" : null);
+    (initialError === "owner_mismatch"
+      ? "owner_mismatch"
+      : initialError === "bootstrap_failed"
+        ? "bootstrap_failed"
+        : null);
 
   const handleLanguageChange = (nextLang: UiLanguage) => {
     startLangTransition(async () => {
@@ -110,9 +114,11 @@ export function LoginForm({
           >
             {effectiveError === "owner_mismatch"
               ? dict.login.ownerMismatch
-              : effectiveError === "supabase_unconfigured"
-                ? dict.login.supabaseMissingBody
-                : dict.login.invalidCredentials}
+              : effectiveError === "bootstrap_failed"
+                ? dict.login.bootstrapFailed
+                : effectiveError === "supabase_unconfigured"
+                  ? dict.login.supabaseMissingBody
+                  : dict.login.invalidCredentials}
           </div>
         )}
 
@@ -121,17 +127,18 @@ export function LoginForm({
 
           <div className="space-y-1.5">
             <label
-              htmlFor="email"
+              htmlFor="identifier"
               className="block text-xs font-semibold text-gray-300"
             >
               {dict.login.emailLabel}
             </label>
             <input
-              id="email"
-              name="email"
-              type="email"
+              id="identifier"
+              name="identifier"
+              type="text"
               required
-              autoComplete="email"
+              minLength={3}
+              autoComplete="username"
               placeholder={dict.login.emailPlaceholder}
               className="w-full rounded-xl bg-[#090A0F] border border-white/12 px-4 py-3 text-sm text-white placeholder:text-gray-500 focus:outline-none focus:border-[#E11D48] focus:ring-1 focus:ring-[#E11D48] transition-colors"
             />

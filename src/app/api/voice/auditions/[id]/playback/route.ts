@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { ProviderError } from "@/lib/providers";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
 import { assertNoClientUserIdOverride } from "@/lib/voice";
 import { createAuditionPlaybackSession } from "@/lib/voice/voice-repository";
 
@@ -18,21 +18,8 @@ export async function POST(
   request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const supabase = await createSupabaseServerClient();
-  if (!supabase) {
-    return NextResponse.json(
-      { error: "Supabase configuration is incomplete." },
-      { status: 503, headers: SECURITY_HEADERS }
-    );
-  }
-
-  const { data: userData, error: userErr } = await supabase.auth.getUser();
-  if (userErr || !userData.user) {
-    return NextResponse.json(
-      { error: "Unauthorized — studio owner session required." },
-      { status: 401, headers: SECURITY_HEADERS }
-    );
-  }
+  const auth = await requireVerifiedOwnerApi({ headers: SECURITY_HEADERS });
+  if (!auth.ok) return auth.response;
 
   const { id } = await context.params;
   if (!id || id.trim().length < 4) {
@@ -61,7 +48,7 @@ export async function POST(
   }
 
   try {
-    const session = await createAuditionPlaybackSession(userData.user.id, id);
+    const session = await createAuditionPlaybackSession(auth.ownerId, id);
     return NextResponse.json(session, { status: 201, headers: SECURITY_HEADERS });
   } catch (err) {
     if (err instanceof ProviderError) {

@@ -4,17 +4,23 @@ import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { resolveOwnerLoginEmail } from "@/lib/supabase/owner-auth";
 import { bootstrapOwnerStudioData } from "@/lib/supabase/studio-service";
 import { normalizeUiLanguage, UI_LANG_COOKIE, type UiLanguage } from "@/lib/i18n/types";
 
 const loginSchema = z.object({
-  email: z.string().trim().email(),
+  identifier: z.string().trim().min(3).max(254),
   password: z.string().min(6),
   next: z.string().optional(),
 });
 
 export interface LoginActionState {
-  error: "invalid_credentials" | "supabase_unconfigured" | "owner_mismatch" | null;
+  error:
+    | "invalid_credentials"
+    | "supabase_unconfigured"
+    | "owner_mismatch"
+    | "bootstrap_failed"
+    | null;
 }
 
 export async function signInOwnerAction(
@@ -26,8 +32,9 @@ export async function signInOwnerAction(
     return { error: "supabase_unconfigured" };
   }
 
+  const rawIdentifier = formData.get("identifier") ?? formData.get("email");
   const parsed = loginSchema.safeParse({
-    email: formData.get("email"),
+    identifier: rawIdentifier,
     password: formData.get("password"),
     next: formData.get("next") || undefined,
   });
@@ -36,13 +43,36 @@ export async function signInOwnerAction(
     return { error: "invalid_credentials" };
   }
 
+  const resolved = await resolveOwnerLoginEmail(parsed.data.identifier);
+  if (!resolved.ok) {
+    if (resolved.reason === "supabase_unconfigured") {
+      return { error: "supabase_unconfigured" };
+    }
+    if (resolved.reason === "owner_conflict") {
+      return { error: "owner_mismatch" };
+    }
+    if (resolved.reason === "database_error") {
+      return { error: "bootstrap_failed" };
+    }
+    return { error: "invalid_credentials" };
+  }
+
   const { data, error } = await supabase.auth.signInWithPassword({
-    email: parsed.data.email,
+    email: resolved.email,
     password: parsed.data.password,
   });
 
   if (error || !data.user || !data.user.email) {
     return { error: "invalid_credentials" };
+  }
+
+  if (
+    resolved.resolvedFromAlias &&
+    resolved.expectedAuthUserId &&
+    data.user.id !== resolved.expectedAuthUserId
+  ) {
+    await supabase.auth.signOut();
+    return { error: "owner_mismatch" };
   }
 
   const bootstrap = await bootstrapOwnerStudioData({
@@ -57,6 +87,12 @@ export async function signInOwnerAction(
 
   if (!bootstrap.ownerAllowed) {
     await supabase.auth.signOut();
+    if (bootstrap.errorCode === "supabase_unconfigured") {
+      return { error: "supabase_unconfigured" };
+    }
+    if (bootstrap.errorCode === "database_error") {
+      return { error: "bootstrap_failed" };
+    }
     return { error: "owner_mismatch" };
   }
 

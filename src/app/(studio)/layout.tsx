@@ -22,7 +22,9 @@ export default async function StudioProtectedLayout({
     if (supabase) {
       await supabase.auth.signOut();
     }
-    redirect("/login?error=owner_mismatch");
+    const errParam =
+      bootstrap.errorCode === "owner_conflict" ? "owner_mismatch" : "bootstrap_failed";
+    redirect(`/login?error=${errParam}`);
   }
 
   const settings = await getOwnerStudioSettings(owner.id);
