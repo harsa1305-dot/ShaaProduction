@@ -1,0 +1,1321 @@
+"use client";
+
+import { startTransition, useRef, useState } from "react";
+import Link from "next/link";
+import {
+  AlertTriangle,
+  Archive,
+  CheckCircle2,
+  ClipboardCheck,
+  Coins,
+  Copy,
+  Cpu,
+  Download,
+  Film,
+  Layers,
+  Lock,
+  Mic,
+  Pause,
+  Play,
+  RotateCcw,
+  Share2,
+  ShieldCheck,
+  Sparkles,
+  Subtitles,
+  Terminal,
+  Video,
+  XCircle,
+} from "lucide-react";
+import type { UiLanguage } from "@/lib/i18n/types";
+import type {
+  ProductionApprovalRecord,
+  ProductionJobState,
+  ProductionRoomSnapshot,
+  ProductionTimelineRecord,
+} from "@/lib/production/types";
+import { TimelineEditor } from "./TimelineEditor";
+
+interface ProductionRoomClientProps {
+  lang: UiLanguage;
+  initialSnapshot: ProductionRoomSnapshot;
+}
+
+type ActiveTab = "plan" | "orchestrator" | "timeline" | "player";
+
+function formatUsd(n: number): string {
+  return `$${n.toFixed(4)}`;
+}
+
+function formatIdr(n: number): string {
+  return `Rp ${Math.round(n).toLocaleString("id-ID")}`;
+}
+
+function statusPillClasses(status: ProductionJobState): string {
+  switch (status) {
+    case "completed":
+      return "bg-emerald-500/15 text-emerald-300 border-emerald-500/35";
+    case "processing":
+      return "bg-sky-500/15 text-sky-300 border-sky-500/35";
+    case "retrying":
+    case "needs_reconciliation":
+      return "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/40";
+    case "failed":
+      return "bg-rose-500/15 text-rose-300 border-rose-500/40";
+    default:
+      return "bg-white/[0.05] text-gray-300 border-white/12";
+  }
+}
+
+export function ProductionRoomClient({
+  lang,
+  initialSnapshot,
+}: ProductionRoomClientProps) {
+  const isId = lang === "id";
+  const [snapshot, setSnapshot] = useState<ProductionRoomSnapshot>(initialSnapshot);
+  const [activeTab, setActiveTab] = useState<ActiveTab>("plan");
+
+  // Stage 5 — 5-Checkpoint Production Approval Gate state
+  const [gateCreative, setGateCreative] = useState(
+    Boolean(initialSnapshot.approval?.creativeApproved)
+  );
+  const [gateCharacter, setGateCharacter] = useState(
+    Boolean(initialSnapshot.approval?.characterDesignApproved)
+  );
+  const [gateVoice, setGateVoice] = useState(
+    Boolean(initialSnapshot.approval?.voiceAssignmentApproved)
+  );
+  const [gatePlan, setGatePlan] = useState(
+    Boolean(initialSnapshot.approval?.productionPlanApproved)
+  );
+  const [gateCost, setGateCost] = useState(
+    Boolean(initialSnapshot.approval?.costEstimateApproved)
+  );
+  const [feedbackNotes, setFeedbackNotes] = useState(
+    initialSnapshot.approval?.feedbackNotes ?? ""
+  );
+  const [submittingApproval, setSubmittingApproval] = useState(false);
+  const [creatingPlan, setCreatingPlan] = useState(false);
+  const [actionBanner, setActionBanner] = useState<{
+    tone: "ok" | "warn" | "err";
+    text: string;
+  } | null>(null);
+
+  // Stage 7 — Private signed URL video player state
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [signedVideoUrl, setSignedVideoUrl] = useState<string | null>(null);
+  const [signedExpiresAt, setSignedExpiresAt] = useState<string | null>(null);
+  const [loadingSignedUrl, setLoadingSignedUrl] = useState(false);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [videoProgressPct, setVideoProgressPct] = useState(0);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const allFiveChecked =
+    gateCreative && gateCharacter && gateVoice && gatePlan && gateCost;
+  const isApprovedPersisted = snapshot.approval?.status === "approved";
+
+  const copyText = async (key: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey(null), 1800);
+    } catch {
+      // Clipboard blocked in non-HTTPS context
+    }
+  };
+
+  const handleSaveApproval = async () => {
+    if (!snapshot.project || !allFiveChecked) return;
+    setSubmittingApproval(true);
+    setActionBanner(null);
+    try {
+      const res = await fetch("/api/production/approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          projectId: snapshot.project.id,
+          productionRunId: snapshot.activeRun?.id ?? null,
+          creativeApproved: gateCreative,
+          characterDesignApproved: gateCharacter,
+          voiceAssignmentApproved: gateVoice,
+          productionPlanApproved: gatePlan,
+          costEstimateApproved: gateCost,
+          estimatedCostUsd: snapshot.estimate?.usd.subtotalUsd ?? 0,
+          estimatedCostIdr:
+            snapshot.activeVideoProvider === "kiosapi_id"
+              ? (snapshot.estimate?.idr.subtotalWhenFallbackActiveIdr ?? 0)
+              : (snapshot.estimate?.idr.subtotalWhenPrimaryActiveIdr ?? 0),
+          feedbackNotes,
+        }),
+      });
+      const data = (await res.json()) as {
+        approved?: boolean;
+        approval?: ProductionApprovalRecord;
+        error?: string;
+      };
+      if (res.ok && data.approved && data.approval) {
+        setSnapshot((prev) => ({ ...prev, approval: data.approval! }));
+        setActionBanner({
+          tone: "ok",
+          text: isId
+            ? "Stage 5 Production Approval berhasil disimpan persisten di Supabase. Paid generation tetap terkunci OFF ($0.00 / Rp 0)."
+            : "Stage 5 Production Approval saved persistently to Supabase. Paid generation remains locked OFF ($0.00 / Rp 0).",
+        });
+      } else {
+        setActionBanner({
+          tone: "err",
+          text: data.error ?? "Failed to save Stage 5 approval.",
+        });
+      }
+    } catch (err) {
+      setActionBanner({
+        tone: "err",
+        text: err instanceof Error ? err.message : "Network error.",
+      });
+    } finally {
+      setSubmittingApproval(false);
+    }
+  };
+
+  const handleCreatePersistentPlan = async () => {
+    if (!snapshot.project) return;
+    setCreatingPlan(true);
+    setActionBanner(null);
+    try {
+      const res = await fetch("/api/production/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          projectId: snapshot.project.id,
+          mode: "plan_only",
+          audioMode: "minimax_h3_native",
+        }),
+      });
+      const data = (await res.json()) as {
+        run?: ProductionRoomSnapshot["activeRun"];
+        clips?: ProductionRoomSnapshot["clips"];
+        timeline?: ProductionTimelineRecord;
+        error?: string;
+      };
+      if (res.ok && data.run) {
+        setSnapshot((prev) => ({
+          ...prev,
+          activeRun: data.run!,
+          clips: data.clips ?? prev.clips,
+          timeline: data.timeline ?? prev.timeline,
+        }));
+        setActionBanner({
+          tone: "ok",
+          text: isId
+            ? "Rencana produksi & klip 4–12s berhasil disimpan ke Supabase ($0.00 / Rp 0). Tidak ada panggilan API berbayar."
+            : "Production run & 4–12s clip plan saved to Supabase ($0.00 / Rp 0). Zero paid API calls invoked.",
+        });
+        startTransition(() => setActiveTab("orchestrator"));
+      } else {
+        setActionBanner({
+          tone: "warn",
+          text: data.error ?? "Unable to create persistent plan.",
+        });
+      }
+    } catch (err) {
+      setActionBanner({
+        tone: "err",
+        text: err instanceof Error ? err.message : "Network error.",
+      });
+    } finally {
+      setCreatingPlan(false);
+    }
+  };
+
+  const handleLoadSignedVideo = async (download = false) => {
+    if (!snapshot.finalVideoAsset) return;
+    setLoadingSignedUrl(true);
+    try {
+      const query = download ? "?download=1&ttl=300" : "?ttl=300";
+      const res = await fetch(
+        `/api/production/assets/${encodeURIComponent(snapshot.finalVideoAsset.id)}/url${query}`,
+        { headers: { Accept: "application/json" } }
+      );
+      const data = (await res.json()) as {
+        signedUrl?: string;
+        expiresAt?: string;
+        error?: string;
+      };
+      if (res.ok && data.signedUrl) {
+        if (download) {
+          window.open(data.signedUrl, "_blank", "noopener,noreferrer");
+        } else {
+          setSignedVideoUrl(data.signedUrl);
+          setSignedExpiresAt(data.expiresAt ?? null);
+        }
+      } else {
+        setActionBanner({
+          tone: "err",
+          text: data.error ?? "Failed to issue private signed URL.",
+        });
+      }
+    } catch (err) {
+      setActionBanner({
+        tone: "err",
+        text: err instanceof Error ? err.message : "Network error.",
+      });
+    } finally {
+      setLoadingSignedUrl(false);
+    }
+  };
+
+  const tabs: Array<{ id: ActiveTab; label: string; icon: typeof ClipboardCheck }> = [
+    {
+      id: "plan",
+      label: isId ? "Stage 5 · Plan & Approval" : "Stage 5 · Plan & Approval",
+      icon: ClipboardCheck,
+    },
+    {
+      id: "orchestrator",
+      label: isId ? "Stage 6 · Orchestrator & Klip" : "Stage 6 · Orchestrator & Clips",
+      icon: Cpu,
+    },
+    {
+      id: "timeline",
+      label: isId ? "Timeline Editor" : "Timeline Editor",
+      icon: Layers,
+    },
+    {
+      id: "player",
+      label: isId ? "Stage 7 · Player & Publishing" : "Stage 7 · Player & Publishing",
+      icon: Video,
+    },
+  ];
+
+  return (
+    <div className="space-y-6">
+      {/* Global Safety & Pipeline Status Strip */}
+      <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
+        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/[0.04] border border-white/10 text-gray-200">
+          <ShieldCheck className="h-3.5 w-3.5 text-[#F59E0B]" />
+          Paid Video Gen: OFF
+        </span>
+        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/[0.04] border border-white/10 text-gray-200">
+          <Mic className="h-3.5 w-3.5 text-[#F59E0B]" />
+          Paid Voice Gen: OFF
+        </span>
+        <span
+          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border ${
+            snapshot.activeVideoProvider === "kiosapi_id"
+              ? "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/35"
+              : "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+          }`}
+        >
+          <Film className="h-3.5 w-3.5" />
+          {snapshot.activeVideoProvider === "kiosapi_id"
+            ? "Active: Kiosapi.id (IDR Fallback)"
+            : "Active: KiosAPI.com (USD Primary)"}
+        </span>
+        <span
+          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border ${
+            snapshot.ffmpegAvailable
+              ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+              : "bg-white/[0.04] text-gray-300 border-white/12"
+          }`}
+        >
+          <Terminal className="h-3.5 w-3.5" />
+          {snapshot.ffmpegAvailable
+            ? "Local FFmpeg: Ready"
+            : isId
+              ? "Local FFmpeg: Belum Terpasang"
+              : "Local FFmpeg: Not Installed"}
+        </span>
+      </div>
+
+      {/* Pending Phase 4 Migration Banner (graceful degradation) */}
+      {!snapshot.phase4TablesReady && (
+        <div className="rounded-xl bg-[#F59E0B]/10 border border-[#F59E0B]/30 px-4 py-3 text-xs text-[#FBBF24] leading-relaxed flex items-start gap-2.5">
+          <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+          <span>
+            {isId
+              ? "Migrasi SQL Phase 4 (`supabase/migrations/20261206000006_phase4_anime_production.sql`) belum dijalankan di Supabase. Halaman tetap berjalan aman dalam mode baca/pratinjau tanpa error."
+              : "Phase 4 SQL migration (`supabase/migrations/20261206000006_phase4_anime_production.sql`) has not been applied in Supabase yet. Displaying safe read-only preview mode."}
+          </span>
+        </div>
+      )}
+
+      {actionBanner && (
+        <div
+          role="status"
+          className={`rounded-xl px-4 py-3 text-xs flex items-start gap-2 border ${
+            actionBanner.tone === "ok"
+              ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-200"
+              : actionBanner.tone === "warn"
+                ? "bg-[#F59E0B]/15 border-[#F59E0B]/35 text-[#FBBF24]"
+                : "bg-rose-500/15 border-rose-500/40 text-rose-200"
+          }`}
+        >
+          {actionBanner.tone === "ok" ? (
+            <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+          ) : actionBanner.tone === "warn" ? (
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+          ) : (
+            <XCircle className="h-4 w-4 shrink-0 mt-0.5" />
+          )}
+          <span>{actionBanner.text}</span>
+        </div>
+      )}
+
+      {/* Stage Navigation Tabs */}
+      <nav
+        aria-label="Production stages"
+        className="flex flex-wrap gap-2 border-b border-white/10 pb-3"
+      >
+        {tabs.map((tab) => {
+          const Icon = tab.icon;
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => startTransition(() => setActiveTab(tab.id))}
+              className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold border transition-colors cursor-pointer ${
+                active
+                  ? "bg-[#E11D48] text-white border-[#E11D48]"
+                  : "bg-[#14161D] text-gray-300 border-white/10 hover:text-white hover:border-white/25"
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              <span>{tab.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* ===================================================================== */}
+      {/* TAB 1: STAGE 5 — PRODUCTION PLANNING & 5-CHECKPOINT APPROVAL GATE     */}
+      {/* ===================================================================== */}
+      {activeTab === "plan" && (
+        <div className="space-y-6">
+          {/* Project & Episode Summary */}
+          <section className="studio-card rounded-2xl p-6 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+              <div>
+                <p className="text-[11px] uppercase tracking-wider text-[#F59E0B] font-semibold">
+                  {isId ? "Proyek & Episode Aktif" : "Active Project & Episode"}
+                </p>
+                <h2 className="text-xl font-extrabold text-white mt-0.5">
+                  {snapshot.project
+                    ? `${snapshot.project.title}${
+                        snapshot.project.episodeNumber
+                          ? ` · EP ${String(snapshot.project.episodeNumber).padStart(2, "0")}`
+                          : ""
+                      }`
+                    : isId
+                      ? "Belum Ada Proyek Anime di Database"
+                      : "No Anime Project Created Yet"}
+                </h2>
+                <p className="text-xs text-gray-400 mt-1 max-w-3xl leading-relaxed">
+                  {snapshot.project
+                    ? snapshot.project.storySummary || "—"
+                    : isId
+                      ? "Selesaikan Stage 1–4 pada halaman Create New Anime dan Creative Review untuk memuat judul episode, ringkasan cerita, storyboard, dan pembagian klip 4–12 detik."
+                      : "Complete Stages 1–4 in Create New Anime and Creative Review to populate episode title, story summary, storyboards, and 4–12s clips."}
+                </p>
+              </div>
+              {!snapshot.project && (
+                <Link
+                  href="/create"
+                  className="inline-flex items-center gap-2 rounded-xl bg-[#E11D48] hover:bg-[#F43F5E] px-4 py-2 text-xs font-bold text-white shrink-0"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>{isId ? "Ke Create New Anime" : "Go to Create New Anime"}</span>
+                </Link>
+              )}
+            </div>
+
+            {snapshot.project && (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                <div className="rounded-xl bg-[#090A0F] border border-white/8 p-3">
+                  <span className="text-[10px] text-gray-400 block">
+                    {isId ? "Target Resolusi" : "Export Resolution"}
+                  </span>
+                  <span className="font-mono font-bold text-white">
+                    {snapshot.project.targetResolution} · 24 FPS
+                  </span>
+                  <span className="text-[10px] text-gray-500 block mt-0.5">
+                    {snapshot.project.targetResolution === "1080p"
+                      ? "2K → 1080p downscale"
+                      : "768P → 720p downscale"}
+                  </span>
+                </div>
+                <div className="rounded-xl bg-[#090A0F] border border-white/8 p-3">
+                  <span className="text-[10px] text-gray-400 block">Aspect Ratio</span>
+                  <span className="font-mono font-bold text-white">
+                    {snapshot.project.aspectRatio}
+                  </span>
+                </div>
+                <div className="rounded-xl bg-[#090A0F] border border-white/8 p-3">
+                  <span className="text-[10px] text-gray-400 block">
+                    {isId ? "Target Durasi" : "Target Duration"}
+                  </span>
+                  <span className="font-mono font-bold text-white">
+                    {snapshot.project.targetDurationSeconds}s
+                  </span>
+                </div>
+                <div className="rounded-xl bg-[#090A0F] border border-white/8 p-3">
+                  <span className="text-[10px] text-gray-400 block">
+                    {isId ? "Bahasa Dialog / Sub" : "Dialogue / Sub Lang"}
+                  </span>
+                  <span className="font-mono font-bold text-white uppercase">
+                    {snapshot.project.dialogueLanguage} (.ass)
+                  </span>
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* Official Mascots Character Identity Lock & Voice Bible Assignment */}
+          <section className="studio-card rounded-2xl p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Lock className="h-4 w-4 text-[#F59E0B]" />
+                <h3 className="text-base font-bold text-white">
+                  {isId
+                    ? "Character Identity Lock & Voice Assignment (Neoz, Vara, Yuji)"
+                    : "Character Identity Lock & Voice Assignment (Neoz, Vara, Yuji)"}
+                </h3>
+              </div>
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
+                  snapshot.voiceReadiness.ready
+                    ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+                    : "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/35"
+                }`}
+              >
+                {snapshot.voiceReadiness.ready
+                  ? isId
+                    ? "Voice Bible Disetujui"
+                    : "Voice Bible Approved"
+                  : isId
+                    ? "Voice Approval Diperlukan"
+                    : "Voice Approval Required"}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 text-xs">
+              {snapshot.characters.map((char) => (
+                <div
+                  key={char.slug}
+                  className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-2"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-extrabold text-white text-sm flex items-center gap-2">
+                      <span
+                        className="h-2.5 w-2.5 rounded-full inline-block"
+                        style={{ backgroundColor: char.accentHex }}
+                      />
+                      {char.name}
+                    </span>
+                    <span className="text-[10px] font-mono text-emerald-300">
+                      {char.identityLocked ? "IDENTITY LOCKED" : "UNLOCKED"}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-gray-400 leading-relaxed">
+                    {char.visualSummary}
+                  </p>
+                  <div className="pt-2 border-t border-white/8 space-y-1 text-[11px]">
+                    <div className="flex justify-between gap-2">
+                      <span className="text-gray-500">
+                        {isId ? "Ref Gambar:" : "Visual Ref:"}
+                      </span>
+                      <span
+                        className={
+                          char.referenceStoragePath ? "text-emerald-300" : "text-gray-400"
+                        }
+                      >
+                        {char.referenceStoragePath
+                          ? isId
+                            ? "Tersimpan"
+                            : "Uploaded"
+                          : isId
+                            ? "Belum diunggah"
+                            : "Not uploaded"}
+                      </span>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-gray-500">Voice ID:</span>
+                      <span
+                        className={`font-mono ${
+                          char.voiceApproved ? "text-emerald-300" : "text-[#FBBF24]"
+                        }`}
+                      >
+                        {char.voiceApproved && char.providerVoiceId
+                          ? char.providerVoiceId
+                          : isId
+                            ? "Perlu approval"
+                            : "Approval needed"}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+            {!snapshot.voiceReadiness.ready && (
+              <p className="text-[11px] text-[#FBBF24]">
+                {isId
+                  ? `Tidak ada voice yang dipilih otomatis. Selesaikan persetujuan suara di Voice Audition Studio (/review) untuk: ${snapshot.voiceReadiness.missingSpeakers.join(", ")}.`
+                  : `No voice is auto-selected. Approve locked voices in Voice Audition Studio (/review) for: ${snapshot.voiceReadiness.missingSpeakers.join(", ")}.`}
+              </p>
+            )}
+          </section>
+
+          {/* Scenes & Dual-Provider 4–12s Clip Breakdown */}
+          {snapshot.scenes.length > 0 && (
+            <section className="studio-card rounded-2xl p-6 space-y-4">
+              <div className="flex items-center gap-2">
+                <Subtitles className="h-4 w-4 text-[#E11D48]" />
+                <h3 className="text-base font-bold text-white">
+                  {isId
+                    ? `Daftar Scene, Audio & Subtitle Direction (${snapshot.scenes.length} Scene)`
+                    : `Scenes, Audio & Subtitle Direction (${snapshot.scenes.length} Scenes)`}
+                </h3>
+              </div>
+              <div className="space-y-2.5 text-xs">
+                {snapshot.scenes.map((s) => (
+                  <div
+                    key={s.sceneId}
+                    className="rounded-xl bg-[#090A0F] border border-white/8 p-4 space-y-1.5"
+                  >
+                    <div className="flex flex-wrap justify-between gap-2">
+                      <span className="font-bold text-white">
+                        Scene {s.sceneNumber}: {s.title}
+                      </span>
+                      <span className="font-mono text-[#FBBF24]">
+                        {s.durationSeconds}s · {s.dialogueCues.length}{" "}
+                        {isId ? "dialog" : "lines"}
+                      </span>
+                    </div>
+                    <p className="text-gray-400">{s.promptVisual}</p>
+                    <p className="text-[11px] text-gray-500">
+                      Audio: {s.audioDirection.mood} · Target {s.audioDirection.targetLufs}{" "}
+                      LUFS · Subtitle: {s.subtitleDirection.language.toUpperCase()} (.ass,{" "}
+                      {s.subtitleDirection.position})
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* Separated USD & IDR Cost Estimation (NO invented exchange rate!) */}
+          <section className="studio-card rounded-2xl p-6 space-y-4">
+            <div className="flex items-center gap-2">
+              <Coins className="h-4 w-4 text-[#F59E0B]" />
+              <h3 className="text-base font-bold text-white">
+                {isId
+                  ? "Estimasi Biaya Terpisah (USD vs IDR — Tanpa Kurs Fiktif)"
+                  : "Separated Cost Estimate (USD vs IDR — Zero Invented FX)"}
+              </h3>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+              <div className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-2">
+                <p className="font-bold text-white">Subtotal USD (KiosAPI.com Primary)</p>
+                <p className="text-2xl font-extrabold font-mono text-white">
+                  {formatUsd(snapshot.estimate?.usd.subtotalUsd ?? 0)}
+                </p>
+                <div className="space-y-1 text-[11px] text-gray-400 font-mono">
+                  <p>
+                    Video Primary: {formatUsd(snapshot.estimate?.usd.videoPrimaryUsd ?? 0)}{" "}
+                    (768P $0.096/s · 2K $0.156/s)
+                  </p>
+                  <p>
+                    Processing (LLM):{" "}
+                    {formatUsd(snapshot.estimate?.usd.processingLlmUsd ?? 0)}
+                  </p>
+                  <p>Local FFmpeg Worker: $0.0000</p>
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-2">
+                <p className="font-bold text-white">Subtotal IDR (Kiosapi.id Fallback & Voice)</p>
+                <p className="text-2xl font-extrabold font-mono text-[#FBBF24]">
+                  {formatIdr(
+                    snapshot.activeVideoProvider === "kiosapi_id"
+                      ? (snapshot.estimate?.idr.subtotalWhenFallbackActiveIdr ?? 0)
+                      : (snapshot.estimate?.idr.subtotalWhenPrimaryActiveIdr ?? 0)
+                  )}
+                </p>
+                <div className="space-y-1 text-[11px] text-gray-400 font-mono">
+                  <p>
+                    Voice TTS (IDR): {formatIdr(snapshot.estimate?.idr.voiceTtsIdr ?? 0)}{" "}
+                    (Turbo Rp 2.500/1k · HD Rp 4.000/1k)
+                  </p>
+                  <p>
+                    Fallback Video Ref:{" "}
+                    {formatIdr(snapshot.estimate?.idr.videoFallbackIdr ?? 0)} (768p Rp
+                    2.500/s · 2k Rp 4.000/s)
+                  </p>
+                  <p>Local FFmpeg Worker: Rp 0</p>
+                </div>
+              </div>
+            </div>
+            <p className="text-[11px] text-gray-400">
+              {snapshot.estimate?.resolutionDisclosure ??
+                (isId
+                  ? "Aturan durasi klip: 4–12 detik per klip agar kompatibel penuh dengan KiosAPI.com (4–15s) dan Kiosapi.id (4–12s). Resolusi 2K didownscale ke 1080p dan 768P didownscale ke 720p @ 24 FPS."
+                  : "Clip rule: 4–12s per clip for full compatibility with KiosAPI.com (4–15s) and Kiosapi.id (4–12s). 2K downscales to 1080p and 768P downscales to 720p @ 24 FPS.")}
+            </p>
+          </section>
+
+          {/* 5-Checkpoint Persistent Production Approval Gate */}
+          <section className="studio-card rounded-2xl p-6 space-y-4 border border-[#E11D48]/30">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ClipboardCheck className="h-4 w-4 text-[#E11D48]" />
+                <h3 className="text-base font-bold text-white">
+                  {isId
+                    ? "Stage 5 · Production Approval Gate (5 Persetujuan Wajib)"
+                    : "Stage 5 · Production Approval Gate (5 Required Sign-Offs)"}
+                </h3>
+              </div>
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
+                  isApprovedPersisted
+                    ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+                    : "bg-white/[0.05] text-gray-300 border-white/12"
+                }`}
+              >
+                {isApprovedPersisted
+                  ? isId
+                    ? "Disetujui (Persisten di DB)"
+                    : "Approved (Persisted)"
+                  : isId
+                    ? "Menunggu Persetujuan Owner"
+                    : "Pending Owner Approval"}
+              </span>
+            </div>
+
+            <div className="space-y-2.5 text-xs text-gray-200">
+              {[
+                {
+                  checked: gateCreative,
+                  set: setGateCreative,
+                  label: isId
+                    ? "1. Creative approval (cerita, dialog, riset, dan pacing)."
+                    : "1. Creative approval (story, dialogue, research, pacing).",
+                },
+                {
+                  checked: gateCharacter,
+                  set: setGateCharacter,
+                  label: isId
+                    ? "2. Character design approval & Identity Lock (Neoz, Vara, Yuji + karakter episode)."
+                    : "2. Character design approval & Identity Lock (Neoz, Vara, Yuji + episode cast).",
+                },
+                {
+                  checked: gateVoice,
+                  set: setGateVoice,
+                  label: isId
+                    ? "3. Voice assignment yang sudah disetujui di Voice Identity Bible."
+                    : "3. Owner-approved voice assignments from Voice Identity Bible.",
+                },
+                {
+                  checked: gatePlan,
+                  set: setGatePlan,
+                  label: isId
+                    ? "4. Production plan (pembagian klip 4–12 detik, kontinuitas, subtitle .ass, dan audio -14 LUFS)."
+                    : "4. Production plan (4–12s clip split, continuity, .ass subtitles, -14 LUFS audio).",
+                },
+                {
+                  checked: gateCost,
+                  set: setGateCost,
+                  label: isId
+                    ? "5. Estimasi biaya terpisah USD & IDR telah diperiksa dan disetujui."
+                    : "5. Separated USD & IDR cost estimate reviewed and approved.",
+                },
+              ].map((row) => (
+                <label
+                  key={row.label}
+                  className="flex items-start gap-2.5 rounded-xl bg-[#090A0F] border border-white/8 px-3.5 py-2.5 cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    checked={row.checked}
+                    onChange={(e) => row.set(e.target.checked)}
+                    className="mt-0.5 accent-[#E11D48]"
+                  />
+                  <span>{row.label}</span>
+                </label>
+              ))}
+            </div>
+
+            <textarea
+              rows={2}
+              value={feedbackNotes}
+              onChange={(e) => setFeedbackNotes(e.target.value)}
+              placeholder={
+                isId
+                  ? "Catatan persetujuan owner (opsional)..."
+                  : "Owner approval notes (optional)..."
+              }
+              className="w-full rounded-xl bg-[#090A0F] border border-white/12 px-3.5 py-2 text-xs text-white placeholder:text-gray-500"
+            />
+
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                disabled={
+                  !snapshot.project ||
+                  !snapshot.phase4TablesReady ||
+                  !allFiveChecked ||
+                  submittingApproval
+                }
+                onClick={handleSaveApproval}
+                className="inline-flex items-center gap-2 rounded-xl bg-[#E11D48] hover:bg-[#F43F5E] disabled:opacity-45 disabled:cursor-not-allowed px-4 py-2.5 text-xs font-bold text-white cursor-pointer"
+              >
+                <ShieldCheck className="h-4 w-4" />
+                <span>
+                  {submittingApproval
+                    ? isId
+                      ? "Menyimpan Approval..."
+                      : "Saving Approval..."
+                    : isId
+                      ? "Simpan Persetujuan Stage 5 ($0.00)"
+                      : "Save Stage 5 Approval ($0.00)"}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={
+                  !snapshot.project ||
+                  !snapshot.phase4TablesReady ||
+                  !isApprovedPersisted ||
+                  snapshot.scenes.length === 0 ||
+                  creatingPlan
+                }
+                onClick={handleCreatePersistentPlan}
+                className="inline-flex items-center gap-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] disabled:opacity-40 disabled:cursor-not-allowed px-4 py-2.5 text-xs font-bold text-white cursor-pointer"
+              >
+                <Cpu className="h-4 w-4 text-[#F59E0B]" />
+                <span>
+                  {creatingPlan
+                    ? isId
+                      ? "Menyimpan Plan..."
+                      : "Creating Plan..."
+                    : isId
+                      ? "Inisialisasi Run & Klip 4–12s ($0.00)"
+                      : "Initialize Run & 4–12s Plan ($0.00)"}
+                </span>
+              </button>
+            </div>
+            <p className="text-[11px] text-gray-400">
+              {isId
+                ? "Menyetujui Stage 5 TIDAK otomatis mengaktifkan paid generation. `PAID_VIDEO_GENERATION_ENABLED` dan `PAID_VOICE_GENERATION_ENABLED` tetap terkunci OFF di server."
+                : "Approving Stage 5 NEVER automatically enables paid generation. Both `PAID_VIDEO_GENERATION_ENABLED` and `PAID_VOICE_GENERATION_ENABLED` stay locked OFF on the server."}
+            </p>
+          </section>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* TAB 2: STAGE 6 — PERSISTENT ORCHESTRATOR, CLIPS & FFMPEG WORKER       */}
+      {/* ===================================================================== */}
+      {activeTab === "orchestrator" && (
+        <div className="space-y-6">
+          <section className="studio-card rounded-2xl p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-white">
+                  {isId
+                    ? "Parent Production Run & Progress Persisten"
+                    : "Persistent Parent Production Run"}
+                </h2>
+                <p className="text-xs text-gray-400 mt-0.5">
+                  {snapshot.activeRun
+                    ? `${snapshot.activeRun.title} · Stage: ${snapshot.activeRun.stage} · ${snapshot.activeRun.completedClips}/${snapshot.activeRun.totalClips} clips`
+                    : isId
+                      ? "Belum ada production run yang dimulai. Setujui Stage 5 lalu inisialisasi rencana klip."
+                      : "No active production run yet. Approve Stage 5 and initialize a clip plan first."}
+                </p>
+              </div>
+              {snapshot.activeRun && (
+                <span
+                  className={`px-3 py-1 rounded-full text-xs font-bold border uppercase ${statusPillClasses(
+                    snapshot.activeRun.status
+                  )}`}
+                >
+                  {snapshot.activeRun.status}
+                </span>
+              )}
+            </div>
+
+            {snapshot.activeRun && (
+              <>
+                <div className="space-y-1.5">
+                  <div className="flex justify-between text-xs font-mono text-gray-300">
+                    <span>Progress</span>
+                    <span>{snapshot.activeRun.progress}%</span>
+                  </div>
+                  <div className="h-2.5 rounded-full bg-[#090A0F] border border-white/10 overflow-hidden">
+                    <div
+                      className="h-full bg-[#E11D48] transition-all"
+                      style={{ width: `${snapshot.activeRun.progress}%` }}
+                    />
+                  </div>
+                </div>
+
+                {snapshot.activeRun.errorMessage && (
+                  <div className="rounded-xl bg-rose-500/15 border border-rose-500/35 px-4 py-3 text-xs text-rose-200">
+                    <strong>{snapshot.activeRun.errorCode ?? "ERROR"}:</strong>{" "}
+                    {snapshot.activeRun.errorMessage}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
+                  <div className="rounded-xl bg-[#090A0F] border border-white/8 p-3">
+                    <span className="text-gray-400 block text-[10px]">Actual USD</span>
+                    <span className="text-white font-bold">
+                      {formatUsd(snapshot.activeRun.actualCostUsd)}
+                    </span>
+                  </div>
+                  <div className="rounded-xl bg-[#090A0F] border border-white/8 p-3">
+                    <span className="text-gray-400 block text-[10px]">Actual IDR</span>
+                    <span className="text-[#FBBF24] font-bold">
+                      {formatIdr(snapshot.activeRun.actualCostIdr)}
+                    </span>
+                  </div>
+                  <div className="rounded-xl bg-[#090A0F] border border-white/8 p-3">
+                    <span className="text-gray-400 block text-[10px]">Failed</span>
+                    <span className="text-rose-300 font-bold">
+                      {snapshot.activeRun.failedClips}
+                    </span>
+                  </div>
+                  <div className="rounded-xl bg-[#090A0F] border border-white/8 p-3">
+                    <span className="text-gray-400 block text-[10px]">Reconciling</span>
+                    <span className="text-[#FBBF24] font-bold">
+                      {snapshot.activeRun.reconcilingClips}
+                    </span>
+                  </div>
+                </div>
+              </>
+            )}
+          </section>
+
+          {/* Per-Clip Child Jobs */}
+          {snapshot.clips.length > 0 && (
+            <section className="studio-card rounded-2xl p-6 space-y-3">
+              <h3 className="text-sm font-bold text-white">
+                {isId
+                  ? `Child Video Jobs & Provider Binding (${snapshot.clips.length} Klip)`
+                  : `Child Video Jobs & Provider Binding (${snapshot.clips.length} Clips)`}
+              </h3>
+              <div className="space-y-2.5 text-xs">
+                {snapshot.clips.map((clip) => (
+                  <div
+                    key={clip.id}
+                    className="rounded-xl bg-[#090A0F] border border-white/8 p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-white">
+                          Clip #{clip.clipOrder} · {clip.sceneTitle}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${statusPillClasses(
+                            clip.status
+                          )}`}
+                        >
+                          {clip.status}
+                        </span>
+                        {clip.boundProvider && (
+                          <span className="px-2 py-0.5 rounded-md bg-white/[0.06] font-mono text-[10px] text-gray-200">
+                            {clip.boundProvider === "kiosapi_id"
+                              ? "kiosapi_id (IDR)"
+                              : "kiosapi (USD)"}
+                          </span>
+                        )}
+                        {clip.archivedFromSecondary && (
+                          <span className="inline-flex items-center gap-1 text-[10px] text-emerald-300">
+                            <Archive className="h-3 w-3" />
+                            Archived
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] font-mono text-gray-500">
+                        {clip.durationSeconds}s · {clip.continuityMode} · key:{" "}
+                        {clip.idempotencyKey}
+                      </p>
+                      {clip.errorMessage && (
+                        <p className="text-[11px] text-rose-300">{clip.errorMessage}</p>
+                      )}
+                    </div>
+                    <div className="text-[11px] font-mono text-gray-400 shrink-0">
+                      Est: {formatUsd(clip.estimatedCostUsd)} /{" "}
+                      {formatIdr(clip.estimatedCostIdr)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* Local Modular FFmpeg Worker Card */}
+          <section className="studio-card rounded-2xl p-6 space-y-3 text-xs">
+            <div className="flex items-center gap-2 font-bold text-white text-sm">
+              <Terminal className="h-4 w-4 text-[#F59E0B]" />
+              <span>
+                {isId
+                  ? "Local Modular FFmpeg Worker (Terpisah dari Vercel Serverless)"
+                  : "Local Modular FFmpeg Worker (Decoupled from Vercel Serverless)"}
+              </span>
+            </div>
+            <p className="text-gray-300">
+              {snapshot.ffmpegAvailable
+                ? `Terdeteksi: ${snapshot.ffmpegVersion}`
+                : snapshot.ffmpegInstallHint}
+            </p>
+            <div className="rounded-xl bg-[#090A0F] border border-white/8 p-3.5 font-mono text-[11px] text-gray-300 space-y-1">
+              <p># 1. Cek FFmpeg & konfigurasi worker ($0.00):</p>
+              <p className="text-[#FBBF24]">npm run worker:ffmpeg</p>
+              <p className="pt-1 text-gray-500">
+                Output: 24 FPS · -14 LUFS · Watermark sudut ShaaProduction · Teks tengah
+                2–5s akhir (tanpa end card) · Bucket privat exports
+              </p>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* TAB 3: PERSISTENT 6-TRACK TIMELINE EDITOR                             */}
+      {/* ===================================================================== */}
+      {activeTab === "timeline" && (
+        <TimelineEditor
+          lang={lang}
+          initialTimeline={snapshot.timeline}
+          canPersist={Boolean(snapshot.phase4TablesReady && snapshot.activeRun)}
+          onSaved={(saved) =>
+            setSnapshot((prev) => ({ ...prev, timeline: saved }))
+          }
+        />
+      )}
+
+      {/* ===================================================================== */}
+      {/* TAB 4: STAGE 7 — PRIVATE VIDEO PLAYER & PUBLISHING PACKAGE            */}
+      {/* ===================================================================== */}
+      {activeTab === "player" && (
+        <div className="space-y-6">
+          <section className="studio-card rounded-2xl p-6 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Video className="h-4 w-4 text-[#E11D48]" />
+                <h2 className="text-base font-bold text-white">
+                  {isId
+                    ? "Stage 7 · Pemutar Video Final (Private Signed URL)"
+                    : "Stage 7 · Final Video Player (Private Signed URL)"}
+                </h2>
+              </div>
+              {snapshot.finalVideoAsset && (
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
+                  {isId ? "Video Final Siap" : "Final Video Ready"}
+                </span>
+              )}
+            </div>
+
+            {snapshot.finalVideoAsset ? (
+              <div className="space-y-4">
+                {signedVideoUrl ? (
+                  <div className="space-y-3">
+                    <video
+                      ref={videoRef}
+                      src={signedVideoUrl}
+                      onPlay={() => setIsPlaying(true)}
+                      onPause={() => setIsPlaying(false)}
+                      onTimeUpdate={(e) => {
+                        const v = e.currentTarget;
+                        if (v.duration > 0) {
+                          setVideoProgressPct(
+                            Math.round((v.currentTime / v.duration) * 100)
+                          );
+                        }
+                      }}
+                      className="w-full rounded-xl bg-black border border-white/10 max-h-[520px]"
+                      playsInline
+                    />
+                    <div className="h-1.5 rounded-full bg-[#090A0F] overflow-hidden">
+                      <div
+                        className="h-full bg-[#E11D48]"
+                        style={{ width: `${videoProgressPct}%` }}
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!videoRef.current) return;
+                          if (videoRef.current.paused) {
+                            void videoRef.current.play();
+                          } else {
+                            videoRef.current.pause();
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#E11D48] hover:bg-[#F43F5E] px-4 py-2 text-xs font-bold text-white cursor-pointer"
+                      >
+                        {isPlaying ? (
+                          <Pause className="h-3.5 w-3.5" />
+                        ) : (
+                          <Play className="h-3.5 w-3.5" />
+                        )}
+                        <span>{isPlaying ? "Pause" : "Play"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!videoRef.current) return;
+                          videoRef.current.currentTime = 0;
+                          void videoRef.current.play();
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] px-3.5 py-2 text-xs font-semibold text-white cursor-pointer"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        <span>Replay</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={loadingSignedUrl}
+                        onClick={() => void handleLoadSignedVideo(true)}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-3.5 py-2 text-xs font-bold text-white cursor-pointer"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>Download MP4</span>
+                      </button>
+                      {signedExpiresAt && (
+                        <span className="text-[11px] font-mono text-gray-400 ml-auto">
+                          Signed URL TTL · exp{" "}
+                          {new Date(signedExpiresAt).toLocaleTimeString()}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rounded-xl bg-[#090A0F] border border-white/10 p-6 text-center space-y-3">
+                    <p className="text-xs text-gray-300">
+                      {isId
+                        ? "Video tersimpan aman di private Storage bucket `exports`. Minta signed URL sementara (5 menit) untuk memutar atau mengunduh."
+                        : "Video is stored in private Storage bucket `exports`. Request a short-lived (5 min) signed URL to play or download."}
+                    </p>
+                    <div className="flex justify-center gap-2.5">
+                      <button
+                        type="button"
+                        disabled={loadingSignedUrl}
+                        onClick={() => void handleLoadSignedVideo(false)}
+                        className="inline-flex items-center gap-2 rounded-xl bg-[#E11D48] hover:bg-[#F43F5E] px-4 py-2.5 text-xs font-bold text-white cursor-pointer"
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                        <span>
+                          {loadingSignedUrl
+                            ? "Memuat..."
+                            : isId
+                              ? "Muat Private Player"
+                              : "Load Private Player"}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={loadingSignedUrl}
+                        onClick={() => void handleLoadSignedVideo(true)}
+                        className="inline-flex items-center gap-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] px-4 py-2.5 text-xs font-semibold text-white cursor-pointer"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>Download MP4</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Honest Final Output Metadata */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
+                  <div className="rounded-lg bg-[#090A0F] border border-white/8 p-3">
+                    <span className="text-gray-400 text-[10px] block">Source → Export</span>
+                    <span className="text-white font-bold">
+                      {snapshot.finalVideoAsset.nativeResolution} →{" "}
+                      {snapshot.finalVideoAsset.exportResolution}
+                    </span>
+                  </div>
+                  <div className="rounded-lg bg-[#090A0F] border border-white/8 p-3">
+                    <span className="text-gray-400 text-[10px] block">FPS / Ratio</span>
+                    <span className="text-white font-bold">
+                      {snapshot.finalVideoAsset.fps} FPS ·{" "}
+                      {snapshot.finalVideoAsset.aspectRatio}
+                    </span>
+                  </div>
+                  <div className="rounded-lg bg-[#090A0F] border border-white/8 p-3">
+                    <span className="text-gray-400 text-[10px] block">Duration</span>
+                    <span className="text-white font-bold">
+                      {snapshot.finalVideoAsset.durationSeconds}s
+                    </span>
+                  </div>
+                  <div className="rounded-lg bg-[#090A0F] border border-white/8 p-3">
+                    <span className="text-gray-400 text-[10px] block">Branding</span>
+                    <span className="text-emerald-300 font-bold">
+                      {snapshot.finalVideoAsset.brandingApplied
+                        ? "ShaaProduction ✓"
+                        : "Pending"}
+                    </span>
+                  </div>
+                </div>
+                {snapshot.finalVideoAsset.resolutionDisclosure && (
+                  <p className="text-[11px] text-gray-400">
+                    {snapshot.finalVideoAsset.resolutionDisclosure}
+                  </p>
+                )}
+              </div>
+            ) : (
+              <div className="rounded-xl bg-[#090A0F] border border-white/10 p-6 text-center space-y-2">
+                <Film className="h-7 w-7 text-gray-500 mx-auto" />
+                <p className="text-sm font-bold text-white">
+                  {isId ? "Video Final Belum Tersedia" : "Final Video Not Ready Yet"}
+                </p>
+                <p className="text-xs text-gray-400 max-w-xl mx-auto">
+                  {snapshot.activeRun
+                    ? isId
+                      ? `Status produksi saat ini: ${snapshot.activeRun.status} (${snapshot.activeRun.stage}, ${snapshot.activeRun.progress}%). Player hanya akan aktif setelah Local Modular FFmpeg Worker selesai mengunggah MP4 final ke private bucket exports.`
+                      : `Current production status: ${snapshot.activeRun.status} (${snapshot.activeRun.stage}, ${snapshot.activeRun.progress}%). The player activates only once the Local Modular FFmpeg Worker uploads the final MP4 to private bucket exports.`
+                    : isId
+                      ? "Belum ada job assembly yang selesai. Pemutar video tidak ditampilkan sampai MP4 final benar-benar tersedia di bucket privat exports."
+                      : "No completed assembly job yet. The video player remains inactive until a real MP4 exists in private bucket exports."}
+                </p>
+              </div>
+            )}
+
+            {/* Audio Sync & Honest Lip-Sync Diagnostics */}
+            <div className="rounded-xl bg-[#090A0F] border border-white/8 p-4 text-xs space-y-1.5">
+              <p className="font-bold text-white">
+                {isId
+                  ? "Diagnostik Audio-Video & Lip-Sync"
+                  : "Audio-Video & Lip-Sync Diagnostics"}
+              </p>
+              <p className="text-gray-400 font-mono text-[11px]">
+                Normalization: {snapshot.audioSyncDiagnostics.targetLufs} LUFS · Lip-Sync:{" "}
+                {snapshot.audioSyncDiagnostics.lipSyncStatus === "data_unavailable"
+                  ? isId
+                    ? "Data viseme/fonem tidak disediakan provider (tidak dikarang)"
+                    : "Provider viseme/phoneme telemetry unavailable (not fabricated)"
+                  : "Timing aligned"}
+              </p>
+              {snapshot.audioSyncDiagnostics.warnings.map((w) => (
+                <p key={w} className="text-[#FBBF24] text-[11px]">
+                  • {w}
+                </p>
+              ))}
+              {snapshot.audioSyncDiagnostics.errors.map((e) => (
+                <p key={e} className="text-rose-300 text-[11px]">
+                  • {e}
+                </p>
+              ))}
+            </div>
+          </section>
+
+          {/* Publishing Package (Derived Strictly from Creative Flow, Zero Paid Image Gen) */}
+          <section className="studio-card rounded-2xl p-6 space-y-4">
+            <div className="flex items-center gap-2">
+              <Share2 className="h-4 w-4 text-[#F59E0B]" />
+              <h3 className="text-base font-bold text-white">
+                {isId
+                  ? "Publishing Package (YouTube, Shorts & Teaser TikTok 30 Detik)"
+                  : "Publishing Package (YouTube, Shorts & 30s TikTok Teaser)"}
+              </h3>
+            </div>
+
+            {snapshot.publishingPackage ? (
+              <div className="space-y-4 text-xs">
+                <div className="rounded-xl bg-[#090A0F] border border-white/8 p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-gray-400 font-semibold">Video Title</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void copyText("title", snapshot.publishingPackage!.videoTitle)
+                      }
+                      className="inline-flex items-center gap-1 text-[11px] text-[#FBBF24] cursor-pointer"
+                    >
+                      <Copy className="h-3 w-3" />
+                      {copiedKey === "title" ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+                  <p className="text-sm font-bold text-white">
+                    {snapshot.publishingPackage.videoTitle}
+                  </p>
+                </div>
+
+                <div className="rounded-xl bg-[#090A0F] border border-white/8 p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-gray-400 font-semibold">Description</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void copyText("desc", snapshot.publishingPackage!.description)
+                      }
+                      className="inline-flex items-center gap-1 text-[11px] text-[#FBBF24] cursor-pointer"
+                    >
+                      <Copy className="h-3 w-3" />
+                      {copiedKey === "desc" ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+                  <pre className="whitespace-pre-wrap font-sans text-gray-200 leading-relaxed">
+                    {snapshot.publishingPackage.description}
+                  </pre>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  <div className="rounded-xl bg-[#090A0F] border border-white/8 p-4 space-y-1.5">
+                    <p className="font-bold text-white">
+                      {isId ? "Teaser TikTok 30 Detik" : "30s TikTok Teaser Plan"}
+                    </p>
+                    <p className="text-gray-300">
+                      {snapshot.publishingPackage.tiktokTeaser30s.hookTitle}
+                    </p>
+                    <p className="font-mono text-[11px] text-[#FBBF24]">
+                      Clips:{" "}
+                      {snapshot.publishingPackage.tiktokTeaser30s.clipOrders
+                        .map((o) => `#${o}`)
+                        .join(", ") || "—"}{" "}
+                      · {snapshot.publishingPackage.tiktokTeaser30s.selectedSeconds}s / 30s
+                      · 9:16
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl bg-[#090A0F] border border-white/8 p-4 space-y-1.5">
+                    <p className="font-bold text-white">
+                      {isId
+                        ? "Thumbnail (Frame Video + Tipografi)"
+                        : "Thumbnail (Video Frame + Typography)"}
+                    </p>
+                    <p className="text-gray-300">
+                      Headline: {snapshot.publishingPackage.thumbnail.headlineText}
+                    </p>
+                    <p className="font-mono text-[11px] text-emerald-300">
+                      Paid Image Generation: OFF ($0.00) · Frame @{" "}
+                      {snapshot.publishingPackage.thumbnail.frameTimestampSeconds}s
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5">
+                  {snapshot.publishingPackage.hashtags.map((tag) => (
+                    <span
+                      key={tag}
+                      className="px-2.5 py-1 rounded-full bg-white/[0.05] border border-white/10 font-mono text-[11px] text-gray-200"
+                    >
+                      {tag}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-gray-400">
+                {isId
+                  ? "Publishing package akan otomatis diturunkan dari data Creative Flow proyek Anda (tanpa mengarang detail cerita dan tanpa image generation berbayar)."
+                  : "Publishing package is automatically derived strictly from your project's Creative Flow data (zero invented story details, zero paid image generation)."}
+              </p>
+            )}
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}

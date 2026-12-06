@@ -442,9 +442,33 @@ export class SupabaseVideoRouterStore implements VideoRouterStore {
       if (error && isUniqueViolation(error)) {
         return;
       }
+
+      // Section L rule: billing write errors MUST NEVER be silently ignored.
+      if (error) {
+        const sanitizedMsg = sanitizeSecrets(error.message ?? "Unknown cost_records insert error");
+        console.error(
+          `[SHAA Billing] Failed to persist ${entry.recordType} cost record (${entry.provider}/${entry.currency}): ${sanitizedMsg}`
+        );
+        throw new ProviderError({
+          provider: "supabase",
+          code: "UNKNOWN_ERROR",
+          retryable: false,
+          message: `Failed to record ${entry.recordType} cost (${entry.provider} ${entry.currency}): ${sanitizedMsg}`,
+        });
+      }
     } catch (err) {
       if (err instanceof ProviderError) throw err;
-      // Non-fatal diagnostics guard for pre-migration environments
+      const sanitizedMsg = sanitizeSecrets(
+        err instanceof Error ? err.message : "Unexpected cost_records persistence error"
+      );
+      console.error(`[SHAA Billing] Unexpected error recording cost: ${sanitizedMsg}`);
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to record ${entry.recordType} cost: ${sanitizedMsg}`,
+        cause: err,
+      });
     }
   }
 

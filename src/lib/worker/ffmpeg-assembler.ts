@@ -1,0 +1,460 @@
+import { execFile } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { promisify } from "node:util";
+import {
+  buildFfmpegAudioNormalizeFilter,
+  DEFAULT_ANIME_AUDIO_POSTPROCESS,
+} from "@/lib/providers/audio-adapter";
+import { ProviderError } from "@/lib/providers/errors";
+import type { ProductionAspectRatio } from "@/lib/production/types";
+import type { TargetExportResolution } from "@/lib/providers/cost-calculator";
+import {
+  ensurePathInsideDir,
+  escapePathForFfmpegFilter,
+  MAX_WORKER_TEMP_DIR_BYTES,
+  validateLocalMediaFile,
+} from "./path-safety";
+import type {
+  AssemblyRequest,
+  AssemblyResult,
+  FfmpegAvailabilityResult,
+  MediaAssembler,
+  VideoBrandingSpec,
+} from "./types";
+
+const execFileAsync = promisify(execFile);
+
+export const FFMPEG_WINDOWS_INSTALL_HINT =
+  "FFmpeg belum terpasang di PATH Windows. Pasang secara manual: `winget install Gyan.FFmpeg` (lalu buka terminal baru) dan cek dengan `ffmpeg -version`. Lihat panduan lengkap di docs/FFMPEG_WORKER_SETUP.md.";
+
+export function computeExportDimensions(
+  exportResolution: TargetExportResolution,
+  aspectRatio: ProductionAspectRatio
+): { width: number; height: number } {
+  if (exportResolution === "720p") {
+    return aspectRatio === "9:16"
+      ? { width: 720, height: 1280 }
+      : { width: 1280, height: 720 };
+  }
+  return aspectRatio === "9:16"
+    ? { width: 1080, height: 1920 }
+    : { width: 1920, height: 1080 };
+}
+
+export function buildHonestResolutionDisclosure(
+  nativeResolution: "768P" | "2K",
+  exportResolution: TargetExportResolution,
+  fps: number
+): string {
+  if (nativeResolution === "2K" && exportResolution === "1080p") {
+    return `Source ${nativeResolution} downscaled to ${exportResolution} @ ${fps} FPS (NOT claimed as native 1080p source).`;
+  }
+  if (nativeResolution === "768P" && exportResolution === "720p") {
+    return `Source ${nativeResolution} downscaled to ${exportResolution} @ ${fps} FPS (NOT claimed as native 720p source).`;
+  }
+  return `Source ${nativeResolution} converted to ${exportResolution} @ ${fps} FPS (honest resolution disclosure: source is ${nativeResolution}, not native ${exportResolution}).`;
+}
+
+export function normalizeBrandingSpec(
+  raw?: Partial<VideoBrandingSpec>
+): VideoBrandingSpec {
+  const windowSec =
+    typeof raw?.endingWindowSeconds === "number" && Number.isFinite(raw.endingWindowSeconds)
+      ? Math.max(2, Math.min(5, raw.endingWindowSeconds))
+      : 3.5;
+  return {
+    cornerWatermarkText: "ShaaProduction",
+    endingCenterText: "ShaaProduction",
+    endingWindowSeconds: windowSec,
+    separateEndCard: false,
+    cornerPosition: raw?.cornerPosition === "bottom_right" ? "bottom_right" : "top_right",
+  };
+}
+
+/**
+ * Checks whether FFmpeg is installed & callable using `execFile` with `shell: false`.
+ * NEVER attempts to auto-install software.
+ */
+export async function checkFfmpegAvailability(
+  binaryPath = "ffmpeg"
+): Promise<FfmpegAvailabilityResult> {
+  const checkedAt = new Date().toISOString();
+  try {
+    const { stdout } = await execFileAsync(binaryPath, ["-version"], {
+      shell: false,
+      timeout: 5000,
+      windowsHide: true,
+    });
+    const firstLine = (stdout ?? "").split(/\r?\n/)[0]?.trim() || "ffmpeg detected";
+    return {
+      available: true,
+      binaryPath,
+      versionLine: firstLine,
+      checkedAt,
+      installHint: "",
+    };
+  } catch {
+    return {
+      available: false,
+      binaryPath,
+      versionLine: null,
+      checkedAt,
+      installHint: FFMPEG_WINDOWS_INSTALL_HINT,
+    };
+  }
+}
+
+/**
+ * Escapes fixed static branding text for FFmpeg `drawtext`.
+ * Note: Only canonical `ShaaProduction` text is accepted here.
+ */
+function sanitizeDrawtextLiteral(text: string): string {
+  return text.replace(/[^A-Za-z0-9._ -]/g, "").trim() || "ShaaProduction";
+}
+
+/**
+ * Builds deterministic, shell-free FFmpeg arguments implementing Section J:
+ *   - Exact 24 FPS output
+ *   - Strict aspect-ratio preservation (scale down + dark `#090A0F` pad, ZERO stretching)
+ *   - 2K → 1080p / 768P → 720p crisp Lanczos downscale
+ *   - Optional `.ass` anime subtitle burn-in
+ *   - Subtle corner watermark `ShaaProduction`
+ *   - Centered `ShaaProduction` text during the final 2–5 seconds (NO separate end card!)
+ *   - EBU R128 `-14 LUFS` audio loudness normalization (`aresample=48000`) & stereo AAC 192k
+ */
+export function buildFfmpegAssemblyArgs(params: {
+  concatListPath: string;
+  outputPath: string;
+  subtitlePath?: string | null;
+  exportResolution: TargetExportResolution;
+  aspectRatio: ProductionAspectRatio;
+  fps: number;
+  totalDurationSeconds: number;
+  targetLufs?: number;
+  branding?: Partial<VideoBrandingSpec>;
+}): { args: string[]; width: number; height: number; branding: VideoBrandingSpec } {
+  const { width, height } = computeExportDimensions(
+    params.exportResolution,
+    params.aspectRatio
+  );
+  const fps = Math.max(1, Math.min(60, Math.round(params.fps || 24)));
+  const branding = normalizeBrandingSpec(params.branding);
+  const totalDur = Math.max(4, params.totalDurationSeconds);
+  const endWindowStart = Math.max(0, Math.round((totalDur - branding.endingWindowSeconds) * 100) / 100);
+  const endWindowEnd = Math.round(totalDur * 100) / 100;
+
+  const cornerText = sanitizeDrawtextLiteral(branding.cornerWatermarkText);
+  const centerText = sanitizeDrawtextLiteral(branding.endingCenterText);
+  const cornerFontSize = params.exportResolution === "720p" ? 18 : 24;
+  const centerFontSize = params.exportResolution === "720p" ? 44 : 62;
+  const cornerY = branding.cornerPosition === "bottom_right" ? "h-th-28" : "28";
+
+  const videoFilters: string[] = [
+    // Aspect-ratio-preserving scale + dark cinematic pad (NEVER stretches characters)
+    `scale=${width}:${height}:flags=lanczos:force_original_aspect_ratio=decrease`,
+    `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=#090A0F`,
+    `fps=${fps}`,
+    "setsar=1",
+  ];
+
+  if (params.subtitlePath) {
+    videoFilters.push(`ass='${escapePathForFfmpegFilter(params.subtitlePath)}'`);
+  }
+
+  // Persistent corner watermark `ShaaProduction`
+  videoFilters.push(
+    `drawtext=text='${cornerText}':fontsize=${cornerFontSize}:fontcolor=white@0.48:borderw=1.5:bordercolor=0x090A0F@0.65:x=w-tw-32:y=${cornerY}`
+  );
+
+  // Centered `ShaaProduction` overlay during final 2–5 seconds before video ends (no separate end card!)
+  videoFilters.push(
+    `drawtext=text='${centerText}':fontsize=${centerFontSize}:fontcolor=white@0.92:borderw=3:bordercolor=0x090A0F@0.85:shadowx=0:shadowy=4:shadowcolor=0xE11D48@0.45:x=(w-text_w)/2:y=(h-text_h)/2:enable='between(t,${endWindowStart},${endWindowEnd})'`
+  );
+
+  const audioFilter = buildFfmpegAudioNormalizeFilter({
+    ...DEFAULT_ANIME_AUDIO_POSTPROCESS,
+    targetIntegratedLufs: params.targetLufs ?? DEFAULT_ANIME_AUDIO_POSTPROCESS.targetIntegratedLufs,
+  });
+
+  const args: string[] = [
+    "-y",
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-f",
+    "concat",
+    "-safe",
+    "0",
+    "-i",
+    params.concatListPath,
+    "-vf",
+    videoFilters.join(","),
+    "-af",
+    audioFilter,
+    "-r",
+    String(fps),
+    "-c:v",
+    "libx264",
+    "-preset",
+    "medium",
+    "-crf",
+    "18",
+    "-pix_fmt",
+    "yuv420p",
+    "-movflags",
+    "+faststart",
+    "-c:a",
+    "aac",
+    "-b:a",
+    `${DEFAULT_ANIME_AUDIO_POSTPROCESS.audioBitrateKbps}k`,
+    "-ar",
+    String(DEFAULT_ANIME_AUDIO_POSTPROCESS.sampleRateHz),
+    "-ac",
+    "2",
+    params.outputPath,
+  ];
+
+  return { args, width, height, branding };
+}
+
+/**
+ * Local modular FFmpeg assembler using `child_process.execFile` with `shell: false`.
+ * MUST run only in the separate local/Docker/VPS worker process — NEVER inside Vercel Serverless Functions.
+ */
+export class LocalFfmpegAssembler implements MediaAssembler {
+  public readonly id = "local_ffmpeg";
+  private readonly binaryPath: string;
+  private readonly timeoutMs: number;
+
+  constructor(options?: { binaryPath?: string; timeoutMs?: number }) {
+    this.binaryPath = options?.binaryPath ?? "ffmpeg";
+    this.timeoutMs = options?.timeoutMs ?? 15 * 60 * 1000; // 15 min ceiling
+  }
+
+  async checkAvailability(): Promise<FfmpegAvailabilityResult> {
+    return checkFfmpegAvailability(this.binaryPath);
+  }
+
+  async assemble(request: AssemblyRequest): Promise<AssemblyResult> {
+    const started = Date.now();
+    if (!request.clips || request.clips.length === 0) {
+      throw new ProviderError({
+        provider: "ffmpeg",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: "At least one clip file is required for FFmpeg assembly.",
+      });
+    }
+
+    const avail = await this.checkAvailability();
+    if (!avail.available) {
+      throw new ProviderError({
+        provider: "ffmpeg",
+        code: "CONFIG_ERROR",
+        retryable: false,
+        message: FFMPEG_WINDOWS_INSTALL_HINT,
+      });
+    }
+
+    // Validate every input path stays inside workDir & enforce temp size ceiling
+    const sortedClips = [...request.clips].sort((a, b) => a.clipOrder - b.clipOrder);
+    let totalInputBytes = 0;
+    const validatedPaths: string[] = [];
+    for (const clip of sortedClips) {
+      const checked = await validateLocalMediaFile(request.workDir, clip.localPath);
+      totalInputBytes += checked.sizeBytes;
+      if (totalInputBytes > MAX_WORKER_TEMP_DIR_BYTES) {
+        throw new ProviderError({
+          provider: "ffmpeg",
+          code: "VALIDATION_ERROR",
+          retryable: false,
+          message: `Total input clip bytes exceed worker temp cap (${MAX_WORKER_TEMP_DIR_BYTES} bytes).`,
+        });
+      }
+      validatedPaths.push(checked.resolvedPath);
+    }
+
+    let safeSubtitlePath: string | null = null;
+    if (request.subtitleLocalPath) {
+      const checkedSub = await validateLocalMediaFile(
+        request.workDir,
+        request.subtitleLocalPath,
+        16 * 1024 * 1024
+      );
+      safeSubtitlePath = checkedSub.resolvedPath;
+    }
+
+    const safeOutputPath = ensurePathInsideDir(request.workDir, request.outputPath);
+    const concatListPath = ensurePathInsideDir(request.workDir, "concat-list.txt");
+
+    const concatBody = validatedPaths
+      .map((p) => `file '${p.replace(/\\/g, "/").replace(/'/g, "'\\''")}'`)
+      .join("\n");
+    await fs.writeFile(concatListPath, `${concatBody}\n`, "utf8");
+
+    const totalDurationSeconds = sortedClips.reduce((acc, c) => acc + c.durationSeconds, 0);
+    const { args, width, height } = buildFfmpegAssemblyArgs({
+      concatListPath,
+      outputPath: safeOutputPath,
+      subtitlePath: safeSubtitlePath,
+      exportResolution: request.exportResolution,
+      aspectRatio: request.aspectRatio,
+      fps: request.fps,
+      totalDurationSeconds,
+      targetLufs: request.targetLufs,
+      branding: request.branding,
+    });
+
+    await request.onProgress?.(40, "running_local_ffmpeg");
+
+    try {
+      await execFileAsync(this.binaryPath, args, {
+        shell: false,
+        timeout: this.timeoutMs,
+        windowsHide: true,
+        maxBuffer: 10 * 1024 * 1024,
+      });
+    } catch (err) {
+      throw new ProviderError({
+        provider: "ffmpeg",
+        code: "TASK_FAILED",
+        retryable: true,
+        message: `FFmpeg assembly failed: ${err instanceof Error ? err.message : "unknown process error"}`,
+        cause: err,
+      });
+    }
+
+    const outChecked = await validateLocalMediaFile(request.workDir, safeOutputPath);
+    const outputBytes = new Uint8Array(await fs.readFile(outChecked.resolvedPath));
+    const sha256Checksum = crypto.createHash("sha256").update(outputBytes).digest("hex");
+
+    await request.onProgress?.(90, "ffmpeg_output_verified");
+
+    return {
+      engine: "local_ffmpeg",
+      realFfmpegExecuted: true,
+      outputPath: outChecked.resolvedPath,
+      outputBytes,
+      fileSizeBytes: outputBytes.byteLength,
+      sha256Checksum,
+      nativeResolution: request.nativeResolution,
+      exportResolution: request.exportResolution,
+      resolutionDisclosure: buildHonestResolutionDisclosure(
+        request.nativeResolution,
+        request.exportResolution,
+        request.fps
+      ),
+      width,
+      height,
+      aspectRatio: request.aspectRatio,
+      fps: request.fps,
+      totalDurationSeconds,
+      brandingApplied: true,
+      ffmpegArgs: args,
+      durationMs: Date.now() - started,
+    };
+  }
+}
+
+/**
+ * Deterministic local-fixture assembler for automated tests when the real FFmpeg binary
+ * is not installed. Always marks `engine: "mock_fixture"` and `realFfmpegExecuted: false`
+ * so test reports NEVER falsely claim real FFmpeg assembly occurred.
+ */
+export class MockFixtureAssembler implements MediaAssembler {
+  public readonly id = "mock_fixture";
+
+  async checkAvailability(): Promise<FfmpegAvailabilityResult> {
+    return {
+      available: true,
+      binaryPath: "mock-fixture-assembler",
+      versionLine: "mock-fixture (non-ffmpeg test harness)",
+      checkedAt: new Date().toISOString(),
+      installHint: FFMPEG_WINDOWS_INSTALL_HINT,
+    };
+  }
+
+  async assemble(request: AssemblyRequest): Promise<AssemblyResult> {
+    const started = Date.now();
+    if (!request.clips || request.clips.length === 0) {
+      throw new ProviderError({
+        provider: "ffmpeg",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: "At least one fixture clip is required.",
+      });
+    }
+
+    const sorted = [...request.clips].sort((a, b) => a.clipOrder - b.clipOrder);
+    const chunks: Uint8Array[] = [];
+    for (const clip of sorted) {
+      const checked = await validateLocalMediaFile(request.workDir, clip.localPath);
+      chunks.push(new Uint8Array(await fs.readFile(checked.resolvedPath)));
+    }
+
+    let safeSubtitlePath: string | null = null;
+    if (request.subtitleLocalPath) {
+      const checkedSub = await validateLocalMediaFile(
+        request.workDir,
+        request.subtitleLocalPath
+      );
+      safeSubtitlePath = checkedSub.resolvedPath;
+    }
+
+    const safeOutputPath = ensurePathInsideDir(request.workDir, request.outputPath);
+    const totalDurationSeconds = sorted.reduce((acc, c) => acc + c.durationSeconds, 0);
+    const { args, width, height } = buildFfmpegAssemblyArgs({
+      concatListPath: path.join(request.workDir, "concat-list.txt"),
+      outputPath: safeOutputPath,
+      subtitlePath: safeSubtitlePath,
+      exportResolution: request.exportResolution,
+      aspectRatio: request.aspectRatio,
+      fps: request.fps,
+      totalDurationSeconds,
+      targetLufs: request.targetLufs,
+      branding: request.branding,
+    });
+
+    await request.onProgress?.(50, "mock_fixture_concat");
+
+    // Write deterministic synthetic MP4 box header + fixture payload
+    const header = Buffer.from([
+      0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, // ftyp box
+      0x6d, 0x70, 0x34, 0x32, 0x00, 0x00, 0x00, 0x00, // mp42
+      0x6d, 0x70, 0x34, 0x32, 0x69, 0x73, 0x6f, 0x6d, // isom
+    ]);
+    const combined = Buffer.concat([header, ...chunks.map((c) => Buffer.from(c))]);
+    await fs.writeFile(safeOutputPath, combined);
+
+    const outputBytes = new Uint8Array(combined);
+    const sha256Checksum = crypto.createHash("sha256").update(outputBytes).digest("hex");
+
+    await request.onProgress?.(95, "mock_fixture_complete");
+
+    return {
+      engine: "mock_fixture",
+      realFfmpegExecuted: false,
+      outputPath: safeOutputPath,
+      outputBytes,
+      fileSizeBytes: outputBytes.byteLength,
+      sha256Checksum,
+      nativeResolution: request.nativeResolution,
+      exportResolution: request.exportResolution,
+      resolutionDisclosure: buildHonestResolutionDisclosure(
+        request.nativeResolution,
+        request.exportResolution,
+        request.fps
+      ),
+      width,
+      height,
+      aspectRatio: request.aspectRatio,
+      fps: request.fps,
+      totalDurationSeconds,
+      brandingApplied: true,
+      ffmpegArgs: args,
+      durationMs: Date.now() - started,
+    };
+  }
+}

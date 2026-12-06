@@ -1,0 +1,1499 @@
+import { sanitizeSecrets } from "@/lib/env";
+import { OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
+import { ProviderError } from "@/lib/providers/errors";
+import {
+  createSupabaseAdminClient,
+  createSupabaseServerClient,
+} from "@/lib/supabase/server";
+import { getOfficialMascotsWithReferences } from "@/lib/supabase/studio-service";
+import { createServerVideoProviderRouter } from "@/lib/video/video-repository";
+import { loadVoiceStudioState } from "@/lib/voice/voice-repository";
+import { checkFfmpegAvailability, FFMPEG_WINDOWS_INSTALL_HINT } from "@/lib/worker/ffmpeg-assembler";
+import { buildAudioSyncPlan } from "./audio-sync";
+import { estimatePhase4ProductionCosts, planEpisodeClips } from "./clip-planner";
+import {
+  ProductionOrchestrator,
+  type CreateProductionRunStoreInput,
+  type EnqueueProductionJobInput,
+  type PersistedProductionJobRecord,
+  type ProductionClipPatch,
+  type ProductionRunPatch,
+  type ProductionStore,
+} from "./orchestrator";
+import { buildPublishingPackage } from "./publishing-package";
+import { SupabaseProductionStorage } from "./storage-service";
+import { buildDefaultProductionTimeline } from "./timeline-service";
+import {
+  PAID_VIDEO_GENERATION_ENABLED,
+  PAID_VOICE_GENERATION_ENABLED,
+  PHASE4_DEFAULT_AUDIO_LUFS,
+  PHASE4_DEFAULT_FPS,
+  type CharacterReferenceSummary,
+  type CreativeSceneInput,
+  type DialogueCueInput,
+  type PlannedClipSpec,
+  type ProductionApprovalGateInput,
+  type ProductionApprovalRecord,
+  type ProductionAspectRatio,
+  type ProductionAudioMode,
+  type ProductionClipRecord,
+  type ProductionJobState,
+  type ProductionLanguage,
+  type ProductionRoomSnapshot,
+  type ProductionRunRecord,
+  type ProductionRunStage,
+  type ProductionTimelineRecord,
+  type PublishingPackageRecord,
+  type TimelineTrack,
+  type VideoAssetRecord,
+} from "./types";
+import { buildSceneVoiceTimeline } from "./voice-integration";
+
+function toNum(val: unknown, fallback = 0): number {
+  const n = typeof val === "number" ? val : Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function isUniqueViolation(err: { code?: unknown; message?: unknown } | null): boolean {
+  if (!err) return false;
+  const code = typeof err.code === "string" ? err.code : "";
+  const msg = typeof err.message === "string" ? err.message : "";
+  return code === "23505" || /duplicate key|unique constraint/i.test(msg);
+}
+
+function asJobState(val: unknown): ProductionJobState {
+  if (
+    val === "queued" ||
+    val === "processing" ||
+    val === "retrying" ||
+    val === "completed" ||
+    val === "failed" ||
+    val === "needs_reconciliation"
+  ) {
+    return val;
+  }
+  return "queued";
+}
+
+function asRunStage(val: unknown): ProductionRunStage {
+  if (
+    val === "planning" ||
+    val === "approved" ||
+    val === "generating_clips" ||
+    val === "syncing_audio" ||
+    val === "generating_subtitles" ||
+    val === "assembling" ||
+    val === "completed" ||
+    val === "failed" ||
+    val === "needs_reconciliation"
+  ) {
+    return val;
+  }
+  return "planning";
+}
+
+function mapApprovalRow(row: Record<string, unknown>): ProductionApprovalRecord {
+  const nowIso = new Date().toISOString();
+  return {
+    id: String(row.id ?? ""),
+    userId: String(row.user_id ?? ""),
+    projectId: String(row.project_id ?? ""),
+    approvalType: "stage5_production_start",
+    status:
+      row.status === "approved" ||
+      row.status === "revision_requested" ||
+      row.status === "rejected"
+        ? row.status
+        : "pending",
+    creativeApproved: Boolean(row.creative_approved),
+    characterDesignApproved: Boolean(row.character_design_approved),
+    voiceAssignmentApproved: Boolean(row.voice_assignment_approved),
+    productionPlanApproved: Boolean(row.production_plan_approved),
+    costEstimateApproved: Boolean(row.cost_estimate_approved),
+    estimatedCostUsd: toNum(row.estimated_cost_usd, 0),
+    estimatedCostIdr: toNum(row.estimated_cost_idr, 0),
+    approvedByUserId:
+      typeof row.approved_by_user_id === "string" ? row.approved_by_user_id : null,
+    feedbackNotes: typeof row.feedback_notes === "string" ? row.feedback_notes : "",
+    decidedAt: typeof row.decided_at === "string" ? row.decided_at : null,
+    createdAt: typeof row.created_at === "string" ? row.created_at : nowIso,
+    updatedAt: typeof row.updated_at === "string" ? row.updated_at : nowIso,
+  };
+}
+
+function mapRunRow(row: Record<string, unknown>): ProductionRunRecord {
+  const nowIso = new Date().toISOString();
+  return {
+    id: String(row.id ?? ""),
+    userId: String(row.user_id ?? ""),
+    projectId: String(row.project_id ?? ""),
+    episodeId: typeof row.episode_id === "string" ? row.episode_id : null,
+    approvalId: typeof row.approval_id === "string" ? row.approval_id : null,
+    parentJobId: typeof row.parent_job_id === "string" ? row.parent_job_id : null,
+    idempotencyKey: String(row.idempotency_key ?? ""),
+    title: String(row.title ?? ""),
+    storySummary: typeof row.story_summary === "string" ? row.story_summary : "",
+    status: asJobState(row.status),
+    stage: asRunStage(row.stage),
+    targetDurationSeconds: Math.max(4, Math.round(toNum(row.target_duration_seconds, 24))),
+    plannedDurationSeconds: Math.max(4, Math.round(toNum(row.planned_duration_seconds, 24))),
+    exportResolution: row.export_resolution === "720p" ? "720p" : "1080p",
+    nativeResolution: row.native_resolution === "768P" ? "768P" : "2K",
+    resolutionDisclosure:
+      typeof row.resolution_disclosure === "string" ? row.resolution_disclosure : "",
+    aspectRatio: row.aspect_ratio === "9:16" ? "9:16" : "16:9",
+    fps: toNum(row.fps, PHASE4_DEFAULT_FPS),
+    dialogueLanguage: row.dialogue_language === "en" ? "en" : "id",
+    audioMode:
+      row.audio_mode === "voice_bible_tts_mix"
+        ? "voice_bible_tts_mix"
+        : "minimax_h3_native",
+    estimatedCostUsd: toNum(row.estimated_cost_usd, 0),
+    estimatedCostIdr: toNum(row.estimated_cost_idr, 0),
+    actualCostUsd: toNum(row.actual_cost_usd, 0),
+    actualCostIdr: toNum(row.actual_cost_idr, 0),
+    totalClips: Math.max(0, Math.round(toNum(row.total_clips, 0))),
+    completedClips: Math.max(0, Math.round(toNum(row.completed_clips, 0))),
+    failedClips: Math.max(0, Math.round(toNum(row.failed_clips, 0))),
+    reconcilingClips: Math.max(0, Math.round(toNum(row.reconciling_clips, 0))),
+    progress: Math.max(0, Math.min(100, Math.round(toNum(row.progress, 0)))),
+    finalVideoAssetId:
+      typeof row.final_video_asset_id === "string" ? row.final_video_asset_id : null,
+    teaserVideoAssetId:
+      typeof row.teaser_video_asset_id === "string" ? row.teaser_video_asset_id : null,
+    subtitleId: typeof row.subtitle_id === "string" ? row.subtitle_id : null,
+    isMockRun: Boolean(row.is_mock_run),
+    diagnostics:
+      row.diagnostics && typeof row.diagnostics === "object"
+        ? (row.diagnostics as Record<string, unknown>)
+        : {},
+    errorCode: typeof row.error_code === "string" ? row.error_code : null,
+    errorMessage: typeof row.error_message === "string" ? row.error_message : null,
+    startedAt: typeof row.started_at === "string" ? row.started_at : null,
+    completedAt: typeof row.completed_at === "string" ? row.completed_at : null,
+    createdAt: typeof row.created_at === "string" ? row.created_at : nowIso,
+    updatedAt: typeof row.updated_at === "string" ? row.updated_at : nowIso,
+  };
+}
+
+function mapClipRow(row: Record<string, unknown>): ProductionClipRecord {
+  const nowIso = new Date().toISOString();
+  const audioDir =
+    row.audio_direction && typeof row.audio_direction === "object"
+      ? (row.audio_direction as Record<string, unknown>)
+      : {};
+  const subDir =
+    row.subtitle_direction && typeof row.subtitle_direction === "object"
+      ? (row.subtitle_direction as Record<string, unknown>)
+      : {};
+  return {
+    id: String(row.id ?? ""),
+    userId: String(row.user_id ?? ""),
+    productionRunId: String(row.production_run_id ?? ""),
+    projectId: String(row.project_id ?? ""),
+    sceneId: typeof row.scene_id === "string" ? row.scene_id : null,
+    clipOrder: Math.max(1, Math.round(toNum(row.clip_order, 1))),
+    idempotencyKey: String(row.idempotency_key ?? ""),
+    sceneTitle: typeof row.scene_title === "string" ? row.scene_title : "",
+    promptVisual: typeof row.prompt_visual === "string" ? row.prompt_visual : "",
+    cameraDirection: typeof row.camera_direction === "string" ? row.camera_direction : "",
+    environmentLock: typeof row.environment_lock === "string" ? row.environment_lock : "",
+    durationSeconds: Math.max(4, Math.min(12, Math.round(toNum(row.duration_seconds, 6)))),
+    continuityMode:
+      row.continuity_mode === "last_frame_i2v" || row.continuity_mode === "text_only"
+        ? row.continuity_mode
+        : "reference_images",
+    continuityFromClipId:
+      typeof row.continuity_from_clip_id === "string"
+        ? row.continuity_from_clip_id
+        : null,
+    lastFrameStoragePath:
+      typeof row.last_frame_storage_path === "string"
+        ? row.last_frame_storage_path
+        : null,
+    characterSlugs: Array.isArray(row.character_slugs)
+      ? row.character_slugs.map(String)
+      : [],
+    referenceImagePaths: Array.isArray(row.reference_image_paths)
+      ? row.reference_image_paths.map(String)
+      : [],
+    dialogueCues: Array.isArray(row.dialogue_cues)
+      ? (row.dialogue_cues as DialogueCueInput[])
+      : [],
+    audioDirection: {
+      mood: typeof audioDir.mood === "string" ? audioDir.mood : "cinematic",
+      bgmCue: typeof audioDir.bgmCue === "string" ? audioDir.bgmCue : "",
+      sfxCues: Array.isArray(audioDir.sfxCues) ? audioDir.sfxCues.map(String) : [],
+      ambientCue: typeof audioDir.ambientCue === "string" ? audioDir.ambientCue : "",
+      targetLufs: toNum(audioDir.targetLufs, PHASE4_DEFAULT_AUDIO_LUFS),
+      nativeAudioEnabled: audioDir.nativeAudioEnabled !== false,
+    },
+    subtitleDirection: {
+      enabled: subDir.enabled !== false,
+      language: subDir.language === "en" ? "en" : "id",
+      secondaryLanguage:
+        subDir.secondaryLanguage === "en" || subDir.secondaryLanguage === "id"
+          ? subDir.secondaryLanguage
+          : null,
+      position: subDir.position === "top_safe" ? "top_safe" : "bottom_safe",
+      speakerStyled: subDir.speakerStyled !== false,
+      notes: typeof subDir.notes === "string" ? subDir.notes : "",
+    },
+    status: asJobState(row.status),
+    boundProvider:
+      row.bound_provider === "kiosapi" || row.bound_provider === "kiosapi_id"
+        ? row.bound_provider
+        : null,
+    videoProviderJobId:
+      typeof row.video_provider_job_id === "string" ? row.video_provider_job_id : null,
+    childJobId: typeof row.child_job_id === "string" ? row.child_job_id : null,
+    videoAssetId: typeof row.video_asset_id === "string" ? row.video_asset_id : null,
+    storageBucket: "clips",
+    storagePath: typeof row.storage_path === "string" ? row.storage_path : null,
+    archivedFromSecondary: Boolean(row.archived_from_secondary),
+    estimatedCostUsd: toNum(row.estimated_cost_usd, 0),
+    estimatedCostIdr: toNum(row.estimated_cost_idr, 0),
+    actualCostUsd:
+      row.actual_cost_usd !== null && row.actual_cost_usd !== undefined
+        ? toNum(row.actual_cost_usd, 0)
+        : null,
+    actualCostIdr:
+      row.actual_cost_idr !== null && row.actual_cost_idr !== undefined
+        ? toNum(row.actual_cost_idr, 0)
+        : null,
+    attemptCount: Math.max(0, Math.round(toNum(row.attempt_count, 0))),
+    errorCode: typeof row.error_code === "string" ? row.error_code : null,
+    errorMessage: typeof row.error_message === "string" ? row.error_message : null,
+    createdAt: typeof row.created_at === "string" ? row.created_at : nowIso,
+    updatedAt: typeof row.updated_at === "string" ? row.updated_at : nowIso,
+    completedAt: typeof row.completed_at === "string" ? row.completed_at : null,
+  };
+}
+
+function mapVideoAssetRow(row: Record<string, unknown>): VideoAssetRecord {
+  const nowIso = new Date().toISOString();
+  const bucket =
+    row.storage_bucket === "exports" ||
+    row.storage_bucket === "audio" ||
+    row.storage_bucket === "subtitles" ||
+    row.storage_bucket === "mascots" ||
+    row.storage_bucket === "references"
+      ? row.storage_bucket
+      : "clips";
+
+  return {
+    id: String(row.id ?? ""),
+    userId: String(row.user_id ?? ""),
+    projectId: String(row.project_id ?? ""),
+    episodeId: typeof row.episode_id === "string" ? row.episode_id : null,
+    sceneId: typeof row.scene_id === "string" ? row.scene_id : null,
+    productionJobId:
+      typeof row.production_job_id === "string" ? row.production_job_id : null,
+    videoProviderJobId:
+      typeof row.video_provider_job_id === "string" ? row.video_provider_job_id : null,
+    assetType:
+      row.asset_type === "assembled_episode" ||
+      row.asset_type === "teaser_clip" ||
+      row.asset_type === "short_export" ||
+      row.asset_type === "continuity_frame"
+        ? row.asset_type
+        : "raw_clip",
+    sourceProvider:
+      row.source_provider === "kiosapi" ||
+      row.source_provider === "kiosapi_id" ||
+      row.source_provider === "local_ffmpeg" ||
+      row.source_provider === "cloud_ffmpeg"
+        ? row.source_provider
+        : null,
+    storageBucket: bucket,
+    storagePath: String(row.storage_path ?? ""),
+    nativeResolution: String(row.native_resolution ?? "2K"),
+    exportResolution: String(row.export_resolution ?? "1080p"),
+    resolutionDisclosure:
+      typeof row.resolution_disclosure === "string" ? row.resolution_disclosure : "",
+    aspectRatio: row.aspect_ratio === "9:16" ? "9:16" : "16:9",
+    fps: toNum(row.fps, PHASE4_DEFAULT_FPS),
+    durationSeconds: toNum(row.duration_seconds, 0),
+    fileSizeBytes: Math.max(0, Math.round(toNum(row.file_size_bytes, 0))),
+    hasNativeAudio: row.has_native_audio !== false,
+    brandingApplied: Boolean(row.branding_applied),
+    sourceExpiresAt:
+      typeof row.source_expires_at === "string" ? row.source_expires_at : null,
+    archivedAt: typeof row.archived_at === "string" ? row.archived_at : null,
+    sha256Checksum:
+      typeof row.sha256_checksum === "string" ? row.sha256_checksum : null,
+    createdAt: typeof row.created_at === "string" ? row.created_at : nowIso,
+  };
+}
+
+function mapJobRow(row: Record<string, unknown>): PersistedProductionJobRecord {
+  const nowIso = new Date().toISOString();
+  return {
+    id: String(row.id ?? ""),
+    userId: String(row.user_id ?? ""),
+    projectId: String(row.project_id ?? ""),
+    productionRunId:
+      typeof row.production_run_id === "string" ? row.production_run_id : null,
+    parentJobId: typeof row.parent_job_id === "string" ? row.parent_job_id : null,
+    videoProviderJobId:
+      typeof row.video_provider_job_id === "string" ? row.video_provider_job_id : null,
+    clipIndex:
+      row.clip_index !== null && row.clip_index !== undefined
+        ? Math.round(toNum(row.clip_index, 1))
+        : null,
+    jobType: (typeof row.job_type === "string"
+      ? row.job_type
+      : "clip_video") as EnqueueProductionJobInput["jobType"],
+    idempotencyKey: String(row.idempotency_key ?? ""),
+    provider: (typeof row.provider === "string"
+      ? row.provider
+      : "local_ffmpeg") as EnqueueProductionJobInput["provider"],
+    status: asJobState(row.status),
+    progress: Math.max(0, Math.min(100, Math.round(toNum(row.progress, 0)))),
+    attemptCount: Math.max(0, Math.round(toNum(row.attempt_count, 0))),
+    maxAttempts: Math.max(1, Math.round(toNum(row.max_attempts, 3))),
+    nextRetryAt: typeof row.next_retry_at === "string" ? row.next_retry_at : null,
+    workerId: typeof row.worker_id === "string" ? row.worker_id : null,
+    leaseToken: typeof row.lease_token === "string" ? row.lease_token : null,
+    leaseExpiresAt:
+      typeof row.lease_expires_at === "string" ? row.lease_expires_at : null,
+    requestPayload:
+      row.request_payload && typeof row.request_payload === "object"
+        ? (row.request_payload as Record<string, unknown>)
+        : {},
+    resultPayload:
+      row.result_payload && typeof row.result_payload === "object"
+        ? (row.result_payload as Record<string, unknown>)
+        : {},
+    errorCode: typeof row.error_code === "string" ? row.error_code : null,
+    errorMessage: typeof row.error_message === "string" ? row.error_message : null,
+    createdAt: typeof row.created_at === "string" ? row.created_at : nowIso,
+    updatedAt: typeof row.updated_at === "string" ? row.updated_at : nowIso,
+    completedAt: typeof row.completed_at === "string" ? row.completed_at : null,
+  };
+}
+
+function mapTimelineRow(row: Record<string, unknown>): ProductionTimelineRecord {
+  const nowIso = new Date().toISOString();
+  return {
+    id: String(row.id ?? ""),
+    userId: String(row.user_id ?? ""),
+    productionRunId: String(row.production_run_id ?? ""),
+    projectId: String(row.project_id ?? ""),
+    version: Math.max(1, Math.round(toNum(row.version, 1))),
+    fps: toNum(row.fps, PHASE4_DEFAULT_FPS),
+    totalDurationMs: Math.max(0, Math.round(toNum(row.total_duration_ms, 0))),
+    tracks: Array.isArray(row.tracks_json) ? (row.tracks_json as TimelineTrack[]) : [],
+    inspectorNotes: typeof row.inspector_notes === "string" ? row.inspector_notes : "",
+    updatedAt: typeof row.updated_at === "string" ? row.updated_at : nowIso,
+  };
+}
+
+/**
+ * Server-only persistent Supabase store for Phase 4 Anime Production Pipeline.
+ * Uses `service_role` strictly after route-level `requireVerifiedOwnerApi()` validation.
+ */
+export class SupabaseProductionStore implements ProductionStore {
+  private requireAdmin() {
+    const admin = createSupabaseAdminClient();
+    if (!admin) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "CONFIG_ERROR",
+        retryable: false,
+        message: "Supabase server admin client is not configured.",
+      });
+    }
+    return admin;
+  }
+
+  async getLatestStage5Approval(
+    ownerId: string,
+    projectId: string
+  ): Promise<ProductionApprovalRecord | null> {
+    const admin = this.requireAdmin();
+    const { data, error } = await admin
+      .from("approvals")
+      .select("*")
+      .eq("user_id", ownerId)
+      .eq("project_id", projectId)
+      .eq("approval_type", "stage5_production_start")
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (error) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to read Stage 5 approval: ${sanitizeSecrets(error.message)}`,
+      });
+    }
+    return data ? mapApprovalRow(data as Record<string, unknown>) : null;
+  }
+
+  async saveStage5Approval(
+    ownerId: string,
+    input: ProductionApprovalGateInput,
+    decidedAtIso: string
+  ): Promise<ProductionApprovalRecord> {
+    const admin = this.requireAdmin();
+    const { data, error } = await admin
+      .from("approvals")
+      .insert({
+        user_id: ownerId,
+        project_id: input.projectId,
+        approval_type: "stage5_production_start",
+        status: "approved",
+        estimated_cost_usd: input.estimatedCostUsd,
+        estimated_cost_idr: input.estimatedCostIdr,
+        creative_approved: input.creativeApproved,
+        character_design_approved: input.characterDesignApproved,
+        voice_assignment_approved: input.voiceAssignmentApproved,
+        production_plan_approved: input.productionPlanApproved,
+        cost_estimate_approved: input.costEstimateApproved,
+        approved_by_user_id: ownerId,
+        feedback_notes: input.feedbackNotes ?? "",
+        snapshot_json: {
+          productionRunId: input.productionRunId ?? null,
+          paidVideoGenerationEnabled: PAID_VIDEO_GENERATION_ENABLED,
+          paidVoiceGenerationEnabled: PAID_VOICE_GENERATION_ENABLED,
+        },
+        decided_at: decidedAtIso,
+      })
+      .select("*")
+      .single();
+
+    if (error || !data) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to persist Stage 5 approval: ${sanitizeSecrets(error?.message ?? "No row returned")}`,
+      });
+    }
+    return mapApprovalRow(data as Record<string, unknown>);
+  }
+
+  async getRunById(ownerId: string, runId: string): Promise<ProductionRunRecord | null> {
+    const admin = this.requireAdmin();
+    const { data, error } = await admin
+      .from("production_runs")
+      .select("*")
+      .eq("user_id", ownerId)
+      .eq("id", runId)
+      .maybeSingle();
+
+    if (error) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to read production run: ${sanitizeSecrets(error.message)}`,
+      });
+    }
+    return data ? mapRunRow(data as Record<string, unknown>) : null;
+  }
+
+  async getRunByIdempotencyKey(
+    ownerId: string,
+    idempotencyKey: string
+  ): Promise<ProductionRunRecord | null> {
+    const admin = this.requireAdmin();
+    const { data, error } = await admin
+      .from("production_runs")
+      .select("*")
+      .eq("user_id", ownerId)
+      .eq("idempotency_key", idempotencyKey)
+      .maybeSingle();
+
+    if (error) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to look up production run: ${sanitizeSecrets(error.message)}`,
+      });
+    }
+    return data ? mapRunRow(data as Record<string, unknown>) : null;
+  }
+
+  async createRunWithClips(
+    run: CreateProductionRunStoreInput,
+    clips: PlannedClipSpec[]
+  ): Promise<{ run: ProductionRunRecord; clips: ProductionClipRecord[]; created: boolean }> {
+    const admin = this.requireAdmin();
+    const { data: runRow, error: runErr } = await admin
+      .from("production_runs")
+      .insert({
+        user_id: run.userId,
+        project_id: run.projectId,
+        episode_id: run.episodeId,
+        approval_id: run.approvalId,
+        idempotency_key: run.idempotencyKey,
+        title: run.title,
+        story_summary: run.storySummary,
+        target_duration_seconds: run.targetDurationSeconds,
+        planned_duration_seconds: run.plannedDurationSeconds,
+        export_resolution: run.exportResolution,
+        native_resolution: run.nativeResolution,
+        resolution_disclosure: run.resolutionDisclosure,
+        aspect_ratio: run.aspectRatio,
+        fps: run.fps,
+        dialogue_language: run.dialogueLanguage,
+        audio_mode: run.audioMode,
+        estimated_cost_usd: run.estimatedCostUsd,
+        estimated_cost_idr: run.estimatedCostIdr,
+        total_clips: run.totalClips,
+        is_mock_run: run.isMockRun,
+      })
+      .select("*")
+      .single();
+
+    if (runErr) {
+      if (isUniqueViolation(runErr)) {
+        const existing = await this.getRunByIdempotencyKey(run.userId, run.idempotencyKey);
+        if (existing) {
+          const existingClips = await this.listClipsForRun(run.userId, existing.id);
+          return { run: existing, clips: existingClips, created: false };
+        }
+      }
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to create production run: ${sanitizeSecrets(runErr.message)}`,
+      });
+    }
+
+    const mappedRun = mapRunRow(runRow as Record<string, unknown>);
+    const insertedClips: ProductionClipRecord[] = [];
+    const clipIdByOrder = new Map<number, string>();
+
+    for (const c of clips) {
+      const prevId =
+        c.continuityFromClipOrder !== null
+          ? (clipIdByOrder.get(c.continuityFromClipOrder) ?? null)
+          : null;
+      const isUuidScene =
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(c.sceneId);
+
+      const { data: clipData, error: clipErr } = await admin
+        .from("production_clip_plans")
+        .insert({
+          user_id: run.userId,
+          production_run_id: mappedRun.id,
+          project_id: run.projectId,
+          scene_id: isUuidScene ? c.sceneId : null,
+          clip_order: c.clipOrder,
+          idempotency_key: c.idempotencyKey,
+          scene_title: c.sceneTitle,
+          prompt_visual: c.promptVisual,
+          camera_direction: c.cameraDirection,
+          environment_lock: c.environmentLock,
+          duration_seconds: c.durationSeconds,
+          continuity_mode: c.continuityMode,
+          continuity_from_clip_id: prevId,
+          character_slugs: c.characterSlugs,
+          reference_image_paths: c.referenceImagePaths,
+          dialogue_cues: c.dialogueCues,
+          audio_direction: c.audioDirection,
+          subtitle_direction: c.subtitleDirection,
+          estimated_cost_usd: c.estimatedCostUsd,
+          estimated_cost_idr: c.estimatedCostIdr,
+        })
+        .select("*")
+        .single();
+
+      if (clipErr || !clipData) {
+        throw new ProviderError({
+          provider: "supabase",
+          code: "UNKNOWN_ERROR",
+          retryable: false,
+          message: `Failed to persist clip plan #${c.clipOrder}: ${sanitizeSecrets(clipErr?.message ?? "No row")}`,
+        });
+      }
+      const mapped = mapClipRow(clipData as Record<string, unknown>);
+      clipIdByOrder.set(mapped.clipOrder, mapped.id);
+      insertedClips.push(mapped);
+    }
+
+    return { run: mappedRun, clips: insertedClips, created: true };
+  }
+
+  async updateRun(
+    ownerId: string,
+    runId: string,
+    patch: ProductionRunPatch
+  ): Promise<ProductionRunRecord> {
+    const admin = this.requireAdmin();
+    const payload: Record<string, unknown> = {};
+    if (patch.approvalId !== undefined) payload.approval_id = patch.approvalId;
+    if (patch.parentJobId !== undefined) payload.parent_job_id = patch.parentJobId;
+    if (patch.status !== undefined) payload.status = patch.status;
+    if (patch.stage !== undefined) payload.stage = patch.stage;
+    if (patch.actualCostUsd !== undefined) payload.actual_cost_usd = patch.actualCostUsd;
+    if (patch.actualCostIdr !== undefined) payload.actual_cost_idr = patch.actualCostIdr;
+    if (patch.completedClips !== undefined) payload.completed_clips = patch.completedClips;
+    if (patch.failedClips !== undefined) payload.failed_clips = patch.failedClips;
+    if (patch.reconcilingClips !== undefined)
+      payload.reconciling_clips = patch.reconcilingClips;
+    if (patch.progress !== undefined) payload.progress = patch.progress;
+    if (patch.finalVideoAssetId !== undefined)
+      payload.final_video_asset_id = patch.finalVideoAssetId;
+    if (patch.teaserVideoAssetId !== undefined)
+      payload.teaser_video_asset_id = patch.teaserVideoAssetId;
+    if (patch.subtitleId !== undefined) payload.subtitle_id = patch.subtitleId;
+    if (patch.diagnostics !== undefined) payload.diagnostics = patch.diagnostics;
+    if (patch.errorCode !== undefined) payload.error_code = patch.errorCode;
+    if (patch.errorMessage !== undefined) {
+      payload.error_message = patch.errorMessage
+        ? sanitizeSecrets(patch.errorMessage)
+        : null;
+    }
+    if (patch.startedAt !== undefined) payload.started_at = patch.startedAt;
+    if (patch.completedAt !== undefined) payload.completed_at = patch.completedAt;
+
+    const { data, error } = await admin
+      .from("production_runs")
+      .update(payload)
+      .eq("user_id", ownerId)
+      .eq("id", runId)
+      .select("*")
+      .single();
+
+    if (error || !data) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to update production run '${runId}': ${sanitizeSecrets(error?.message ?? "Not found")}`,
+      });
+    }
+    return mapRunRow(data as Record<string, unknown>);
+  }
+
+  async listClipsForRun(ownerId: string, runId: string): Promise<ProductionClipRecord[]> {
+    const admin = this.requireAdmin();
+    const { data, error } = await admin
+      .from("production_clip_plans")
+      .select("*")
+      .eq("user_id", ownerId)
+      .eq("production_run_id", runId)
+      .order("clip_order", { ascending: true });
+
+    if (error) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to read clips for run '${runId}': ${sanitizeSecrets(error.message)}`,
+      });
+    }
+    return (data ?? []).map((r) => mapClipRow(r as Record<string, unknown>));
+  }
+
+  async updateClip(
+    ownerId: string,
+    clipId: string,
+    patch: ProductionClipPatch
+  ): Promise<ProductionClipRecord> {
+    const admin = this.requireAdmin();
+    const payload: Record<string, unknown> = {};
+    if (patch.status !== undefined) payload.status = patch.status;
+    if (patch.boundProvider !== undefined) payload.bound_provider = patch.boundProvider;
+    if (patch.videoProviderJobId !== undefined)
+      payload.video_provider_job_id = patch.videoProviderJobId;
+    if (patch.childJobId !== undefined) payload.child_job_id = patch.childJobId;
+    if (patch.videoAssetId !== undefined) payload.video_asset_id = patch.videoAssetId;
+    if (patch.storagePath !== undefined) payload.storage_path = patch.storagePath;
+    if (patch.lastFrameStoragePath !== undefined)
+      payload.last_frame_storage_path = patch.lastFrameStoragePath;
+    if (patch.archivedFromSecondary !== undefined)
+      payload.archived_from_secondary = patch.archivedFromSecondary;
+    if (patch.actualCostUsd !== undefined) payload.actual_cost_usd = patch.actualCostUsd;
+    if (patch.actualCostIdr !== undefined) payload.actual_cost_idr = patch.actualCostIdr;
+    if (patch.attemptCount !== undefined) payload.attempt_count = patch.attemptCount;
+    if (patch.errorCode !== undefined) payload.error_code = patch.errorCode;
+    if (patch.errorMessage !== undefined) {
+      payload.error_message = patch.errorMessage
+        ? sanitizeSecrets(patch.errorMessage)
+        : null;
+    }
+    if (patch.completedAt !== undefined) payload.completed_at = patch.completedAt;
+
+    const { data, error } = await admin
+      .from("production_clip_plans")
+      .update(payload)
+      .eq("user_id", ownerId)
+      .eq("id", clipId)
+      .select("*")
+      .single();
+
+    if (error || !data) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to update clip plan '${clipId}': ${sanitizeSecrets(error?.message ?? "Not found")}`,
+      });
+    }
+    return mapClipRow(data as Record<string, unknown>);
+  }
+
+  async enqueueJob(
+    input: EnqueueProductionJobInput
+  ): Promise<{ job: PersistedProductionJobRecord; created: boolean }> {
+    const admin = this.requireAdmin();
+    const { data, error } = await admin
+      .from("production_jobs")
+      .insert({
+        user_id: input.userId,
+        project_id: input.projectId,
+        episode_id: input.episodeId ?? null,
+        scene_id: input.sceneId ?? null,
+        approval_id: input.approvalId ?? null,
+        parent_job_id: input.parentJobId ?? null,
+        production_run_id: input.productionRunId ?? null,
+        video_provider_job_id: input.videoProviderJobId ?? null,
+        clip_index: input.clipIndex ?? null,
+        job_type: input.jobType,
+        idempotency_key: input.idempotencyKey,
+        provider: input.provider,
+        status: input.status ?? "queued",
+        progress: input.progress ?? 0,
+        max_attempts: input.maxAttempts ?? 3,
+        request_payload: input.requestPayload,
+      })
+      .select("*")
+      .single();
+
+    if (error) {
+      if (isUniqueViolation(error)) {
+        const { data: existing } = await admin
+          .from("production_jobs")
+          .select("*")
+          .eq("user_id", input.userId)
+          .eq("idempotency_key", input.idempotencyKey)
+          .single();
+        if (existing) {
+          return { job: mapJobRow(existing as Record<string, unknown>), created: false };
+        }
+      }
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to enqueue production job: ${sanitizeSecrets(error.message)}`,
+      });
+    }
+    return { job: mapJobRow(data as Record<string, unknown>), created: true };
+  }
+
+  async updateJob(
+    ownerId: string,
+    jobId: string,
+    patch: Partial<{
+      status: ProductionJobState;
+      progress: number;
+      attemptCount: number;
+      nextRetryAt: string | null;
+      videoProviderJobId: string | null;
+      resultPayload: Record<string, unknown>;
+      errorCode: string | null;
+      errorMessage: string | null;
+      completedAt: string | null;
+    }>
+  ): Promise<PersistedProductionJobRecord> {
+    const admin = this.requireAdmin();
+    const payload: Record<string, unknown> = {};
+    if (patch.status !== undefined) payload.status = patch.status;
+    if (patch.progress !== undefined) payload.progress = patch.progress;
+    if (patch.attemptCount !== undefined) payload.attempt_count = patch.attemptCount;
+    if (patch.nextRetryAt !== undefined) payload.next_retry_at = patch.nextRetryAt;
+    if (patch.videoProviderJobId !== undefined)
+      payload.video_provider_job_id = patch.videoProviderJobId;
+    if (patch.resultPayload !== undefined) payload.result_payload = patch.resultPayload;
+    if (patch.errorCode !== undefined) payload.error_code = patch.errorCode;
+    if (patch.errorMessage !== undefined) {
+      payload.error_message = patch.errorMessage
+        ? sanitizeSecrets(patch.errorMessage)
+        : null;
+    }
+    if (patch.completedAt !== undefined) payload.completed_at = patch.completedAt;
+
+    const { data, error } = await admin
+      .from("production_jobs")
+      .update(payload)
+      .eq("user_id", ownerId)
+      .eq("id", jobId)
+      .select("*")
+      .single();
+
+    if (error || !data) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to update job '${jobId}': ${sanitizeSecrets(error?.message ?? "Not found")}`,
+      });
+    }
+    return mapJobRow(data as Record<string, unknown>);
+  }
+
+  async recordVideoAsset(
+    asset: Omit<VideoAssetRecord, "id" | "createdAt">
+  ): Promise<VideoAssetRecord> {
+    const admin = this.requireAdmin();
+    const { data, error } = await admin
+      .from("video_assets")
+      .insert({
+        user_id: asset.userId,
+        project_id: asset.projectId,
+        episode_id: asset.episodeId,
+        scene_id: asset.sceneId,
+        production_job_id: asset.productionJobId,
+        video_provider_job_id: asset.videoProviderJobId,
+        asset_type: asset.assetType,
+        source_provider: asset.sourceProvider,
+        storage_bucket: asset.storageBucket,
+        storage_path: asset.storagePath,
+        native_resolution: asset.nativeResolution,
+        export_resolution: asset.exportResolution,
+        resolution_disclosure: asset.resolutionDisclosure,
+        aspect_ratio: asset.aspectRatio,
+        fps: asset.fps,
+        duration_seconds: asset.durationSeconds,
+        file_size_bytes: asset.fileSizeBytes,
+        has_native_audio: asset.hasNativeAudio,
+        branding_applied: asset.brandingApplied,
+        source_expires_at: asset.sourceExpiresAt,
+        archived_at: asset.archivedAt,
+        sha256_checksum: asset.sha256Checksum,
+      })
+      .select("*")
+      .single();
+
+    if (error || !data) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to persist video asset metadata: ${sanitizeSecrets(error?.message ?? "No row")}`,
+      });
+    }
+    return mapVideoAssetRow(data as Record<string, unknown>);
+  }
+
+  async getVideoAssetById(
+    ownerId: string,
+    assetId: string
+  ): Promise<VideoAssetRecord | null> {
+    const admin = this.requireAdmin();
+    const { data, error } = await admin
+      .from("video_assets")
+      .select("*")
+      .eq("user_id", ownerId)
+      .eq("id", assetId)
+      .maybeSingle();
+
+    if (error) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to read video asset: ${sanitizeSecrets(error.message)}`,
+      });
+    }
+    return data ? mapVideoAssetRow(data as Record<string, unknown>) : null;
+  }
+
+  async saveSubtitleMetadata(params: {
+    userId: string;
+    projectId: string;
+    episodeId: string | null;
+    productionRunId: string;
+    language: ProductionLanguage;
+    storagePath: string;
+    cueCount: number;
+    cuesJson: unknown[];
+    styleConfig: Record<string, unknown>;
+  }): Promise<{ id: string }> {
+    const admin = this.requireAdmin();
+    const { data, error } = await admin
+      .from("subtitles")
+      .insert({
+        user_id: params.userId,
+        project_id: params.projectId,
+        episode_id: params.episodeId,
+        production_run_id: params.productionRunId,
+        language: params.language,
+        format: "ass",
+        style_preset: "shaa_anime_default",
+        cues_json: params.cuesJson,
+        storage_bucket: "subtitles",
+        storage_path: params.storagePath,
+        style_config: params.styleConfig,
+        cue_count: params.cueCount,
+      })
+      .select("id")
+      .single();
+
+    if (error || !data) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to persist subtitle metadata: ${sanitizeSecrets(error?.message ?? "No row")}`,
+      });
+    }
+    return { id: String(data.id) };
+  }
+
+  async saveTimeline(timeline: {
+    userId: string;
+    productionRunId: string;
+    projectId: string;
+    fps: number;
+    totalDurationMs: number;
+    tracks: ProductionTimelineRecord["tracks"];
+    inspectorNotes: string;
+  }): Promise<ProductionTimelineRecord> {
+    const admin = this.requireAdmin();
+    const existing = await this.getTimelineByRunId(
+      timeline.userId,
+      timeline.productionRunId
+    );
+    const nextVersion = existing ? existing.version + 1 : 1;
+
+    const { data, error } = await admin
+      .from("production_timelines")
+      .upsert(
+        {
+          user_id: timeline.userId,
+          production_run_id: timeline.productionRunId,
+          project_id: timeline.projectId,
+          version: nextVersion,
+          fps: timeline.fps,
+          total_duration_ms: timeline.totalDurationMs,
+          tracks_json: timeline.tracks,
+          inspector_notes: timeline.inspectorNotes,
+          updated_by_user_id: timeline.userId,
+        },
+        { onConflict: "production_run_id" }
+      )
+      .select("*")
+      .single();
+
+    if (error || !data) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to persist production timeline: ${sanitizeSecrets(error?.message ?? "No row")}`,
+      });
+    }
+    return mapTimelineRow(data as Record<string, unknown>);
+  }
+
+  async getTimelineByRunId(
+    ownerId: string,
+    runId: string
+  ): Promise<ProductionTimelineRecord | null> {
+    const admin = this.requireAdmin();
+    const { data, error } = await admin
+      .from("production_timelines")
+      .select("*")
+      .eq("user_id", ownerId)
+      .eq("production_run_id", runId)
+      .maybeSingle();
+
+    if (error) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to read production timeline: ${sanitizeSecrets(error.message)}`,
+      });
+    }
+    return data ? mapTimelineRow(data as Record<string, unknown>) : null;
+  }
+
+  async savePublishingPackage(
+    ownerId: string,
+    pkg: PublishingPackageRecord
+  ): Promise<PublishingPackageRecord> {
+    const admin = this.requireAdmin();
+    const { data, error } = await admin
+      .from("production_publishing_packages")
+      .upsert(
+        {
+          user_id: ownerId,
+          production_run_id: pkg.productionRunId,
+          project_id: pkg.projectId,
+          language: pkg.language,
+          video_title: pkg.videoTitle,
+          description: pkg.description,
+          caption: pkg.caption,
+          hashtags: pkg.hashtags,
+          thumbnail_frame_bucket: pkg.thumbnail.frameBucket,
+          thumbnail_frame_path: pkg.thumbnail.frameStoragePath,
+          thumbnail_typography_json: pkg.thumbnail,
+          tiktok_teaser_spec: pkg.tiktokTeaser30s,
+          short_form_bundle: pkg.shortFormBundle,
+        },
+        { onConflict: "production_run_id" }
+      )
+      .select("id")
+      .single();
+
+    if (error || !data) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to persist publishing package: ${sanitizeSecrets(error?.message ?? "No row")}`,
+      });
+    }
+    return { ...pkg, id: String(data.id) };
+  }
+}
+
+export function createServerProductionOrchestrator(): ProductionOrchestrator {
+  return new ProductionOrchestrator({
+    store: new SupabaseProductionStore(),
+    videoRouter: createServerVideoProviderRouter(),
+    storage: new SupabaseProductionStorage(),
+    allowPaidVideoGeneration: PAID_VIDEO_GENERATION_ENABLED,
+    allowPaidVoiceGeneration: PAID_VOICE_GENERATION_ENABLED,
+  });
+}
+
+/**
+ * Loads the complete Stage 5–7 Production Room snapshot using authenticated SELECT-only queries.
+ * Gracefully degrades with zero errors before `20261206000006_phase4_anime_production.sql`
+ * is applied OR when the owner has not created a project yet. Never runs paid calls or creates jobs.
+ */
+export async function loadProductionRoomSnapshot(
+  verifiedOwnerId: string
+): Promise<ProductionRoomSnapshot> {
+  const [ffmpegInfo, mascotsWithRefs, voiceSnap] = await Promise.all([
+    checkFfmpegAvailability(),
+    getOfficialMascotsWithReferences(verifiedOwnerId),
+    loadVoiceStudioState(verifiedOwnerId),
+  ]);
+
+  const refBySlug = new Map(mascotsWithRefs.map((m) => [m.slug, m]));
+  const voiceBySlug = new Map(
+    voiceSnap.mascotBible.map((v) => [v.characterSlug.toLowerCase(), v])
+  );
+
+  const characters: CharacterReferenceSummary[] = OFFICIAL_MASCOTS.map((m) => {
+    const ref = refBySlug.get(m.slug);
+    const voice = voiceBySlug.get(m.slug);
+    const voiceApproved = Boolean(
+      voice &&
+        voice.approvedStatus === "approved" &&
+        voice.isLocked &&
+        voice.approvedVoiceId
+    );
+    return {
+      slug: m.slug,
+      name: m.name,
+      isOfficialMascot: true,
+      officialMascotSlug: m.slug,
+      identityLocked: ref?.identityLocked ?? true,
+      visualSummary: `${m.visual.hair} · ${m.visual.outfit}`,
+      accentHex: m.accentHex,
+      referenceStoragePath: ref?.referencePath ?? null,
+      referenceSignedUrl: ref?.referenceSignedUrl ?? null,
+      voiceApproved,
+      voiceProfileId: voice ? `${voice.characterSlug}:v${voice.voiceVersion}` : null,
+      providerVoiceId: voice?.approvedVoiceId ?? null,
+      voiceModelId: voice?.modelId ?? null,
+    };
+  });
+
+  const baseEmpty: ProductionRoomSnapshot = {
+    paidVideoGenerationEnabled: PAID_VIDEO_GENERATION_ENABLED,
+    paidVoiceGenerationEnabled: PAID_VOICE_GENERATION_ENABLED,
+    phase4TablesReady: false,
+    activeVideoProvider: "kiosapi",
+    activeVideoProviderStatus: "primary_active",
+    ffmpegAvailable: ffmpegInfo.available,
+    ffmpegVersion: ffmpegInfo.versionLine,
+    ffmpegInstallHint: FFMPEG_WINDOWS_INSTALL_HINT,
+    project: null,
+    scenes: [],
+    characters,
+    approval: null,
+    estimate: null,
+    activeRun: null,
+    clips: [],
+    timeline: null,
+    finalVideoAsset: null,
+    teaserVideoAsset: null,
+    subtitleStoragePath: null,
+    publishingPackage: null,
+    voiceReadiness: {
+      ready: characters.every((c) => c.voiceApproved),
+      status: characters.every((c) => c.voiceApproved)
+        ? "ready"
+        : "voice_approval_required",
+      missingSpeakers: characters.filter((c) => !c.voiceApproved).map((c) => c.name),
+    },
+    audioSyncDiagnostics: {
+      targetLufs: PHASE4_DEFAULT_AUDIO_LUFS,
+      warnings: [],
+      errors: [],
+      lipSyncStatus: "data_unavailable",
+    },
+  };
+
+  const supabase = await createSupabaseServerClient();
+  if (!supabase) return baseEmpty;
+
+  const [providerStateRes, projectRes, runsRes] = await Promise.all([
+    supabase
+      .from("media_provider_state")
+      .select("active_provider, status")
+      .eq("user_id", verifiedOwnerId)
+      .eq("domain", "video")
+      .maybeSingle(),
+    supabase
+      .from("projects")
+      .select(
+        "id, title, idea_prompt, genres, platform, presenter_slug, dialogue_language, aspect_ratio, target_resolution, target_duration_seconds"
+      )
+      .eq("user_id", verifiedOwnerId)
+      .order("updated_at", { ascending: false })
+      .limit(1)
+      .maybeSingle(),
+    supabase
+      .from("production_runs")
+      .select("*")
+      .eq("user_id", verifiedOwnerId)
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle(),
+  ]);
+
+  const phase4TablesReady = !runsRes.error;
+  const activeVideoProvider =
+    !providerStateRes.error && providerStateRes.data?.active_provider === "kiosapi_id"
+      ? "kiosapi_id"
+      : "kiosapi";
+  const activeVideoProviderStatus =
+    !providerStateRes.error &&
+    (providerStateRes.data?.status === "fallback_active" ||
+      providerStateRes.data?.status === "degraded")
+      ? providerStateRes.data.status
+      : "primary_active";
+
+  if (projectRes.error || !projectRes.data) {
+    return {
+      ...baseEmpty,
+      phase4TablesReady,
+      activeVideoProvider,
+      activeVideoProviderStatus,
+    };
+  }
+
+  const pRow = projectRes.data as Record<string, unknown>;
+  const projectId = String(pRow.id);
+  const presenterSlug: MascotSlug =
+    pRow.presenter_slug === "vara" || pRow.presenter_slug === "yuji"
+      ? pRow.presenter_slug
+      : "neoz";
+  const dialogueLanguage: ProductionLanguage =
+    pRow.dialogue_language === "en" ? "en" : "id";
+  const aspectRatio: ProductionAspectRatio =
+    pRow.aspect_ratio === "9:16" ? "9:16" : "16:9";
+  const targetResolution = pRow.target_resolution === "720p" ? "720p" : "1080p";
+  const targetDurationSeconds = Math.max(
+    4,
+    Math.round(toNum(pRow.target_duration_seconds, 24))
+  );
+
+  const [episodeRes, scenesRes, approvalRes] = await Promise.all([
+    supabase
+      .from("episodes")
+      .select("id, episode_number, title, synopsis")
+      .eq("user_id", verifiedOwnerId)
+      .eq("project_id", projectId)
+      .order("episode_number", { ascending: true })
+      .limit(1)
+      .maybeSingle(),
+    supabase
+      .from("scenes")
+      .select(
+        "id, scene_number, title, duration_seconds, prompt_visual, camera_direction, dialogue_lines, audio_direction, continuity_notes"
+      )
+      .eq("user_id", verifiedOwnerId)
+      .eq("project_id", projectId)
+      .order("scene_number", { ascending: true }),
+    supabase
+      .from("approvals")
+      .select("*")
+      .eq("user_id", verifiedOwnerId)
+      .eq("project_id", projectId)
+      .eq("approval_type", "stage5_production_start")
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle(),
+  ]);
+
+  const epRow =
+    !episodeRes.error && episodeRes.data
+      ? (episodeRes.data as Record<string, unknown>)
+      : null;
+
+  const scenes: CreativeSceneInput[] =
+    !scenesRes.error && Array.isArray(scenesRes.data)
+      ? scenesRes.data.map((raw) => {
+          const s = raw as Record<string, unknown>;
+          const rawCues = Array.isArray(s.dialogue_lines) ? s.dialogue_lines : [];
+          const dialogueCues: DialogueCueInput[] = rawCues.map((c, idx) => {
+            const obj =
+              c && typeof c === "object" ? (c as Record<string, unknown>) : {};
+            const speaker = String(obj.speaker ?? obj.speakerSlug ?? presenterSlug);
+            return {
+              id: String(obj.id ?? `s${s.scene_number}-line-${idx + 1}`),
+              speakerSlug: speaker.toLowerCase(),
+              speakerName: String(obj.speakerName ?? speaker),
+              text: String(obj.text ?? obj.line ?? ""),
+              language: dialogueLanguage,
+              startSec: toNum(obj.startSec, idx * 2),
+              endSec: toNum(obj.endSec, idx * 2 + 1.8),
+              emotion: typeof obj.emotion === "string" ? obj.emotion : undefined,
+            };
+          });
+          const ad =
+            s.audio_direction && typeof s.audio_direction === "object"
+              ? (s.audio_direction as Record<string, unknown>)
+              : {};
+          return {
+            sceneId: String(s.id),
+            sceneNumber: Math.max(1, Math.round(toNum(s.scene_number, 1))),
+            title: String(s.title ?? `Scene ${s.scene_number}`),
+            durationSeconds: Math.max(4, Math.round(toNum(s.duration_seconds, 6))),
+            promptVisual: String(s.prompt_visual ?? pRow.idea_prompt ?? ""),
+            cameraDirection: String(s.camera_direction ?? ""),
+            environmentLock: "",
+            continuityNotes: String(s.continuity_notes ?? ""),
+            characterSlugs: [
+              ...new Set([
+                presenterSlug,
+                ...dialogueCues.map((d) => d.speakerSlug),
+              ]),
+            ],
+            dialogueCues,
+            audioDirection: {
+              mood: typeof ad.mood === "string" ? ad.mood : "cinematic",
+              bgmCue: typeof ad.bgmCue === "string" ? ad.bgmCue : "",
+              sfxCues: Array.isArray(ad.sfxCues) ? ad.sfxCues.map(String) : [],
+              ambientCue: typeof ad.ambientCue === "string" ? ad.ambientCue : "",
+              targetLufs: PHASE4_DEFAULT_AUDIO_LUFS,
+              nativeAudioEnabled: ad.nativeAudioEnabled !== false,
+            },
+            subtitleDirection: {
+              enabled: true,
+              language: dialogueLanguage,
+              position: "bottom_safe",
+              speakerStyled: true,
+              notes: "",
+            },
+          };
+        })
+      : [];
+
+  const activeRun =
+    phase4TablesReady && runsRes.data
+      ? mapRunRow(runsRes.data as Record<string, unknown>)
+      : null;
+
+  let clips: ProductionClipRecord[] = [];
+  let timeline: ProductionTimelineRecord | null = null;
+  let finalVideoAsset: VideoAssetRecord | null = null;
+  let teaserVideoAsset: VideoAssetRecord | null = null;
+  let subtitleStoragePath: string | null = null;
+
+  if (activeRun && phase4TablesReady) {
+    const [clipsRes, timelineRes, finalAssetRes, teaserAssetRes, subRes] =
+      await Promise.all([
+        supabase
+          .from("production_clip_plans")
+          .select("*")
+          .eq("user_id", verifiedOwnerId)
+          .eq("production_run_id", activeRun.id)
+          .order("clip_order", { ascending: true }),
+        supabase
+          .from("production_timelines")
+          .select("*")
+          .eq("user_id", verifiedOwnerId)
+          .eq("production_run_id", activeRun.id)
+          .maybeSingle(),
+        activeRun.finalVideoAssetId
+          ? supabase
+              .from("video_assets")
+              .select("*")
+              .eq("user_id", verifiedOwnerId)
+              .eq("id", activeRun.finalVideoAssetId)
+              .maybeSingle()
+          : Promise.resolve({ data: null, error: null }),
+        activeRun.teaserVideoAssetId
+          ? supabase
+              .from("video_assets")
+              .select("*")
+              .eq("user_id", verifiedOwnerId)
+              .eq("id", activeRun.teaserVideoAssetId)
+              .maybeSingle()
+          : Promise.resolve({ data: null, error: null }),
+        activeRun.subtitleId
+          ? supabase
+              .from("subtitles")
+              .select("storage_path")
+              .eq("user_id", verifiedOwnerId)
+              .eq("id", activeRun.subtitleId)
+              .maybeSingle()
+          : Promise.resolve({ data: null, error: null }),
+      ]);
+
+    if (!clipsRes.error && Array.isArray(clipsRes.data)) {
+      clips = clipsRes.data.map((r) => mapClipRow(r as Record<string, unknown>));
+    }
+    if (!timelineRes.error && timelineRes.data) {
+      timeline = mapTimelineRow(timelineRes.data as Record<string, unknown>);
+    } else if (clips.length > 0) {
+      timeline = buildDefaultProductionTimeline({
+        ownerId: verifiedOwnerId,
+        productionRunId: activeRun.id,
+        projectId,
+        clips,
+        fps: activeRun.fps,
+      });
+    }
+    if (!finalAssetRes.error && finalAssetRes.data) {
+      finalVideoAsset = mapVideoAssetRow(finalAssetRes.data as Record<string, unknown>);
+    }
+    if (!teaserAssetRes.error && teaserAssetRes.data) {
+      teaserVideoAsset = mapVideoAssetRow(teaserAssetRes.data as Record<string, unknown>);
+    }
+    if (!subRes.error && subRes.data && typeof subRes.data.storage_path === "string") {
+      subtitleStoragePath = subRes.data.storage_path;
+    }
+  }
+
+  const audioMode: ProductionAudioMode = activeRun?.audioMode ?? "minimax_h3_native";
+  const plannedForEstimate: PlannedClipSpec[] =
+    scenes.length > 0
+      ? planEpisodeClips({
+          runKey: activeRun?.id ?? projectId,
+          targetDurationSeconds,
+          exportResolution: targetResolution,
+          scenes,
+        }).clips
+      : [];
+
+  const estimate =
+    plannedForEstimate.length > 0
+      ? estimatePhase4ProductionCosts({
+          clips: plannedForEstimate,
+          exportResolution: targetResolution,
+          audioMode,
+        })
+      : null;
+
+  const voicePlan = buildSceneVoiceTimeline({
+    scenes,
+    mascotBible: voiceSnap.mascotBible,
+    npcAssignments: voiceSnap.npcAssignments,
+    audioMode,
+  });
+
+  const syncPlan = buildAudioSyncPlan({
+    audioMode,
+    clips: plannedForEstimate,
+    segments: [],
+  });
+
+  const storySummary =
+    typeof epRow?.synopsis === "string" && epRow.synopsis.trim().length > 0
+      ? epRow.synopsis
+      : String(pRow.idea_prompt ?? "");
+
+  const genres = Array.isArray(pRow.genres) ? pRow.genres.map(String) : [];
+  const publishingPackage =
+    clips.length > 0 || plannedForEstimate.length > 0
+      ? buildPublishingPackage({
+          productionRunId: activeRun?.id ?? projectId,
+          projectId,
+          projectTitle: String(pRow.title ?? "SHAA Anime"),
+          episodeTitle: typeof epRow?.title === "string" ? epRow.title : null,
+          episodeNumber:
+            epRow?.episode_number !== undefined && epRow?.episode_number !== null
+              ? Math.round(toNum(epRow.episode_number, 1))
+              : null,
+          storySummary,
+          genres,
+          presenterSlug,
+          language: dialogueLanguage,
+          clips: clips.length > 0 ? clips : plannedForEstimate,
+          finalExportStoragePath: finalVideoAsset?.storagePath ?? null,
+        })
+      : null;
+
+  return {
+    paidVideoGenerationEnabled: PAID_VIDEO_GENERATION_ENABLED,
+    paidVoiceGenerationEnabled: PAID_VOICE_GENERATION_ENABLED,
+    phase4TablesReady,
+    activeVideoProvider,
+    activeVideoProviderStatus,
+    ffmpegAvailable: ffmpegInfo.available,
+    ffmpegVersion: ffmpegInfo.versionLine,
+    ffmpegInstallHint: FFMPEG_WINDOWS_INSTALL_HINT,
+    project: {
+      id: projectId,
+      title: String(pRow.title ?? ""),
+      episodeTitle: typeof epRow?.title === "string" ? epRow.title : null,
+      episodeNumber:
+        epRow?.episode_number !== undefined && epRow?.episode_number !== null
+          ? Math.round(toNum(epRow.episode_number, 1))
+          : null,
+      storySummary,
+      genres,
+      platform: String(pRow.platform ?? "youtube"),
+      presenterSlug,
+      dialogueLanguage,
+      aspectRatio,
+      targetResolution,
+      targetDurationSeconds,
+    },
+    scenes,
+    characters,
+    approval:
+      !approvalRes.error && approvalRes.data
+        ? mapApprovalRow(approvalRes.data as Record<string, unknown>)
+        : null,
+    estimate,
+    activeRun,
+    clips,
+    timeline,
+    finalVideoAsset,
+    teaserVideoAsset,
+    subtitleStoragePath,
+    publishingPackage,
+    voiceReadiness: {
+      ready: voicePlan.ready,
+      status: voicePlan.status,
+      missingSpeakers: voicePlan.missingSpeakers,
+    },
+    audioSyncDiagnostics: {
+      targetLufs: syncPlan.profile.targetIntegratedLufs,
+      warnings: syncPlan.diagnostics.warnings,
+      errors: syncPlan.diagnostics.errors,
+      lipSyncStatus: syncPlan.diagnostics.lipSyncStatus,
+    },
+  };
+}

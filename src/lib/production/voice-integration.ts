@@ -1,0 +1,248 @@
+import { ProviderError } from "@/lib/providers/errors";
+import { isVerifiedIndonesianVoiceId, PAID_VOICE_GENERATION_ENABLED } from "@/lib/voice/presets";
+import type {
+  NpcVoiceAssignmentRecord,
+  VoiceIdentityBibleEntry,
+} from "@/lib/voice/voice-service";
+import type {
+  CreativeSceneInput,
+  ProductionAudioMode,
+  ProductionLanguage,
+} from "./types";
+
+export interface LockedSpeakerVoiceBinding {
+  speakerSlug: string;
+  speakerName: string;
+  isNpc: boolean;
+  voiceProfileId: string | null;
+  providerVoiceId: string;
+  modelId: "minimax/speech-2.8-turbo" | "minimax/speech-2.8-hd";
+  version: number;
+  approvedAt: string | null;
+}
+
+export interface SceneVoiceTimelineEntry {
+  cueId: string;
+  sceneId: string;
+  sceneNumber: number;
+  speakerSlug: string;
+  speakerName: string;
+  text: string;
+  charCount: number;
+  language: ProductionLanguage;
+  startSec: number;
+  endSec: number;
+  voiceStatus: "locked_approved" | "voice_approval_required";
+  voiceProfileId: string | null;
+  providerVoiceId: string | null;
+  modelId: "minimax/speech-2.8-turbo" | "minimax/speech-2.8-hd" | null;
+  audioAssetId: string | null;
+}
+
+export interface VoiceIntegrationPlan {
+  audioMode: ProductionAudioMode;
+  paidVoiceGenerationEnabled: boolean;
+  status: "ready" | "voice_approval_required";
+  ready: boolean;
+  missingSpeakers: string[];
+  lockedBindings: Record<string, LockedSpeakerVoiceBinding>;
+  timeline: SceneVoiceTimelineEntry[];
+  totalDialogueChars: number;
+  notes: string[];
+}
+
+/**
+ * Integrates Phase 2 Voice Identity Bible & recurring NPC assignments into Phase 4 scenes.
+ *
+ * STRICT RULES (Section F):
+ *   - Uses ONLY owner-approved & locked voice profiles (`approvedStatus === "approved"`, `isLocked === true`).
+ *   - NEVER auto-selects a fallback voice if a speaking character has no approved profile!
+ *   - Marks `status: "voice_approval_required"` with exact `missingSpeakers[]`.
+ *   - NEVER triggers paid TTS synthesis.
+ */
+export function buildSceneVoiceTimeline(params: {
+  scenes: CreativeSceneInput[];
+  mascotBible: VoiceIdentityBibleEntry[];
+  npcAssignments: NpcVoiceAssignmentRecord[];
+  audioMode: ProductionAudioMode;
+  allowPaidVoiceGeneration?: boolean;
+}): VoiceIntegrationPlan {
+  const paidEnabled = params.allowPaidVoiceGeneration ?? PAID_VOICE_GENERATION_ENABLED;
+  const lockedBindings: Record<string, LockedSpeakerVoiceBinding> = {};
+
+  for (const entry of params.mascotBible) {
+    if (
+      entry.approvedStatus === "approved" &&
+      entry.isLocked &&
+      entry.approvedVoiceId &&
+      isVerifiedIndonesianVoiceId(entry.approvedVoiceId)
+    ) {
+      lockedBindings[entry.characterSlug.toLowerCase()] = {
+        speakerSlug: entry.characterSlug.toLowerCase(),
+        speakerName: entry.characterName,
+        isNpc: false,
+        voiceProfileId: `${entry.characterSlug}:v${entry.voiceVersion}`,
+        providerVoiceId: entry.approvedVoiceId,
+        modelId:
+          entry.modelId === "minimax/speech-2.8-hd"
+            ? "minimax/speech-2.8-hd"
+            : "minimax/speech-2.8-turbo",
+        version: entry.voiceVersion,
+        approvedAt: entry.approvedAt,
+      };
+    }
+  }
+
+  for (const npc of params.npcAssignments) {
+    if (
+      npc.isActive &&
+      npc.voiceId &&
+      isVerifiedIndonesianVoiceId(npc.voiceId)
+    ) {
+      const slug = npc.npcName.trim().toLowerCase().replace(/\s+/g, "_");
+      lockedBindings[slug] = {
+        speakerSlug: slug,
+        speakerName: npc.npcName,
+        isNpc: true,
+        voiceProfileId: npc.id,
+        providerVoiceId: npc.voiceId,
+        modelId:
+          npc.modelId === "minimax/speech-2.8-hd"
+            ? "minimax/speech-2.8-hd"
+            : "minimax/speech-2.8-turbo",
+        version: 1,
+        approvedAt: null,
+      };
+    }
+  }
+
+  const missingSet = new Set<string>();
+  const timeline: SceneVoiceTimelineEntry[] = [];
+  let totalDialogueChars = 0;
+
+  const sortedScenes = [...params.scenes].sort((a, b) => a.sceneNumber - b.sceneNumber);
+  for (const scene of sortedScenes) {
+    for (const cue of scene.dialogueCues) {
+      const normalizedSlug = cue.speakerSlug.trim().toLowerCase();
+      const binding = lockedBindings[normalizedSlug] ?? null;
+      const charCount = cue.text.trim().length;
+      totalDialogueChars += charCount;
+
+      if (!binding) {
+        missingSet.add(cue.speakerName || normalizedSlug);
+        timeline.push({
+          cueId: cue.id,
+          sceneId: scene.sceneId,
+          sceneNumber: scene.sceneNumber,
+          speakerSlug: normalizedSlug,
+          speakerName: cue.speakerName,
+          text: cue.text,
+          charCount,
+          language: cue.language,
+          startSec: cue.startSec,
+          endSec: cue.endSec,
+          voiceStatus: "voice_approval_required",
+          voiceProfileId: null,
+          providerVoiceId: null,
+          modelId: null,
+          audioAssetId: cue.audioAssetId ?? null,
+        });
+      } else {
+        // Ensure cue did not attempt to override a locked voice ID silently
+        if (cue.providerVoiceId && cue.providerVoiceId !== binding.providerVoiceId) {
+          throw new ProviderError({
+            provider: "kiosapi_id",
+            code: "VALIDATION_ERROR",
+            retryable: false,
+            message: `Voice ID Lock Violation for '${binding.speakerName}': locked voice is '${binding.providerVoiceId}', cannot silently change to '${cue.providerVoiceId}'.`,
+          });
+        }
+
+        timeline.push({
+          cueId: cue.id,
+          sceneId: scene.sceneId,
+          sceneNumber: scene.sceneNumber,
+          speakerSlug: normalizedSlug,
+          speakerName: binding.speakerName,
+          text: cue.text,
+          charCount,
+          language: cue.language,
+          startSec: cue.startSec,
+          endSec: cue.endSec,
+          voiceStatus: "locked_approved",
+          voiceProfileId: binding.voiceProfileId,
+          providerVoiceId: binding.providerVoiceId,
+          modelId: binding.modelId,
+          audioAssetId: cue.audioAssetId ?? null,
+        });
+      }
+    }
+  }
+
+  const missingSpeakers = [...missingSet];
+  const ready = missingSpeakers.length === 0;
+  const notes: string[] = [];
+
+  if (!ready) {
+    notes.push(
+      `Voice approval masih diperlukan di Voice Audition Studio (/review) untuk: ${missingSpeakers.join(", ")}. Tidak ada voice yang dipilih otomatis.`
+    );
+  }
+  if (params.audioMode === "minimax_h3_native") {
+    notes.push(
+      "Mode aktif: MiniMax-H3 Native Audio (generate_audio: true). Voice Identity Bible tetap menjadi acuan arahan suara dan siap dipakai pada mode dubbing Kiosapi.id TTS."
+    );
+  }
+  if (!paidEnabled) {
+    notes.push(
+      "PAID_VOICE_GENERATION_ENABLED=false: sintesis TTS berbayar Kiosapi.id terkunci di server."
+    );
+  }
+
+  return {
+    audioMode: params.audioMode,
+    paidVoiceGenerationEnabled: paidEnabled,
+    status: ready ? "ready" : "voice_approval_required",
+    ready,
+    missingSpeakers,
+    lockedBindings,
+    timeline,
+    totalDialogueChars,
+    notes,
+  };
+}
+
+/**
+ * Guards against silent voice ID mutation once a character's voice profile is approved & locked.
+ */
+export function assertVoiceAssignmentUnchanged(params: {
+  speakerName: string;
+  lockedVoiceId: string;
+  requestedVoiceId: string;
+}): void {
+  if (params.lockedVoiceId !== params.requestedVoiceId) {
+    throw new ProviderError({
+      provider: "kiosapi_id",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: `Voice ID for '${params.speakerName}' is locked to '${params.lockedVoiceId}' and cannot change silently to '${params.requestedVoiceId}'. Create a new approved Voice Bible version first.`,
+    });
+  }
+}
+
+/**
+ * Server-side execution boundary guard blocking live paid TTS calls while flag is OFF.
+ */
+export function assertPaidVoiceExecutionAllowed(
+  allowPaidVoiceGeneration = PAID_VOICE_GENERATION_ENABLED
+): void {
+  if (!allowPaidVoiceGeneration) {
+    throw new ProviderError({
+      provider: "kiosapi_id",
+      code: "UNSUPPORTED_CAPABILITY",
+      retryable: false,
+      message:
+        "Paid voice generation is disabled (PAID_VOICE_GENERATION_ENABLED=false). No Kiosapi.id TTS request was sent.",
+    });
+  }
+}

@@ -1,0 +1,321 @@
+import {
+  OFFICIAL_MASCOTS,
+  type MascotSlug,
+  type OfficialMascotSpec,
+} from "@/lib/mascots/official-mascots";
+import { ProviderError } from "@/lib/providers/errors";
+import type { UnifiedVideoJobInput, VideoProviderId } from "@/lib/video/types";
+import type {
+  CharacterReferenceSummary,
+  PlannedClipSpec,
+  ProductionAspectRatio,
+} from "./types";
+
+const OFFICIAL_MASCOT_MAP = new Map<string, OfficialMascotSpec>(
+  OFFICIAL_MASCOTS.map((m) => [m.slug, m])
+);
+
+const MAX_I2V_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
+
+export type SupportedI2vMime = "image/png" | "image/jpeg" | "image/webp";
+
+export function isOfficialMascotSlug(slug: string): slug is MascotSlug {
+  return OFFICIAL_MASCOT_MAP.has(slug.trim().toLowerCase());
+}
+
+/**
+ * Returns canonical immutable visual lock prompt tokens for official mascots
+ * (Neoz, Vara, Yuji) WITHOUT ever altering or replacing their official designs.
+ */
+export function buildOfficialMascotLockSummary(slug: MascotSlug): string {
+  const m = OFFICIAL_MASCOT_MAP.get(slug)!;
+  return `${m.name} (${m.gender}): hair=${m.visual.hair}; outfit=${m.visual.outfit}; eyes=${m.visual.eyes}; aura=${m.tagline.en}`;
+}
+
+export interface CharacterReferenceValidationResult {
+  valid: boolean;
+  lockedSlugs: string[];
+  unlockedSlugs: string[];
+  missingReferenceFileSlugs: string[];
+  warnings: string[];
+}
+
+/**
+ * Validates Character Identity Lock & visual reference paths for all characters appearing in clips.
+ */
+export function validateCharacterReferences(
+  requiredSlugs: string[],
+  registry: CharacterReferenceSummary[]
+): CharacterReferenceValidationResult {
+  const uniqueSlugs = [...new Set(requiredSlugs.map((s) => s.trim().toLowerCase()).filter(Boolean))];
+  const bySlug = new Map(registry.map((c) => [c.slug.toLowerCase(), c]));
+
+  const lockedSlugs: string[] = [];
+  const unlockedSlugs: string[] = [];
+  const missingReferenceFileSlugs: string[] = [];
+  const warnings: string[] = [];
+
+  for (const slug of uniqueSlugs) {
+    const entry = bySlug.get(slug);
+    if (!entry) {
+      unlockedSlugs.push(slug);
+      missingReferenceFileSlugs.push(slug);
+      warnings.push(`Character '${slug}' is referenced in scene plan but has no Character Bible entry.`);
+      continue;
+    }
+
+    if (entry.identityLocked) {
+      lockedSlugs.push(slug);
+    } else {
+      unlockedSlugs.push(slug);
+      warnings.push(`Character '${entry.name}' does not have Character Identity Lock enabled yet.`);
+    }
+
+    if (!entry.referenceStoragePath) {
+      missingReferenceFileSlugs.push(slug);
+      warnings.push(
+        `Character '${entry.name}' has no uploaded visual reference image in private Storage (continuing with canonical text lock only).`
+      );
+    }
+  }
+
+  return {
+    valid: unlockedSlugs.length === 0,
+    lockedSlugs,
+    unlockedSlugs,
+    missingReferenceFileSlugs,
+    warnings,
+  };
+}
+
+/**
+ * Composes a continuity-locked prompt directive preserving:
+ *   - Official Neoz / Vara / Yuji visual traits (never overwritten)
+ *   - Environment continuity lock across scenes
+ *   - Scene-to-scene & last-frame action continuity
+ */
+export function buildContinuityPromptDirective(params: {
+  clip: Pick<
+    PlannedClipSpec,
+    | "promptVisual"
+    | "cameraDirection"
+    | "environmentLock"
+    | "characterSlugs"
+    | "continuityMode"
+    | "continuityFromClipOrder"
+  >;
+  registry: CharacterReferenceSummary[];
+}): string {
+  const bySlug = new Map(params.registry.map((c) => [c.slug.toLowerCase(), c]));
+  const characterLocks: string[] = [];
+
+  for (const rawSlug of params.clip.characterSlugs) {
+    const slug = rawSlug.trim().toLowerCase();
+    if (isOfficialMascotSlug(slug)) {
+      characterLocks.push(buildOfficialMascotLockSummary(slug));
+    } else {
+      const custom = bySlug.get(slug);
+      if (custom) {
+        characterLocks.push(`${custom.name}: ${custom.visualSummary}`);
+      }
+    }
+  }
+
+  const sections: string[] = [
+    "High-budget 24 FPS cinematic Japanese TV anime style, consistent lineart & lighting.",
+    params.clip.promptVisual.trim(),
+  ];
+
+  if (characterLocks.length > 0) {
+    sections.push(`Character Identity Lock (DO NOT ALTER): ${characterLocks.join(" | ")}`);
+  }
+
+  if (params.clip.environmentLock.trim()) {
+    sections.push(`Environment Continuity Lock: ${params.clip.environmentLock.trim()}`);
+  }
+
+  if (params.clip.cameraDirection.trim()) {
+    sections.push(`Camera Direction: ${params.clip.cameraDirection.trim()}`);
+  }
+
+  if (
+    params.clip.continuityMode === "last_frame_i2v" &&
+    params.clip.continuityFromClipOrder !== null
+  ) {
+    sections.push(
+      `Action Continuity: Seamlessly continue motion, pose, lighting, and framing directly from the final frame of Clip #${params.clip.continuityFromClipOrder}.`
+    );
+  }
+
+  return sections.join("\n").slice(0, 6900);
+}
+
+/**
+ * Detects image MIME type from raw magic bytes (server-side validation; never trusts filename alone).
+ */
+export function detectSafeImageMime(bytes: Uint8Array): SupportedI2vMime | null {
+  if (bytes.byteLength < 12) return null;
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+
+  // JPEG: FF D8 FF
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+
+  // WEBP: "RIFF" .... "WEBP"
+  if (
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+
+  return null;
+}
+
+/**
+ * Safely converts a verified server-side image buffer into a single base64 string + MIME
+ * for Kiosapi.id `minimax/h3-i2v`. Enforces magic-byte verification and max 10 MB size limit.
+ */
+export function convertImageBytesToSafeBase64(bytes: Uint8Array): {
+  base64DataUrl: string;
+  mime: SupportedI2vMime;
+  byteLength: number;
+} {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) {
+    throw new ProviderError({
+      provider: "kiosapi_id",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: "Reference image buffer is empty.",
+    });
+  }
+
+  if (bytes.byteLength > MAX_I2V_IMAGE_BYTES) {
+    throw new ProviderError({
+      provider: "kiosapi_id",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: `Reference image exceeds maximum 10 MB limit (${bytes.byteLength} bytes).`,
+    });
+  }
+
+  const mime = detectSafeImageMime(bytes);
+  if (!mime) {
+    throw new ProviderError({
+      provider: "kiosapi_id",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message:
+        "Unsupported or invalid image magic bytes. Only PNG, JPEG, and WebP images are permitted for I2V.",
+    });
+  }
+
+  const rawBase64 = Buffer.from(bytes).toString("base64");
+  return {
+    base64DataUrl: `data:${mime};base64,${rawBase64}`,
+    mime,
+    byteLength: bytes.byteLength,
+  };
+}
+
+export interface BuildProviderAwareVideoInputParams {
+  targetProvider: VideoProviderId;
+  clip: PlannedClipSpec;
+  registry: CharacterReferenceSummary[];
+  nativeResolution: "768P" | "2K";
+  aspectRatio: ProductionAspectRatio;
+  generateAudio: boolean;
+  projectId: string;
+  productionJobId?: string | null;
+  /** Signed HTTPS URL to previous clip's last frame (for KiosAPI.com `input_reference`). */
+  lastFrameSignedUrl?: string | null;
+  /** Signed HTTPS URLs (max 9) for KiosAPI.com `images` reference lock. */
+  characterReferenceSignedUrls?: string[];
+  /** Raw bytes of a single reference/last-frame image (converted server-side for Kiosapi.id I2V). */
+  singleFallbackImageBytes?: Uint8Array | null;
+}
+
+/**
+ * Builds a provider-aware `UnifiedVideoJobInput` honoring the REAL API contracts:
+ *   - KiosAPI.com (`kiosapi`): supports `inputReference` OR `images` (max 9), STRICTLY mutually exclusive!
+ *   - Kiosapi.id (`kiosapi_id`): supports a SINGLE base64 image (`minimax/h3-i2v`) OR text-to-video (`minimax/h3`).
+ * Never assumes both providers accept identical payloads.
+ */
+export function buildProviderAwareVideoInput(
+  params: BuildProviderAwareVideoInputParams
+): UnifiedVideoJobInput {
+  const prompt = buildContinuityPromptDirective({
+    clip: params.clip,
+    registry: params.registry,
+  });
+
+  const base: UnifiedVideoJobInput = {
+    idempotencyKey: params.clip.idempotencyKey,
+    prompt,
+    seconds: params.clip.durationSeconds,
+    resolution: params.nativeResolution,
+    aspectRatio: params.aspectRatio,
+    generateAudio: params.generateAudio,
+    projectId: params.projectId,
+    productionJobId: params.productionJobId ?? null,
+    sceneId: params.clip.sceneId,
+  };
+
+  // Optional Kiosapi.id fallback single base64 image (also attached if primary could fall back)
+  if (params.singleFallbackImageBytes) {
+    const converted = convertImageBytesToSafeBase64(params.singleFallbackImageBytes);
+    base.fallbackImageBase64 = converted.base64DataUrl;
+    base.fallbackImageMime = converted.mime;
+  }
+
+  if (params.targetProvider === "kiosapi_id") {
+    // Kiosapi.id NEVER receives KiosAPI.com URL arrays (`images` / `inputReference`)
+    return base;
+  }
+
+  // KiosAPI.com contract: NEVER send both `inputReference` and `images` simultaneously!
+  const hasLastFrame =
+    params.clip.continuityMode === "last_frame_i2v" && Boolean(params.lastFrameSignedUrl);
+  const validRefUrls = (params.characterReferenceSignedUrls ?? [])
+    .map((u) => u.trim())
+    .filter((u) => u.startsWith("https://"))
+    .slice(0, 9);
+
+  if (hasLastFrame && params.lastFrameSignedUrl) {
+    if (!params.lastFrameSignedUrl.startsWith("https://")) {
+      throw new ProviderError({
+        provider: "kiosapi",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: "KiosAPI.com input_reference must be a valid HTTPS signed URL.",
+      });
+    }
+    base.inputReference = params.lastFrameSignedUrl;
+    // Explicitly omit `images` to preserve mutual exclusion
+  } else if (validRefUrls.length > 0) {
+    base.images = validRefUrls;
+    // Explicitly omit `inputReference` to preserve mutual exclusion
+  }
+
+  return base;
+}

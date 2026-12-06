@@ -10,7 +10,8 @@
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "worker:ffmpeg": "node scripts/ffmpeg-worker.mjs --check"
   },
   "dependencies": {
     "@supabase/ssr": "^0.9.0",
