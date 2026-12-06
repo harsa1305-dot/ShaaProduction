@@ -25,7 +25,7 @@ export default async function DashboardPage() {
   const owner = await requireOwnerSession();
   const [settings, summary, mascots] = await Promise.all([
     getOwnerStudioSettings(owner.id),
-    getStudioDashboardSummary(owner.id),
+    getStudioDashboardSummary(owner.id, { includeCostTotal: false }),
     getOfficialMascotsWithReferences(owner.id),
   ]);
 
@@ -84,7 +84,8 @@ export default async function DashboardPage() {
           <div className="flex flex-wrap gap-3 shrink-0">
             <Link
               href="/create"
-              className="inline-flex items-center gap-2 rounded-xl bg-[#E11D48] hover:bg-[#F43F5E] px-5 py-3 text-sm font-bold text-white shadow-lg shadow-[#E11D48]/30 transition-all"
+              prefetch={false}
+              className="inline-flex items-center gap-2 rounded-xl bg-[#E11D48] hover:bg-[#F43F5E] px-5 py-3 text-sm font-bold text-white shadow-lg shadow-[#E11D48]/30 transition-colors"
             >
               <Sparkles className="h-4 w-4" />
               <span>{t.dashboard.ctaCreate}</span>
@@ -92,7 +93,8 @@ export default async function DashboardPage() {
             </Link>
             <Link
               href="/settings"
-              className="inline-flex items-center gap-2 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/12 px-5 py-3 text-sm font-semibold text-white transition-all"
+              prefetch={false}
+              className="inline-flex items-center gap-2 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/12 px-5 py-3 text-sm font-semibold text-white transition-colors"
             >
               <Settings className="h-4 w-4 text-[#F59E0B]" />
               <span>{t.dashboard.ctaSettings}</span>
@@ -160,6 +162,7 @@ export default async function DashboardPage() {
           </h2>
           <Link
             href="/settings"
+            prefetch={false}
             className="text-xs font-semibold text-[#F59E0B] hover:text-[#FBBF24] transition-colors"
           >
             {t.nav.settings} →
@@ -217,6 +220,7 @@ export default async function DashboardPage() {
             <Link
               key={stage.key}
               href={stage.href}
+              prefetch={false}
               className="rounded-xl bg-[#090A0F] border border-white/8 hover:border-[#E11D48]/45 p-3.5 flex flex-col justify-between gap-2 transition-colors"
             >
               <span className="text-[10px] font-mono uppercase tracking-wider text-[#F59E0B]">
@@ -243,6 +247,7 @@ export default async function DashboardPage() {
           </div>
           <Link
             href="/settings"
+            prefetch={false}
             className="text-xs font-semibold text-[#E11D48] hover:text-[#F43F5E] transition-colors"
           >
             {t.settings.uploadRefButton} →

@@ -57,7 +57,7 @@ export function StudioShell({
       {/* Desktop Sidebar — solid surface (no GPU backdrop-blur compositing on scroll) */}
       <aside className="hidden lg:flex lg:flex-col lg:w-72 lg:shrink-0 border-r border-white/8 bg-[#0D0E15] sticky top-0 h-screen">
         <div className="px-6 py-6 border-b border-white/8">
-          <Link href="/" className="block group">
+          <Link href="/" prefetch={false} className="block group">
             <div className="flex items-center gap-3">
               <div className="h-10 w-10 rounded-xl bg-gradient-to-br from-[#E11D48] to-[#9F1239] flex items-center justify-center ring-1 ring-white/15">
                 <span className="text-sm font-black tracking-tight text-white">SH</span>
@@ -85,7 +85,8 @@ export function StudioShell({
               <Link
                 key={item.href}
                 href={item.href}
-                className={`flex items-center gap-3.5 px-4 py-3 rounded-xl text-sm font-medium transition-all ${
+                prefetch={false}
+                className={`flex items-center gap-3.5 px-4 py-3 rounded-xl text-sm font-medium transition-colors ${
                   active
                     ? "bg-[#E11D48]/15 text-white border border-[#E11D48]/45 shadow-sm shadow-[#E11D48]/15"
                     : "text-gray-400 hover:text-white hover:bg-white/[0.04] border border-transparent"
@@ -132,7 +133,7 @@ export function StudioShell({
 
       {/* Mobile Header */}
       <header className="lg:hidden sticky top-0 z-40 border-b border-white/8 bg-[#090A0F] px-4 py-3 flex items-center justify-between">
-        <Link href="/" className="flex items-center gap-2.5">
+        <Link href="/" prefetch={false} className="flex items-center gap-2.5">
           <div className="h-8 w-8 rounded-lg bg-gradient-to-br from-[#E11D48] to-[#9F1239] flex items-center justify-center">
             <span className="text-xs font-black text-white">SH</span>
           </div>
@@ -165,8 +166,9 @@ export function StudioShell({
                 <Link
                   key={item.href}
                   href={item.href}
+                  prefetch={false}
                   onClick={() => setMobileMenuOpen(false)}
-                  className={`flex items-center gap-3.5 px-4 py-3.5 rounded-xl text-sm font-medium transition-all ${
+                  className={`flex items-center gap-3.5 px-4 py-3.5 rounded-xl text-sm font-medium transition-colors ${
                     active
                       ? "bg-[#E11D48]/20 text-white border border-[#E11D48]/45"
                       : "text-gray-300 bg-[#17181F]/70 border border-white/5"
@@ -216,6 +218,7 @@ export function StudioShell({
             <Link
               key={item.href}
               href={item.href}
+              prefetch={false}
               className={`flex flex-col items-center justify-center py-1.5 px-1 rounded-lg text-[10px] font-medium transition-colors ${
                 active ? "text-[#E11D48] bg-[#E11D48]/10" : "text-gray-400 hover:text-white"
               }`}

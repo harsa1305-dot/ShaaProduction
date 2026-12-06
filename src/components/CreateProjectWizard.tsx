@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { memo, startTransition, useMemo, useState, type FormEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -16,11 +16,11 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
-import {
-  AVAILABLE_GENRES,
-  type ProjectSummaryRecord,
-  type SelectableCharacterCardData,
-  type SeriesSummaryRecord,
+import { AVAILABLE_GENRES } from "@/lib/creative/constants";
+import type {
+  ProjectSummaryRecord,
+  SelectableCharacterCardData,
+  SeriesSummaryRecord,
 } from "@/lib/creative/types";
 import type { UiLanguage } from "@/lib/i18n/types";
 import { OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
@@ -69,33 +69,40 @@ export function CreateProjectWizard({
 }: CreateProjectWizardProps) {
   const isId = lang === "id";
   const router = useRouter();
-  const providerLabels = resolveVideoProviderLabels(
-    { activeProvider: activeVideoProvider, status: activeVideoProviderStatus },
-    lang
+  const providerLabels = useMemo(
+    () =>
+      resolveVideoProviderLabels(
+        { activeProvider: activeVideoProvider, status: activeVideoProviderStatus },
+        lang
+      ),
+    [activeVideoProvider, activeVideoProviderStatus, lang]
   );
 
-  const mascotCards: SelectableCharacterCardData[] =
-    selectableCharacters && selectableCharacters.length > 0
-      ? selectableCharacters
-      : OFFICIAL_MASCOTS.map((m) => ({
-          slug: m.slug,
-          characterId: null,
-          name: m.name,
-          isOfficialMascot: true,
-          role: "protagonist",
-          personalitySummary: m.personality[lang].join(", "),
-          visualSummary: `${m.visual.hair} · ${m.visual.outfit} · ${m.visual.eyes}`,
-          accentColor: m.accentHex,
-          referenceStoragePath: null,
-          referenceSignedUrl: null,
-          voiceApproved: false,
-          voiceStatusLabel: isId ? "Belum Disetujui (Voice Bible)" : "Voice Approval Pending",
-          voiceProfileId: null,
-          providerVoiceId: null,
-          identityLocked: false,
-          lockedAt: null,
-          designStatus: "approved",
-        }));
+  const mascotCards = useMemo<SelectableCharacterCardData[]>(
+    () =>
+      selectableCharacters && selectableCharacters.length > 0
+        ? selectableCharacters
+        : OFFICIAL_MASCOTS.map((m) => ({
+            slug: m.slug,
+            characterId: null,
+            name: m.name,
+            isOfficialMascot: true,
+            role: "protagonist",
+            personalitySummary: m.personality[lang].join(", "),
+            visualSummary: `${m.visual.hair} · ${m.visual.outfit} · ${m.visual.eyes}`,
+            accentColor: m.accentHex,
+            referenceStoragePath: null,
+            referenceSignedUrl: null,
+            voiceApproved: false,
+            voiceStatusLabel: isId ? "Belum Disetujui (Voice Bible)" : "Voice Approval Pending",
+            voiceProfileId: null,
+            providerVoiceId: null,
+            identityLocked: false,
+            lockedAt: null,
+            designStatus: "approved",
+          })),
+    [isId, lang, selectableCharacters]
+  );
 
   const [contentType, setContentType] = useState<"entertainment" | "informational">(
     "entertainment"
@@ -228,12 +235,16 @@ export function CreateProjectWizard({
 
   // Single centralized pricing calculator — strictly uses `generationResolution` (NEVER altered by export!)
   const safeDuration = Math.max(12, Math.min(900, Math.round(targetDurationSeconds || 30)));
-  const scenarioCost = calculateAlternativeVideoScenarioCosts({
-    durationSeconds: safeDuration,
-    generationResolution,
-    exportResolution: targetResolution,
-    preferredClipSeconds: 6,
-  });
+  const scenarioCost = useMemo(
+    () =>
+      calculateAlternativeVideoScenarioCosts({
+        durationSeconds: safeDuration,
+        generationResolution,
+        exportResolution: targetResolution,
+        preferredClipSeconds: 6,
+      }),
+    [safeDuration, generationResolution, targetResolution]
+  );
   const resPlan = scenarioCost.resolutionPlan;
   const estClips = scenarioCost.minClipCount;
   const rateUsdPerSec = scenarioCost.primaryScenarioUsd.ratePerSecUsd;
@@ -345,7 +356,9 @@ export function CreateProjectWizard({
           : `Project "${data.project?.title ?? title}" saved ($0.00 / Rp 0). Redirecting to Stage 2–4 Creative Review...`
       );
       router.push(data.nextUrl);
-      router.refresh();
+      startTransition(() => {
+        router.refresh();
+      });
     } catch (err) {
       setErrorMsg(
         err instanceof Error
@@ -895,6 +908,8 @@ export function CreateProjectWizard({
                             <img
                               src={card.referenceSignedUrl}
                               alt={`${card.name} reference`}
+                              loading="lazy"
+                              decoding="async"
                               className="h-full w-full object-cover"
                             />
                           ) : (
@@ -1347,79 +1362,99 @@ export function CreateProjectWizard({
         </div>
       </form>
 
-      {/* Owner's Saved Projects List */}
-      <section className="studio-card rounded-2xl p-6 space-y-4">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Film className="h-4 w-4 text-[#E11D48]" />
-            <h2 className="text-base font-bold text-white">
-              {isId
-                ? `Proyek Anime Tersimpan (${initialProjects.length})`
-                : `Saved Anime Projects (${initialProjects.length})`}
-            </h2>
-          </div>
-          <span className="text-[11px] font-mono text-gray-400">
-            {initialSeries.length} {isId ? "serial" : "series"}
-          </span>
-        </div>
-
-        {initialProjects.length === 0 ? (
-          <div className="rounded-xl bg-[#090A0F] border border-white/8 p-5 text-xs text-gray-400">
-            {isId
-              ? "Belum ada proyek anime tersimpan di Supabase. Isi form Stage 1 di atas untuk memulai episode pertama Anda."
-              : "No anime projects stored in Supabase yet. Complete the Stage 1 form above to start your first episode."}
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 text-xs">
-            {initialProjects.map((proj) => (
-              <div
-                key={proj.id}
-                className="rounded-xl bg-[#090A0F] border border-white/10 p-4 flex flex-col justify-between gap-3"
-              >
-                <div className="space-y-1.5">
-                  <div className="flex items-start justify-between gap-2">
-                    <h3 className="font-bold text-sm text-white leading-snug">
-                      {proj.title}
-                      {proj.episodeNumber
-                        ? ` · EP ${String(proj.episodeNumber).padStart(2, "0")}`
-                        : ""}
-                    </h3>
-                    <span className="px-2 py-0.5 rounded-full text-[10px] font-mono uppercase bg-white/[0.06] border border-white/12 text-[#FBBF24] shrink-0">
-                      {proj.stage}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-gray-400 line-clamp-2">
-                    {proj.ideaPrompt}
-                  </p>
-                  <p className="text-[10px] font-mono text-gray-500">
-                    {proj.contentType} · {proj.platform} · {proj.aspectRatio} · Gen{" "}
-                    {proj.generationResolution ?? (proj.targetResolution === "720p" ? "768P" : "2K")}{" "}
-                    → {proj.targetResolution.toUpperCase()} · {proj.targetDurationSeconds}s ·{" "}
-                    {proj.dialogueLanguage.toUpperCase()} · cast:{" "}
-                    {(proj.mainCastSlugs ?? [proj.presenterSlug ?? "neoz"]).join(", ")} ·
-                    presenter: {proj.presenterSlug ?? "none"}
-                  </p>
-                </div>
-                <div className="flex flex-wrap gap-2 pt-2 border-t border-white/8">
-                  <Link
-                    href={`/review?project=${encodeURIComponent(proj.id)}`}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#E11D48]/18 hover:bg-[#E11D48]/30 border border-[#E11D48]/40 px-3 py-1.5 text-[11px] font-bold text-white transition-colors"
-                  >
-                    <span>{isId ? "Buka Creative Review" : "Open Review"}</span>
-                    <ArrowRight className="h-3 w-3" />
-                  </Link>
-                  <Link
-                    href={`/production?project=${encodeURIComponent(proj.id)}`}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/12 px-3 py-1.5 text-[11px] font-semibold text-gray-200 transition-colors"
-                  >
-                    <span>{isId ? "Production Room" : "Production"}</span>
-                  </Link>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
+      {/* Owner's Saved Projects List (memoized so typing in Stage 1 inputs skips list re-renders) */}
+      <SavedProjectsSection
+        isId={isId}
+        projects={initialProjects}
+        seriesCount={initialSeries.length}
+      />
     </div>
   );
 }
+
+const SavedProjectsSection = memo(function SavedProjectsSection({
+  isId,
+  projects,
+  seriesCount,
+}: {
+  isId: boolean;
+  projects: ProjectSummaryRecord[];
+  seriesCount: number;
+}) {
+  return (
+    <section className="studio-card rounded-2xl p-6 space-y-4">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Film className="h-4 w-4 text-[#E11D48]" />
+          <h2 className="text-base font-bold text-white">
+            {isId
+              ? `Proyek Anime Tersimpan (${projects.length})`
+              : `Saved Anime Projects (${projects.length})`}
+          </h2>
+        </div>
+        <span className="text-[11px] font-mono text-gray-400">
+          {seriesCount} {isId ? "serial" : "series"}
+        </span>
+      </div>
+
+      {projects.length === 0 ? (
+        <div className="rounded-xl bg-[#090A0F] border border-white/8 p-5 text-xs text-gray-400">
+          {isId
+            ? "Belum ada proyek anime tersimpan di Supabase. Isi form Stage 1 di atas untuk memulai episode pertama Anda."
+            : "No anime projects stored in Supabase yet. Complete the Stage 1 form above to start your first episode."}
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 text-xs">
+          {projects.map((proj) => (
+            <div
+              key={proj.id}
+              className="studio-list-item rounded-xl bg-[#090A0F] border border-white/10 p-4 flex flex-col justify-between gap-3"
+            >
+              <div className="space-y-1.5">
+                <div className="flex items-start justify-between gap-2">
+                  <h3 className="font-bold text-sm text-white leading-snug">
+                    {proj.title}
+                    {proj.episodeNumber
+                      ? ` · EP ${String(proj.episodeNumber).padStart(2, "0")}`
+                      : ""}
+                  </h3>
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-mono uppercase bg-white/[0.06] border border-white/12 text-[#FBBF24] shrink-0">
+                    {proj.stage}
+                  </span>
+                </div>
+                <p className="text-[11px] text-gray-400 line-clamp-2">
+                  {proj.ideaPrompt}
+                </p>
+                <p className="text-[10px] font-mono text-gray-500">
+                  {proj.contentType} · {proj.platform} · {proj.aspectRatio} · Gen{" "}
+                  {proj.generationResolution ?? (proj.targetResolution === "720p" ? "768P" : "2K")}{" "}
+                  → {proj.targetResolution.toUpperCase()} · {proj.targetDurationSeconds}s ·{" "}
+                  {proj.dialogueLanguage.toUpperCase()} · cast:{" "}
+                  {(proj.mainCastSlugs ?? [proj.presenterSlug ?? "neoz"]).join(", ")} ·
+                  presenter: {proj.presenterSlug ?? "none"}
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2 pt-2 border-t border-white/8">
+                <Link
+                  href={`/review?project=${encodeURIComponent(proj.id)}`}
+                  prefetch={false}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#E11D48]/18 hover:bg-[#E11D48]/30 border border-[#E11D48]/40 px-3 py-1.5 text-[11px] font-bold text-white transition-colors"
+                >
+                  <span>{isId ? "Buka Creative Review" : "Open Review"}</span>
+                  <ArrowRight className="h-3 w-3" />
+                </Link>
+                <Link
+                  href={`/production?project=${encodeURIComponent(proj.id)}`}
+                  prefetch={false}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/12 px-3 py-1.5 text-[11px] font-semibold text-gray-200 transition-colors"
+                >
+                  <span>{isId ? "Production Room" : "Production"}</span>
+                </Link>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+});

@@ -1,5 +1,5 @@
 import { CreativeReviewClient } from "@/components/CreativeReviewClient";
-import { VoiceAuditionStudio } from "@/components/VoiceAuditionStudio";
+import { VoiceAuditionStudioLazy } from "@/components/VoiceAuditionStudioLazy";
 import { loadCreativeReviewSnapshot } from "@/lib/creative/creative-repository";
 import { getServerI18n } from "@/lib/i18n/server";
 import {
@@ -47,7 +47,7 @@ export default async function CreativeReviewPage({
       <CreativeReviewClient lang={lang} initialSnapshot={creativeSnapshot} />
 
       {/* Phase 2 Voice Engine: Audition Studio, Voice Identity Bible & NPC Voice Assignment */}
-      <VoiceAuditionStudio lang={lang} initialSnapshot={voiceSnapshot} />
+      <VoiceAuditionStudioLazy lang={lang} initialSnapshot={voiceSnapshot} />
     </div>
   );
 }

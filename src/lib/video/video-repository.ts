@@ -8,6 +8,7 @@ import {
   createSupabaseAdminClient,
   createSupabaseServerClient,
 } from "@/lib/supabase/server";
+import { loadOwnerCostRecords } from "@/lib/supabase/studio-service";
 import {
   buildDefaultMediaProviderState,
   PAID_VIDEO_GENERATION_ENABLED,
@@ -538,23 +539,25 @@ export async function loadVideoProviderDashboardSnapshot(
     };
   }
 
-  const [stateRes, jobsRes, costsRes] = await Promise.all([
+  const VIDEO_JOB_DASHBOARD_SELECT =
+    "id, user_id, project_id, production_job_id, scene_id, idempotency_key, provider, model_id, provider_task_id, status, currency, estimated_cost, actual_cost, output_url, storage_bucket, storage_path, error_code, error_message, billing_recorded, attempt_count, created_at, updated_at, completed_at";
+
+  const [stateRes, jobsRes, costRows] = await Promise.all([
     supabase
       .from("media_provider_state")
-      .select("*")
+      .select(
+        "id, user_id, domain, active_provider, primary_provider, fallback_provider, fallback_reason, activated_at, last_verified_at, manual_reactivated_at, status, created_at, updated_at"
+      )
       .eq("user_id", verifiedOwnerId)
       .eq("domain", "video")
       .maybeSingle(),
     supabase
       .from("video_provider_jobs")
-      .select("*")
+      .select(VIDEO_JOB_DASHBOARD_SELECT)
       .eq("user_id", verifiedOwnerId)
       .order("created_at", { ascending: false })
       .limit(25),
-    supabase
-      .from("cost_records")
-      .select("category, record_type, currency, total_cost_usd, total_cost_idr")
-      .eq("user_id", verifiedOwnerId),
+    loadOwnerCostRecords(verifiedOwnerId),
   ]);
 
   const providerStateTableReady = !stateRes.error;
@@ -586,8 +589,8 @@ export async function loadVideoProviderDashboardSnapshot(
     else costs.idr.jobCount += 1;
   }
 
-  if (!costsRes.error && Array.isArray(costsRes.data)) {
-    for (const row of costsRes.data) {
+  if (Array.isArray(costRows)) {
+    for (const row of costRows) {
       const currency = row.currency === "IDR" ? "IDR" : "USD";
       const sign = row.record_type === "refund" ? -1 : 1;
 

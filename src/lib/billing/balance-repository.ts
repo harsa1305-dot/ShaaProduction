@@ -5,6 +5,7 @@ import {
   createSupabaseAdminClient,
   createSupabaseServerClient,
 } from "@/lib/supabase/server";
+import { loadOwnerCostRecords } from "@/lib/supabase/studio-service";
 import {
   ProviderBalanceMonitorService,
   type ProviderBalanceMonitorSnapshot,
@@ -149,20 +150,18 @@ export class SupabaseBalanceSnapshotStore implements ProviderBalanceSnapshotStor
       averageCostPerCallUsd: null,
     };
 
-    const supabase = await createSupabaseServerClient();
-    if (!supabase) return empty;
+    const rows = await loadOwnerCostRecords(ownerId);
+    const data = rows
+      .filter(
+        (r) =>
+          r.provider === "sumopod" &&
+          r.category === "llm_brain" &&
+          r.record_type === "actual" &&
+          r.currency === "USD"
+      )
+      .slice(0, 500);
 
-    const { data, error } = await supabase
-      .from("cost_records")
-      .select("total_cost_usd, units")
-      .eq("user_id", ownerId)
-      .eq("provider", "sumopod")
-      .eq("category", "llm_brain")
-      .eq("record_type", "actual")
-      .eq("currency", "USD")
-      .limit(500);
-
-    if (error || !Array.isArray(data) || data.length === 0) return empty;
+    if (data.length === 0) return empty;
 
     let totalSpend = 0;
     let totalTokens = 0;

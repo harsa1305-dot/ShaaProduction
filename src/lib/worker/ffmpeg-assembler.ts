@@ -79,29 +79,26 @@ export function normalizeBrandingSpec(
   };
 }
 
+const FFMPEG_CACHE_TTL_MS = 5 * 60 * 1000;
+const ffmpegAvailabilityCache = new Map<
+  string,
+  { expiresAt: number; result: FfmpegAvailabilityResult }
+>();
+
 /**
  * Checks whether FFmpeg is installed & callable using `execFile` with `shell: false`.
- * NEVER attempts to auto-install software.
+ * Fast-returns `available: false` on Vercel Serverless (`VERCEL=1`) where local FFmpeg
+ * never runs, and caches probes per `binaryPath` for 5 minutes to avoid spawning a child
+ * process on every SSR `/production` load. NEVER attempts to auto-install software.
  */
 export async function checkFfmpegAvailability(
-  binaryPath = "ffmpeg"
+  binaryPath = "ffmpeg",
+  options?: { bypassCache?: boolean }
 ): Promise<FfmpegAvailabilityResult> {
-  const checkedAt = new Date().toISOString();
-  try {
-    const { stdout } = await execFileAsync(binaryPath, ["-version"], {
-      shell: false,
-      timeout: 5000,
-      windowsHide: true,
-    });
-    const firstLine = (stdout ?? "").split(/\r?\n/)[0]?.trim() || "ffmpeg detected";
-    return {
-      available: true,
-      binaryPath,
-      versionLine: firstLine,
-      checkedAt,
-      installHint: "",
-    };
-  } catch {
+  const now = Date.now();
+  const checkedAt = new Date(now).toISOString();
+
+  if (process.env.VERCEL === "1" && binaryPath === "ffmpeg") {
     return {
       available: false,
       binaryPath,
@@ -110,6 +107,44 @@ export async function checkFfmpegAvailability(
       installHint: FFMPEG_WINDOWS_INSTALL_HINT,
     };
   }
+
+  if (!options?.bypassCache) {
+    const cached = ffmpegAvailabilityCache.get(binaryPath);
+    if (cached && cached.expiresAt > now) {
+      return cached.result;
+    }
+  }
+
+  let result: FfmpegAvailabilityResult;
+  try {
+    const { stdout } = await execFileAsync(binaryPath, ["-version"], {
+      shell: false,
+      timeout: 5000,
+      windowsHide: true,
+    });
+    const firstLine = (stdout ?? "").split(/\r?\n/)[0]?.trim() || "ffmpeg detected";
+    result = {
+      available: true,
+      binaryPath,
+      versionLine: firstLine,
+      checkedAt,
+      installHint: "",
+    };
+  } catch {
+    result = {
+      available: false,
+      binaryPath,
+      versionLine: null,
+      checkedAt,
+      installHint: FFMPEG_WINDOWS_INSTALL_HINT,
+    };
+  }
+
+  ffmpegAvailabilityCache.set(binaryPath, {
+    expiresAt: now + FFMPEG_CACHE_TTL_MS,
+    result,
+  });
+  return result;
 }
 
 /**

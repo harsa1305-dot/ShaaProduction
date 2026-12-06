@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { cache } from "react";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
 import {
@@ -151,216 +152,300 @@ export async function verifyPrivateAudioObjectExists(
   return true;
 }
 
+const VOICE_PROFILE_SELECT =
+  "character_id, version, model_id, provider_voice_id, is_locked, approved_status, approved_at";
+const NPC_VOICE_ASSIGNMENT_SELECT =
+  "id, series_id, npc_name, npc_role, is_recurring, model_id, voice_id, language, emotion_notes, first_episode_number, last_episode_number, is_active";
+const VOICE_AUDITION_SELECT =
+  "id, character_slug, character_name, provider, model_id, voice_id, language, sample_type, script_text, input_chars, speed, storage_path, duration_seconds, estimated_cost_idr, actual_cost_idr, is_mock_preview, evaluation_scores, overall_score, evaluation_notes, audio_accessed_at, playback_completed_at, listened_at, owner_decision, created_at";
+
+function hydrateMascotVoiceBible(
+  mascots: Array<{ id: unknown; slug: unknown }> | null | undefined,
+  profiles: Array<Record<string, unknown>> | null | undefined
+): VoiceIdentityBibleEntry[] {
+  const mascotBible: VoiceIdentityBibleEntry[] = buildInitialMascotVoiceBible().map(
+    (entry) => ({ ...entry })
+  );
+
+  if (!mascots || mascots.length === 0 || !profiles || profiles.length === 0) {
+    return mascotBible;
+  }
+
+  for (const entry of mascotBible) {
+    const dbChar = mascots.find((c) => c.slug === entry.characterSlug);
+    if (!dbChar) continue;
+    const latestProfile = profiles.find((p) => p.character_id === dbChar.id);
+    if (!latestProfile) continue;
+
+    const rawVoiceId =
+      typeof latestProfile.provider_voice_id === "string"
+        ? latestProfile.provider_voice_id
+        : null;
+    const hasVerifiedVoice = Boolean(
+      rawVoiceId && isVerifiedIndonesianVoiceId(rawVoiceId)
+    );
+    const approvedStatusRaw = latestProfile.approved_status;
+    const explicitlyLockedAndApproved =
+      Boolean(latestProfile.is_locked) &&
+      hasVerifiedVoice &&
+      approvedStatusRaw === "approved" &&
+      Boolean(latestProfile.approved_at);
+
+    entry.voiceVersion = Math.max(1, toNumber(latestProfile.version, 1));
+    entry.modelId = asModelId(latestProfile.model_id);
+
+    if (
+      explicitlyLockedAndApproved &&
+      rawVoiceId &&
+      isVerifiedIndonesianVoiceId(rawVoiceId)
+    ) {
+      entry.approvedVoiceId = rawVoiceId;
+      entry.approvedStatus = "approved";
+      entry.isLocked = true;
+      entry.approvedAt =
+        typeof latestProfile.approved_at === "string"
+          ? latestProfile.approved_at
+          : null;
+    } else {
+      entry.approvedVoiceId = null;
+      entry.approvedStatus =
+        approvedStatusRaw === "auditioning" ? "auditioning" : "draft";
+      entry.isLocked = false;
+      entry.approvedAt = null;
+    }
+  }
+
+  return mascotBible;
+}
+
+function mapNpcVoiceAssignments(
+  rows: Array<Record<string, unknown>> | null | undefined
+): NpcVoiceAssignmentRecord[] {
+  const npcAssignments: NpcVoiceAssignmentRecord[] = [];
+  if (!Array.isArray(rows)) return npcAssignments;
+
+  for (const row of rows) {
+    const voiceIdStr = String(row.voice_id ?? "");
+    if (!isVerifiedIndonesianVoiceId(voiceIdStr)) continue;
+    npcAssignments.push({
+      id: String(row.id),
+      seriesId: typeof row.series_id === "string" ? row.series_id : null,
+      npcName: String(row.npc_name),
+      npcRole: String(row.npc_role ?? "supporting"),
+      isRecurring: Boolean(row.is_recurring),
+      provider: "kiosapi_id",
+      modelId: asModelId(row.model_id),
+      voiceId: voiceIdStr,
+      language: row.language === "en" ? "en" : "id",
+      emotionNotes: String(row.emotion_notes ?? ""),
+      firstEpisodeNumber: Math.max(1, toNumber(row.first_episode_number, 1)),
+      lastEpisodeNumber:
+        row.last_episode_number !== null && row.last_episode_number !== undefined
+          ? Math.max(1, toNumber(row.last_episode_number, 1))
+          : null,
+      isActive: row.is_active !== false,
+    });
+  }
+
+  return npcAssignments;
+}
+
+/**
+ * Lightweight per-request cached loader for ONLY the 3 official mascot Voice Identity Bible
+ * entries (`characters` + `voice_profiles`). Skips `listBuckets()`, `voice_auditions`, and
+ * `npc_voice_assignments` — shared across `/create`, `/review`, and `/production` via `React.cache()`.
+ */
+export const loadMascotVoiceBibleSummary = cache(
+  async (verifiedOwnerId: string): Promise<VoiceIdentityBibleEntry[]> => {
+    const supabase = await createSupabaseServerClient();
+    if (!supabase) return buildInitialMascotVoiceBible();
+
+    const [mascotsRes, profilesRes] = await Promise.all([
+      supabase
+        .from("characters")
+        .select("id, slug")
+        .eq("user_id", verifiedOwnerId)
+        .eq("is_official_mascot", true),
+      supabase
+        .from("voice_profiles")
+        .select(VOICE_PROFILE_SELECT)
+        .eq("user_id", verifiedOwnerId)
+        .eq("language", "id")
+        .order("version", { ascending: false }),
+    ]);
+
+    return hydrateMascotVoiceBible(
+      !mascotsRes.error ? mascotsRes.data : null,
+      !profilesRes.error
+        ? (profilesRes.data as Array<Record<string, unknown>> | null)
+        : null
+    );
+  }
+);
+
+/**
+ * Lightweight per-request cached loader for `/production` voice bindings:
+ * loads ONLY `mascotBible` (via `loadMascotVoiceBibleSummary`) and `npc_voice_assignments`,
+ * skipping `listBuckets()` and the 60-row `voice_auditions` table.
+ */
+export const loadVoiceBindingsForProduction = cache(
+  async (
+    verifiedOwnerId: string
+  ): Promise<{
+    mascotBible: VoiceIdentityBibleEntry[];
+    npcAssignments: NpcVoiceAssignmentRecord[];
+  }> => {
+    const supabase = await createSupabaseServerClient();
+    if (!supabase) {
+      return {
+        mascotBible: buildInitialMascotVoiceBible(),
+        npcAssignments: [],
+      };
+    }
+
+    const [mascotBible, npcsRes] = await Promise.all([
+      loadMascotVoiceBibleSummary(verifiedOwnerId),
+      supabase
+        .from("npc_voice_assignments")
+        .select(NPC_VOICE_ASSIGNMENT_SELECT)
+        .eq("user_id", verifiedOwnerId)
+        .order("created_at", { ascending: false })
+        .limit(100),
+    ]);
+
+    return {
+      mascotBible,
+      npcAssignments: !npcsRes.error
+        ? mapNpcVoiceAssignments(npcsRes.data as Array<Record<string, unknown>> | null)
+        : [],
+    };
+  }
+);
+
 /**
  * Loads the complete owner-scoped Voice Audition Studio state using the authenticated RLS client
  * (SELECT ONLY on voice_auditions, voice_profiles, npc_voice_assignments).
+ * Deduplicated per SSR request via `React.cache()` (zero cross-request owner data sharing).
  * Gracefully degrades to clean unlocked defaults when Phase 2 SQL migration has not yet been applied.
  */
-export async function loadVoiceStudioState(
-  verifiedOwnerId: string
-): Promise<VoiceStudioSnapshot> {
-  const initialBible = buildInitialMascotVoiceBible();
-  const [supabase, infra] = await Promise.all([
-    createSupabaseServerClient(),
-    checkSupabaseInfrastructure(),
-  ]);
+export const loadVoiceStudioState = cache(
+  async (verifiedOwnerId: string): Promise<VoiceStudioSnapshot> => {
+    const [supabase, infra] = await Promise.all([
+      createSupabaseServerClient(),
+      checkSupabaseInfrastructure(),
+    ]);
 
-  const audioBucketReady = infra.existingBuckets.includes(VOICE_AUDIO_STORAGE_BUCKET);
+    const audioBucketReady = infra.existingBuckets.includes(VOICE_AUDIO_STORAGE_BUCKET);
 
-  if (!supabase) {
-    return {
-      paidVoiceGenerationEnabled: PAID_VOICE_GENERATION_ENABLED,
-      voiceTablesReady: false,
-      audioBucketReady,
-      mascotBible: initialBible,
-      auditions: [],
-      npcAssignments: [],
-      totalAuditionEstimatedCostIdr: 0,
-      totalAuditionActualCostIdr: 0,
-    };
-  }
+    if (!supabase) {
+      return {
+        paidVoiceGenerationEnabled: PAID_VOICE_GENERATION_ENABLED,
+        voiceTablesReady: false,
+        audioBucketReady,
+        mascotBible: buildInitialMascotVoiceBible(),
+        auditions: [],
+        npcAssignments: [],
+        totalAuditionEstimatedCostIdr: 0,
+        totalAuditionActualCostIdr: 0,
+      };
+    }
 
-  const [auditionsRes, npcsRes, mascotsRes, profilesRes] = await Promise.all([
-    supabase
-      .from("voice_auditions")
-      .select("*")
-      .eq("user_id", verifiedOwnerId)
-      .order("created_at", { ascending: false })
-      .limit(60),
-    supabase
-      .from("npc_voice_assignments")
-      .select("*")
-      .eq("user_id", verifiedOwnerId)
-      .order("created_at", { ascending: false })
-      .limit(100),
-    supabase
-      .from("characters")
-      .select("id, slug, name")
-      .eq("user_id", verifiedOwnerId)
-      .eq("is_official_mascot", true),
-    supabase
-      .from("voice_profiles")
-      .select("*")
-      .eq("user_id", verifiedOwnerId)
-      .eq("language", "id")
-      .order("version", { ascending: false }),
-  ]);
+    const [auditionsRes, npcsRes, mascotBible] = await Promise.all([
+      supabase
+        .from("voice_auditions")
+        .select(VOICE_AUDITION_SELECT)
+        .eq("user_id", verifiedOwnerId)
+        .order("created_at", { ascending: false })
+        .limit(60),
+      supabase
+        .from("npc_voice_assignments")
+        .select(NPC_VOICE_ASSIGNMENT_SELECT)
+        .eq("user_id", verifiedOwnerId)
+        .order("created_at", { ascending: false })
+        .limit(100),
+      loadMascotVoiceBibleSummary(verifiedOwnerId),
+    ]);
 
-  const voiceTablesReady = !auditionsRes.error && !npcsRes.error;
+    const voiceTablesReady = !auditionsRes.error && !npcsRes.error;
 
-  const mascotBible: VoiceIdentityBibleEntry[] = initialBible.map((entry) => ({
-    ...entry,
-  }));
+    const auditions: AuditionSampleWithUrl[] = [];
+    if (!auditionsRes.error && Array.isArray(auditionsRes.data)) {
+      for (const row of auditionsRes.data) {
+        const voiceIdStr = String(row.voice_id ?? "");
+        if (!isVerifiedIndonesianVoiceId(voiceIdStr)) continue;
 
-  if (!mascotsRes.error && mascotsRes.data && mascotsRes.data.length > 0) {
-    const profiles = profilesRes.data;
+        const idStr = String(row.id);
+        const storagePath = typeof row.storage_path === "string" ? row.storage_path : "";
+        const hasPrivateAudio = Boolean(storagePath && audioBucketReady);
 
-    if (profiles && profiles.length > 0) {
-      for (const entry of mascotBible) {
-        const dbChar = mascotsRes.data.find((c) => c.slug === entry.characterSlug);
-        if (!dbChar) continue;
-        const latestProfile = profiles.find((p) => p.character_id === dbChar.id);
-        if (!latestProfile) continue;
+        const rawScores =
+          row.evaluation_scores && typeof row.evaluation_scores === "object"
+            ? (row.evaluation_scores as AuditionEvaluationScores)
+            : {};
 
-        const rawVoiceId =
-          typeof latestProfile.provider_voice_id === "string"
-            ? latestProfile.provider_voice_id
-            : null;
-        const hasVerifiedVoice = Boolean(
-          rawVoiceId && isVerifiedIndonesianVoiceId(rawVoiceId)
-        );
-        const approvedStatusRaw = latestProfile.approved_status;
-        const explicitlyLockedAndApproved =
-          Boolean(latestProfile.is_locked) &&
-          hasVerifiedVoice &&
-          approvedStatusRaw === "approved" &&
-          Boolean(latestProfile.approved_at);
-
-        entry.voiceVersion = Math.max(1, toNumber(latestProfile.version, 1));
-        entry.modelId = asModelId(latestProfile.model_id);
-
-        if (
-          explicitlyLockedAndApproved &&
-          rawVoiceId &&
-          isVerifiedIndonesianVoiceId(rawVoiceId)
-        ) {
-          entry.approvedVoiceId = rawVoiceId;
-          entry.approvedStatus = "approved";
-          entry.isLocked = true;
-          entry.approvedAt =
-            typeof latestProfile.approved_at === "string"
-              ? latestProfile.approved_at
-              : null;
-        } else {
-          entry.approvedVoiceId = null;
-          entry.approvedStatus =
-            approvedStatusRaw === "auditioning" ? "auditioning" : "draft";
-          entry.isLocked = false;
-          entry.approvedAt = null;
-        }
+        auditions.push({
+          id: idStr,
+          characterSlug: String(row.character_slug),
+          characterName: String(row.character_name),
+          provider: row.provider === "kiosapi_id" ? "kiosapi_id" : "mock_preview",
+          modelId: asModelId(row.model_id),
+          voiceId: voiceIdStr,
+          language: row.language === "en" ? "en" : "id",
+          sampleType: asSampleType(row.sample_type),
+          scriptText: String(row.script_text ?? ""),
+          inputChars: toNumber(row.input_chars, 0),
+          speed: toNumber(row.speed, 1.0),
+          storageBucket: VOICE_AUDIO_STORAGE_BUCKET,
+          storagePath,
+          contentType: storagePath.endsWith(".mp3") ? "audio/mpeg" : "audio/wav",
+          durationSeconds: toNumber(row.duration_seconds, 1.2),
+          estimatedCostIdr: toNumber(row.estimated_cost_idr, 0),
+          actualCostIdr: toNumber(row.actual_cost_idr, 0),
+          isMockPreview: Boolean(row.is_mock_preview),
+          evaluationScores: rawScores,
+          overallScore:
+            row.overall_score !== null && row.overall_score !== undefined
+              ? toNumber(row.overall_score, 0)
+              : null,
+          evaluationNotes: String(row.evaluation_notes ?? ""),
+          audioAccessedAt:
+            typeof row.audio_accessed_at === "string" ? row.audio_accessed_at : null,
+          playbackCompletedAt:
+            typeof row.playback_completed_at === "string"
+              ? row.playback_completed_at
+              : null,
+          listenedAt: typeof row.listened_at === "string" ? row.listened_at : null,
+          ownerDecision: asDecision(row.owner_decision),
+          createdAt:
+            typeof row.created_at === "string"
+              ? row.created_at
+              : new Date().toISOString(),
+          hasPrivateAudio,
+        });
       }
     }
+
+    const npcAssignments = !npcsRes.error
+      ? mapNpcVoiceAssignments(npcsRes.data as Array<Record<string, unknown>> | null)
+      : [];
+
+    const totalAuditionEstimatedCostIdr =
+      Math.round(auditions.reduce((sum, a) => sum + a.estimatedCostIdr, 0) * 100) / 100;
+    const totalAuditionActualCostIdr =
+      Math.round(auditions.reduce((sum, a) => sum + a.actualCostIdr, 0) * 100) / 100;
+
+    return {
+      paidVoiceGenerationEnabled: PAID_VOICE_GENERATION_ENABLED,
+      voiceTablesReady,
+      audioBucketReady,
+      mascotBible,
+      auditions,
+      npcAssignments,
+      totalAuditionEstimatedCostIdr,
+      totalAuditionActualCostIdr,
+    };
   }
-
-  const auditions: AuditionSampleWithUrl[] = [];
-  if (!auditionsRes.error && Array.isArray(auditionsRes.data)) {
-    for (const row of auditionsRes.data) {
-      const voiceIdStr = String(row.voice_id ?? "");
-      if (!isVerifiedIndonesianVoiceId(voiceIdStr)) continue;
-
-      const idStr = String(row.id);
-      const storagePath = typeof row.storage_path === "string" ? row.storage_path : "";
-      const hasPrivateAudio = Boolean(storagePath && audioBucketReady);
-
-      const rawScores =
-        row.evaluation_scores && typeof row.evaluation_scores === "object"
-          ? (row.evaluation_scores as AuditionEvaluationScores)
-          : {};
-
-      auditions.push({
-        id: idStr,
-        characterSlug: String(row.character_slug),
-        characterName: String(row.character_name),
-        provider: row.provider === "kiosapi_id" ? "kiosapi_id" : "mock_preview",
-        modelId: asModelId(row.model_id),
-        voiceId: voiceIdStr,
-        language: row.language === "en" ? "en" : "id",
-        sampleType: asSampleType(row.sample_type),
-        scriptText: String(row.script_text ?? ""),
-        inputChars: toNumber(row.input_chars, 0),
-        speed: toNumber(row.speed, 1.0),
-        storageBucket: VOICE_AUDIO_STORAGE_BUCKET,
-        storagePath,
-        contentType: storagePath.endsWith(".mp3") ? "audio/mpeg" : "audio/wav",
-        durationSeconds: toNumber(row.duration_seconds, 1.2),
-        estimatedCostIdr: toNumber(row.estimated_cost_idr, 0),
-        actualCostIdr: toNumber(row.actual_cost_idr, 0),
-        isMockPreview: Boolean(row.is_mock_preview),
-        evaluationScores: rawScores,
-        overallScore:
-          row.overall_score !== null && row.overall_score !== undefined
-            ? toNumber(row.overall_score, 0)
-            : null,
-        evaluationNotes: String(row.evaluation_notes ?? ""),
-        audioAccessedAt:
-          typeof row.audio_accessed_at === "string" ? row.audio_accessed_at : null,
-        playbackCompletedAt:
-          typeof row.playback_completed_at === "string"
-            ? row.playback_completed_at
-            : null,
-        listenedAt: typeof row.listened_at === "string" ? row.listened_at : null,
-        ownerDecision: asDecision(row.owner_decision),
-        createdAt:
-          typeof row.created_at === "string"
-            ? row.created_at
-            : new Date().toISOString(),
-        hasPrivateAudio,
-      });
-    }
-  }
-
-  const npcAssignments: NpcVoiceAssignmentRecord[] = [];
-  if (!npcsRes.error && Array.isArray(npcsRes.data)) {
-    for (const row of npcsRes.data) {
-      const voiceIdStr = String(row.voice_id ?? "");
-      if (!isVerifiedIndonesianVoiceId(voiceIdStr)) continue;
-      npcAssignments.push({
-        id: String(row.id),
-        seriesId: typeof row.series_id === "string" ? row.series_id : null,
-        npcName: String(row.npc_name),
-        npcRole: String(row.npc_role ?? "supporting"),
-        isRecurring: Boolean(row.is_recurring),
-        provider: "kiosapi_id",
-        modelId: asModelId(row.model_id),
-        voiceId: voiceIdStr,
-        language: row.language === "en" ? "en" : "id",
-        emotionNotes: String(row.emotion_notes ?? ""),
-        firstEpisodeNumber: Math.max(1, toNumber(row.first_episode_number, 1)),
-        lastEpisodeNumber:
-          row.last_episode_number !== null && row.last_episode_number !== undefined
-            ? Math.max(1, toNumber(row.last_episode_number, 1))
-            : null,
-        isActive: row.is_active !== false,
-      });
-    }
-  }
-
-  const totalAuditionEstimatedCostIdr =
-    Math.round(auditions.reduce((sum, a) => sum + a.estimatedCostIdr, 0) * 100) / 100;
-  const totalAuditionActualCostIdr =
-    Math.round(auditions.reduce((sum, a) => sum + a.actualCostIdr, 0) * 100) / 100;
-
-  return {
-    paidVoiceGenerationEnabled: PAID_VOICE_GENERATION_ENABLED,
-    voiceTablesReady,
-    audioBucketReady,
-    mascotBible,
-    auditions,
-    npcAssignments,
-    totalAuditionEstimatedCostIdr,
-    totalAuditionActualCostIdr,
-  };
-}
+);
 
 /**
  * Executes a voice audition sample, uploads bytes into private Supabase Storage bucket `audio`,

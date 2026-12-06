@@ -82,6 +82,8 @@ function MascotUploadCard({
             <img
               src={refData.referenceSignedUrl}
               alt={`${spec.name} locked reference`}
+              loading="lazy"
+              decoding="async"
               className="h-full w-full object-cover"
             />
           ) : (

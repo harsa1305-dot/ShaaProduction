@@ -12,6 +12,12 @@ function isPublicPath(pathname: string): boolean {
 
 export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
+
+  // Fast-path public health endpoint without instantiating Supabase SSR client or verifying JWT claims
+  if (pathname === "/api/health") {
+    return NextResponse.next({ request });
+  }
+
   const config = getSupabasePublicConfig();
 
   // If Supabase is not configured yet, allow only /login and /api/health

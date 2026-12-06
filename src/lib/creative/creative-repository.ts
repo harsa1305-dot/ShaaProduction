@@ -1,3 +1,4 @@
+import { cache } from "react";
 import { getDeepSeekConfig, sanitizeSecrets } from "@/lib/env";
 import {
   getOfficialMascot,
@@ -21,7 +22,7 @@ import {
 import { getOfficialMascotsWithReferences } from "@/lib/supabase/studio-service";
 import type { DeepSeekCompletionResult } from "@/lib/providers/sumopod-deepseek";
 import type { MediaProviderStatus, VideoProviderId } from "@/lib/video/types";
-import { loadVoiceStudioState } from "@/lib/voice/voice-repository";
+import { loadMascotVoiceBibleSummary } from "@/lib/voice/voice-repository";
 import {
   resolveEffectiveCastSelection,
   type CharacterBibleRecord,
@@ -1467,160 +1468,211 @@ export class SupabaseCreativeStore implements CreativeStore {
   }
 }
 
-export async function loadCreatePageSnapshot(ownerId: string): Promise<{
-  series: SeriesSummaryRecord[];
-  projects: ProjectSummaryRecord[];
-  selectableCharacters: SelectableCharacterCardData[];
-  activeVideoProvider: VideoProviderId;
-  activeVideoProviderStatus: MediaProviderStatus;
-}> {
-  const defaultOfficialCards: SelectableCharacterCardData[] = OFFICIAL_MASCOTS.map(
-    (m) => ({
-      slug: m.slug,
-      characterId: null,
-      name: m.name,
-      isOfficialMascot: true,
-      role: "protagonist",
-      personalitySummary: m.personality.id.join(", "),
-      visualSummary: `${m.visual.hair} · ${m.visual.outfit} · ${m.visual.eyes}`,
-      accentColor: m.accentHex,
-      referenceStoragePath: null,
-      referenceSignedUrl: null,
-      voiceApproved: false,
-      voiceStatusLabel: "Voice Approval Diperlukan",
-      voiceProfileId: null,
-      providerVoiceId: null,
-      identityLocked: false,
-      lockedAt: null,
-      designStatus: "approved",
-    })
-  );
-
-  const supabase = await createSupabaseServerClient();
-  if (!supabase) {
-    return {
-      series: [],
-      projects: [],
-      selectableCharacters: defaultOfficialCards,
-      activeVideoProvider: "kiosapi",
-      activeVideoProviderStatus: "primary_active",
-    };
-  }
-
-  const [
-    seriesRes,
-    projectsRes,
-    episodesRes,
-    providerStateRes,
-    mascotRefs,
-    voiceSnap,
-  ] = await Promise.all([
-    supabase
-      .from("series")
-      .select("*")
-      .eq("user_id", ownerId)
-      .order("updated_at", { ascending: false })
-      .limit(20),
-    supabase
-      .from("projects")
-      .select("*")
-      .eq("user_id", ownerId)
-      .order("updated_at", { ascending: false })
-      .limit(25),
-    supabase
-      .from("episodes")
-      .select("id, project_id, episode_number, title")
-      .eq("user_id", ownerId)
-      .limit(50),
-    supabase
-      .from("media_provider_state")
-      .select("active_provider, status")
-      .eq("user_id", ownerId)
-      .eq("domain", "video")
-      .maybeSingle(),
-    getOfficialMascotsWithReferences(ownerId).catch(() => []),
-    loadVoiceStudioState(ownerId).catch(() => null),
-  ]);
-
-  const activeVideoProvider: VideoProviderId =
-    !providerStateRes.error && providerStateRes.data?.active_provider === "kiosapi_id"
-      ? "kiosapi_id"
-      : "kiosapi";
-  const activeVideoProviderStatus: MediaProviderStatus =
-    !providerStateRes.error &&
-    (providerStateRes.data?.status === "fallback_active" ||
-      providerStateRes.data?.status === "degraded")
-      ? providerStateRes.data.status
-      : "primary_active";
-
-  const series =
-    !seriesRes.error && Array.isArray(seriesRes.data)
-      ? seriesRes.data.map((r) => mapSeriesRow(r as Record<string, unknown>))
-      : [];
-  const sMap = new Map(series.map((s) => [s.id, s.title]));
-  const eMap = new Map<string, { id: string; episodeNumber: number; title: string }>();
-  if (!episodesRes.error && Array.isArray(episodesRes.data)) {
-    for (const ep of episodesRes.data) {
-      if (typeof ep.project_id === "string") {
-        eMap.set(ep.project_id, {
-          id: String(ep.id),
-          episodeNumber: Number(ep.episode_number),
-          title: String(ep.title),
-        });
-      }
-    }
-  }
-
-  const projects =
-    !projectsRes.error && Array.isArray(projectsRes.data)
-      ? projectsRes.data.map((r) =>
-          mapProjectRow(r as Record<string, unknown>, sMap, eMap)
-        )
-      : [];
-
-  const refBySlug = new Map(mascotRefs.map((m) => [m.slug, m]));
-  const voiceBySlug = new Map(
-    (voiceSnap?.mascotBible ?? []).map((v) => [v.characterSlug.toLowerCase(), v])
-  );
-
-  const selectableCharacters: SelectableCharacterCardData[] = OFFICIAL_MASCOTS.map(
-    (m) => {
-      const ref = refBySlug.get(m.slug);
-      const vb = voiceBySlug.get(m.slug);
-      const voiceApproved = Boolean(
-        vb && vb.approvedStatus === "approved" && vb.isLocked && vb.approvedVoiceId
-      );
-      return {
+export const loadCreatePageSnapshot = cache(
+  async (ownerId: string): Promise<{
+    series: SeriesSummaryRecord[];
+    projects: ProjectSummaryRecord[];
+    selectableCharacters: SelectableCharacterCardData[];
+    activeVideoProvider: VideoProviderId;
+    activeVideoProviderStatus: MediaProviderStatus;
+  }> => {
+    const defaultOfficialCards: SelectableCharacterCardData[] = OFFICIAL_MASCOTS.map(
+      (m) => ({
         slug: m.slug,
-        characterId: ref?.characterId ?? null,
+        characterId: null,
         name: m.name,
         isOfficialMascot: true,
         role: "protagonist",
         personalitySummary: m.personality.id.join(", "),
         visualSummary: `${m.visual.hair} · ${m.visual.outfit} · ${m.visual.eyes}`,
         accentColor: m.accentHex,
-        referenceStoragePath: ref?.referencePath ?? null,
-        referenceSignedUrl: ref?.referenceSignedUrl ?? null,
-        voiceApproved,
-        voiceStatusLabel: voiceApproved
-          ? `Voice Terkunci (${vb?.approvedVoiceId})`
-          : "Belum Disetujui (Voice Bible)",
-        voiceProfileId: voiceApproved && vb ? `${vb.characterSlug}:v${vb.voiceVersion}` : null,
-        providerVoiceId: voiceApproved ? (vb?.approvedVoiceId ?? null) : null,
-        identityLocked: Boolean(ref?.identityLocked),
-        lockedAt: ref?.referenceUpdatedAt ?? null,
+        referenceStoragePath: null,
+        referenceSignedUrl: null,
+        voiceApproved: false,
+        voiceStatusLabel: "Voice Approval Diperlukan",
+        voiceProfileId: null,
+        providerVoiceId: null,
+        identityLocked: false,
+        lockedAt: null,
         designStatus: "approved",
+      })
+    );
+
+    const supabase = await createSupabaseServerClient();
+    if (!supabase) {
+      return {
+        series: [],
+        projects: [],
+        selectableCharacters: defaultOfficialCards,
+        activeVideoProvider: "kiosapi",
+        activeVideoProviderStatus: "primary_active",
       };
     }
-  );
 
-  return {
-    series,
-    projects,
-    selectableCharacters,
-    activeVideoProvider,
-    activeVideoProviderStatus,
-  };
+    const [
+      seriesRes,
+      projectsRes,
+      episodesRes,
+      providerStateRes,
+      mascotRefs,
+      mascotBible,
+    ] = await Promise.all([
+      supabase
+        .from("series")
+        .select("*")
+        .eq("user_id", ownerId)
+        .order("updated_at", { ascending: false })
+        .limit(20),
+      supabase
+        .from("projects")
+        .select("*")
+        .eq("user_id", ownerId)
+        .order("updated_at", { ascending: false })
+        .limit(25),
+      supabase
+        .from("episodes")
+        .select("id, project_id, episode_number, title")
+        .eq("user_id", ownerId)
+        .limit(50),
+      supabase
+        .from("media_provider_state")
+        .select("active_provider, status")
+        .eq("user_id", ownerId)
+        .eq("domain", "video")
+        .maybeSingle(),
+      getOfficialMascotsWithReferences(ownerId).catch(() => []),
+      loadMascotVoiceBibleSummary(ownerId).catch(() => []),
+    ]);
+
+    const activeVideoProvider: VideoProviderId =
+      !providerStateRes.error && providerStateRes.data?.active_provider === "kiosapi_id"
+        ? "kiosapi_id"
+        : "kiosapi";
+    const activeVideoProviderStatus: MediaProviderStatus =
+      !providerStateRes.error &&
+      (providerStateRes.data?.status === "fallback_active" ||
+        providerStateRes.data?.status === "degraded")
+        ? providerStateRes.data.status
+        : "primary_active";
+
+    const series =
+      !seriesRes.error && Array.isArray(seriesRes.data)
+        ? seriesRes.data.map((r) => mapSeriesRow(r as Record<string, unknown>))
+        : [];
+    const sMap = new Map(series.map((s) => [s.id, s.title]));
+    const eMap = new Map<string, { id: string; episodeNumber: number; title: string }>();
+    if (!episodesRes.error && Array.isArray(episodesRes.data)) {
+      for (const ep of episodesRes.data) {
+        if (typeof ep.project_id === "string") {
+          eMap.set(ep.project_id, {
+            id: String(ep.id),
+            episodeNumber: Number(ep.episode_number),
+            title: String(ep.title),
+          });
+        }
+      }
+    }
+
+    const projects =
+      !projectsRes.error && Array.isArray(projectsRes.data)
+        ? projectsRes.data.map((r) =>
+            mapProjectRow(r as Record<string, unknown>, sMap, eMap)
+          )
+        : [];
+
+    const refBySlug = new Map(mascotRefs.map((m) => [m.slug, m]));
+    const voiceBySlug = new Map(
+      mascotBible.map((v) => [v.characterSlug.toLowerCase(), v])
+    );
+
+    const selectableCharacters: SelectableCharacterCardData[] = OFFICIAL_MASCOTS.map(
+      (m) => {
+        const ref = refBySlug.get(m.slug);
+        const vb = voiceBySlug.get(m.slug);
+        const voiceApproved = Boolean(
+          vb && vb.approvedStatus === "approved" && vb.isLocked && vb.approvedVoiceId
+        );
+        return {
+          slug: m.slug,
+          characterId: ref?.characterId ?? null,
+          name: m.name,
+          isOfficialMascot: true,
+          role: "protagonist",
+          personalitySummary: m.personality.id.join(", "),
+          visualSummary: `${m.visual.hair} · ${m.visual.outfit} · ${m.visual.eyes}`,
+          accentColor: m.accentHex,
+          referenceStoragePath: ref?.referencePath ?? null,
+          referenceSignedUrl: ref?.referenceSignedUrl ?? null,
+          voiceApproved,
+          voiceStatusLabel: voiceApproved
+            ? `Voice Terkunci (${vb?.approvedVoiceId})`
+            : "Belum Disetujui (Voice Bible)",
+          voiceProfileId:
+            voiceApproved && vb ? `${vb.characterSlug}:v${vb.voiceVersion}` : null,
+          providerVoiceId: voiceApproved ? (vb?.approvedVoiceId ?? null) : null,
+          identityLocked: Boolean(ref?.identityLocked),
+          lockedAt: ref?.referenceUpdatedAt ?? null,
+          designStatus: "approved",
+        };
+      }
+    );
+
+    return {
+      series,
+      projects,
+      selectableCharacters,
+      activeVideoProvider,
+      activeVideoProviderStatus,
+    };
+  }
+);
+
+async function fetchCreativeReviewProjectBundle(
+  supabase: NonNullable<Awaited<ReturnType<typeof createSupabaseServerClient>>>,
+  ownerId: string,
+  projectId: string
+) {
+  return Promise.all([
+    supabase
+      .from("scripts")
+      .select("*")
+      .eq("user_id", ownerId)
+      .eq("project_id", projectId)
+      .order("version", { ascending: false })
+      .limit(10),
+    supabase
+      .from("research_sources")
+      .select("id, title, source_url, publisher, summary, key_facts, verified")
+      .eq("user_id", ownerId)
+      .eq("project_id", projectId)
+      .order("created_at", { ascending: false }),
+    supabase
+      .from("environments")
+      .select(
+        "id, name, architecture_spec, layout_spec, props_spec, lighting_spec, color_palette, camera_orientation_rules"
+      )
+      .eq("user_id", ownerId)
+      .eq("project_id", projectId)
+      .order("created_at", { ascending: true }),
+    supabase
+      .from("scenes")
+      .select("*")
+      .eq("user_id", ownerId)
+      .eq("project_id", projectId)
+      .order("scene_number", { ascending: true }),
+    supabase
+      .from("storyboards")
+      .select("id, scene_id, panel_order, shot_type, framing_notes, action_description")
+      .eq("user_id", ownerId)
+      .eq("project_id", projectId)
+      .order("panel_order", { ascending: true }),
+    supabase
+      .from("approvals")
+      .select("id, approval_type, character_id, status, feedback_notes, decided_at")
+      .eq("user_id", ownerId)
+      .eq("project_id", projectId)
+      .order("created_at", { ascending: false }),
+  ]);
 }
 
 export async function loadCreativeReviewSnapshot(
@@ -1628,12 +1680,34 @@ export async function loadCreativeReviewSnapshot(
   requestedProjectId?: string | null
 ): Promise<CreativeReviewSnapshot> {
   const deepseekConfigured = Boolean(getDeepSeekConfig()?.apiKey);
+  const hasValidRequestedId = Boolean(
+    requestedProjectId && UUID_PATTERN.test(requestedProjectId)
+  );
+  const supabase = await createSupabaseServerClient();
+
+  // When `?project=<uuid>` is supplied, kick off project-scoped queries + owner characters
+  // IN PARALLEL with `loadCreatePageSnapshot` to eliminate a full serial Supabase RTT.
+  const [createSnap, prefetchedBundle, prefetchedCharsRes] = await Promise.all([
+    loadCreatePageSnapshot(ownerId),
+    supabase && hasValidRequestedId && requestedProjectId
+      ? fetchCreativeReviewProjectBundle(supabase, ownerId, requestedProjectId)
+      : Promise.resolve(null),
+    supabase && hasValidRequestedId
+      ? supabase
+          .from("characters")
+          .select("*")
+          .eq("user_id", ownerId)
+          .order("is_official_mascot", { ascending: false })
+          .limit(200)
+      : Promise.resolve(null),
+  ]);
+
   const {
     projects,
     selectableCharacters,
     activeVideoProvider,
     activeVideoProviderStatus,
-  } = await loadCreatePageSnapshot(ownerId);
+  } = createSnap;
 
   const selectedProject =
     (requestedProjectId
@@ -1642,29 +1716,7 @@ export async function loadCreativeReviewSnapshot(
     projects[0] ??
     null;
 
-  if (!selectedProject) {
-    return {
-      projects,
-      selectedProject: null,
-      currentScript: null,
-      scriptVersionsCount: 0,
-      researchSources: [],
-      environments: [],
-      characters: [],
-      castMembers: [],
-      scenes: [],
-      creativeApproval: null,
-      characterApprovals: [],
-      allCharactersApproved: true,
-      costEstimate: null,
-      activeVideoProvider,
-      activeVideoProviderStatus,
-      deepseekConfigured,
-    };
-  }
-
-  const supabase = await createSupabaseServerClient();
-  if (!supabase) {
+  if (!selectedProject || !supabase) {
     return {
       projects,
       selectedProject,
@@ -1685,58 +1737,40 @@ export async function loadCreativeReviewSnapshot(
     };
   }
 
-  const [scriptsRes, researchRes, envRes, charsRes, scenesRes, sbRes, appRes] =
-    await Promise.all([
-      supabase
-        .from("scripts")
-        .select("*")
-        .eq("user_id", ownerId)
-        .eq("project_id", selectedProject.id)
-        .order("version", { ascending: false })
-        .limit(10),
-      supabase
-        .from("research_sources")
-        .select("*")
-        .eq("user_id", ownerId)
-        .eq("project_id", selectedProject.id)
-        .order("created_at", { ascending: false }),
-      supabase
-        .from("environments")
-        .select("*")
-        .eq("user_id", ownerId)
-        .eq("project_id", selectedProject.id)
-        .order("created_at", { ascending: true }),
-      selectedProject.seriesId && UUID_PATTERN.test(selectedProject.seriesId)
-        ? supabase
-            .from("characters")
-            .select("*")
-            .eq("user_id", ownerId)
-            .or(`is_official_mascot.eq.true,series_id.eq.${selectedProject.seriesId}`)
-            .order("is_official_mascot", { ascending: false })
-        : supabase
-            .from("characters")
-            .select("*")
-            .eq("user_id", ownerId)
-            .eq("is_official_mascot", true),
-      supabase
-        .from("scenes")
-        .select("*")
-        .eq("user_id", ownerId)
-        .eq("project_id", selectedProject.id)
-        .order("scene_number", { ascending: true }),
-      supabase
-        .from("storyboards")
-        .select("*")
-        .eq("user_id", ownerId)
-        .eq("project_id", selectedProject.id)
-        .order("panel_order", { ascending: true }),
-      supabase
-        .from("approvals")
-        .select("id, approval_type, character_id, status, feedback_notes, decided_at")
-        .eq("user_id", ownerId)
-        .eq("project_id", selectedProject.id)
-        .order("created_at", { ascending: false }),
-    ]);
+  const reusedPrefetch = Boolean(
+    prefetchedBundle && requestedProjectId && selectedProject.id === requestedProjectId
+  );
+
+  const [bundle, rawCharsRes] = reusedPrefetch && prefetchedBundle && prefetchedCharsRes
+    ? [prefetchedBundle, prefetchedCharsRes]
+    : await Promise.all([
+        fetchCreativeReviewProjectBundle(supabase, ownerId, selectedProject.id),
+        selectedProject.seriesId && UUID_PATTERN.test(selectedProject.seriesId)
+          ? supabase
+              .from("characters")
+              .select("*")
+              .eq("user_id", ownerId)
+              .or(`is_official_mascot.eq.true,series_id.eq.${selectedProject.seriesId}`)
+              .order("is_official_mascot", { ascending: false })
+          : supabase
+              .from("characters")
+              .select("*")
+              .eq("user_id", ownerId)
+              .eq("is_official_mascot", true),
+      ]);
+
+  const [scriptsRes, researchRes, envRes, scenesRes, sbRes, appRes] = bundle;
+  const charsRes =
+    reusedPrefetch && !rawCharsRes.error && Array.isArray(rawCharsRes.data)
+      ? {
+          error: null,
+          data: rawCharsRes.data.filter(
+            (c) =>
+              Boolean(c.is_official_mascot) ||
+              (selectedProject.seriesId && c.series_id === selectedProject.seriesId)
+          ),
+        }
+      : rawCharsRes;
 
   const scriptsList = !scriptsRes.error && Array.isArray(scriptsRes.data) ? scriptsRes.data : [];
   const rawScript = (scriptsList.find((s) => s.is_current) ?? scriptsList[0]) as

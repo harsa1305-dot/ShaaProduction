@@ -577,53 +577,133 @@ export const getOwnerStudioSettings = cache(
   }
 );
 
-export async function getOfficialMascotsWithReferences(
-  ownerId: string
-): Promise<MascotWithReference[]> {
-  const fallback: MascotWithReference[] = OFFICIAL_MASCOTS.map((m) => ({
-    slug: m.slug,
-    characterId: null,
-    identityLocked: false,
-    referenceSignedUrl: null,
-    referencePath: null,
-    referenceUpdatedAt: null,
-  }));
+export interface OwnerCostRecordRow {
+  provider: string;
+  category: string;
+  record_type: string;
+  currency: string;
+  total_cost_usd: number | string | null;
+  total_cost_idr: number | string | null;
+  units: number | string | null;
+}
 
-  const supabase = await createSupabaseServerClient();
-  if (!supabase) return fallback;
+/**
+ * Per-request deduplicated loader for the owner's `cost_records` ledger using the
+ * authenticated RLS client (`React.cache()` — strictly single-request, zero cross-request sharing).
+ * Prevents `/usage` (3× → 1×) and `/settings` (2× → 1×) from querying `cost_records` repeatedly.
+ */
+export const loadOwnerCostRecords = cache(
+  async (ownerId: string): Promise<OwnerCostRecordRow[]> => {
+    const supabase = await createSupabaseServerClient();
+    if (!supabase) return [];
 
-  const { data: chars, error: charError } = await supabase
-    .from("characters")
-    .select("id, slug, identity_locked, locked_at")
-    .eq("user_id", ownerId)
-    .eq("is_official_mascot", true);
+    const { data, error } = await supabase
+      .from("cost_records")
+      .select(
+        "provider, category, record_type, currency, total_cost_usd, total_cost_idr, units"
+      )
+      .eq("user_id", ownerId)
+      .limit(2000);
 
-  if (charError || !chars) return fallback;
+    if (error || !Array.isArray(data)) return [];
+    return data as OwnerCostRecordRow[];
+  }
+);
 
-  const charIds = chars.map((c) => c.id);
-  const { data: refs } =
-    charIds.length > 0
-      ? await supabase
-          .from("character_references")
-          .select("character_id, storage_bucket, storage_path, is_primary, is_approved, created_at")
-          .in("character_id", charIds)
-          .order("created_at", { ascending: false })
-      : { data: [] };
+export const getOfficialMascotsWithReferences = cache(
+  async (ownerId: string): Promise<MascotWithReference[]> => {
+    const fallback: MascotWithReference[] = OFFICIAL_MASCOTS.map((m) => ({
+      slug: m.slug,
+      characterId: null,
+      identityLocked: false,
+      referenceSignedUrl: null,
+      referencePath: null,
+      referenceUpdatedAt: null,
+    }));
 
-  const results = await Promise.all(
-    OFFICIAL_MASCOTS.map(async (spec) => {
+    const supabase = await createSupabaseServerClient();
+    if (!supabase) return fallback;
+
+    const { data: chars, error: charError } = await supabase
+      .from("characters")
+      .select("id, slug, identity_locked, locked_at")
+      .eq("user_id", ownerId)
+      .eq("is_official_mascot", true);
+
+    if (charError || !chars) return fallback;
+
+    const charIds = chars.map((c) => c.id);
+    const { data: refs } =
+      charIds.length > 0
+        ? await supabase
+            .from("character_references")
+            .select(
+              "character_id, storage_bucket, storage_path, is_primary, is_approved, created_at"
+            )
+            .in("character_id", charIds)
+            .order("created_at", { ascending: false })
+        : { data: [] };
+
+    const primaryRefBySlug = new Map<
+      MascotSlug,
+      {
+        dbChar: (typeof chars)[number] | undefined;
+        primaryRef: NonNullable<typeof refs>[number] | undefined;
+      }
+    >();
+    const pathsByBucket = new Map<string, string[]>();
+
+    for (const spec of OFFICIAL_MASCOTS) {
       const dbChar = chars.find((c) => c.slug === spec.slug);
       const primaryRef = (refs ?? []).find(
         (r) => r.character_id === dbChar?.id && (r.is_primary || r.is_approved)
       );
+      primaryRefBySlug.set(spec.slug, { dbChar, primaryRef });
 
-      let signedUrl: string | null = null;
       if (primaryRef?.storage_path) {
-        const { data: signed } = await supabase.storage
-          .from(primaryRef.storage_bucket || "mascots")
-          .createSignedUrl(primaryRef.storage_path, 3600);
-        signedUrl = signed?.signedUrl ?? null;
+        const bucket = primaryRef.storage_bucket || "mascots";
+        const list = pathsByBucket.get(bucket) ?? [];
+        if (!list.includes(primaryRef.storage_path)) {
+          list.push(primaryRef.storage_path);
+        }
+        pathsByBucket.set(bucket, list);
       }
+    }
+
+    // Batch signed URL generation (1 HTTP call per bucket instead of N serial/separate calls)
+    const signedUrlByKey = new Map<string, string | null>();
+    await Promise.all(
+      Array.from(pathsByBucket.entries()).map(async ([bucket, paths]) => {
+        const bucketClient = supabase.storage.from(bucket);
+        if (typeof bucketClient.createSignedUrls === "function" && paths.length > 1) {
+          const { data: signedBatch } = await bucketClient.createSignedUrls(paths, 3600);
+          if (Array.isArray(signedBatch)) {
+            for (const entry of signedBatch) {
+              if (entry?.path) {
+                signedUrlByKey.set(`${bucket}:${entry.path}`, entry.signedUrl ?? null);
+              }
+            }
+            return;
+          }
+        }
+
+        await Promise.all(
+          paths.map(async (storagePath) => {
+            const { data: signed } = await bucketClient.createSignedUrl(storagePath, 3600);
+            signedUrlByKey.set(`${bucket}:${storagePath}`, signed?.signedUrl ?? null);
+          })
+        );
+      })
+    );
+
+    return OFFICIAL_MASCOTS.map((spec) => {
+      const pair = primaryRefBySlug.get(spec.slug);
+      const dbChar = pair?.dbChar;
+      const primaryRef = pair?.primaryRef;
+      const bucket = primaryRef?.storage_bucket || "mascots";
+      const signedUrl = primaryRef?.storage_path
+        ? (signedUrlByKey.get(`${bucket}:${primaryRef.storage_path}`) ?? null)
+        : null;
 
       return {
         slug: spec.slug,
@@ -633,15 +713,15 @@ export async function getOfficialMascotsWithReferences(
         referencePath: primaryRef?.storage_path ?? null,
         referenceUpdatedAt: primaryRef?.created_at ?? dbChar?.locked_at ?? null,
       };
-    })
-  );
-
-  return results;
-}
+    });
+  }
+);
 
 export async function getStudioDashboardSummary(
-  ownerId: string
+  ownerId: string,
+  options?: { includeCostTotal?: boolean }
 ): Promise<StudioDashboardSummary> {
+  const includeCostTotal = options?.includeCostTotal !== false;
   const supabase = await createSupabaseServerClient();
   if (!supabase) {
     const infra = await checkSupabaseInfrastructure();
@@ -656,7 +736,7 @@ export async function getStudioDashboardSummary(
     };
   }
 
-  const [infra, seriesRes, projectsRes, mascotsRes, costRes] = await Promise.all([
+  const [infra, seriesRes, projectsRes, mascotsRes, costRows] = await Promise.all([
     checkSupabaseInfrastructure(),
     supabase
       .from("series")
@@ -675,11 +755,7 @@ export async function getStudioDashboardSummary(
       .eq("user_id", ownerId)
       .eq("is_official_mascot", true)
       .eq("identity_locked", true),
-    supabase
-      .from("cost_records")
-      .select("total_cost_usd, record_type")
-      .eq("user_id", ownerId)
-      .in("record_type", ["actual", "refund"]),
+    includeCostTotal ? loadOwnerCostRecords(ownerId) : Promise.resolve([]),
   ]);
 
   if (!infra.schemaMigrated) {
@@ -695,7 +771,8 @@ export async function getStudioDashboardSummary(
   }
 
   const activeSeries = seriesRes.data;
-  const totalSpentUsd = (costRes.data ?? []).reduce((sum, row) => {
+  const totalSpentUsd = costRows.reduce((sum, row) => {
+    if (row.record_type !== "actual" && row.record_type !== "refund") return sum;
     const val = Number(row.total_cost_usd ?? 0);
     return row.record_type === "refund" ? sum - val : sum + val;
   }, 0);

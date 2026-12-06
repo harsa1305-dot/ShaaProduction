@@ -115,6 +115,11 @@ export function TimelineEditor({
   } | null>(null);
 
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const playheadRef = useRef(0);
+
+  useEffect(() => {
+    playheadRef.current = playheadMs;
+  }, [playheadMs]);
 
   const totalDurationMs = useMemo(() => {
     let maxMs = initialTimeline?.totalDurationMs ?? 0;
@@ -134,14 +139,15 @@ export function TimelineEditor({
       return;
     }
     timerRef.current = setInterval(() => {
-      setPlayheadMs((prev) => {
-        const next = prev + 100;
-        if (next >= totalDurationMs) {
-          setIsPreviewPlaying(false);
-          return 0;
-        }
-        return next;
-      });
+      const next = playheadRef.current + 100;
+      if (next >= totalDurationMs) {
+        playheadRef.current = 0;
+        setPlayheadMs(0);
+        setIsPreviewPlaying(false);
+      } else {
+        playheadRef.current = next;
+        setPlayheadMs(next);
+      }
     }, 100);
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);

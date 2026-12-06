@@ -1,0 +1,49 @@
+"use client";
+
+import dynamic from "next/dynamic";
+import type { ProviderBalanceMonitorSnapshot } from "@/lib/billing/balance-monitor";
+import type { UiLanguage } from "@/lib/i18n/types";
+
+const ProviderBalanceMonitorDynamic = dynamic(
+  () =>
+    import("./ProviderBalanceMonitorCard").then(
+      (mod) => mod.ProviderBalanceMonitorCard
+    ),
+  {
+    ssr: false,
+    loading: () => (
+      <section
+        aria-busy="true"
+        className="studio-card rounded-2xl p-6 space-y-4 animate-pulse"
+      >
+        <div className="h-5 w-64 rounded bg-white/10" />
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="h-32 rounded-xl bg-white/5" />
+          <div className="h-32 rounded-xl bg-white/5" />
+          <div className="h-32 rounded-xl bg-white/5" />
+        </div>
+      </section>
+    ),
+  }
+);
+
+interface ProviderBalanceMonitorLazyProps {
+  lang: UiLanguage;
+  initialSnapshot: ProviderBalanceMonitorSnapshot;
+}
+
+/**
+ * Splits the 39 KB ProviderBalanceMonitorCard chunk out of initial `/settings`
+ * and `/usage` entry bundles while rendering automatically with identical UX.
+ */
+export function ProviderBalanceMonitorLazy({
+  lang,
+  initialSnapshot,
+}: ProviderBalanceMonitorLazyProps) {
+  return (
+    <ProviderBalanceMonitorDynamic
+      lang={lang}
+      initialSnapshot={initialSnapshot}
+    />
+  );
+}

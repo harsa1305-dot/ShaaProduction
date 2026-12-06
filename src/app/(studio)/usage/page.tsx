@@ -1,11 +1,11 @@
 import { Coins, Receipt } from "lucide-react";
-import { ProviderBalanceMonitorCard } from "@/components/ProviderBalanceMonitorCard";
+import { ProviderBalanceMonitorLazy } from "@/components/ProviderBalanceMonitorLazy";
 import { VideoProviderRouterCard } from "@/components/VideoProviderRouterCard";
 import { loadProviderBalanceMonitorSnapshot } from "@/lib/billing";
 import { getServerI18n } from "@/lib/i18n/server";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
 import {
   getOwnerStudioSettings,
+  loadOwnerCostRecords,
   requireOwnerSession,
 } from "@/lib/supabase/studio-service";
 import { loadVideoProviderDashboardSnapshot } from "@/lib/video/video-repository";
@@ -29,19 +29,11 @@ async function loadActualCostTotals(ownerId: string): Promise<CostTotals> {
     total: 0,
   };
 
-  const supabase = await createSupabaseServerClient();
-  if (!supabase) return empty;
+  const rows = await loadOwnerCostRecords(ownerId);
 
-  const { data, error } = await supabase
-    .from("cost_records")
-    .select("category, record_type, total_cost_usd")
-    .eq("user_id", ownerId)
-    .eq("currency", "USD")
-    .in("record_type", ["actual", "refund"]);
-
-  if (error) return empty;
-
-  for (const row of data ?? []) {
+  for (const row of rows) {
+    if (row.currency !== "USD") continue;
+    if (row.record_type !== "actual" && row.record_type !== "refund") continue;
     const sign = row.record_type === "refund" ? -1 : 1;
     const amount = Number(row.total_cost_usd ?? 0) * sign;
 
@@ -134,7 +126,7 @@ export default async function UsageAndCostPage() {
       </section>
 
       {/* Provider Balance & Budget Monitor (Live Kiosapi.id IDR + Manual USD Snapshots) */}
-      <ProviderBalanceMonitorCard lang={lang} initialSnapshot={balanceSnapshot} />
+      <ProviderBalanceMonitorLazy lang={lang} initialSnapshot={balanceSnapshot} />
 
       {/* Phase 3 Dual Video Provider Status & Separated USD / IDR Cost Overview */}
       <VideoProviderRouterCard lang={lang} initialSnapshot={videoRouterSnapshot} />

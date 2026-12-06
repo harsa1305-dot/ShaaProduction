@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { startTransition, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -22,10 +22,8 @@ import {
   UserCheck,
   XCircle,
 } from "lucide-react";
-import {
-  resolveEffectiveCastSelection,
-  type CreativeReviewSnapshot,
-} from "@/lib/creative/types";
+import { resolveEffectiveCastSelection } from "@/lib/creative/constants";
+import type { CreativeReviewSnapshot } from "@/lib/creative/types";
 import type { UiLanguage } from "@/lib/i18n/types";
 import { OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
 import {
@@ -123,14 +121,21 @@ export function CreativeReviewClient({
   });
   const [sceneAssignBusyId, setSceneAssignBusyId] = useState<string | null>(null);
 
-  const providerLabels = resolveVideoProviderLabels(
-    {
-      activeProvider: initialSnapshot.activeVideoProvider ?? "kiosapi",
-      status: initialSnapshot.activeVideoProviderStatus ?? "primary_active",
-    },
-    lang
+  const providerLabels = useMemo(
+    () =>
+      resolveVideoProviderLabels(
+        {
+          activeProvider: initialSnapshot.activeVideoProvider ?? "kiosapi",
+          status: initialSnapshot.activeVideoProviderStatus ?? "primary_active",
+        },
+        lang
+      ),
+    [initialSnapshot.activeVideoProvider, initialSnapshot.activeVideoProviderStatus, lang]
   );
-  const activeResPlan = resolveVideoResolutionPlan(editGenRes, editExportRes);
+  const activeResPlan = useMemo(
+    () => resolveVideoResolutionPlan(editGenRes, editExportRes),
+    [editGenRes, editExportRes]
+  );
 
   const handleSaveProjectCast = async () => {
     if (!project || editMainCast.length === 0) return;
@@ -159,7 +164,9 @@ export function CreativeReviewClient({
           ? `Main Cast (${editMainCast.join(", ")}), Presenter (${editPresenter ?? "Tanpa Presenter"}), dan resolusi (${editGenRes} → ${editExportRes.toUpperCase()}) tersimpan ($0.00 / Rp 0).`
           : `Main Cast (${editMainCast.join(", ")}), Presenter (${editPresenter ?? "None"}), and resolution (${editGenRes} → ${editExportRes.toUpperCase()}) saved ($0.00 / Rp 0).`,
       });
-      router.refresh();
+      startTransition(() => {
+        router.refresh();
+      });
     } catch (err) {
       setBanner({
         tone: "err",
@@ -211,7 +218,9 @@ export function CreativeReviewClient({
           ? `Karakter Scene ${sceneNumber} diperbarui: ${chosen.join(", ")} ($0.00).`
           : `Scene ${sceneNumber} characters updated: ${chosen.join(", ")} ($0.00).`,
       });
-      router.refresh();
+      startTransition(() => {
+        router.refresh();
+      });
     } catch (err) {
       setBanner({
         tone: "err",
@@ -253,7 +262,9 @@ export function CreativeReviewClient({
           ? `Identitas "${name}" terkunci secara independen untuk proyek ini (karakter lain tidak otomatis terkunci).`
           : `"${name}" identity independently locked for this project (unselected characters stay untouched).`,
       });
-      router.refresh();
+      startTransition(() => {
+        router.refresh();
+      });
     } catch (err) {
       setBanner({
         tone: "err",
@@ -345,7 +356,9 @@ export function CreativeReviewClient({
       });
       setRevisionFeedback("");
       setConfirmDeepSeekCall(false);
-      router.refresh();
+      startTransition(() => {
+        router.refresh();
+      });
     } catch (err) {
       setBanner({
         tone: "err",
@@ -396,7 +409,9 @@ export function CreativeReviewClient({
                 ? "Draft cerita ditandai Rejected di Supabase."
                 : "Story draft marked Rejected in Supabase.",
       });
-      router.refresh();
+      startTransition(() => {
+        router.refresh();
+      });
     } catch (err) {
       setBanner({
         tone: "err",
@@ -449,7 +464,9 @@ export function CreativeReviewClient({
               ? `Permintaan revisi karakter "${characterName}" tersimpan.`
               : `Revision request recorded for "${characterName}".`,
       });
-      router.refresh();
+      startTransition(() => {
+        router.refresh();
+      });
     } catch (err) {
       setBanner({
         tone: "err",
@@ -460,16 +477,25 @@ export function CreativeReviewClient({
     }
   };
 
-  const officialMascots = initialSnapshot.characters.filter((c) => c.isOfficialMascot);
-  const seriesCharacters = initialSnapshot.characters.filter((c) => !c.isOfficialMascot);
-  const castPoolSlugs = [
-    ...new Set([
-      ...editMainCast,
-      ...(editPresenter ? [editPresenter] : []),
-      ...seriesCharacters.map((c) => c.slug.toLowerCase()),
-      ...OFFICIAL_MASCOTS.map((m) => m.slug),
-    ]),
-  ];
+  const officialMascots = useMemo(
+    () => initialSnapshot.characters.filter((c) => c.isOfficialMascot),
+    [initialSnapshot.characters]
+  );
+  const seriesCharacters = useMemo(
+    () => initialSnapshot.characters.filter((c) => !c.isOfficialMascot),
+    [initialSnapshot.characters]
+  );
+  const castPoolSlugs = useMemo(
+    () => [
+      ...new Set([
+        ...editMainCast,
+        ...(editPresenter ? [editPresenter] : []),
+        ...seriesCharacters.map((c) => c.slug.toLowerCase()),
+        ...OFFICIAL_MASCOTS.map((m) => m.slug),
+      ]),
+    ],
+    [editMainCast, editPresenter, seriesCharacters]
+  );
 
   return (
     <div className="space-y-6">
@@ -1021,7 +1047,7 @@ export function CreativeReviewClient({
                       return (
                         <div
                           key={scene.id}
-                          className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-3"
+                          className="studio-list-item rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-3"
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex flex-wrap items-center gap-2">
@@ -1311,6 +1337,8 @@ export function CreativeReviewClient({
                               <img
                                 src={m.referenceSignedUrl}
                                 alt={`${m.name} reference`}
+                                loading="lazy"
+                                decoding="async"
                                 className="h-full w-full object-cover"
                               />
                             ) : (

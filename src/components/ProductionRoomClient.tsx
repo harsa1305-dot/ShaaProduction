@@ -1,6 +1,7 @@
 "use client";
 
-import { startTransition, useRef, useState } from "react";
+import { startTransition, useMemo, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import {
   AlertTriangle,
@@ -37,7 +38,20 @@ import type {
 } from "@/lib/production/types";
 import { resolveVideoResolutionPlan } from "@/lib/providers/cost-calculator";
 import { resolveVideoProviderLabels } from "@/lib/video/provider-labels";
-import { TimelineEditor } from "./TimelineEditor";
+const TimelineEditor = dynamic(
+  () => import("./TimelineEditor").then((mod) => mod.TimelineEditor),
+  {
+    ssr: false,
+    loading: () => (
+      <div
+        aria-busy="true"
+        className="studio-card rounded-2xl p-8 text-xs text-gray-400 animate-pulse"
+      >
+        Memuat Timeline Editor...
+      </div>
+    ),
+  }
+);
 
 interface ProductionRoomClientProps {
   lang: UiLanguage;
@@ -77,6 +91,26 @@ export function ProductionRoomClient({
   const isId = lang === "id";
   const [snapshot, setSnapshot] = useState<ProductionRoomSnapshot>(initialSnapshot);
   const [activeTab, setActiveTab] = useState<ActiveTab>("plan");
+
+  const providerLabels = useMemo(
+    () =>
+      resolveVideoProviderLabels(
+        {
+          activeProvider: snapshot.activeVideoProvider,
+          status: snapshot.activeVideoProviderStatus,
+        },
+        lang
+      ),
+    [snapshot.activeVideoProvider, snapshot.activeVideoProviderStatus, lang]
+  );
+
+  const activeResolutionPlan = useMemo(() => {
+    if (!snapshot.project) return null;
+    const effGenRes =
+      snapshot.project.generationResolution ??
+      (snapshot.project.targetResolution === "720p" ? "768P" : "2K");
+    return resolveVideoResolutionPlan(effGenRes, snapshot.project.targetResolution);
+  }, [snapshot.project]);
 
   // Stage 5 — 5-Checkpoint Production Approval Gate state
   const [gateCreative, setGateCreative] = useState(
@@ -527,15 +561,7 @@ export function ProductionRoomClient({
           }`}
         >
           <Film className="h-3.5 w-3.5" />
-          {
-            resolveVideoProviderLabels(
-              {
-                activeProvider: snapshot.activeVideoProvider,
-                status: snapshot.activeVideoProviderStatus,
-              },
-              lang
-            ).activeBadgeText
-          }
+          {providerLabels.activeBadgeText}
         </span>
         <span
           className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border ${
@@ -684,17 +710,11 @@ export function ProductionRoomClient({
               )}
             </div>
 
-            {snapshot.project && (() => {
-              const effGenRes =
-                snapshot.project.generationResolution ??
-                (snapshot.project.targetResolution === "720p" ? "768P" : "2K");
+            {snapshot.project && activeResolutionPlan && (() => {
               const effCast = snapshot.project.mainCastSlugs ?? [
                 snapshot.project.presenterSlug ?? "neoz",
               ];
-              const plan = resolveVideoResolutionPlan(
-                effGenRes,
-                snapshot.project.targetResolution
-              );
+              const plan = activeResolutionPlan;
               return (
                 <div className="rounded-xl bg-[#090A0F] border border-white/8 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
                   <span className="font-mono text-gray-300">
@@ -731,13 +751,7 @@ export function ProductionRoomClient({
                     → {snapshot.project.targetResolution.toUpperCase()} · 24 FPS
                   </span>
                   <span className="text-[10px] text-gray-500 block mt-0.5">
-                    {
-                      resolveVideoResolutionPlan(
-                        snapshot.project.generationResolution ??
-                          (snapshot.project.targetResolution === "720p" ? "768P" : "2K"),
-                        snapshot.project.targetResolution
-                      ).conversionLabel
-                    }
+                    {activeResolutionPlan?.conversionLabel ?? ""}
                   </span>
                 </div>
                 <div className="rounded-xl bg-[#090A0F] border border-white/8 p-3">
@@ -1004,13 +1018,7 @@ export function ProductionRoomClient({
               </h3>
             </div>
             {(() => {
-              const pLabels = resolveVideoProviderLabels(
-                {
-                  activeProvider: snapshot.activeVideoProvider,
-                  status: snapshot.activeVideoProviderStatus,
-                },
-                lang
-              );
+              const pLabels = providerLabels;
               return (
                 <>
                   <div className="rounded-lg bg-[#090A0F] border border-white/8 px-3.5 py-2 text-[11px] text-gray-300 space-y-0.5">

@@ -43,9 +43,11 @@ import {
   VERIFIED_INDONESIAN_VOICE_PRESETS,
   VOICE_TTS_MODELS,
   type AuditionEvaluationScores,
-  type NpcVoiceAssignmentRecord,
-  type VoiceIdentityBibleEntry,
-} from "@/lib/voice";
+} from "@/lib/voice/presets";
+import type {
+  NpcVoiceAssignmentRecord,
+  VoiceIdentityBibleEntry,
+} from "@/lib/voice/voice-service";
 import type {
   AuditionSampleWithUrl,
   VoiceStudioSnapshot,

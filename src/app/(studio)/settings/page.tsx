@@ -16,7 +16,7 @@ import {
   getOwnerStudioSettings,
   requireOwnerSession,
 } from "@/lib/supabase/studio-service";
-import { ProviderBalanceMonitorCard } from "@/components/ProviderBalanceMonitorCard";
+import { ProviderBalanceMonitorLazy } from "@/components/ProviderBalanceMonitorLazy";
 import { ProviderVerificationCard } from "@/components/ProviderVerificationCard";
 import { SettingsClientPanel } from "@/components/SettingsClientPanel";
 import { VideoProviderRouterCard } from "@/components/VideoProviderRouterCard";
@@ -62,7 +62,7 @@ export default async function SettingsPage() {
       />
 
       {/* Provider Balance & Budget Monitor (Live Kiosapi.id IDR + Manual USD Snapshots) */}
-      <ProviderBalanceMonitorCard lang={lang} initialSnapshot={balanceSnapshot} />
+      <ProviderBalanceMonitorLazy lang={lang} initialSnapshot={balanceSnapshot} />
 
       {/* Phase 3 Dual Video Provider Router Management (KiosAPI.com Primary + Kiosapi.id Fallback) */}
       <VideoProviderRouterCard lang={lang} initialSnapshot={videoRouterSnapshot} />

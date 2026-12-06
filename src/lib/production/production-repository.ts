@@ -11,7 +11,7 @@ import {
 } from "@/lib/supabase/server";
 import { getOfficialMascotsWithReferences } from "@/lib/supabase/studio-service";
 import { createServerVideoProviderRouter } from "@/lib/video/video-repository";
-import { loadVoiceStudioState } from "@/lib/voice/voice-repository";
+import { loadVoiceBindingsForProduction } from "@/lib/voice/voice-repository";
 import { checkFfmpegAvailability, FFMPEG_WINDOWS_INSTALL_HINT } from "@/lib/worker/ffmpeg-assembler";
 import { buildAudioSyncPlan } from "./audio-sync";
 import { estimatePhase4ProductionCosts, planEpisodeClips } from "./clip-planner";
@@ -1079,14 +1079,89 @@ export function createServerProductionOrchestrator(): ProductionOrchestrator {
  * Gracefully degrades with zero errors before `20261206000006_phase4_anime_production.sql`
  * is applied OR when the owner has not created a project yet. Never runs paid calls or creates jobs.
  */
+const PROD_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export async function loadProductionRoomSnapshot(
   verifiedOwnerId: string,
   requestedProjectId?: string | null
 ): Promise<ProductionRoomSnapshot> {
-  const [ffmpegInfo, mascotsWithRefs, voiceSnap] = await Promise.all([
+  const supabase = await createSupabaseServerClient();
+  const hasValidRequestedId = Boolean(
+    requestedProjectId && PROD_UUID_PATTERN.test(requestedProjectId)
+  );
+
+  // Merge FFmpeg check, mascot refs, lightweight voice bindings, AND primary DB queries
+  // into ONE parallel round-trip (eliminating a full serial Supabase RTT).
+  const [
+    ffmpegInfo,
+    mascotsWithRefs,
+    voiceSnap,
+    primaryQueries,
+    prefetchedProjectQueries,
+  ] = await Promise.all([
     checkFfmpegAvailability(),
     getOfficialMascotsWithReferences(verifiedOwnerId),
-    loadVoiceStudioState(verifiedOwnerId),
+    loadVoiceBindingsForProduction(verifiedOwnerId),
+    supabase
+      ? Promise.all([
+          supabase
+            .from("media_provider_state")
+            .select("active_provider, status")
+            .eq("user_id", verifiedOwnerId)
+            .eq("domain", "video")
+            .maybeSingle(),
+          supabase
+            .from("projects")
+            .select("*")
+            .eq("user_id", verifiedOwnerId)
+            .order("updated_at", { ascending: false })
+            .limit(25),
+          supabase
+            .from("episodes")
+            .select("id, project_id, episode_number, title, synopsis")
+            .eq("user_id", verifiedOwnerId)
+            .order("episode_number", { ascending: true })
+            .limit(60),
+          supabase
+            .from("production_runs")
+            .select("*")
+            .eq("user_id", verifiedOwnerId)
+            .order("created_at", { ascending: false })
+            .limit(25),
+        ])
+      : Promise.resolve(null),
+    supabase && hasValidRequestedId && requestedProjectId
+      ? Promise.all([
+          supabase
+            .from("scenes")
+            .select(
+              "id, scene_number, title, duration_seconds, environment_id, prompt_visual, camera_direction, acting_direction, dialogue_lines, audio_direction, continuity_notes"
+            )
+            .eq("user_id", verifiedOwnerId)
+            .eq("project_id", requestedProjectId)
+            .order("scene_number", { ascending: true }),
+          supabase
+            .from("storyboards")
+            .select("scene_id, panel_order, shot_type, framing_notes, action_description")
+            .eq("user_id", verifiedOwnerId)
+            .eq("project_id", requestedProjectId)
+            .order("panel_order", { ascending: true }),
+          supabase
+            .from("environments")
+            .select("id, name")
+            .eq("user_id", verifiedOwnerId)
+            .eq("project_id", requestedProjectId),
+          supabase
+            .from("approvals")
+            .select("*")
+            .eq("user_id", verifiedOwnerId)
+            .eq("project_id", requestedProjectId)
+            .in("approval_type", ["stage3_creative", "stage5_production_start"])
+            .order("created_at", { ascending: false })
+            .limit(15),
+        ])
+      : Promise.resolve(null),
   ]);
 
   const refBySlug = new Map(mascotsWithRefs.map((m) => [m.slug, m]));
@@ -1159,35 +1234,9 @@ export async function loadProductionRoomSnapshot(
     },
   };
 
-  const supabase = await createSupabaseServerClient();
-  if (!supabase) return baseEmpty;
+  if (!supabase || !primaryQueries) return baseEmpty;
 
-  const [providerStateRes, projectsListRes, allEpisodesRes, runsRes] = await Promise.all([
-    supabase
-      .from("media_provider_state")
-      .select("active_provider, status")
-      .eq("user_id", verifiedOwnerId)
-      .eq("domain", "video")
-      .maybeSingle(),
-    supabase
-      .from("projects")
-      .select("*")
-      .eq("user_id", verifiedOwnerId)
-      .order("updated_at", { ascending: false })
-      .limit(25),
-    supabase
-      .from("episodes")
-      .select("id, project_id, episode_number, title, synopsis")
-      .eq("user_id", verifiedOwnerId)
-      .order("episode_number", { ascending: true })
-      .limit(60),
-    supabase
-      .from("production_runs")
-      .select("*")
-      .eq("user_id", verifiedOwnerId)
-      .order("created_at", { ascending: false })
-      .limit(25),
-  ]);
+  const [providerStateRes, projectsListRes, allEpisodesRes, runsRes] = primaryQueries;
 
   const phase4TablesReady = !runsRes.error;
   const activeVideoProvider =
@@ -1296,46 +1345,67 @@ export async function loadProductionRoomSnapshot(
     Math.round(toNum(pRow.target_duration_seconds, 24))
   );
 
+  const reusedProjectPrefetch = Boolean(
+    prefetchedProjectQueries && requestedProjectId && projectId === requestedProjectId
+  );
+
   const [scenesRes, storyboardsRes, environmentsRes, approvalsRes, seriesCharsRes] =
-    await Promise.all([
-      supabase
-        .from("scenes")
-        .select(
-          "id, scene_number, title, duration_seconds, environment_id, prompt_visual, camera_direction, acting_direction, dialogue_lines, audio_direction, continuity_notes"
-        )
-        .eq("user_id", verifiedOwnerId)
-        .eq("project_id", projectId)
-        .order("scene_number", { ascending: true }),
-      supabase
-        .from("storyboards")
-        .select("scene_id, panel_order, shot_type, framing_notes, action_description")
-        .eq("user_id", verifiedOwnerId)
-        .eq("project_id", projectId)
-        .order("panel_order", { ascending: true }),
-      supabase
-        .from("environments")
-        .select("id, name")
-        .eq("user_id", verifiedOwnerId)
-        .eq("project_id", projectId),
-      supabase
-        .from("approvals")
-        .select("*")
-        .eq("user_id", verifiedOwnerId)
-        .eq("project_id", projectId)
-        .in("approval_type", ["stage3_creative", "stage5_production_start"])
-        .order("created_at", { ascending: false })
-        .limit(15),
-      seriesId
-        ? supabase
-            .from("characters")
+    reusedProjectPrefetch && prefetchedProjectQueries
+      ? [
+          prefetchedProjectQueries[0],
+          prefetchedProjectQueries[1],
+          prefetchedProjectQueries[2],
+          prefetchedProjectQueries[3],
+          seriesId
+            ? await supabase
+                .from("characters")
+                .select(
+                  "slug, name, is_official_mascot, hair_spec, outfit_spec, accent_color, design_status, identity_locked"
+                )
+                .eq("user_id", verifiedOwnerId)
+                .eq("series_id", seriesId)
+                .eq("is_official_mascot", false)
+            : { data: [], error: null },
+        ]
+      : await Promise.all([
+          supabase
+            .from("scenes")
             .select(
-              "slug, name, is_official_mascot, hair_spec, outfit_spec, accent_color, design_status, identity_locked"
+              "id, scene_number, title, duration_seconds, environment_id, prompt_visual, camera_direction, acting_direction, dialogue_lines, audio_direction, continuity_notes"
             )
             .eq("user_id", verifiedOwnerId)
-            .eq("series_id", seriesId)
-            .eq("is_official_mascot", false)
-        : Promise.resolve({ data: [], error: null }),
-    ]);
+            .eq("project_id", projectId)
+            .order("scene_number", { ascending: true }),
+          supabase
+            .from("storyboards")
+            .select("scene_id, panel_order, shot_type, framing_notes, action_description")
+            .eq("user_id", verifiedOwnerId)
+            .eq("project_id", projectId)
+            .order("panel_order", { ascending: true }),
+          supabase
+            .from("environments")
+            .select("id, name")
+            .eq("user_id", verifiedOwnerId)
+            .eq("project_id", projectId),
+          supabase
+            .from("approvals")
+            .select("*")
+            .eq("user_id", verifiedOwnerId)
+            .eq("project_id", projectId)
+            .in("approval_type", ["stage3_creative", "stage5_production_start"])
+            .order("created_at", { ascending: false })
+            .limit(15),
+          seriesId
+            ? supabase
+                .from("characters")
+                .select(
+                  "slug, name, is_official_mascot, hair_spec, outfit_spec, accent_color, design_status, identity_locked"
+                )
+                .eq("user_id", verifiedOwnerId)
+                .eq("series_id", seriesId)
+                .eq("is_official_mascot", false)
+            : Promise.resolve({ data: [], error: null }),
+        ]);
 
   const epRow = epByProjectId.get(projectId) ?? null;
 

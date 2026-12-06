@@ -10,13 +10,20 @@ import type { KiosApiIdIndonesianVoiceId } from "@/lib/providers/voice-presets";
 import { generateMockPreviewAudioWav } from "./mock-audio";
 import {
   AUDITION_EVALUATION_CRITERIA,
-  AUDITION_SCRIPTS,
   computeAuditionOverallScore,
+  getAuditionScriptForCharacter,
+  getAvailableNpcVoicePresets,
   isVerifiedIndonesianVoiceId,
   PAID_VOICE_GENERATION_ENABLED,
-  VERIFIED_INDONESIAN_VOICE_PRESETS,
+  resolveVoiceForEpisode,
   type AuditionEvaluationScores,
 } from "./presets";
+
+export {
+  getAuditionScriptForCharacter,
+  getAvailableNpcVoicePresets,
+  resolveVoiceForEpisode,
+};
 
 export const VOICE_AUDIO_STORAGE_BUCKET = "audio" as const;
 
@@ -704,22 +711,6 @@ export function buildInitialMascotVoiceBible(): VoiceIdentityBibleEntry[] {
   }));
 }
 
-/**
- * Recommends verified Indonesian voice presets for NPCs, prioritizing voices NOT already
- * locked to Neoz, Vara, or Yuji so main characters and NPCs never sound identical.
- */
-export function getAvailableNpcVoicePresets(
-  lockedMainVoiceIds: string[],
-  preferredGender?: "male" | "female"
-) {
-  const reserved = new Set(lockedMainVoiceIds);
-  return VERIFIED_INDONESIAN_VOICE_PRESETS.filter((preset) => {
-    if (reserved.has(preset.id)) return false;
-    if (preferredGender && preset.gender !== preferredGender) return false;
-    return true;
-  });
-}
-
 export const npcVoiceAssignmentSchema = z.object({
   seriesId: z.string().uuid().nullable().optional(),
   npcName: z.string().trim().min(2).max(80),
@@ -788,76 +779,4 @@ export function validateNpcVoiceAssignment(
     seriesId: v.seriesId ?? null,
     lastEpisodeNumber: v.lastEpisodeNumber ?? null,
   };
-}
-
-/**
- * Resolves the consistent Voice ID for a character or recurring NPC across episodes.
- * Guarantees audio never swaps between Neoz, Vara, Yuji, and recurring NPCs.
- */
-export function resolveVoiceForEpisode(params: {
-  speakerName: string;
-  episodeNumber: number;
-  mascotBible: VoiceIdentityBibleEntry[];
-  npcAssignments: NpcVoiceAssignmentRecord[];
-}): {
-  speakerName: string;
-  source: "mascot_bible" | "recurring_npc" | "unassigned";
-  voiceId: KiosApiIdIndonesianVoiceId | null;
-  modelId: KiosApiIdTtsModelId;
-  locked: boolean;
-} {
-  const normalized = params.speakerName.trim().toLowerCase();
-
-  const mascot = params.mascotBible.find(
-    (m) =>
-      m.characterSlug === normalized ||
-      m.characterName.toLowerCase() === normalized
-  );
-  if (mascot) {
-    return {
-      speakerName: mascot.characterName,
-      source: "mascot_bible",
-      voiceId: mascot.approvedVoiceId,
-      modelId: mascot.modelId,
-      locked: mascot.isLocked,
-    };
-  }
-
-  const npc = params.npcAssignments.find(
-    (n) =>
-      n.isActive &&
-      n.npcName.trim().toLowerCase() === normalized &&
-      params.episodeNumber >= n.firstEpisodeNumber &&
-      (n.lastEpisodeNumber === null || params.episodeNumber <= n.lastEpisodeNumber)
-  );
-  if (npc) {
-    return {
-      speakerName: npc.npcName,
-      source: "recurring_npc",
-      voiceId: npc.voiceId,
-      modelId: npc.modelId,
-      locked: true,
-    };
-  }
-
-  return {
-    speakerName: params.speakerName,
-    source: "unassigned",
-    voiceId: null,
-    modelId: "minimax/speech-2.8-turbo",
-    locked: false,
-  };
-}
-
-export function getAuditionScriptForCharacter(
-  characterSlug: string,
-  sampleType: "shared_script" | "character_script"
-): string {
-  if (sampleType === "shared_script") {
-    return AUDITION_SCRIPTS.shared.text;
-  }
-  if (characterSlug === "neoz" || characterSlug === "vara" || characterSlug === "yuji") {
-    return AUDITION_SCRIPTS[characterSlug].text;
-  }
-  return AUDITION_SCRIPTS.shared.text;
 }

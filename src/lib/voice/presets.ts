@@ -7,6 +7,10 @@ import {
   KIOSAPI_ID_INDONESIAN_VOICE_PRESETS,
   type KiosApiIdIndonesianVoiceId,
 } from "@/lib/providers/voice-presets";
+import type {
+  NpcVoiceAssignmentRecord,
+  VoiceIdentityBibleEntry,
+} from "./voice-service";
 
 /**
  * HARD SAFETY GATE (Phase 2 Rule #9):
@@ -270,4 +274,93 @@ export function getStandardAuditionPlanEstimateIdr(discountPct = 0) {
     round1TurboFullShortlist: turboFullShortlist,
     completeShortlistPlusHdFinalists: turboPlusHdFinalists,
   };
+}
+
+/**
+ * Recommends verified Indonesian voice presets for NPCs, prioritizing voices NOT already
+ * locked to Neoz, Vara, or Yuji so main characters and NPCs never sound identical.
+ * Kept in `presets.ts` so Client Components do not pull Zod schemas from `voice-service.ts`.
+ */
+export function getAvailableNpcVoicePresets(
+  lockedMainVoiceIds: string[],
+  preferredGender?: "male" | "female"
+) {
+  const reserved = new Set(lockedMainVoiceIds);
+  return VERIFIED_INDONESIAN_VOICE_PRESETS.filter((preset) => {
+    if (reserved.has(preset.id)) return false;
+    if (preferredGender && preset.gender !== preferredGender) return false;
+    return true;
+  });
+}
+
+/**
+ * Resolves the consistent Voice ID for a character or recurring NPC across episodes.
+ * Guarantees audio never swaps between Neoz, Vara, Yuji, and recurring NPCs.
+ */
+export function resolveVoiceForEpisode(params: {
+  speakerName: string;
+  episodeNumber: number;
+  mascotBible: VoiceIdentityBibleEntry[];
+  npcAssignments: NpcVoiceAssignmentRecord[];
+}): {
+  speakerName: string;
+  source: "mascot_bible" | "recurring_npc" | "unassigned";
+  voiceId: KiosApiIdIndonesianVoiceId | null;
+  modelId: KiosApiIdTtsModelId;
+  locked: boolean;
+} {
+  const normalized = params.speakerName.trim().toLowerCase();
+
+  const mascot = params.mascotBible.find(
+    (m) =>
+      m.characterSlug === normalized ||
+      m.characterName.toLowerCase() === normalized
+  );
+  if (mascot) {
+    return {
+      speakerName: mascot.characterName,
+      source: "mascot_bible",
+      voiceId: mascot.approvedVoiceId,
+      modelId: mascot.modelId,
+      locked: mascot.isLocked,
+    };
+  }
+
+  const npc = params.npcAssignments.find(
+    (n) =>
+      n.isActive &&
+      n.npcName.trim().toLowerCase() === normalized &&
+      params.episodeNumber >= n.firstEpisodeNumber &&
+      (n.lastEpisodeNumber === null || params.episodeNumber <= n.lastEpisodeNumber)
+  );
+  if (npc) {
+    return {
+      speakerName: npc.npcName,
+      source: "recurring_npc",
+      voiceId: npc.voiceId,
+      modelId: npc.modelId,
+      locked: true,
+    };
+  }
+
+  return {
+    speakerName: params.speakerName,
+    source: "unassigned",
+    voiceId: null,
+    modelId: "minimax/speech-2.8-turbo",
+    locked: false,
+  };
+}
+
+export function getAuditionScriptForCharacter(
+  characterSlug: string,
+  sampleType: "shared_script" | "character_script"
+): string {
+  if (sampleType === "shared_script") {
+    return AUDITION_SCRIPTS.shared.text;
+  }
+  if (characterSlug === "neoz" || characterSlug === "vara" || characterSlug === "yuji") {
+    return AUDITION_SCRIPTS[characterSlug].text;
+  }
+  return AUDITION_SCRIPTS.shared.text;
 }
