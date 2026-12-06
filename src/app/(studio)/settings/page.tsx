@@ -18,13 +18,16 @@ import {
 } from "@/lib/supabase/studio-service";
 import { ProviderVerificationCard } from "@/components/ProviderVerificationCard";
 import { SettingsClientPanel } from "@/components/SettingsClientPanel";
+import { VideoProviderRouterCard } from "@/components/VideoProviderRouterCard";
+import { loadVideoProviderDashboardSnapshot } from "@/lib/video/video-repository";
 
 export default async function SettingsPage() {
   const owner = await requireOwnerSession();
-  const [settings, mascots, infra] = await Promise.all([
+  const [settings, mascots, infra, videoRouterSnapshot] = await Promise.all([
     getOwnerStudioSettings(owner.id),
     getOfficialMascotsWithReferences(owner.id),
     checkSupabaseInfrastructure(),
+    loadVideoProviderDashboardSnapshot(owner.id),
   ]);
 
   const { lang, t } = await getServerI18n(
@@ -53,6 +56,9 @@ export default async function SettingsPage() {
         mascots={mascots}
         schemaMigrated={infra.schemaMigrated}
       />
+
+      {/* Phase 3 Dual Video Provider Router Management (KiosAPI.com Primary + Kiosapi.id Fallback) */}
+      <VideoProviderRouterCard lang={lang} initialSnapshot={videoRouterSnapshot} />
 
       {/* Live Non-Billed AI Provider & Model ID Verification */}
       <ProviderVerificationCard

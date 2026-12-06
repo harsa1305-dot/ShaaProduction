@@ -1,10 +1,12 @@
 import { Coins, Receipt } from "lucide-react";
+import { VideoProviderRouterCard } from "@/components/VideoProviderRouterCard";
 import { getServerI18n } from "@/lib/i18n/server";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import {
   getOwnerStudioSettings,
   requireOwnerSession,
 } from "@/lib/supabase/studio-service";
+import { loadVideoProviderDashboardSnapshot } from "@/lib/video/video-repository";
 
 type CostTotals = {
   video: number;
@@ -76,11 +78,12 @@ function formatUsd(value: number): string {
 
 export default async function UsageAndCostPage() {
   const owner = await requireOwnerSession();
-  const [settings, costs] = await Promise.all([
+  const [settings, costs, videoRouterSnapshot] = await Promise.all([
     getOwnerStudioSettings(owner.id),
     loadActualCostTotals(owner.id),
+    loadVideoProviderDashboardSnapshot(owner.id),
   ]);
-  const { t } = await getServerI18n(settings.uiLanguage);
+  const { lang, t } = await getServerI18n(settings.uiLanguage);
 
   const cards = [
     { label: t.usage.cards.videoCost, value: costs.video, highlight: false },
@@ -125,6 +128,9 @@ export default async function UsageAndCostPage() {
           </div>
         ))}
       </section>
+
+      {/* Phase 3 Dual Video Provider Status & Separated USD / IDR Cost Overview */}
+      <VideoProviderRouterCard lang={lang} initialSnapshot={videoRouterSnapshot} />
 
       <section className="studio-card rounded-2xl p-6 space-y-3">
         <div className="flex items-center gap-2.5 text-sm font-bold text-[#F59E0B]">
