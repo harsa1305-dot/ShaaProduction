@@ -478,7 +478,10 @@ vi.mock("@/lib/supabase/server", () => ({
   ),
 }));
 
-import { bootstrapOwnerStudioData } from "@/lib/supabase/studio-service";
+import {
+  bootstrapOwnerStudioData,
+  verifyRegisteredOwnerOrBootstrap,
+} from "@/lib/supabase/studio-service";
 import {
   requireVerifiedOwnerApi,
   resolveOwnerLoginEmail,
@@ -1118,5 +1121,48 @@ describe("Single-Owner Security Hardening — Bootstrap, Login, Data API & API E
     state.ownerLoginAliases[0]!.auth_user_id = OWNER_2_UUID;
     const mismatchRes = await resolveOwnerLoginEmail("ShaaProduction");
     expect(mismatchRes).toEqual({ ok: false, reason: "owner_conflict" });
+  });
+
+  it("verifies verifyRegisteredOwnerOrBootstrap uses fast zero-write path for registered owner and stays fail-closed for second user or DB errors", async () => {
+    // 1. When public.users is empty -> runs full bootstrap once
+    const first = await verifyRegisteredOwnerOrBootstrap({
+      id: OWNER_1_UUID,
+      email: "owner@shaaproductions.studio",
+      displayName: "SHAA Studio Owner",
+    });
+    expect(first).toEqual({ migrated: true, ownerAllowed: true, errorCode: null });
+    expect(state.serviceRoleUserWrites).toHaveLength(1);
+
+    // 2. Subsequent page navigations -> ZERO writes to public.users
+    const second = await verifyRegisteredOwnerOrBootstrap({
+      id: OWNER_1_UUID,
+      email: "owner@shaaproductions.studio",
+      displayName: "SHAA Studio Owner",
+    });
+    expect(second).toEqual({ migrated: true, ownerAllowed: true, errorCode: null });
+    expect(state.serviceRoleUserWrites).toHaveLength(1);
+
+    // 3. Second user -> rejected fail-closed with owner_conflict
+    const intruder = await verifyRegisteredOwnerOrBootstrap({
+      id: OWNER_2_UUID,
+      email: "intruder@example.com",
+      displayName: "Intruder",
+    });
+    expect(intruder.ownerAllowed).toBe(false);
+    expect(intruder.errorCode).toBe("owner_conflict");
+
+    // 4. DB error -> fail-closed with database_error
+    state.dbErrorOn = {
+      table: "users",
+      op: "select",
+      error: { code: "08006", message: "db unreachable" },
+    };
+    const dbErr = await verifyRegisteredOwnerOrBootstrap({
+      id: OWNER_1_UUID,
+      email: "owner@shaaproductions.studio",
+      displayName: "SHAA Studio Owner",
+    });
+    expect(dbErr.ownerAllowed).toBe(false);
+    expect(dbErr.errorCode).toBe("database_error");
   });
 });

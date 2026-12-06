@@ -2,7 +2,6 @@ import { Clapperboard, ShieldCheck, UserCheck } from "lucide-react";
 import { VoiceAuditionStudio } from "@/components/VoiceAuditionStudio";
 import { getServerI18n } from "@/lib/i18n/server";
 import {
-  checkSupabaseInfrastructure,
   getOwnerStudioSettings,
   requireOwnerSession,
 } from "@/lib/supabase/studio-service";
@@ -10,14 +9,11 @@ import { loadVoiceStudioState } from "@/lib/voice/voice-repository";
 
 export default async function CreativeReviewPage() {
   const owner = await requireOwnerSession();
-  const [settings, infra, voiceSnapshot] = await Promise.all([
+  const [settings, voiceSnapshot] = await Promise.all([
     getOwnerStudioSettings(owner.id),
-    checkSupabaseInfrastructure(),
     loadVoiceStudioState(owner.id),
   ]);
-  const { lang, t } = await getServerI18n(
-    infra.schemaMigrated ? settings.uiLanguage : undefined
-  );
+  const { lang, t } = await getServerI18n(settings.uiLanguage);
 
   return (
     <div className="space-y-8">

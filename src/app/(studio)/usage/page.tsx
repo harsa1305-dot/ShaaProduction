@@ -2,7 +2,6 @@ import { Coins, Receipt } from "lucide-react";
 import { getServerI18n } from "@/lib/i18n/server";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import {
-  checkSupabaseInfrastructure,
   getOwnerStudioSettings,
   requireOwnerSession,
 } from "@/lib/supabase/studio-service";
@@ -16,7 +15,7 @@ type CostTotals = {
   total: number;
 };
 
-async function loadActualCostTotals(ownerId: string, schemaMigrated: boolean): Promise<CostTotals> {
+async function loadActualCostTotals(ownerId: string): Promise<CostTotals> {
   const empty: CostTotals = {
     video: 0,
     voice: 0,
@@ -25,16 +24,17 @@ async function loadActualCostTotals(ownerId: string, schemaMigrated: boolean): P
     processing: 0,
     total: 0,
   };
-  if (!schemaMigrated) return empty;
 
   const supabase = await createSupabaseServerClient();
   if (!supabase) return empty;
 
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from("cost_records")
     .select("category, record_type, total_cost_usd")
     .eq("user_id", ownerId)
     .in("record_type", ["actual", "refund"]);
+
+  if (error) return empty;
 
   for (const row of data ?? []) {
     const sign = row.record_type === "refund" ? -1 : 1;
@@ -76,14 +76,11 @@ function formatUsd(value: number): string {
 
 export default async function UsageAndCostPage() {
   const owner = await requireOwnerSession();
-  const [settings, infra] = await Promise.all([
+  const [settings, costs] = await Promise.all([
     getOwnerStudioSettings(owner.id),
-    checkSupabaseInfrastructure(),
+    loadActualCostTotals(owner.id),
   ]);
-  const [costs, { t }] = await Promise.all([
-    loadActualCostTotals(owner.id, infra.schemaMigrated),
-    getServerI18n(infra.schemaMigrated ? settings.uiLanguage : undefined),
-  ]);
+  const { t } = await getServerI18n(settings.uiLanguage);
 
   const cards = [
     { label: t.usage.cards.videoCost, value: costs.video, highlight: false },

@@ -1,20 +1,14 @@
 import { Cpu, Film, ShieldAlert } from "lucide-react";
 import { getServerI18n } from "@/lib/i18n/server";
 import {
-  checkSupabaseInfrastructure,
   getOwnerStudioSettings,
   requireOwnerSession,
 } from "@/lib/supabase/studio-service";
 
 export default async function ProductionRoomPage() {
   const owner = await requireOwnerSession();
-  const [settings, infra] = await Promise.all([
-    getOwnerStudioSettings(owner.id),
-    checkSupabaseInfrastructure(),
-  ]);
-  const { t } = await getServerI18n(
-    infra.schemaMigrated ? settings.uiLanguage : undefined
-  );
+  const settings = await getOwnerStudioSettings(owner.id);
+  const { t } = await getServerI18n(settings.uiLanguage);
 
   return (
     <div className="space-y-8">

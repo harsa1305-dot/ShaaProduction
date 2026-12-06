@@ -4,9 +4,9 @@ import { StudioShell } from "@/components/StudioShell";
 import { getServerI18n } from "@/lib/i18n/server";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import {
-  bootstrapOwnerStudioData,
   getOwnerStudioSettings,
   requireOwnerSession,
+  verifyRegisteredOwnerOrBootstrap,
 } from "@/lib/supabase/studio-service";
 
 export default async function StudioProtectedLayout({
@@ -15,7 +15,10 @@ export default async function StudioProtectedLayout({
   children: ReactNode;
 }) {
   const owner = await requireOwnerSession();
-  const bootstrap = await bootstrapOwnerStudioData(owner);
+  const [bootstrap, settings] = await Promise.all([
+    verifyRegisteredOwnerOrBootstrap(owner),
+    getOwnerStudioSettings(owner.id),
+  ]);
 
   if (!bootstrap.ownerAllowed) {
     const supabase = await createSupabaseServerClient();
@@ -27,7 +30,6 @@ export default async function StudioProtectedLayout({
     redirect(`/login?error=${errParam}`);
   }
 
-  const settings = await getOwnerStudioSettings(owner.id);
   const { lang, t } = await getServerI18n(
     bootstrap.migrated ? settings.uiLanguage : undefined
   );
@@ -37,7 +39,8 @@ export default async function StudioProtectedLayout({
       ownerEmail={owner.email}
       ownerDisplayName={owner.displayName}
       lang={lang}
-      dict={t}
+      brand={t.brand}
+      nav={t.nav}
     >
       {children}
     </StudioShell>

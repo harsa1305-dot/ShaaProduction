@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { startTransition, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   AudioLines,
@@ -183,22 +183,25 @@ export function VoiceAuditionStudio({
     [lockedMainVoiceIds]
   );
 
+  const deferredScriptText = useDeferredValue(scriptText);
+  const deferredLookupSpeaker = useDeferredValue(lookupSpeaker);
+
   const liveCostTurbo = useMemo(
     () =>
       calculateKiosApiIdTtsCostIdr({
-        inputChars: scriptText.trim().length,
+        inputChars: deferredScriptText.trim().length,
         modelId: "minimax/speech-2.8-turbo",
       }),
-    [scriptText]
+    [deferredScriptText]
   );
 
   const liveCostHd = useMemo(
     () =>
       calculateKiosApiIdTtsCostIdr({
-        inputChars: scriptText.trim().length,
+        inputChars: deferredScriptText.trim().length,
         modelId: "minimax/speech-2.8-hd",
       }),
-    [scriptText]
+    [deferredScriptText]
   );
 
   const totalActualIdr = useMemo(
@@ -266,12 +269,12 @@ export function VoiceAuditionStudio({
   const resolvedLookup = useMemo(
     () =>
       resolveVoiceForEpisode({
-        speakerName: lookupSpeaker,
+        speakerName: deferredLookupSpeaker,
         episodeNumber: Math.max(1, lookupEpisode || 1),
         mascotBible,
         npcAssignments,
       }),
-    [lookupSpeaker, lookupEpisode, mascotBible, npcAssignments]
+    [deferredLookupSpeaker, lookupEpisode, mascotBible, npcAssignments]
   );
 
   const handleSelectCharacter = (next: CharacterTarget) => {
@@ -354,8 +357,10 @@ export function VoiceAuditionStudio({
     setStatusMessage(null);
     try {
       if (compareBoth) {
-        const turboRes = await runMockAuditionForModel("minimax/speech-2.8-turbo");
-        const hdRes = await runMockAuditionForModel("minimax/speech-2.8-hd");
+        const [turboRes, hdRes] = await Promise.all([
+          runMockAuditionForModel("minimax/speech-2.8-turbo"),
+          runMockAuditionForModel("minimax/speech-2.8-hd"),
+        ]);
         setAuditions((prev) => [hdRes.audition!, turboRes.audition!, ...prev]);
         setStatusMessage({
           tone: "success",
@@ -910,10 +915,10 @@ export function VoiceAuditionStudio({
           type="button"
           role="tab"
           aria-selected={activeTab === "audition"}
-          onClick={() => setActiveTab("audition")}
-          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+          onClick={() => startTransition(() => setActiveTab("audition"))}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
             activeTab === "audition"
-              ? "bg-[#E11D48] text-white shadow-lg shadow-[#E11D48]/25"
+              ? "bg-[#E11D48] text-white"
               : "bg-[#17181F] text-gray-300 hover:text-white border border-white/10"
           }`}
         >
@@ -928,10 +933,10 @@ export function VoiceAuditionStudio({
           type="button"
           role="tab"
           aria-selected={activeTab === "bible"}
-          onClick={() => setActiveTab("bible")}
-          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+          onClick={() => startTransition(() => setActiveTab("bible"))}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
             activeTab === "bible"
-              ? "bg-[#E11D48] text-white shadow-lg shadow-[#E11D48]/25"
+              ? "bg-[#E11D48] text-white"
               : "bg-[#17181F] text-gray-300 hover:text-white border border-white/10"
           }`}
         >
@@ -946,10 +951,10 @@ export function VoiceAuditionStudio({
           type="button"
           role="tab"
           aria-selected={activeTab === "npcs"}
-          onClick={() => setActiveTab("npcs")}
-          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+          onClick={() => startTransition(() => setActiveTab("npcs"))}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
             activeTab === "npcs"
-              ? "bg-[#E11D48] text-white shadow-lg shadow-[#E11D48]/25"
+              ? "bg-[#E11D48] text-white"
               : "bg-[#17181F] text-gray-300 hover:text-white border border-white/10"
           }`}
         >
@@ -1493,7 +1498,10 @@ export function VoiceAuditionStudio({
                 <select
                   aria-label="Filter character"
                   value={filterChar}
-                  onChange={(e) => setFilterChar(e.target.value)}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    startTransition(() => setFilterChar(nextVal));
+                  }}
                   className="rounded-lg bg-[#090A0F] border border-white/15 px-3 py-1.5 text-xs text-gray-200"
                 >
                   <option value="all">{isId ? "Semua Karakter" : "All Characters"}</option>
@@ -1504,7 +1512,10 @@ export function VoiceAuditionStudio({
                 <select
                   aria-label="Filter model"
                   value={filterModel}
-                  onChange={(e) => setFilterModel(e.target.value)}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    startTransition(() => setFilterModel(nextVal));
+                  }}
                   className="rounded-lg bg-[#090A0F] border border-white/15 px-3 py-1.5 text-xs text-gray-200"
                 >
                   <option value="all">{isId ? "Turbo & HD" : "Turbo & HD"}</option>
@@ -1549,7 +1560,7 @@ export function VoiceAuditionStudio({
                   return (
                     <article
                       key={item.id}
-                      className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-3.5"
+                      className="studio-list-item rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-3.5"
                     >
                       <div className="flex flex-wrap items-start justify-between gap-3">
                         <div className="space-y-1">
@@ -2242,7 +2253,7 @@ export function VoiceAuditionStudio({
                   {npcAssignments.map((npc) => (
                     <div
                       key={npc.id}
-                      className="rounded-xl bg-[#090A0F] border border-white/10 p-3.5 flex flex-wrap items-center justify-between gap-3"
+                      className="studio-list-item rounded-xl bg-[#090A0F] border border-white/10 p-3.5 flex flex-wrap items-center justify-between gap-3"
                     >
                       <div className="space-y-1">
                         <div className="flex flex-wrap items-center gap-2">

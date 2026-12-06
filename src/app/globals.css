@@ -39,16 +39,21 @@ body {
 .studio-card {
   background-color: #17181F;
   border: 1px solid rgba(255, 255, 255, 0.08);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
 }
 
 .studio-card-hover {
-  transition: border-color 180ms ease, transform 180ms ease, box-shadow 180ms ease;
+  transition: border-color 150ms ease;
 }
 
 .studio-card-hover:hover {
   border-color: rgba(225, 29, 72, 0.38);
-  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.45);
+}
+
+/* Skip layout/paint work for off-screen audition & NPC cards */
+.studio-list-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 180px;
 }
 
 /* Clean custom scrollbars */

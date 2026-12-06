@@ -57,16 +57,14 @@ export default async function DashboardPage() {
 
   return (
     <div className="space-y-8">
-      {/* Cinematic Hero Banner */}
-      <section className="studio-card rounded-3xl p-6 sm:p-8 lg:p-10 relative overflow-hidden">
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute -top-24 -right-24 h-72 w-72 rounded-full bg-[#E11D48]/20 blur-3xl"
-        />
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute -bottom-24 left-1/3 h-64 w-64 rounded-full bg-[#F59E0B]/10 blur-3xl"
-        />
+      {/* Cinematic Hero Banner — zero-cost CSS radial gradient glow (no GPU blur-3xl) */}
+      <section
+        className="studio-card rounded-3xl p-6 sm:p-8 lg:p-10 relative overflow-hidden"
+        style={{
+          backgroundImage:
+            "radial-gradient(circle at 92% 8%, rgba(225, 29, 72, 0.18), transparent 48%), radial-gradient(circle at 42% 105%, rgba(245, 158, 11, 0.10), transparent 50%)",
+        }}
+      >
 
         <div className="relative flex flex-col lg:flex-row lg:items-end lg:justify-between gap-6">
           <div className="space-y-3 max-w-2xl">

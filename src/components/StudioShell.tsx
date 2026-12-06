@@ -24,7 +24,8 @@ interface StudioShellProps {
   ownerEmail: string;
   ownerDisplayName: string;
   lang: UiLanguage;
-  dict: StudioDictionary;
+  brand: Pick<StudioDictionary["brand"], "name" | "videoMark" | "tagline">;
+  nav: StudioDictionary["nav"];
 }
 
 export function StudioShell({
@@ -32,19 +33,20 @@ export function StudioShell({
   ownerEmail,
   ownerDisplayName,
   lang,
-  dict,
+  brand,
+  nav,
 }: StudioShellProps) {
   const pathname = usePathname();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   // Strictly the exact 6 navigation items defined in Bagian 6
   const navItems = [
-    { href: "/", label: dict.nav.dashboard, icon: LayoutDashboard },
-    { href: "/create", label: dict.nav.create, icon: Sparkles },
-    { href: "/review", label: dict.nav.review, icon: Clapperboard },
-    { href: "/production", label: dict.nav.production, icon: Film },
-    { href: "/usage", label: dict.nav.usage, icon: Coins },
-    { href: "/settings", label: dict.nav.settings, icon: Settings },
+    { href: "/", label: nav.dashboard, icon: LayoutDashboard },
+    { href: "/create", label: nav.create, icon: Sparkles },
+    { href: "/review", label: nav.review, icon: Clapperboard },
+    { href: "/production", label: nav.production, icon: Film },
+    { href: "/usage", label: nav.usage, icon: Coins },
+    { href: "/settings", label: nav.settings, icon: Settings },
   ];
 
   const isActive = (href: string) =>
@@ -52,25 +54,25 @@ export function StudioShell({
 
   return (
     <div className="min-h-screen flex flex-col lg:flex-row">
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-72 lg:shrink-0 border-r border-white/8 bg-[#0D0E15]/95 backdrop-blur-md sticky top-0 h-screen">
+      {/* Desktop Sidebar — solid surface (no GPU backdrop-blur compositing on scroll) */}
+      <aside className="hidden lg:flex lg:flex-col lg:w-72 lg:shrink-0 border-r border-white/8 bg-[#0D0E15] sticky top-0 h-screen">
         <div className="px-6 py-6 border-b border-white/8">
           <Link href="/" className="block group">
             <div className="flex items-center gap-3">
-              <div className="h-10 w-10 rounded-xl bg-gradient-to-br from-[#E11D48] to-[#9F1239] flex items-center justify-center shadow-lg shadow-[#E11D48]/25 ring-1 ring-white/15">
+              <div className="h-10 w-10 rounded-xl bg-gradient-to-br from-[#E11D48] to-[#9F1239] flex items-center justify-center ring-1 ring-white/15">
                 <span className="text-sm font-black tracking-tight text-white">SH</span>
               </div>
               <div>
                 <p className="text-base font-bold tracking-wide text-white group-hover:text-[#F59E0B] transition-colors">
-                  {dict.brand.name}
+                  {brand.name}
                 </p>
                 <p className="text-[11px] uppercase tracking-[0.18em] text-[#F59E0B]/90">
-                  {dict.brand.videoMark}
+                  {brand.videoMark}
                 </p>
               </div>
             </div>
             <p className="mt-3 text-xs text-gray-400 leading-relaxed">
-              {dict.brand.tagline}
+              {brand.tagline}
             </p>
           </Link>
         </div>
@@ -104,7 +106,7 @@ export function StudioShell({
           <div className="rounded-xl bg-[#17181F] border border-white/8 p-3.5">
             <div className="flex items-center gap-2 text-[11px] font-medium text-[#F59E0B]">
               <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-              <span>{dict.nav.studioPrivateBadge}</span>
+              <span>{nav.studioPrivateBadge}</span>
             </div>
             <p className="mt-1.5 text-xs font-semibold text-white truncate">
               {ownerDisplayName}
@@ -119,25 +121,25 @@ export function StudioShell({
           <form action={signOutOwnerAction}>
             <button
               type="submit"
-              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold text-gray-300 hover:text-white bg-white/[0.03] hover:bg-[#E11D48]/20 border border-white/10 hover:border-[#E11D48]/40 transition-all cursor-pointer"
+              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold text-gray-300 hover:text-white bg-white/[0.03] hover:bg-[#E11D48]/20 border border-white/10 hover:border-[#E11D48]/40 transition-colors cursor-pointer"
             >
               <LogOut className="h-3.5 w-3.5" />
-              <span>{dict.nav.logout}</span>
+              <span>{nav.logout}</span>
             </button>
           </form>
         </div>
       </aside>
 
       {/* Mobile Header */}
-      <header className="lg:hidden sticky top-0 z-40 border-b border-white/8 bg-[#090A0F]/95 backdrop-blur-md px-4 py-3 flex items-center justify-between">
+      <header className="lg:hidden sticky top-0 z-40 border-b border-white/8 bg-[#090A0F] px-4 py-3 flex items-center justify-between">
         <Link href="/" className="flex items-center gap-2.5">
-          <div className="h-8 w-8 rounded-lg bg-gradient-to-br from-[#E11D48] to-[#9F1239] flex items-center justify-center shadow-md shadow-[#E11D48]/25">
+          <div className="h-8 w-8 rounded-lg bg-gradient-to-br from-[#E11D48] to-[#9F1239] flex items-center justify-center">
             <span className="text-xs font-black text-white">SH</span>
           </div>
           <div>
-            <p className="text-sm font-bold text-white leading-tight">{dict.brand.name}</p>
+            <p className="text-sm font-bold text-white leading-tight">{brand.name}</p>
             <p className="text-[10px] tracking-[0.14em] uppercase text-[#F59E0B]">
-              {dict.brand.videoMark}
+              {brand.videoMark}
             </p>
           </div>
         </Link>
@@ -154,7 +156,7 @@ export function StudioShell({
 
       {/* Mobile Slide-down Drawer */}
       {mobileMenuOpen && (
-        <div className="lg:hidden fixed inset-x-0 top-[61px] bottom-0 z-30 bg-[#090A0F]/98 backdrop-blur-xl px-4 py-5 flex flex-col justify-between overflow-y-auto border-t border-white/8">
+        <div className="lg:hidden fixed inset-x-0 top-[61px] bottom-0 z-30 bg-[#090A0F] px-4 py-5 flex flex-col justify-between overflow-y-auto border-t border-white/8">
           <nav className="space-y-2" aria-label="Mobile Studio Navigation">
             {navItems.map((item) => {
               const Icon = item.icon;
@@ -188,7 +190,7 @@ export function StudioShell({
                 className="w-full flex items-center justify-center gap-2 px-4 py-3 rounded-xl text-sm font-semibold text-white bg-[#E11D48]/20 border border-[#E11D48]/40"
               >
                 <LogOut className="h-4 w-4" />
-                <span>{dict.nav.logout}</span>
+                <span>{nav.logout}</span>
               </button>
             </form>
           </div>
@@ -205,7 +207,7 @@ export function StudioShell({
       {/* Mobile Compact Bottom Bar (Quick Access to all 6 routes) */}
       <nav
         aria-label="Mobile Quick Navigation"
-        className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-white/10 bg-[#0D0E15]/95 backdrop-blur-md px-1 py-1.5 grid grid-cols-6 gap-0.5"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-white/10 bg-[#0D0E15] px-1 py-1.5 grid grid-cols-6 gap-0.5"
       >
         {navItems.map((item) => {
           const Icon = item.icon;

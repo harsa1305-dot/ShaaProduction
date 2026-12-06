@@ -1,3 +1,4 @@
+import { cache } from "react";
 import { redirect } from "next/navigation";
 import { OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
 import { sanitizeSecrets } from "@/lib/env";
@@ -67,9 +68,10 @@ const DEFAULT_STUDIO_SETTINGS: StudioSettingsRecord = {
 
 /**
  * Strictly validates the currently authenticated studio owner via Supabase Auth getUser().
+ * Deduplicated per-request with React.cache() so layout + page share a single Auth round-trip.
  * Redirects to /login if unauthenticated.
  */
-export async function requireOwnerSession(): Promise<OwnerProfile> {
+export const requireOwnerSession = cache(async (): Promise<OwnerProfile> => {
   const supabase = await createSupabaseServerClient();
   if (!supabase) {
     redirect("/login");
@@ -89,81 +91,93 @@ export async function requireOwnerSession(): Promise<OwnerProfile> {
         ? data.user.user_metadata.display_name.trim()
         : "SHAA Studio Owner",
   };
-}
+});
 
 /**
  * Checks whether the current Supabase project has the Phase 1 tables and private Storage buckets.
+ * Runs bucket & schema probes in parallel and deduplicates per-request via React.cache().
  * Uses server-only admin client purely for metadata health check (never leaks secrets).
  */
-export async function checkSupabaseInfrastructure(): Promise<SupabaseInfraHealth> {
-  const admin = createSupabaseAdminClient();
-  if (!admin) {
-    return {
-      connected: false,
-      schemaMigrated: false,
-      storageReady: false,
-      existingBuckets: [],
-      missingBuckets: [...EXPECTED_STORAGE_BUCKETS],
-      diagnosticMessage: "SUPABASE_URL or SUPABASE_SECRET_KEY is not configured.",
-    };
-  }
-
-  let connected = false;
-  let schemaMigrated = false;
-  let existingBuckets: string[] = [];
-  let diagnosticMessage: string | null = null;
-
-  try {
-    const { data: buckets, error: bucketError } = await admin.storage.listBuckets();
-    if (!bucketError && Array.isArray(buckets)) {
-      connected = true;
-      existingBuckets = buckets.map((b) => b.id);
-    } else if (bucketError) {
-      diagnosticMessage = sanitizeSecrets(bucketError.message);
+export const checkSupabaseInfrastructure = cache(
+  async (): Promise<SupabaseInfraHealth> => {
+    const admin = createSupabaseAdminClient();
+    if (!admin) {
+      return {
+        connected: false,
+        schemaMigrated: false,
+        storageReady: false,
+        existingBuckets: [],
+        missingBuckets: [...EXPECTED_STORAGE_BUCKETS],
+        diagnosticMessage: "SUPABASE_URL or SUPABASE_SECRET_KEY is not configured.",
+      };
     }
-  } catch (err) {
-    diagnosticMessage = sanitizeSecrets(
-      err instanceof Error ? err.message : "Unable to reach Supabase Storage"
-    );
-  }
 
-  try {
-    // Lightweight probe against core Phase 1 tables
-    const { error: tableError } = await admin
-      .from("user_settings")
-      .select("id", { head: true, count: "exact" });
+    const [bucketOutcome, tableOutcome] = await Promise.all([
+      Promise.resolve(admin.storage.listBuckets())
+        .then((res) => ({ ok: true as const, res }))
+        .catch((err: unknown) => ({ ok: false as const, err })),
+      Promise.resolve(
+        admin.from("user_settings").select("id", { head: true, count: "exact" })
+      )
+        .then((res) => ({ ok: true as const, res }))
+        .catch((err: unknown) => ({ ok: false as const, err })),
+    ]);
 
-    if (!tableError) {
-      connected = true;
-      schemaMigrated = true;
-    } else {
-      connected = true;
-      schemaMigrated = false;
-      if (!diagnosticMessage) {
-        diagnosticMessage = sanitizeSecrets(tableError.message);
+    let connected = false;
+    let schemaMigrated = false;
+    let existingBuckets: string[] = [];
+    let diagnosticMessage: string | null = null;
+
+    if (bucketOutcome.ok) {
+      const { data: buckets, error: bucketError } = bucketOutcome.res;
+      if (!bucketError && Array.isArray(buckets)) {
+        connected = true;
+        existingBuckets = buckets.map((b) => b.id);
+      } else if (bucketError) {
+        diagnosticMessage = sanitizeSecrets(bucketError.message);
       }
-    }
-  } catch (err) {
-    if (!diagnosticMessage) {
+    } else {
       diagnosticMessage = sanitizeSecrets(
-        err instanceof Error ? err.message : "Unable to query Supabase database"
+        bucketOutcome.err instanceof Error
+          ? bucketOutcome.err.message
+          : "Unable to reach Supabase Storage"
       );
     }
+
+    if (tableOutcome.ok) {
+      const { error: tableError } = tableOutcome.res;
+      if (!tableError) {
+        connected = true;
+        schemaMigrated = true;
+      } else {
+        connected = true;
+        schemaMigrated = false;
+        if (!diagnosticMessage) {
+          diagnosticMessage = sanitizeSecrets(tableError.message);
+        }
+      }
+    } else if (!diagnosticMessage) {
+      diagnosticMessage = sanitizeSecrets(
+        tableOutcome.err instanceof Error
+          ? tableOutcome.err.message
+          : "Unable to query Supabase database"
+      );
+    }
+
+    const missingBuckets = EXPECTED_STORAGE_BUCKETS.filter(
+      (expected) => !existingBuckets.includes(expected)
+    );
+
+    return {
+      connected,
+      schemaMigrated,
+      storageReady: missingBuckets.length === 0,
+      existingBuckets,
+      missingBuckets,
+      diagnosticMessage,
+    };
   }
-
-  const missingBuckets = EXPECTED_STORAGE_BUCKETS.filter(
-    (expected) => !existingBuckets.includes(expected)
-  );
-
-  return {
-    connected,
-    schemaMigrated,
-    storageReady: missingBuckets.length === 0,
-    existingBuckets,
-    missingBuckets,
-    diagnosticMessage,
-  };
-}
+);
 
 export { requireVerifiedOwnerApi, type VerifiedOwnerApiResult } from "./owner-auth";
 
@@ -478,34 +492,90 @@ export async function bootstrapOwnerStudioData(
   return { migrated: true, ownerAllowed: true, errorCode: null };
 }
 
-export async function getOwnerStudioSettings(
-  ownerId: string
-): Promise<StudioSettingsRecord> {
-  const supabase = await createSupabaseServerClient();
-  if (!supabase) return DEFAULT_STUDIO_SETTINGS;
+/**
+ * Fast per-request single-owner verification for StudioProtectedLayout.
+ * Avoids running redundant UPDATE/UPSERT/seeding queries on every page navigation:
+ *   - If the sole active owner already exists and matches `owner.id` -> 1 fast SELECT only.
+ *   - If a different/multiple/inactive owner exists -> fail-closed `owner_conflict`.
+ *   - If `public.users` is still empty -> delegates to full `bootstrapOwnerStudioData()`.
+ */
+export const verifyRegisteredOwnerOrBootstrap = cache(
+  async (owner: OwnerProfile): Promise<OwnerBootstrapResult> => {
+    const admin = createSupabaseAdminClient();
+    if (!admin) {
+      return {
+        migrated: false,
+        ownerAllowed: false,
+        errorCode: "supabase_unconfigured",
+        errorMessage: "Supabase server admin client is not configured.",
+      };
+    }
 
-  const { data, error } = await supabase
-    .from("user_settings")
-    .select(
-      "ui_language, default_video_language, default_resolution, default_aspect_ratio, default_presenter_slug, render_worker_mode"
-    )
-    .eq("user_id", ownerId)
-    .maybeSingle();
+    const { data: existingOwners, error: ownerCheckError } = await admin
+      .from("users")
+      .select("id, role, is_active")
+      .limit(2);
 
-  if (error || !data) return DEFAULT_STUDIO_SETTINGS;
+    if (ownerCheckError) {
+      return {
+        migrated: false,
+        ownerAllowed: false,
+        errorCode: "database_error",
+        errorMessage: sanitizeSecrets(ownerCheckError.message),
+      };
+    }
 
-  return {
-    uiLanguage: data.ui_language === "en" ? "en" : "id",
-    defaultVideoLanguage: data.default_video_language === "en" ? "en" : "id",
-    defaultResolution: data.default_resolution === "720p" ? "720p" : "1080p",
-    defaultAspectRatio: data.default_aspect_ratio === "9:16" ? "9:16" : "16:9",
-    defaultPresenterSlug:
-      data.default_presenter_slug === "vara" || data.default_presenter_slug === "yuji"
-        ? data.default_presenter_slug
-        : "neoz",
-    renderWorkerMode: data.render_worker_mode === "cloud" ? "cloud" : "local",
-  };
-}
+    const rows = existingOwners ?? [];
+    if (rows.length === 0) {
+      return bootstrapOwnerStudioData(owner);
+    }
+
+    if (
+      rows.length > 1 ||
+      rows[0].id !== owner.id ||
+      rows[0].role !== "owner" ||
+      rows[0].is_active === false
+    ) {
+      return {
+        migrated: true,
+        ownerAllowed: false,
+        errorCode: "owner_conflict",
+        errorMessage: "Authenticated account does not match the registered single owner.",
+      };
+    }
+
+    return { migrated: true, ownerAllowed: true, errorCode: null };
+  }
+);
+
+export const getOwnerStudioSettings = cache(
+  async (ownerId: string): Promise<StudioSettingsRecord> => {
+    const supabase = await createSupabaseServerClient();
+    if (!supabase) return DEFAULT_STUDIO_SETTINGS;
+
+    const { data, error } = await supabase
+      .from("user_settings")
+      .select(
+        "ui_language, default_video_language, default_resolution, default_aspect_ratio, default_presenter_slug, render_worker_mode"
+      )
+      .eq("user_id", ownerId)
+      .maybeSingle();
+
+    if (error || !data) return DEFAULT_STUDIO_SETTINGS;
+
+    return {
+      uiLanguage: data.ui_language === "en" ? "en" : "id",
+      defaultVideoLanguage: data.default_video_language === "en" ? "en" : "id",
+      defaultResolution: data.default_resolution === "720p" ? "720p" : "1080p",
+      defaultAspectRatio: data.default_aspect_ratio === "9:16" ? "9:16" : "16:9",
+      defaultPresenterSlug:
+        data.default_presenter_slug === "vara" || data.default_presenter_slug === "yuji"
+          ? data.default_presenter_slug
+          : "neoz",
+      renderWorkerMode: data.render_worker_mode === "cloud" ? "cloud" : "local",
+    };
+  }
+);
 
 export async function getOfficialMascotsWithReferences(
   ownerId: string
@@ -540,31 +610,31 @@ export async function getOfficialMascotsWithReferences(
           .order("created_at", { ascending: false })
       : { data: [] };
 
-  const results: MascotWithReference[] = [];
+  const results = await Promise.all(
+    OFFICIAL_MASCOTS.map(async (spec) => {
+      const dbChar = chars.find((c) => c.slug === spec.slug);
+      const primaryRef = (refs ?? []).find(
+        (r) => r.character_id === dbChar?.id && (r.is_primary || r.is_approved)
+      );
 
-  for (const spec of OFFICIAL_MASCOTS) {
-    const dbChar = chars.find((c) => c.slug === spec.slug);
-    const primaryRef = (refs ?? []).find(
-      (r) => r.character_id === dbChar?.id && (r.is_primary || r.is_approved)
-    );
+      let signedUrl: string | null = null;
+      if (primaryRef?.storage_path) {
+        const { data: signed } = await supabase.storage
+          .from(primaryRef.storage_bucket || "mascots")
+          .createSignedUrl(primaryRef.storage_path, 3600);
+        signedUrl = signed?.signedUrl ?? null;
+      }
 
-    let signedUrl: string | null = null;
-    if (primaryRef?.storage_path) {
-      const { data: signed } = await supabase.storage
-        .from(primaryRef.storage_bucket || "mascots")
-        .createSignedUrl(primaryRef.storage_path, 3600);
-      signedUrl = signed?.signedUrl ?? null;
-    }
-
-    results.push({
-      slug: spec.slug,
-      characterId: dbChar?.id ?? null,
-      identityLocked: Boolean(dbChar?.identity_locked && primaryRef),
-      referenceSignedUrl: signedUrl,
-      referencePath: primaryRef?.storage_path ?? null,
-      referenceUpdatedAt: primaryRef?.created_at ?? dbChar?.locked_at ?? null,
-    });
-  }
+      return {
+        slug: spec.slug,
+        characterId: dbChar?.id ?? null,
+        identityLocked: Boolean(dbChar?.identity_locked && primaryRef),
+        referenceSignedUrl: signedUrl,
+        referencePath: primaryRef?.storage_path ?? null,
+        referenceUpdatedAt: primaryRef?.created_at ?? dbChar?.locked_at ?? null,
+      };
+    })
+  );
 
   return results;
 }
@@ -572,21 +642,9 @@ export async function getOfficialMascotsWithReferences(
 export async function getStudioDashboardSummary(
   ownerId: string
 ): Promise<StudioDashboardSummary> {
-  const infra = await checkSupabaseInfrastructure();
-  if (!infra.schemaMigrated) {
-    return {
-      activeSeriesTitle: null,
-      activeSeriesPlatform: null,
-      activeSeriesProgress: null,
-      activeProjectsCount: 0,
-      lockedMascotsCount: 0,
-      totalSpentUsd: 0,
-      infra,
-    };
-  }
-
   const supabase = await createSupabaseServerClient();
   if (!supabase) {
+    const infra = await checkSupabaseInfrastructure();
     return {
       activeSeriesTitle: null,
       activeSeriesPlatform: null,
@@ -598,7 +656,8 @@ export async function getStudioDashboardSummary(
     };
   }
 
-  const [seriesRes, projectsRes, mascotsRes, costRes] = await Promise.all([
+  const [infra, seriesRes, projectsRes, mascotsRes, costRes] = await Promise.all([
+    checkSupabaseInfrastructure(),
     supabase
       .from("series")
       .select("title, platform, completed_episodes, target_episodes")
@@ -622,6 +681,18 @@ export async function getStudioDashboardSummary(
       .eq("user_id", ownerId)
       .in("record_type", ["actual", "refund"]),
   ]);
+
+  if (!infra.schemaMigrated) {
+    return {
+      activeSeriesTitle: null,
+      activeSeriesPlatform: null,
+      activeSeriesProgress: null,
+      activeProjectsCount: 0,
+      lockedMascotsCount: 0,
+      totalSpentUsd: 0,
+      infra,
+    };
+  }
 
   const activeSeries = seriesRes.data;
   const totalSpentUsd = (costRes.data ?? []).reduce((sum, row) => {

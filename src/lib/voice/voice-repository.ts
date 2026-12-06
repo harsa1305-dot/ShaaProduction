@@ -180,7 +180,7 @@ export async function loadVoiceStudioState(
     };
   }
 
-  const [auditionsRes, npcsRes, mascotsRes] = await Promise.all([
+  const [auditionsRes, npcsRes, mascotsRes, profilesRes] = await Promise.all([
     supabase
       .from("voice_auditions")
       .select("*")
@@ -198,6 +198,12 @@ export async function loadVoiceStudioState(
       .select("id, slug, name")
       .eq("user_id", verifiedOwnerId)
       .eq("is_official_mascot", true),
+    supabase
+      .from("voice_profiles")
+      .select("*")
+      .eq("user_id", verifiedOwnerId)
+      .eq("language", "id")
+      .order("version", { ascending: false }),
   ]);
 
   const voiceTablesReady = !auditionsRes.error && !npcsRes.error;
@@ -207,14 +213,7 @@ export async function loadVoiceStudioState(
   }));
 
   if (!mascotsRes.error && mascotsRes.data && mascotsRes.data.length > 0) {
-    const charIds = mascotsRes.data.map((c) => c.id);
-    const { data: profiles } = await supabase
-      .from("voice_profiles")
-      .select("*")
-      .eq("user_id", verifiedOwnerId)
-      .in("character_id", charIds)
-      .eq("language", "id")
-      .order("version", { ascending: false });
+    const profiles = profilesRes.data;
 
     if (profiles && profiles.length > 0) {
       for (const entry of mascotBible) {
