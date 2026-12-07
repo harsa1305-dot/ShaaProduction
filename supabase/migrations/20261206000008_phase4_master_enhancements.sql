@@ -4,16 +4,29 @@
 -- File: supabase/migrations/20261206000008_phase4_master_enhancements.sql
 -- IMPORTANT: DO NOT EXECUTE WITHOUT OWNER REVIEW.
 --
--- Prerequisites (DO NOT modify or re-run 000001–000006):
+-- Prerequisites (already applied — DO NOT modify or re-run 000001–000006):
 --   1. 20261206000001_phase1_foundation.sql
---   2. 20261206000002_phase2_voice_engine.sql
---   3. 20261206000003_single_owner_security.sql
---   4. 20261206000004_owner_login_identity.sql
+--      (required: users, user_settings, series, projects, scenes, characters,
+--       cost_records, public.set_updated_at())
+--   2. 20261206000002_phase2_voice_engine.sql (hardens public.set_updated_at())
+--   3. 20261206000003_single_owner_security.sql (baseline schema lineage)
+--   4. 20261206000004_owner_login_identity.sql (baseline schema lineage)
 --   5. 20261206000005_phase3_video_provider_router.sql
+--      (required: public.media_provider_state)
 --   6. 20261206000006_phase4_anime_production.sql
---   7. 20261206000007_phase4_privilege_hardening.sql (roll out AFTER Production
---      code includes service_role `provider-logger.ts` because Preview & Production
---      share the same Supabase project!)
+--      (optional at SQL level: conversion columns on public.production_runs are
+--       added only when `to_regclass('public.production_runs')` is non-null)
+--
+-- Deferred Migration Note — 20261206000007_phase4_privilege_hardening.sql:
+--   - `000007` is NOT a prerequisite for this migration (`000008`).
+--   - Technically, `000008` has ZERO SQL dependency on `000007` (it does not
+--     reference any function, trigger, or grant created by `000007`, and it
+--     applies RLS + least-privilege `authenticated = SELECT ONLY` grants to its
+--     3 new tables independently in Sections 7–8).
+--   - `000007` remains intentionally DEFERRED until Production and any active
+--     legacy Preview deployments sharing this Supabase project are upgraded to
+--     use the `service_role` provider logger (`src/lib/providers/provider-logger.ts`),
+--     so older deployments do not lose `provider_logs` / `cost_records` inserts.
 --
 -- Features enabled by this migration:
 --   B. Decoupled `generation_resolution` (`768P` | `2K`) vs `target_resolution`
