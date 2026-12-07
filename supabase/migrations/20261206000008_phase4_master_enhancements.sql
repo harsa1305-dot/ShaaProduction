@@ -353,8 +353,10 @@ create unique index if not exists idx_project_cast_one_presenter_per_project
   on public.project_cast_members (project_id)
   where is_presenter = true;
 
--- Idempotent additive backfill for existing single-character projects
--- (Never auto-locks unselected characters!)
+-- Idempotent additive backfill for legacy single-character projects ONLY
+-- (Skips any project that already has app-managed rows in project_cast_members,
+--  protects idx_project_cast_one_presenter_per_project on reruns, and never
+--  auto-locks or overwrites existing cast/presenter selections.)
 insert into public.project_cast_members (
   user_id,
   project_id,
@@ -373,7 +375,12 @@ select
 from public.projects p
 where p.presenter_slug is not null
   and trim(p.presenter_slug) <> ''
-on conflict (project_id, character_slug) do nothing;
+  and not exists (
+    select 1
+    from public.project_cast_members pcm
+    where pcm.project_id = p.id
+  )
+on conflict do nothing;
 
 -- ============================================================================
 -- 4. NEW TABLE: public.scene_character_assignments (1..N PER SCENE)
