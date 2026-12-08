@@ -1,4 +1,8 @@
 import {
+  isOfficialMascotSlug,
+  resolveCharacterActingDirection,
+} from "@/lib/mascots/character-identity-bible";
+import {
   calculateDeepSeekTokenCostUsd,
   calculateKiosApiIdTtsCostIdr,
   calculateKiosApiIdVideoCostIdr,
@@ -207,6 +211,43 @@ export function planEpisodeClips(input: PlanEpisodeClipsInput): PlanEpisodeClips
       const partSuffix =
         chunks.length > 1 ? ` [Beat ${idx + 1}/${chunks.length}]` : "";
 
+      // Append character-aware acting cues strictly for official mascots present in this scene
+      const sceneTitleLower = scene.title.toLowerCase();
+      const inferredBeatRole =
+        sceneTitleLower.includes("climax") || sceneTitleLower.includes("twist")
+          ? "climax"
+          : sceneTitleLower.includes("cliffhanger")
+            ? "cliffhanger"
+            : sceneTitleLower.includes("resolution")
+              ? "resolution"
+              : scene.sceneNumber === 1 && idx === 0
+                ? "hook"
+                : "development";
+      const actingCues = scene.characterSlugs
+        .map((rawSlug) => rawSlug.trim().toLowerCase())
+        .filter(isOfficialMascotSlug)
+        .filter((slug, pos, arr) => arr.indexOf(slug) === pos)
+        .map((slug) => {
+          const matchingCue = clipCues.find(
+            (c) => c.speakerSlug.trim().toLowerCase() === slug
+          );
+          return resolveCharacterActingDirection(slug, {
+            beatRole: inferredBeatRole,
+            emotion: matchingCue?.emotion,
+            hasPartner: scene.characterSlugs.length > 1,
+            durationSeconds,
+          }).promptCue;
+        });
+
+      const basePrompt = scene.promptVisual.trim();
+      const promptParts = [basePrompt];
+      if (actingCues.length > 0 && !basePrompt.includes("Acting:")) {
+        promptParts.push(`Acting: ${actingCues.join("; ")}`);
+      }
+      if (scene.continuityNotes.trim()) {
+        promptParts.push(`Continuity: ${scene.continuityNotes.trim()}`);
+      }
+
       clips.push({
         clipOrder,
         sceneId: scene.sceneId,
@@ -220,11 +261,7 @@ export function planEpisodeClips(input: PlanEpisodeClipsInput): PlanEpisodeClips
         durationSeconds,
         startOffsetSeconds: runningOffset,
         endOffsetSeconds: runningOffset + durationSeconds,
-        promptVisual: `${scene.promptVisual.trim()}${
-          scene.continuityNotes.trim()
-            ? ` | Continuity: ${scene.continuityNotes.trim()}`
-            : ""
-        }`,
+        promptVisual: promptParts.join(" | "),
         cameraDirection: scene.cameraDirection.trim(),
         environmentLock: scene.environmentLock.trim(),
         continuityMode,

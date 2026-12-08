@@ -1,4 +1,13 @@
+import {
+  checkDistinctMascotVoiceIds,
+  getCharacterPersonalityBible,
+  isOfficialMascotSlug,
+  type DistinctVoiceConflict,
+  type SpokenLanguageCode,
+} from "@/lib/mascots/character-identity-bible";
+import type { MascotSlug } from "@/lib/mascots/official-mascots";
 import { ProviderError } from "@/lib/providers/errors";
+import { toBcp47SpokenLanguage } from "@/lib/voice/localization";
 import { isVerifiedIndonesianVoiceId, PAID_VOICE_GENERATION_ENABLED } from "@/lib/voice/presets";
 import type {
   NpcVoiceAssignmentRecord,
@@ -30,6 +39,12 @@ export interface SceneVoiceTimelineEntry {
   text: string;
   charCount: number;
   language: ProductionLanguage;
+  /** BCP-47 spoken language code (`id-ID` primary, `en-US` secondary). Changing language never changes Voice ID. */
+  spokenLanguageCode?: SpokenLanguageCode;
+  /** Optional delivery guidance anchored on the Character Personality Bible. */
+  personalityDeliveryNote?: string | null;
+  /** Lip-sync/visemes must ALWAYS derive from final synthesized localized audio, never source script or ref MP3. */
+  lipSyncSourceRequirement?: "final_localized_audio_only";
   startSec: number;
   endSec: number;
   voiceStatus: "locked_approved" | "voice_approval_required";
@@ -45,6 +60,8 @@ export interface VoiceIntegrationPlan {
   status: "ready" | "voice_approval_required";
   ready: boolean;
   missingSpeakers: string[];
+  /** Flags any duplicate locked Voice ID accidentally shared between Neoz, Vara, and Yuji. */
+  distinctVoiceConflicts?: DistinctVoiceConflict[];
   lockedBindings: Record<string, LockedSpeakerVoiceBinding>;
   timeline: SceneVoiceTimelineEntry[];
   totalDialogueChars: number;
@@ -126,6 +143,12 @@ export function buildSceneVoiceTimeline(params: {
       const normalizedSlug = cue.speakerSlug.trim().toLowerCase();
       const binding = lockedBindings[normalizedSlug] ?? null;
       const charCount = cue.text.trim().length;
+      const spokenLanguageCode = toBcp47SpokenLanguage(cue.language);
+      const personalityDeliveryNote = isOfficialMascotSlug(normalizedSlug)
+        ? cue.language === "id"
+          ? getCharacterPersonalityBible(normalizedSlug).speakingStyle.id
+          : getCharacterPersonalityBible(normalizedSlug).speakingStyle.en
+        : null;
       totalDialogueChars += charCount;
 
       if (!binding) {
@@ -139,6 +162,9 @@ export function buildSceneVoiceTimeline(params: {
           text: cue.text,
           charCount,
           language: cue.language,
+          spokenLanguageCode,
+          personalityDeliveryNote,
+          lipSyncSourceRequirement: "final_localized_audio_only",
           startSec: cue.startSec,
           endSec: cue.endSec,
           voiceStatus: "voice_approval_required",
@@ -167,6 +193,9 @@ export function buildSceneVoiceTimeline(params: {
           text: cue.text,
           charCount,
           language: cue.language,
+          spokenLanguageCode,
+          personalityDeliveryNote,
+          lipSyncSourceRequirement: "final_localized_audio_only",
           startSec: cue.startSec,
           endSec: cue.endSec,
           voiceStatus: "locked_approved",
@@ -179,11 +208,27 @@ export function buildSceneVoiceTimeline(params: {
     }
   }
 
+  const mascotVoiceAssignments: Partial<Record<MascotSlug, string | null>> = {};
+  for (const slug of ["neoz", "vara", "yuji"] as const) {
+    if (lockedBindings[slug]) {
+      mascotVoiceAssignments[slug] = lockedBindings[slug]!.providerVoiceId;
+    }
+  }
+  const distinctCheck = checkDistinctMascotVoiceIds(mascotVoiceAssignments);
+
   const missingSpeakers = [...missingSet];
-  const ready = missingSpeakers.length === 0;
+  const ready = missingSpeakers.length === 0 && distinctCheck.conflicts.length === 0;
   const notes: string[] = [];
 
-  if (!ready) {
+  if (distinctCheck.conflicts.length > 0) {
+    const conflictSummary = distinctCheck.conflicts
+      .map((c) => `${c.voiceId} (${c.characters.join(" & ")})`)
+      .join(", ");
+    notes.push(
+      `Konflik Voice ID terdeteksi: maskot utama wajib memiliki Voice ID berbeda — ${conflictSummary}.`
+    );
+  }
+  if (!ready && missingSpeakers.length > 0) {
     notes.push(
       `Voice approval masih diperlukan di Voice Audition Studio (/review) untuk: ${missingSpeakers.join(", ")}. Tidak ada voice yang dipilih otomatis.`
     );
@@ -205,6 +250,7 @@ export function buildSceneVoiceTimeline(params: {
     status: ready ? "ready" : "voice_approval_required",
     ready,
     missingSpeakers,
+    distinctVoiceConflicts: distinctCheck.conflicts,
     lockedBindings,
     timeline,
     totalDialogueChars,

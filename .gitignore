@@ -29,6 +29,12 @@
 *.wav
 *.mp3
 
+# Private character & voice reference assets (NEVER commit or place in public/)
+/.private-references/
+/private-references/
+/private-assets/
+/*.zip
+
 # Testing & Coverage
 /coverage
 

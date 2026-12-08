@@ -15,6 +15,7 @@ import {
   type KiosApiVerificationResult,
   type SumopodVerificationResult,
 } from "@/lib/providers";
+import { KIOSAPI_ID_INDONESIAN_VOICE_PRESETS } from "@/lib/providers/voice-presets";
 
 /**
  * Owner-only FREE provider connectivity & model ID verification endpoint.
@@ -135,7 +136,7 @@ export async function POST() {
         i2vOptions: [],
         i2vHealth: null,
       },
-      verifiedIndonesianPresetsCount: 16,
+      verifiedIndonesianPresetsCount: KIOSAPI_ID_INDONESIAN_VOICE_PRESETS.length,
       balance: null,
       tier: null,
       durationMs: 0,

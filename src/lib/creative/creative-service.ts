@@ -1,4 +1,11 @@
 import {
+  buildCharacterDraftDialogueLine,
+  buildIdentityBiblePromptBlock,
+  getRelationshipDynamicsForCast,
+  isOfficialMascotSlug,
+  resolveCharacterActingDirection,
+} from "@/lib/mascots/character-identity-bible";
+import {
   getOfficialMascot,
   OFFICIAL_MASCOTS,
   type MascotSlug,
@@ -12,6 +19,7 @@ import {
   type DeepSeekCompletionResult,
   type SumopodDeepSeekAdapter,
 } from "@/lib/providers/sumopod-deepseek";
+import { buildIndonesianLocalizationPromptRules } from "@/lib/voice/localization";
 import {
   resolveEffectiveCastSelection,
   structuredStoryOutputSchema,
@@ -23,7 +31,7 @@ import {
 const OFFICIAL_MASCOT_SLUGS = new Set<string>(OFFICIAL_MASCOTS.map((m) => m.slug));
 
 function isMascotSlug(slug: string): slug is MascotSlug {
-  return slug === "neoz" || slug === "vara" || slug === "yuji";
+  return isOfficialMascotSlug(slug);
 }
 
 function getCharacterDisplayName(slug: string): string {
@@ -37,42 +45,12 @@ function getCharacterDisplayName(slug: string): string {
 }
 
 /**
- * Rich inter-character relationship directives injected into DeepSeek prompts
- * whenever multiple canonical mascots appear together (never just a flat name list!).
+ * Delegates inter-character relationship directives to the single-source-of-truth
+ * Character Identity & Personality Bible (never duplicates canon, never invents
+ * unapproved romance/backstory, never references unselected official mascots).
  */
 function buildCastDynamicsGuidance(selectedSlugs: string[]): string[] {
-  const set = new Set(selectedSlugs.map((s) => s.toLowerCase()));
-  const notes: string[] = [];
-
-  if (set.has("neoz") && set.has("vara")) {
-    notes.push(
-      "Neoz & Vara: Neoz is calm, analytical, and quietly protective; Vara balances him with warm elegance, perceptive empathy, and subtle teasing that softens his guarded posture."
-    );
-  }
-  if (set.has("neoz") && set.has("yuji")) {
-    notes.push(
-      "Neoz & Yuji: Classic deadpan-vs-chaos duo — Yuji jumps headfirst with mischievous energy and witty commentary while Neoz anchors strategy and reins in impulsive gambits."
-    );
-  }
-  if (set.has("vara") && set.has("yuji")) {
-    notes.push(
-      "Vara & Yuji: Warm older-sister composure meeting sparkling comedic energy — Vara redirects Yuji's chaotic intuition into clever breakthroughs."
-    );
-  }
-  if (set.has("neoz") && set.has("vara") && set.has("yuji")) {
-    notes.push(
-      "Full Trio (Neoz + Vara + Yuji): Give each distinct dramatic weight — Neoz drives strategy/tension, Vara drives emotional clarity/synthesis, Yuji drives momentum/comic relief and unexpected observations."
-    );
-  }
-
-  const customSlugs = selectedSlugs.filter((s) => !isMascotSlug(s.toLowerCase()));
-  if (customSlugs.length > 0) {
-    notes.push(
-      `Custom/Original Cast (${customSlugs.join(", ")}): Give each custom cast member a distinct voice, motivation, and meaningful interaction with the active cast.`
-    );
-  }
-
-  return notes;
+  return getRelationshipDynamicsForCast(selectedSlugs, "en");
 }
 
 /**
@@ -209,20 +187,32 @@ export function buildCreativeStoryMessages(params: {
   const castProfilesBlock = allAllowedSlugs
     .map((slug) => {
       if (isMascotSlug(slug)) {
-        const m = getOfficialMascot(slug);
         const roleTag =
           presenterSlug === slug && mainCastSlugs.includes(slug)
             ? "Presenter + Main Cast (Official Locked Mascot)"
             : presenterSlug === slug
               ? "Presenter Host (Official Locked Mascot)"
               : "Main Cast (Official Locked Mascot)";
-        return `- ${m.name} (slug: '${m.slug}', ${roleTag}, ${m.gender}): Personality="${m.personality.en.join(", ")}" | Visual=hair(${m.visual.hair}); outfit(${m.visual.outfit}); eyes(${m.visual.eyes}); accent(${m.accentHex}) | Aura="${m.tagline.en}"`;
+        return buildIdentityBiblePromptBlock(
+          slug,
+          roleTag,
+          params.project.dialogueLanguage
+        );
       }
       const custom = customBySlug.get(slug);
       return `- ${custom?.name ?? getCharacterDisplayName(slug)} (slug: '${slug}', Main Cast Custom, role: ${custom?.role ?? "supporting"}): Personality="${custom?.personalitySpec ?? "Distinct original persona matching story tone"}" | Visual="${custom?.visualSummary ?? "Consistent anime design locked once approved"}"`;
     })
     .join("\n");
+  const activeCastDisplayNames = allAllowedSlugs.map((slug) =>
+    isMascotSlug(slug)
+      ? getOfficialMascot(slug).name
+      : customBySlug.get(slug)?.name ?? getCharacterDisplayName(slug)
+  );
   const dynamicsNotes = buildCastDynamicsGuidance(allAllowedSlugs);
+  const localizationRules = buildIndonesianLocalizationPromptRules(
+    params.project.dialogueLanguage,
+    activeCastDisplayNames
+  );
 
   const continuity = compactSeriesContinuity({
     seriesTitle: params.project.seriesTitle ?? params.project.title,
@@ -247,6 +237,8 @@ export function buildCreativeStoryMessages(params: {
       ? "INFORMATIONAL MODE: Base factual claims ONLY on verified sources provided by the owner. NEVER fabricate URLs or unverified citations."
       : "ENTERTAINMENT MODE: Craft compelling hook, conflict, plot twist, emotional climax, and satisfying ending.",
     `ALL dialogue lines MUST be written strictly in ${params.project.dialogueLanguage === "id" ? "natural Indonesian (Bahasa Indonesia)" : "natural English"}.`,
+    "PERSONALITY & ACTING CONTINUITY: Keep every selected character's personality, speaking cadence, and physical acting tendencies unmistakably distinct and consistent across episodes, genres, and languages. Never flatten dialogue into interchangeable lines, and NEVER invent unapproved trauma, fears, backstory, or romance.",
+    localizationRules,
   ].join("\n");
 
   const sourcesText =
@@ -366,6 +358,17 @@ export function buildZeroCostDraftStoryTemplate(params: {
       ? getOfficialMascot(leadSlug).tagline.en
       : "Distinct expressive anime focus";
 
+    const beatKind: "hook" | "development" | "climax" | "resolution" | "cliffhanger" =
+      isFirst
+        ? "hook"
+        : isLast
+          ? project.endingType === "open"
+            ? "cliffhanger"
+            : "resolution"
+          : isClimax
+            ? "climax"
+            : "development";
+
     const beatRole = isFirst
       ? "Hook"
       : isLast
@@ -380,32 +383,30 @@ export function buildZeroCostDraftStoryTemplate(params: {
       ? `Adegan ${idx + 1}: ${beatRole}`
       : `Scene ${idx + 1}: ${beatRole}`;
 
-    const primaryLine = isId
-      ? isFirst
-        ? `${project.title} — mari kita lihat apa yang sebenarnya terjadi di sini.`
-        : isLast
-          ? project.endingType === "open"
-            ? "Ini baru permulaan... babak berikutnya menunggu kita."
-            : "Semuanya akhirnya terjawab dengan jelas."
-          : `Fokus pada inti cerita: ${project.ideaPrompt.slice(0, 90)}.`
-      : isFirst
-        ? `${project.title} — let's uncover what is really happening here.`
-        : isLast
-          ? project.endingType === "open"
-            ? "This is only the beginning... the next chapter awaits."
-            : "Everything finally clicks into place."
-          : `Stay focused on the core beat: ${project.ideaPrompt.slice(0, 90)}.`;
+    const primaryDraft = buildCharacterDraftDialogueLine({
+      slug: leadSlug,
+      role: "lead",
+      beatRole: beatKind,
+      language: project.dialogueLanguage,
+      projectTitle: project.title,
+      ideaSnippet: project.ideaPrompt,
+      partnerOrLeadName: partnerName,
+    });
+    const primaryLine = primaryDraft.text;
 
-    const partnerLine =
-      partnerName && dur >= 5
-        ? isId
-          ? isClimax
-            ? `${leadName}, tunggu — aku baru sadar ada sudut pandang lain di sini!`
-            : `Setuju, ${leadName}. Ayo kita selesaikan bersama.`
-          : isClimax
-            ? `${leadName}, wait — I just realized there's another angle here!`
-            : `Agreed, ${leadName}. Let's move forward together.`
+    const partnerDraft =
+      partnerSlug && partnerName && dur >= 5
+        ? buildCharacterDraftDialogueLine({
+            slug: partnerSlug,
+            role: "partner",
+            beatRole: beatKind,
+            language: project.dialogueLanguage,
+            projectTitle: project.title,
+            ideaSnippet: project.ideaPrompt,
+            partnerOrLeadName: leadName,
+          })
         : null;
+    const partnerLine = partnerDraft?.text ?? null;
 
     const firstEnd = partnerLine
       ? Math.min(dur * 0.48, Math.max(1.8, dur / 2 - 0.3))
@@ -419,12 +420,12 @@ export function buildZeroCostDraftStoryTemplate(params: {
         text: primaryLine,
         startSec: 0.4,
         endSec: Math.round(firstEnd * 100) / 100,
-        emotion: isClimax ? "intense" : "focused",
+        emotion: primaryDraft.emotion,
         faceSafeZone: "bottom_safe",
       },
     ];
 
-    if (partnerSlug && partnerName && partnerLine) {
+    if (partnerSlug && partnerName && partnerLine && partnerDraft) {
       const pStart = Math.min(dur - 1.2, Math.round((firstEnd + 0.25) * 100) / 100);
       const pEnd = Math.min(dur - 0.25, Math.max(pStart + 0.8, dur * 0.92));
       dialogueLines.push({
@@ -434,31 +435,62 @@ export function buildZeroCostDraftStoryTemplate(params: {
         text: partnerLine,
         startSec: pStart,
         endSec: Math.round(pEnd * 100) / 100,
-        emotion: isClimax ? "surprised" : "warm",
+        emotion: partnerDraft.emotion,
         faceSafeZone: "bottom_safe",
       });
     }
 
+    const leadActing = isMascotSlug(leadSlug)
+      ? resolveCharacterActingDirection(leadSlug, {
+          beatRole: beatKind,
+          emotion: primaryDraft.emotion,
+          hasPartner: sceneSlugs.length > 1,
+          partnerNames: sceneSlugs
+            .filter((o) => o !== leadSlug)
+            .map(getCharacterDisplayName),
+          durationSeconds: dur,
+        })
+      : null;
+
     const characterAssignments: SceneCharacterAssignment[] = sceneSlugs.map(
-      (slug, sIdx) => ({
-        characterSlug: slug,
-        role:
-          presenterSlug === slug && isFirst
-            ? "presenter"
-            : sIdx === 0
-              ? "lead"
-              : "supporting",
-        actingNotes: isMascotSlug(slug)
-          ? `${getOfficialMascot(slug).name}: ${getOfficialMascot(slug).tagline.en}`
-          : `${getCharacterDisplayName(slug)}: expressive reaction matching ${beatRole}`,
-        interactionNotes:
-          sceneSlugs.length > 1
-            ? `Active dialogue & eye-line exchange with ${sceneSlugs
-                .filter((o) => o !== slug)
-                .map(getCharacterDisplayName)
-                .join(", ")}`
-            : "Focused solo character beat",
-      })
+      (slug, sIdx) => {
+        const otherNames = sceneSlugs
+          .filter((o) => o !== slug)
+          .map(getCharacterDisplayName);
+        const charEmotion =
+          slug === leadSlug
+            ? primaryDraft.emotion
+            : slug === partnerSlug && partnerDraft
+              ? partnerDraft.emotion
+              : isClimax
+                ? "intense"
+                : "focused";
+        const resolvedActing = isMascotSlug(slug)
+          ? resolveCharacterActingDirection(slug, {
+              beatRole: beatKind,
+              emotion: charEmotion,
+              hasPartner: otherNames.length > 0,
+              partnerNames: otherNames,
+              durationSeconds: dur,
+            })
+          : null;
+        return {
+          characterSlug: slug,
+          role:
+            presenterSlug === slug && isFirst
+              ? "presenter"
+              : sIdx === 0
+                ? "lead"
+                : "supporting",
+          actingNotes: resolvedActing
+            ? resolvedActing.actingNotes
+            : `${getCharacterDisplayName(slug)}: expressive reaction matching ${beatRole}`,
+          interactionNotes:
+            otherNames.length > 0
+              ? `Active dialogue & eye-line exchange with ${otherNames.join(", ")}`
+              : "Focused solo character beat",
+        };
+      }
     );
 
     const castSceneLabel = sceneSlugs.map(getCharacterDisplayName).join(" & ");
@@ -477,14 +509,21 @@ export function buildZeroCostDraftStoryTemplate(params: {
           ? "Medium over-the-shoulder two-shot with reactive camera drift"
           : "Dynamic dramatic pan with rim lighting highlight",
       actingDirection: {
-        expression: `${leadName} canonical aura (${leadAura})`,
-        posture:
-          sceneSlugs.length > 1
+        expression: leadActing
+          ? `${leadName}: ${leadActing.expression}`
+          : `${leadName} canonical aura (${leadAura})`,
+        posture: leadActing
+          ? sceneSlugs.length > 1
+            ? `${leadActing.posture}; ${castSceneLabel} in natural eye-line & reactive staging`
+            : `${leadActing.posture}; ${leadActing.gestures}`
+          : sceneSlugs.length > 1
             ? `${castSceneLabel} engaged in natural eye-line & reactive staging`
             : isFirst
               ? "Composed arrival"
               : "Active expressive gesture",
-        pacing: `${dur}s continuous cinematic anime beat`,
+        pacing: leadActing
+          ? leadActing.pacing
+          : `${dur}s continuous cinematic anime beat`,
       },
       dialogueLines,
       audioDirection: {
