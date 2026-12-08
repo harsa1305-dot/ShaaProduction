@@ -868,8 +868,8 @@ export function CreativeReviewClient({
                 onChange={(e) => setRevisionFeedback(e.target.value)}
                 placeholder={
                   isId
-                    ? "Contoh: Perkuat hook 4 detik pertama, tambah interaksi godaan Vara ke Neoz, percepat klimaks..."
-                    : "Example: Strengthen first 4s hook, add Vara teasing Neoz, tighten climax pacing..."
+                    ? "Contoh: Perkuat hook 4 detik pertama, tambah kekacauan lucu Yuji yang bikin Neoz kesal, percepat klimaks..."
+                    : "Example: Strengthen first 4s hook, add playful Yuji chaos that annoys Neoz, tighten climax pacing..."
                 }
                 className="w-full rounded-xl bg-[#090A0F] border border-white/12 px-3.5 py-2 text-white placeholder:text-gray-500"
               />

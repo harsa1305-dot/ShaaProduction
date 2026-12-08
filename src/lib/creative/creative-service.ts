@@ -237,7 +237,7 @@ export function buildCreativeStoryMessages(params: {
       ? "INFORMATIONAL MODE: Base factual claims ONLY on verified sources provided by the owner. NEVER fabricate URLs or unverified citations."
       : "ENTERTAINMENT MODE: Craft compelling hook, conflict, plot twist, emotional climax, and satisfying ending.",
     `ALL dialogue lines MUST be written strictly in ${params.project.dialogueLanguage === "id" ? "natural Indonesian (Bahasa Indonesia)" : "natural English"}.`,
-    "PERSONALITY & ACTING CONTINUITY: Keep every selected character's personality, speaking cadence, and physical acting tendencies unmistakably distinct and consistent across episodes, genres, and languages. Never flatten dialogue into interchangeable lines, and NEVER invent unapproved trauma, fears, backstory, or romance.",
+    "PERSONALITY & ACTING CONTINUITY (OWNER-APPROVED FINAL): Keep every selected character's personality, speaking cadence, and physical acting tendencies unmistakably distinct and consistent across every scene, episode, genre, and language. Never flatten dialogue into interchangeable lines. Keep all official mascot bonds strictly platonic friendship/teamwork — NEVER add romance, couple framing, flirting, romantic jealousy, love confessions, or romantic subtext, and NEVER invent unapproved trauma, fears, or backstory.",
     localizationRules,
   ].join("\n");
 
@@ -391,6 +391,7 @@ export function buildZeroCostDraftStoryTemplate(params: {
       projectTitle: project.title,
       ideaSnippet: project.ideaPrompt,
       partnerOrLeadName: partnerName,
+      partnerOrLeadSlug: partnerSlug,
     });
     const primaryLine = primaryDraft.text;
 
@@ -404,6 +405,7 @@ export function buildZeroCostDraftStoryTemplate(params: {
             projectTitle: project.title,
             ideaSnippet: project.ideaPrompt,
             partnerOrLeadName: leadName,
+            partnerOrLeadSlug: leadSlug,
           })
         : null;
     const partnerLine = partnerDraft?.text ?? null;
@@ -440,23 +442,22 @@ export function buildZeroCostDraftStoryTemplate(params: {
       });
     }
 
+    const leadPartnerSlugs = sceneSlugs.filter((o) => o !== leadSlug);
     const leadActing = isMascotSlug(leadSlug)
       ? resolveCharacterActingDirection(leadSlug, {
           beatRole: beatKind,
           emotion: primaryDraft.emotion,
-          hasPartner: sceneSlugs.length > 1,
-          partnerNames: sceneSlugs
-            .filter((o) => o !== leadSlug)
-            .map(getCharacterDisplayName),
+          hasPartner: leadPartnerSlugs.length > 0,
+          partnerNames: leadPartnerSlugs.map(getCharacterDisplayName),
+          partnerSlugs: leadPartnerSlugs,
           durationSeconds: dur,
         })
       : null;
 
     const characterAssignments: SceneCharacterAssignment[] = sceneSlugs.map(
       (slug, sIdx) => {
-        const otherNames = sceneSlugs
-          .filter((o) => o !== slug)
-          .map(getCharacterDisplayName);
+        const otherSlugs = sceneSlugs.filter((o) => o !== slug);
+        const otherNames = otherSlugs.map(getCharacterDisplayName);
         const charEmotion =
           slug === leadSlug
             ? primaryDraft.emotion
@@ -471,6 +472,7 @@ export function buildZeroCostDraftStoryTemplate(params: {
               emotion: charEmotion,
               hasPartner: otherNames.length > 0,
               partnerNames: otherNames,
+              partnerSlugs: otherSlugs,
               durationSeconds: dur,
             })
           : null;

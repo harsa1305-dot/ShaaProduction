@@ -201,6 +201,8 @@ export interface CharacterPersonalityBibleEntry {
     tenseReaction: string;
     warmReaction: string;
     surprisedReaction: string;
+    annoyedReaction?: string;
+    playfulChaosReaction?: string;
   };
 }
 
@@ -209,13 +211,44 @@ export interface RelationshipDynamicSpec {
   participants: readonly MascotSlug[];
   label: string;
   provenance: CanonFieldProvenance;
+  relationshipType: "platonic_friends_and_teammates";
   romanticRelationshipApproved: false;
+  flirtingAllowed: false;
+  romanticSubtextAllowed: false;
   unapprovedBackstoryAllowed: false;
   summaryEn: string;
   summaryId: string;
   interactionGuidelines: readonly string[];
   priorCanonNote?: string;
 }
+
+/**
+ * Immutable record of the studio owner's FINAL Personality Bible decisions.
+ * Supersedes prior proposed revisions for these 4 aspects — do NOT re-ask approval.
+ * Visual designs and pending v2 visual reference candidates are strictly NOT changed.
+ */
+export const FINAL_OWNER_PERSONALITY_DIRECTIVES = {
+  status: "OWNER-APPROVED — FINAL" as const,
+  reapprovalRequired: false as const,
+  decisions: {
+    neoz: "KEEP" as const,
+    vara: "SOFTEN" as const,
+    yuji: "CHAOS" as const,
+    neozVaraRelationship: "NO_ROMANCE" as const,
+  },
+  rules: {
+    neoz: "Cold, mysterious, sharp-tongued (judes), easily annoyed (mudah kesal), flat/sharp/curt responses, secretly deeply caring shown primarily through actions; naturally exasperated by Yuji's chaos.",
+    vara: "Warm, elegant, mature, wise, cheerful, and friendly; teasing Neoz is softened to rare light humor only (never dominant, never frequently mocking or provoking).",
+    yuji: "Energetic, mischievous (usil), cheerful, playful, spontaneous catalyst of entertaining, scene-grounded chaos with friendly (non-malicious) intent; lively physical presence rather than nonstop chatter/laughter.",
+    neozVaraRelationship:
+      "Strictly platonic friends and teammates. ZERO couple status, ZERO romantic attraction, ZERO flirting, ZERO romantic subtext, ZERO romantic jealousy, and ZERO love confessions.",
+  },
+  visualBoundary: {
+    visualDesignsChanged: false as const,
+    v1VisualCanonPreserved: true as const,
+    v2VisualCandidatesApproved: false as const,
+  },
+} as const;
 
 const VERIFIED_PRESET_SET = new Set<string>(
   KIOSAPI_ID_INDONESIAN_VOICE_PRESETS.map((p) => p.id)
@@ -577,9 +610,9 @@ export const CHARACTER_IDENTITY_BIBLE: Record<MascotSlug, CharacterIdentityBible
     distinguishing_features:
       "Sharp stoic jawline, calm observant gaze, tall lean athletic anime silhouette (v2 candidate red neck tattoos & left under-eye cross mark pending owner approval).",
     personality:
-      "The Cold Rebel — quiet, composed, assertive, courageous, observant, analytical, fiercely loyal in action rather than words.",
+      "The Cold Rebel (KEEP — Final): cold, mysterious, sharp-tongued (judes), easily annoyed, yet secretly deeply caring toward friends through actions rather than words.",
     speaking_personality:
-      "Terse, economical, direct phrasing; low measured cadence; dry understated understatement; rarely wastes words or raises voice unnecessarily.",
+      "Flat, sharp, curt, economical phrasing; low measured cadence with dry bluntness or terse exasperated snaps when annoyed; never overly friendly or chatty.",
     voice_reference_asset: NEOZ_VOICE_CANDIDATE_ASSET,
     voice_provider: "kiosapi_id",
     voice_model: "minimax/speech-2.8-turbo",
@@ -612,9 +645,9 @@ export const CHARACTER_IDENTITY_BIBLE: Record<MascotSlug, CharacterIdentityBible
     distinguishing_features:
       "Graceful poised silhouette, expressive luminous eyes, soft pink ribbon/accent motif in v1 canon (v2 candidate image blocked due to watermark & prompt mismatch).",
     personality:
-      "The Gentle Heart — calm, warm, elegant, patient, empathetic, diplomatic, emotionally grounded, quietly assertive when protecting others or principles.",
+      "The Gentle Heart (SOFTEN — Final): warm, elegant, mature, wise, with a cheerful and friendly side; balanced, supportive, and natural (teasing reduced to rare light humor only, never dominant).",
     speaking_personality:
-      "Unhurried, soothing, articulate, empathetic phrasing; reassuring melodic flow that clarifies tension without harshness.",
+      "Unhurried, soothing, articulate, warm, and encouraging phrasing; natural friendly poise with occasional light humor rather than frequent teasing.",
     voice_reference_asset: VARA_VOICE_ACTIVE_ASSET,
     voice_provider: "kiosapi_id",
     voice_model: "minimax/speech-2.8-turbo",
@@ -647,9 +680,9 @@ export const CHARACTER_IDENTITY_BIBLE: Record<MascotSlug, CharacterIdentityBible
     distinguishing_features:
       "Agile youthful posture, dynamic spiky hair silhouette, lively readable body language (v2 candidate sheet contains bottom-left 'free brushes' + QR overlay requiring replacement).",
     personality:
-      "The Energetic Friend — friendly, youthful, energetic, expressive, playful, humorous, encouraging, capable of turning genuinely serious when stakes matter.",
+      "The Energetic Friend (CHAOS — Final): energetic, mischievous (usil), cheerful, playful, spontaneous source of entertaining, scene-grounded chaos with friendly, non-malicious intent.",
     speaking_personality:
-      "Conversational, upbeat, rhythmic, bright phrasing with playful emphasis and warm camaraderie; drops jokes immediately in earnest high-stakes beats.",
+      "Lively, playful, spontaneous, upbeat phrasing packed with quick jokes and active energy (not mindless nonstop chatter); turns genuinely earnest in high-stakes beats.",
     voice_reference_asset: YUJI_VOICE_CANDIDATE_ASSET,
     voice_provider: "kiosapi_id",
     voice_model: "minimax/speech-2.8-turbo",
@@ -731,28 +764,33 @@ export const CHARACTER_PERSONALITY_BIBLE: Record<
     fields: {
       corePersonality: {
         status: "owner_approved",
-        summary: "Cold, composed, quiet rebel who is secretly deeply protective and loyal.",
+        summary:
+          "Cold, mysterious, sharp-tongued (judes), and easily annoyed, yet secretly deeply caring toward friends.",
         details: [
-          "Projects calm authority and guarded composure under pressure.",
-          "Expresses care through protective actions rather than sentimental speeches.",
+          "OWNER-APPROVED FINAL (NEOZ — KEEP): Retains classic cold, mysterious, blunt, and easily irritated persona.",
+          "Shows care primarily through reliable protective actions rather than warm speeches.",
+          "Must NEVER be softened into an overly friendly, overly expressive, or constantly smiling character.",
         ],
       },
       dominantTraits: {
         status: "owner_approved",
-        summary: "Quiet, composed, assertive, observant, analytical, secretly caring.",
-        details: ["Cool & aloof exterior", "Observant strategist", "Courageous under risk", "Protective of allies"],
+        summary:
+          "Cold, mysterious, sharp-tongued (judes), easily annoyed (mudah kesal), flat/sharp/curt responses, secretly caring through actions.",
+        details: [
+          "Cool, aloof, and guarded exterior",
+          "Flat, sharp, or curt reactions under annoyance",
+          "Sharp observant awareness",
+          "Secretly protective of teammates through action",
+        ],
       },
       secondaryTraits: {
-        status: "proposed_pending_approval",
-        summary: "Dry bluntness, low patience for recklessness, reluctant warmth.",
+        status: "owner_approved",
+        summary:
+          "Natural low patience for reckless antics, audible exasperated sighs, blunt deadpan pragmatism, reluctant quiet loyalty.",
         details: [
-          "May sound blunt or curt when urgency rises.",
-          "Noticeably softens posture in quiet moments with trusted teammates.",
+          "OWNER-APPROVED FINAL (NEOZ — KEEP): Naturally displays irritation and curt exasperation when chaotic antics disrupt plans.",
+          "Steps in quietly to fix problems or shield teammates without asking for thanks.",
         ],
-        priorCanonDiff:
-          "Prior v1 `OFFICIAL_MASCOTS.neoz` included 'judes / mudah kesal' (sharp-tongued / easily annoyed), whereas the new baseline emphasizes quiet, composed analytical control. Confirm whether Neoz should stay mostly stoic or retain frequent visible irritation.",
-        reviewQuestion:
-          "Pertahankan sifat 'judes / mudah kesal' dari v1 (terutama ke Yuji), atau perhalus menjadi dingin-tenang yang jarang terpancing?",
       },
       motivations: {
         status: "needs_owner_approval",
@@ -797,14 +835,15 @@ export const CHARACTER_PERSONALITY_BIBLE: Record<
         reviewQuestion: "Adakah ketakutan atau kekhawatiran spesifik Neoz yang ingin ditambahkan?",
       },
       emotionalResponses: {
-        status: "proposed_pending_approval",
-        summary: "Restrained exterior; emotions surface through micro-expressions, sighs, and tense stillness.",
+        status: "owner_approved",
+        summary:
+          "Flat, sharp, or curt exterior; irritation surfaces quickly as exasperated sighs, narrowed glares, and terse snaps, while care surfaces through protective action.",
         details: [
-          "Anger: colder, quieter, sharper gaze before ever raising voice.",
-          "Worry: checks surroundings, steps between danger and allies, issues terse instructions.",
-          "Amusement: brief understated smirk or quiet scoff.",
+          "Annoyance: furrowed brow, sharp sidelong glare, blunt curt remark or exasperated sigh (especially toward chaotic antics).",
+          "Anger: colder, sharper gaze and clipped authoritative warning.",
+          "Worry/Care: silently steps between danger and friends, checks exits, issues blunt protective orders instead of sweet words.",
+          "Amusement: brief understated scoff or barely visible smirk.",
         ],
-        reviewQuestion: "Konfirmasi pola respons emosi Neoz yang cenderung tertahan dan minim ledakan.",
       },
       decisionMakingStyle: {
         status: "proposed_pending_approval",
@@ -817,10 +856,10 @@ export const CHARACTER_PERSONALITY_BIBLE: Record<
       },
       communicationStyle: {
         status: "owner_approved",
-        summary: "Direct, concise, low-fluff, calm, firm.",
+        summary: "Flat, sharp, curt (datar, tajam, ketus), direct, concise, low-fluff.",
         details: [
-          "Prefers short declarative sentences and crisp imperatives.",
-          "Lets silence do part of the work.",
+          "Prefers short declarative lines, blunt retorts, and crisp imperatives.",
+          "Avoids overly warm pleasantries or chatty small talk.",
         ],
       },
       senseOfHumor: {
@@ -841,67 +880,69 @@ export const CHARACTER_PERSONALITY_BIBLE: Record<
         reviewQuestion: "Konfirmasi gaya Neoz menghadapi konflik internal maupun eksternal.",
       },
       relationshipBehavior: {
-        status: "proposed_pending_approval",
-        summary: "Non-romantic, fiercely loyal teammate dynamic (no unapproved romance or shared history).",
+        status: "owner_approved",
+        summary:
+          "Strictly platonic, loyal friend and teammate dynamic — ZERO romance, ZERO flirting, ZERO romantic subtext.",
         details: [
-          "Values trust built through reliability.",
-          "Respects Vara's calm insight; keeps watch over Yuji's impulsive leaps.",
+          "OWNER-APPROVED FINAL (NO ROMANCE): Purely platonic teammate/friend bond with every group member.",
+          "Natural blunt irritation toward chaotic friends while secretly keeping everyone safe through actions.",
         ],
-        reviewQuestion: "Konfirmasi batas relasi Neoz tetap murni rekan/tim tanpa romansa kecuali diminta owner.",
       },
       speakingPatterns: {
         status: "owner_approved",
-        summary: "Short, grounded, decisive lines; natural Indonesian without slangy hyper-excitement.",
+        summary: "Short, flat, sharp, or curt lines; natural blunt Indonesian/English showing reluctant care through action.",
         details: [
-          "ID cues: 'Jangan gegabah.', 'Lihat polanya dulu.', 'Cukup. Kita bergerak sekarang.'",
-          "EN cues: 'Stay sharp.', 'Watch the angle.', 'Enough talk. Move.'",
-          "Avoids excessive exclamation marks, bubbly filler, or overly flowery speeches.",
+          "ID cues: 'Berisik. Jangan gegabah.', 'Tch, sudah kubilang jangan disentuh.', 'Mundur. Biar aku yang urus.'",
+          "EN cues: 'Quiet. Do not make this worse.', 'Tch, I told you not to touch that.', 'Step back. I will handle it.'",
+          "Never becomes overly friendly, bubbly, sentimental, or flirtatious.",
         ],
       },
       physicalActingTendencies: {
         status: "owner_approved",
-        summary: "Minimal efficient gestures, upright guarded stance, piercing steady eye contact, slow deliberate turns.",
+        summary: "Minimal sharp gestures, upright guarded stance, flat/piercing eye contact, subtle annoyed brow furrow, deliberate turns.",
         details: [
-          "Subtle brow furrow, sidelong glance, jaw tighten instead of exaggerated flailing.",
-          "Arms relaxed near pockets/jacket or crossed defensively when observing.",
-          "Deliberate grounded footwork and calm breathing rhythm.",
+          "Flat deadpan stare, sharp sidelong glare, temple rub or slow exasperated exhale when annoyed.",
+          "Arms crossed defensively or hands in pockets while keeping watchful eyes on surroundings.",
+          "Protective physical blocking/stepping ahead without dramatic verbal speeches.",
         ],
       },
       emotionalExpression: {
         status: "owner_approved",
-        summary: "Subtle, controlled, high-restraint anime acting (micro-expressions carry weight).",
+        summary: "High-restraint, flat-to-sharp anime acting — irritation reads via brow/glare/sigh, care reads via action.",
         details: [
-          "Rare genuine smile or softened gaze carries major dramatic impact.",
+          "Avoids wide grins or overly expressive flamboyant reactions; rare softened glance holds weight.",
         ],
       },
       characterDevelopmentBoundaries: {
         status: "owner_approved",
-        summary: "Gradual trust/warmth growth allowed; NEVER flip Neoz into loud goofball or cruel villain.",
+        summary:
+          "Gradual trust growth allowed; NEVER turn Neoz overly friendly, overly expressive, romantic, goofy, or cruel.",
         details: [
-          "Core identity remains immutable during ordinary AI script generation.",
+          "Core cold, mysterious, sharp-tongued, easily-annoyed, secretly-caring identity is OWNER-APPROVED FINAL.",
           "Cannot be redefined inside `newCharacters`.",
         ],
       },
     },
     speakingStyle: {
-      id: "Singkat, lugas, dingin, tenang, analitis, minim basa-basi, tegas saat melindungi.",
-      en: "Terse, direct, cool-headed, analytical, economical phrasing, firm when protective.",
+      id: "Datar, tajam, ketus, dingin, singkat, mudah kesal saat direpotkan, minim basa-basi, peduli lewat tindakan nyata.",
+      en: "Flat, sharp, curt, cold, terse, easily annoyed by recklessness, economical phrasing, shows care through action rather than words.",
       avoid: [
-        "Excessive exclamation marks or bubbly slang",
-        "Overly long sentimental monologues",
+        "Overly friendly warmth or excessive bubbly cheerfulness",
+        "Flirting, romantic subtext, or overly sentimental monologues",
         "Goofy slapstick catchphrases or hyperactive banter",
       ],
     },
     actingProfile: {
-      baselineExpression: "Stoic calm face, narrow observant eyes, relaxed guarded brow",
-      baselinePosture: "Tall grounded stance, shoulders steady, hands poised or tucked calmly",
-      gestureStyle: "Minimal, sharp, purposeful gestures (slight chin tilt, brief hand stop)",
-      eyeContactStyle: "Steady penetrating gaze or sharp sidelong glance",
-      movementPacing: "Slow, deliberate, controlled weight transfer",
+      baselineExpression: "Flat stoic expression, narrow sharp observant eyes, cool guarded brow",
+      baselinePosture: "Tall grounded stance, shoulders steady, arms crossed or hands tucked calmly",
+      gestureStyle: "Minimal, sharp, clipped gestures (slight chin tilt, curt hand wave-off, brief stop signal)",
+      eyeContactStyle: "Steady flat gaze or sharp sidelong glare",
+      movementPacing: "Slow, deliberate, restrained motion with decisive protective steps",
       subtletyLevel: "high_restraint",
-      tenseReaction: "Eyes narrow slightly, jaw sets, subtle forward lean into protective readiness",
-      warmReaction: "Brief barely-there smirk, eyes soften for a beat before glancing away",
+      tenseReaction: "Eyes narrow sharply, jaw sets, steps quietly forward into protective blocking stance",
+      warmReaction: "Very brief understated glance away and subtle relaxed shoulder (care shown via action, not big smiles)",
       surprisedReaction: "Split-second pupil contraction and halted step without exaggerated panic",
+      annoyedReaction: "Sharp furrowed brow, flat deadpan glare, slow exasperated sigh and tense jaw",
     },
   },
   vara: {
@@ -913,28 +954,31 @@ export const CHARACTER_PERSONALITY_BIBLE: Record<
     fields: {
       corePersonality: {
         status: "owner_approved",
-        summary: "Calm, warm, elegant, patient, empathetic, diplomatic anchor who can be firmly assertive when needed.",
+        summary:
+          "Warm, elegant, mature, wise, cheerful, and friendly anchor — balanced, natural, and supportive.",
         details: [
-          "Brings emotional clarity, grace, and steadying warmth to tense scenes.",
-          "Gentleness comes from maturity and strength, never passivity or weakness.",
+          "OWNER-APPROVED FINAL (VARA — SOFTEN): Softened teasing intensity while fully preserving her warm, elegant, mature, wise, cheerful, and approachable identity.",
+          "Prioritizes natural, supportive, pleasant teammate interactions over poking or provoking others.",
         ],
       },
       dominantTraits: {
         status: "owner_approved",
-        summary: "Calm, warm, elegant, patient, empathetic, diplomatic, wise.",
-        details: ["Graceful composure", "High emotional perception", "Steady moral anchor", "Firm when boundaries matter"],
+        summary: "Warm, elegant, mature, wise, cheerful, friendly, supportive, balanced.",
+        details: [
+          "Graceful, balanced composure",
+          "Cheerful and welcoming warmth",
+          "Mature, wise emotional perception",
+          "Supportive and firm when boundaries matter",
+        ],
       },
       secondaryTraits: {
-        status: "proposed_pending_approval",
-        summary: "Quiet wit, encouraging diplomacy, optional light teasing of Neoz (pending confirmation).",
+        status: "owner_approved",
+        summary:
+          "Gentle quiet wit, encouraging diplomacy, and only rare light humor/teasing (never a dominant trait).",
         details: [
-          "Notices unspoken feelings beneath blunt words.",
-          "Uses calm humor to defuse rising friction.",
+          "OWNER-APPROVED FINAL (VARA — SOFTEN): Occasional light humor or gentle teasing is permitted sparingly, but NEVER dominates her personality or repeatedly provokes teammates.",
+          "Softening balances her tone naturally without erasing her bright, friendly charm.",
         ],
-        priorCanonDiff:
-          "Prior v1 `OFFICIAL_MASCOTS.vara` included 'suka menggoda Neoz' (loves teasing Neoz), whereas the new baseline highlights gentle, patient, diplomatic poise. Confirm whether subtle playful teasing of Neoz remains approved.",
-        reviewQuestion:
-          "Apakah kebiasaan Vara 'menggoda Neoz secara halus' dari v1 tetap dipertahankan atau diperlembut?",
       },
       motivations: {
         status: "needs_owner_approval",
@@ -1004,12 +1048,12 @@ export const CHARACTER_PERSONALITY_BIBLE: Record<
         ],
       },
       senseOfHumor: {
-        status: "proposed_pending_approval",
-        summary: "Light, gentle wit, affectionate observation, polite smile-inducing remarks.",
+        status: "owner_approved",
+        summary:
+          "Warm, cheerful, gentle wit with occasional light teasing only — NEVER frequent mocking, provoking, or baiting.",
         details: [
-          "Never cruel, mocking, or loud.",
+          "OWNER-APPROVED FINAL (VARA — SOFTEN): Keeps humor pleasant, supportive, and natural rather than pestering teammates.",
         ],
-        reviewQuestion: "Setuju humor Vara berupa wit halus yang hangat?",
       },
       conflictBehavior: {
         status: "proposed_pending_approval",
@@ -1020,53 +1064,56 @@ export const CHARACTER_PERSONALITY_BIBLE: Record<
         reviewQuestion: "Konfirmasi pendekatan konflik Vara.",
       },
       relationshipBehavior: {
-        status: "proposed_pending_approval",
-        summary: "Warm, supportive mentor-peer presence (no unapproved romance or backstory).",
+        status: "owner_approved",
+        summary:
+          "Strictly platonic, warm, supportive friendship and teamwork — ZERO romance, ZERO flirting, ZERO romantic subtext.",
         details: [
-          "Understands Neoz's protective intent beneath his reserve; nurtures and channels Yuji's optimism.",
+          "OWNER-APPROVED FINAL (NO ROMANCE + SOFTEN): Warm care and friendly camaraderie never carry romantic intent, couple framing, jealousy, or confessions.",
+          "Encourages teammates naturally without constantly teasing or provoking emotions.",
         ],
-        reviewQuestion: "Konfirmasi batas relasi Vara tetap non-romantis kecuali diarahkan owner.",
       },
       speakingPatterns: {
         status: "owner_approved",
-        summary: "Smooth, graceful, clear sentences with welcoming cadence and empathetic framing.",
+        summary: "Smooth, warm, cheerful, graceful sentences that feel natural and supportive rather than constantly teasing.",
         details: [
-          "ID cues: 'Tenang dulu, kita lihat pelan-pelan ya.', 'Mari kita pahami dari dua sisi.', 'Percaya padaku, kita bisa melewatinya bersama.'",
-          "EN cues: 'Take a breath—let us look closer.', 'There is still a calmer way through this.', 'Trust the moment; we will handle it together.'",
-          "Avoids harsh aggressive bark or hyperactive chaotic chatter.",
+          "ID cues: 'Tenang dulu, kita lihat pelan-pelan ya.', 'Ayo kita atur bareng biar lebih rapi.', 'Bagus kok—sekarang kita lanjut langkah berikutnya.'",
+          "EN cues: 'Easy now—let us look at this steadily.', 'Let us sort it out together so nothing slips.', 'Nice work—ready for the next step?'",
+          "Avoids frequent teasing/baiting, harsh barking, or flirting/romantic subtext.",
         ],
       },
       physicalActingTendencies: {
         status: "owner_approved",
-        summary: "Fluid poised posture, gentle open-palm gestures, warm attentive eye contact, calm graceful pacing.",
+        summary: "Fluid poised posture, gentle open-palm gestures, warm friendly eye contact, calm graceful pacing.",
         details: [
-          "Soft head tilt when listening attentively; composed hand placement near chest or side.",
+          "Soft head tilt and bright reassuring smile when listening; natural pleasant demeanor without smug mocking grins.",
           "Smooth unhurried turns and balanced silhouette.",
         ],
       },
       emotionalExpression: {
         status: "owner_approved",
-        summary: "Expressive yet refined warmth — reassuring eyes and dignified micro-gestures.",
+        summary: "Balanced, warm, cheerful yet refined expression — supportive eyes and dignified micro-gestures.",
         details: [
-          "Communicates empathy immediately even in quiet reaction shots.",
+          "Communicates genuine friendliness and calm wisdom clearly without romantic framing.",
         ],
       },
       characterDevelopmentBoundaries: {
         status: "owner_approved",
-        summary: "May show deeper resolve or quiet vulnerability over time; NEVER flip into aggressive bully or helpless damsel.",
+        summary:
+          "Softened & balanced (never erasing her charm); NEVER revert to relentless teasing, romantic subtext, bullying, or helpless passivity.",
         details: [
-          "Core identity remains immutable during ordinary AI script generation.",
+          "VARA — SOFTEN & NO ROMANCE are OWNER-APPROVED FINAL.",
           "Cannot be redefined inside `newCharacters`.",
         ],
       },
     },
     speakingStyle: {
-      id: "Hangat, lembut, tenang, elegan, jelas, diplomatis, menenangkan namun tetap tegas saat diperlukan.",
-      en: "Warm, gentle, poised, articulate, soothing, diplomatic, quietly assertive when needed.",
+      id: "Hangat, lembut, elegan, dewasa, ceria, ramah, suportif, dan seimbang (godaan ringan hanya sesekali, tidak dominan).",
+      en: "Warm, gentle, elegant, mature, cheerful, friendly, and supportive (occasional light humor only—never constant teasing).",
       avoid: [
+        "Frequent teasing, mocking, or provoking teammates' tempers",
+        "Flirting, romantic subtext, or couple-style banter",
         "Curt cold dismissal or blunt icy rejection",
         "Loud reckless shouting or slapstick panic",
-        "Overly stiff robotic legalese",
       ],
     },
     actingProfile: {
@@ -1090,27 +1137,33 @@ export const CHARACTER_PERSONALITY_BIBLE: Record<
     fields: {
       corePersonality: {
         status: "owner_approved",
-        summary: "Friendly, youthful, energetic, expressive, playful, humorous ally who turns genuinely sincere when stakes get serious.",
+        summary:
+          "Energetic, mischievous (usil), cheerful, playful, and spontaneous catalyst of entertaining chaos with friendly, non-malicious intent.",
         details: [
-          "Brings spark, approachability, and momentum to every group scene.",
-          "Heartfelt loyalty underneath the playful energy.",
+          "OWNER-APPROVED FINAL (YUJI — CHAOS): Retains and strengthens his identity as the lively, funny, unexpected spark of friendly chaos.",
+          "Always acts with friendly intent — NEVER malicious, cruel, or pointlessly destructive.",
+          "Chaos must stay plausible and grounded inside the scene context; turns earnest when real stakes rise.",
         ],
       },
       dominantTraits: {
         status: "owner_approved",
-        summary: "Friendly, youthful, energetic, expressive, playful, humorous, encouraging.",
-        details: ["Infectious optimism", "Quick lively wit", "Warm camaraderie", "Capable of earnest focus"],
+        summary:
+          "Energetic, mischievous (usil), cheerful, playful, spontaneous, joke-loving, friendly-hearted chaos catalyst.",
+        details: [
+          "Playful mischievous impulse with warm intent",
+          "Triggers funny or unexpected story-grounded situations",
+          "Physically lively, active, hands-on presence",
+          "Sincere loyalty underneath the antics",
+        ],
       },
       secondaryTraits: {
-        status: "proposed_pending_approval",
-        summary: "Spontaneous curiosity, occasional impulsive leaps, unexpected intuition.",
+        status: "owner_approved",
+        summary:
+          "Scene-grounded spontaneous improviser who naturally tests teammates' patience with playful surprises without ever turning mean.",
         details: [
-          "Spots creative or overlooked angles precisely because he thinks outside rigid boxes.",
+          "OWNER-APPROVED FINAL (YUJI — CHAOS): Feels alive through purposeful physical antics and clever comedic beats — NOT nonstop talking or constant empty laughter.",
+          "Unintentionally sparks funny detours that often reveal useful clues or momentum.",
         ],
-        priorCanonDiff:
-          "Prior v1 `OFFICIAL_MASCOTS.yuji` emphasized 'usil / sering membuat kekacauan' (mischievous chaos-maker), whereas the new baseline highlights friendly, smooth-talking, encouraging energy capable of turning serious. Confirm preferred mischief/chaos level.",
-        reviewQuestion:
-          "Seberapa kuat porsi 'usil / biang kekacauan' dari v1 untuk Yuji dibanding versi 'sahabat ceria & suportif'?",
       },
       motivations: {
         status: "needs_owner_approval",
@@ -1179,12 +1232,12 @@ export const CHARACTER_PERSONALITY_BIBLE: Record<
         ],
       },
       senseOfHumor: {
-        status: "proposed_pending_approval",
-        summary: "Playful banter, quick witty riffs, light self-aware exaggeration, friendly teasing.",
+        status: "owner_approved",
+        summary:
+          "Mischievous jokes, playful pranks, spontaneous situational comedy, and cheeky timing — strictly friendly and never cruel or harmful.",
         details: [
-          "Always warm-hearted — breaks tension without hurting allies.",
+          "OWNER-APPROVED FINAL (YUJI — CHAOS): Comedy comes from lively, scene-grounded actions and sharp timing, not repetitive nonstop giggling.",
         ],
-        reviewQuestion: "Setuju gaya humor Yuji bersifat ramah, cepat, dan cair?",
       },
       conflictBehavior: {
         status: "proposed_pending_approval",
@@ -1195,65 +1248,70 @@ export const CHARACTER_PERSONALITY_BIBLE: Record<
         reviewQuestion: "Konfirmasi cara Yuji menangani konflik.",
       },
       relationshipBehavior: {
-        status: "proposed_pending_approval",
-        summary: "Open, loyal, energizing friend dynamic (no unapproved romance or backstory).",
+        status: "owner_approved",
+        summary:
+          "Open, loyal, playful friend whose spontaneous antics naturally provoke exasperation from serious teammates while staying well-intentioned.",
         details: [
-          "Playfully bounces off Neoz's stoicism; appreciates Vara's encouragement and guidance.",
+          "OWNER-APPROVED FINAL (YUJI — CHAOS): Strictly platonic friendship energy; lifts group momentum through lively humor and surprises.",
         ],
-        reviewQuestion: "Konfirmasi batas relasi Yuji tetap murni persahabatan/tim.",
       },
       speakingPatterns: {
         status: "owner_approved",
-        summary: "Upbeat, smooth, lively conversational Indonesian/English with punchy comedic lift; concise & earnest in climax.",
+        summary:
+          "Upbeat, cheeky, spontaneous conversational lines with crisp comedic timing (active, not nonstop babbling); earnestly focused in climax.",
         details: [
-          "ID cues: 'Eh, tunggu dulu—lihat ini!', 'Serius nih? Ini bakal seru banget!', 'Oke, kali ini aku serius—aku di belakang kalian.'",
-          "EN cues: 'Wait a second—check this out!', 'Alright, now things are getting fun!', 'Jokes aside—I have got your back.'",
-          "Avoids monotone gloom or overly formal stiff lecturing.",
+          "ID cues: 'Ups—aku cuma pencet sekali, kok langsung nyala?!', 'Tenang, ini namanya improvisasi!', 'Oke, kali ini aku serius—aku bantu di depan!'",
+          "EN cues: 'Oops—I only tapped it once, why did it light up?!', 'Relax, call it spontaneous strategy!', 'Alright, jokes aside—I have got your back!'",
+          "Expresses chaos via actions + punchy lines rather than endless nonstop talking or laughing.",
         ],
       },
       physicalActingTendencies: {
         status: "owner_approved",
-        summary: "Dynamic agile stance, expressive hand gestures, lively eyebrow/shoulder motion, energetic tempo.",
+        summary:
+          "Agile, restless, hands-on mischievous motion — poking props, leaning forward curiously, snappy double-takes, rhythmic physical comedy.",
         details: [
-          "Leans in enthusiastically when pointing out discoveries; rhythmic shifts in weight.",
-          "Drops animation energy cleanly into steady grounded focus during serious scenes.",
+          "Feels vividly alive through active physical curiosity and expressive body language (not standing still rambling).",
+          "Drops playful energy cleanly into steady grounded focus during serious climax scenes.",
         ],
       },
       emotionalExpression: {
         status: "owner_approved",
-        summary: "High-expressiveness readable acting (with authentic switch to grounded sincerity at stakes).",
+        summary: "High-expressiveness active physical acting — cheeky grin, sheepish oops-face, and sharp switch to sincere grit.",
         details: [
-          "Note on v2 reference review: silver-hair visual sheet has a calmer default face — animate eyes/mouth/hands deliberately to preserve Yuji's energetic personality if v2 is approved.",
+          "Note on v2 reference review: silver-hair visual sheet remains unapproved/pending; preserve Yuji's lively readable motion in animation cues.",
         ],
       },
       characterDevelopmentBoundaries: {
         status: "owner_approved",
-        summary: "Can mature and show serious grit; NEVER reduce him to brainless comic nuisance or cynical edgelord.",
+        summary:
+          "Chaos MUST stay friendly, story-grounded, and non-malicious; NEVER turn Yuji cruel/harmful, dull/passive, or an empty nonstop chatterbox.",
         details: [
-          "Core identity remains immutable during ordinary AI script generation.",
+          "YUJI — CHAOS is OWNER-APPROVED FINAL.",
           "Cannot be redefined inside `newCharacters`.",
         ],
       },
     },
     speakingStyle: {
-      id: "Ceria, ramah, lincah, cair, ekspresif, penuh semangat dan humor hangat; bisa serius dan tulus saat genting.",
-      en: "Friendly, upbeat, smooth, lively, expressive, warm playful humor; earnestly serious when stakes rise.",
+      id: "Energik, usil, ceria, playful, spontan, suka bercanda & memicu kejutan lucu yang masuk akal dengan niat bersahabat (bukan cerewet/tertawa nonstop); bisa serius saat genting.",
+      en: "Energetic, mischievous, cheerful, playful, spontaneous catalyst of plausible funny surprises with friendly intent (active timing, not nonstop chatter/laughter); earnest when stakes rise.",
       avoid: [
+        "Malicious, cruel, or genuinely harmful pranks",
+        "Empty nonstop talking or constant meaningless laughter",
+        "Absurd chaos disconnected from the scene logic",
         "Cold detached monotone or distant brooding",
-        "Stiff overly formal speech",
-        "Cruel sarcasm or cynical apathy",
       ],
     },
     actingProfile: {
-      baselineExpression: "Bright engaged eyes, friendly confident grin, lively expressive brows",
-      baselinePosture: "Agile relaxed stance, slight forward energy, dynamic weight shift",
-      gestureStyle: "Expressive open gestures (pointing, upbeat shoulder shrug, quick animated beat hands)",
-      eyeContactStyle: "Eager animated eye-line darting between discovery and teammates",
-      movementPacing: "Brisk, buoyant, snappy reaction timing",
+      baselineExpression: "Bright curious eyes, cheeky playful grin, lively expressive brows",
+      baselinePosture: "Agile spring-loaded stance, leaning curiously toward props or action",
+      gestureStyle: "Active hands-on gestures (tapping/inspecting objects, snappy pointing, playful shrug, quick comedic take)",
+      eyeContactStyle: "Lively darting eye-line bouncing between tempting discoveries and teammates' reactions",
+      movementPacing: "Brisk, buoyant, spontaneous physical timing with dynamic beats",
       subtletyLevel: "high_expressiveness",
       tenseReaction: "Playful grin drops immediately, brows pull firm, leans forward locked on the goal",
-      warmReaction: "Wide encouraging grin, upbeat nod or friendly open-hand wave",
-      surprisedReaction: "Wide alert eyes, expressive leaning beat-take with raised hand before reacting fast",
+      warmReaction: "Wide genuine grin, upbeat thumbs-up or friendly shoulder-level wave",
+      surprisedReaction: "Wide alert eyes, snappy comedic recoil/double-take before jumping back into motion",
+      playfulChaosReaction: "Cheeky half-guilty grin, hands raised after an impulsive move, darting glance to check reaction",
     },
   },
 };
@@ -1270,65 +1328,79 @@ export const CHARACTER_RELATIONSHIP_DYNAMICS: Record<
     key: "neoz_vara",
     participants: ["neoz", "vara"],
     label: "Neoz & Vara",
-    provenance: "proposed_pending_approval",
+    provenance: "owner_approved",
+    relationshipType: "platonic_friends_and_teammates",
     romanticRelationshipApproved: false,
+    flirtingAllowed: false,
+    romanticSubtextAllowed: false,
     unapprovedBackstoryAllowed: false,
     summaryEn:
-      "Neoz & Vara (team/mutual respect — non-romantic): Neoz brings cool analytical restraint and quiet protectiveness; Vara balances him with calm warmth, perceptive empathy, and diplomatic clarity that softens his guarded stance.",
+      "Neoz & Vara (OWNER-APPROVED FINAL — STRICTLY PLATONIC FRIENDS & TEAMMATES, NO ROMANCE): Zero couple status, zero romantic attraction, zero flirting, zero jealousy, zero confessions, zero romantic subtext. Neoz stays cold, blunt, and quietly protective through actions; Vara brings warm, mature, cheerful, balanced support (rare light humor only — NOT frequent teasing or provoking Neoz).",
     summaryId:
-      "Neoz & Vara (rekan saling menghargai — non-romantis): Neoz membawa ketenangan analitis dan sikap protektif; Vara menyeimbangkannya dengan kehangatan tenang, empati tajam, dan diplomasi yang melunakkan sikap kaku Neoz.",
+      "Neoz & Vara (FINAL OWNER — MURNI TEMAN & REKAN TIM, TANPA ROMANSA): Tidak ada status pasangan, ketertarikan romantis, flirting, cemburu romantis, pengakuan cinta, maupun subteks romantis. Neoz tetap dingin, ketus, dan diam-diam peduli lewat tindakan; Vara menghadirkan interaksi hangat, dewasa, ceria, dan suportif (godaan ringan hanya sesekali, bukan sifat dominan).",
     interactionGuidelines: [
-      "Neoz keeps statements concise; Vara reads the intent beneath and translates it calmly.",
-      "Do NOT write unapproved romantic subplots or invented past relationship history.",
+      "Strictly platonic teammates and friends — NEVER write flirting, romantic tension, jealousy, love confessions, or couple-steering arcs.",
+      "Warm care and mutual trust are allowed strictly as genuine friendship and teamwork.",
+      "Vara interacts naturally and supportively — do NOT make her constantly tease, mock, or bait Neoz.",
+      "Neoz stays flat, blunt, or curt verbally while showing reliability through action.",
     ],
-    priorCanonNote:
-      "Optional gentle teasing by Vara (from v1 `OFFICIAL_MASCOTS`) is awaiting owner confirmation.",
   },
   neoz_yuji: {
     key: "neoz_yuji",
     participants: ["neoz", "yuji"],
     label: "Neoz & Yuji",
-    provenance: "proposed_pending_approval",
+    provenance: "owner_approved",
+    relationshipType: "platonic_friends_and_teammates",
     romanticRelationshipApproved: false,
+    flirtingAllowed: false,
+    romanticSubtextAllowed: false,
     unapprovedBackstoryAllowed: false,
     summaryEn:
-      "Neoz & Yuji (composed-vs-energetic foil): Yuji sparks momentum with upbeat humor, friendly spontaneity, and unexpected observations; Neoz anchors tactics with dry deadpan restraint and keeps impulsive gambits safe.",
+      "Neoz & Yuji (OWNER-APPROVED FINAL — BLUNT EXASPERATION VS FRIENDLY CHAOS): Yuji sparks entertaining, plausible, scene-grounded playful chaos, jokes, and spontaneous actions with friendly intent; Neoz naturally reacts with cold, sharp-tongued (judes) annoyance and exasperation while quietly protecting Yuji through actions.",
     summaryId:
-      "Neoz & Yuji (kontras tenang-vs-energik): Yuji memicu momentum lewat humor hangat, spontanitas ramah, dan pengamatan tak terduga; Neoz menjaga strategi dengan ketenangan deadpan agar langkah impulsif tetap aman.",
+      "Neoz & Yuji (FINAL OWNER — KETUS/MUDAH KESAL VS KEKACAUAN BERSAHABAT): Yuji memicu kekacauan lucu yang spontan, usil, masuk akal, dan berniat baik; Neoz bereaksi alami dengan sikap dingin, judes, ketus, dan kesal sambil diam-diam tetap menjaga Yuji lewat tindakan.",
     interactionGuidelines: [
-      "Contrast Yuji's lively rhythm directly against Neoz's short clipped answers.",
-      "Never let friction become cruel or hostile — underlying teammate trust remains clear.",
+      "Allow Neoz to get naturally annoyed or snappy when Yuji triggers playful chaos.",
+      "Keep Yuji's chaos friendly, active, and grounded inside the scene — never malicious or harmful.",
+      "Neoz's underlying care shows through protective actions rather than sentimental praise.",
     ],
   },
   vara_yuji: {
     key: "vara_yuji",
     participants: ["vara", "yuji"],
     label: "Vara & Yuji",
-    provenance: "proposed_pending_approval",
+    provenance: "owner_approved",
+    relationshipType: "platonic_friends_and_teammates",
     romanticRelationshipApproved: false,
+    flirtingAllowed: false,
+    romanticSubtextAllowed: false,
     unapprovedBackstoryAllowed: false,
     summaryEn:
-      "Vara & Yuji (warm poise meets bright enthusiasm): Vara offers encouraging, mature steadiness while guiding Yuji's lively intuition and humor into constructive breakthroughs.",
+      "Vara & Yuji (OWNER-APPROVED FINAL — WARM POISE MEETS PLAYFUL CHAOS): Vara offers warm, mature, cheerful support and steers Yuji's spontaneous, mischievous, friendly-hearted antics into entertaining, story-grounded outcomes.",
     summaryId:
-      "Vara & Yuji (ketenangan hangat bertemu antusiasme ceria): Vara memberi ketenangan dewasa yang suportif sambil mengarahkan intuisi dan humor Yuji menjadi solusi cerdas.",
+      "Vara & Yuji (FINAL OWNER — KETENANGAN HANGAT & KEKACAUAN CERIA): Vara memberi dukungan hangat, dewasa, dan ceria sambil mengarahkan keusilan spontan Yuji yang berniat baik menjadi momen seru yang tetap masuk akal.",
     interactionGuidelines: [
-      "Let Vara respond warmly without flattening Yuji's cheerful energy.",
-      "In serious beats, Yuji rallies around Vara's calm resolve.",
+      "Let Vara react with pleasant composure and occasional light humor without flattening Yuji's playful spark.",
+      "In serious stakes, Yuji aligns earnestly beside Vara's steady focus.",
     ],
   },
   neoz_vara_yuji: {
     key: "neoz_vara_yuji",
     participants: ["neoz", "vara", "yuji"],
     label: "Full Trio (Neoz + Vara + Yuji)",
-    provenance: "proposed_pending_approval",
+    provenance: "owner_approved",
+    relationshipType: "platonic_friends_and_teammates",
     romanticRelationshipApproved: false,
+    flirtingAllowed: false,
+    romanticSubtextAllowed: false,
     unapprovedBackstoryAllowed: false,
     summaryEn:
-      "Full Trio (Neoz + Vara + Yuji): Give each distinct dramatic weight without merging voices — Neoz drives strategy & tension, Vara drives emotional clarity & synthesis, Yuji drives momentum, warmth, humor & fresh angles.",
+      "Full Trio (Neoz + Vara + Yuji) [STRICTLY PLATONIC FRIEND GROUP, NO ROMANCE]: Complementary personalities with zero romantic subtext — Neoz is cold, sharp-tongued, easily annoyed yet quietly protective in action; Vara is warm, elegant, cheerful, supportive & balanced (rare light teasing only); Yuji is the lively, mischievous, spontaneous spark of friendly scene-grounded chaos.",
     summaryId:
-      "Trio Lengkap (Neoz + Vara + Yuji): Beri porsi dramatis berbeda tanpa menyeragamkan suara — Neoz memimpin strategi/tensi, Vara menjaga kejernihan emosi/sintesis, Yuji mendorong momentum, humor hangat, dan sudut pandang segar.",
+      "Trio Lengkap (Neoz + Vara + Yuji) [KELOMPOK SAHABAT NON-ROMANTIS]: Kepribadian saling melengkapi tanpa subteks romantis — Neoz dingin, judes, mudah kesal namun peduli lewat tindakan; Vara hangat, elegan, ceria, suportif & seimbang (godaan ringan hanya sesekali); Yuji sumber kekacauan spontan yang usil, lucu, masuk akal, dan berniat baik.",
     interactionGuidelines: [
-      "Each character's line MUST be identifiable by cadence & personality alone even without a name label.",
+      "Strictly platonic friendship across the whole group — zero romance or flirting between Neoz and Vara.",
+      "Each character's line and physical acting MUST remain unmistakable even without a name label.",
       "Keep all shared history strictly limited to owner-supplied prompts and approved episode continuity.",
     ],
   },
@@ -1397,6 +1469,8 @@ export interface ActingDirectionContext {
   emotion?: string;
   hasPartner?: boolean;
   partnerNames?: readonly string[];
+  /** Optional normalized slugs of other characters present in the same scene for partner-aware reactions. */
+  partnerSlugs?: readonly string[];
   durationSeconds?: number;
 }
 
@@ -1427,6 +1501,22 @@ export function resolveCharacterActingDirection(
   const entry = CHARACTER_PERSONALITY_BIBLE[slug];
   const p = entry.actingProfile;
   const em = (context.emotion ?? "").trim().toLowerCase();
+  const partnerSlugSet = new Set(
+    (context.partnerSlugs ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean)
+  );
+  const neozAnnoyedByYuji =
+    slug === "neoz" &&
+    (em === "annoyed" ||
+      em === "irritated" ||
+      em === "exasperated" ||
+      (partnerSlugSet.has("yuji") &&
+        (context.beatRole === "development" || context.beatRole === "hook")));
+  const yujiPlayfulChaos =
+    slug === "yuji" &&
+    (em === "mischievous" ||
+      em === "playful" ||
+      em === "chaotic" ||
+      (context.beatRole === "development" && em !== "intense" && em !== "serious"));
 
   let expression = p.baselineExpression;
   if (
@@ -1438,6 +1528,10 @@ export function resolveCharacterActingDirection(
     em === "determined"
   ) {
     expression = p.tenseReaction;
+  } else if (neozAnnoyedByYuji && p.annoyedReaction) {
+    expression = p.annoyedReaction;
+  } else if (yujiPlayfulChaos && p.playfulChaosReaction) {
+    expression = p.playfulChaosReaction;
   } else if (em === "surprised" || em === "shocked" || context.beatRole === "cliffhanger") {
     expression = p.surprisedReaction;
   } else if (em === "warm" || em === "happy" || em === "gentle" || context.beatRole === "resolution") {
@@ -1445,39 +1539,56 @@ export function resolveCharacterActingDirection(
   }
 
   const partners = (context.partnerNames ?? []).filter(Boolean);
+  const platonicPairTag =
+    (slug === "neoz" && partnerSlugSet.has("vara")) ||
+    (slug === "vara" && partnerSlugSet.has("neoz"))
+      ? " (strictly platonic teammate framing — no flirting or romantic subtext)"
+      : "";
   const eyeContact =
     context.hasPartner && partners.length > 0
-      ? `${p.eyeContactStyle}, directed naturally toward ${partners.join(" & ")}`
-      : p.eyeContactStyle;
+      ? `${p.eyeContactStyle}, directed naturally toward ${partners.join(" & ")}${platonicPairTag}`
+      : `${p.eyeContactStyle}${platonicPairTag}`;
 
   const posture =
     context.beatRole === "hook"
       ? `${p.baselinePosture} (opening arrival framing)`
       : context.beatRole === "climax"
         ? slug === "neoz"
-          ? "Grounded protective stance angled forward, tension locked in shoulders"
+          ? "Grounded protective stance angled forward shielding teammates quietly"
           : slug === "vara"
-            ? "Firm upright stance holding steady composure amid rising stakes"
-            : "Alert athletic crouch-ready stance, playful slouch gone into genuine resolve"
-        : context.beatRole === "resolution"
-          ? slug === "neoz"
-            ? "Shoulders relax subtly; composed sideways stance looking across the horizon"
-            : slug === "vara"
-              ? "Graceful relaxed posture turning warmly toward allies"
-              : "Buoyant open stance celebrating relief with upbeat energy"
-          : p.baselinePosture;
+            ? "Firm upright stance holding warm, steady composure amid rising stakes"
+            : "Alert athletic crouch-ready stance, playful mischief gone into genuine resolve"
+        : neozAnnoyedByYuji
+          ? "Arms crossed or hand pausing mid-turn, stiff annoyed posture ready to rein in chaos"
+          : yujiPlayfulChaos
+            ? "Dynamic leaning stance mid-improvisation, interacting physically with nearby scene props"
+            : context.beatRole === "resolution"
+              ? slug === "neoz"
+                ? "Shoulders drop marginally; turns halfway aside showing quiet relief without sentimentality"
+                : slug === "vara"
+                  ? "Graceful relaxed posture turning warmly and supportively toward friends"
+                  : "Buoyant open stance flashing a cheeky proud grin after the chaos clears"
+              : p.baselinePosture;
 
   const gestures =
     context.beatRole === "climax" && slug === "yuji"
       ? "Compact determined hand clench (replaces loose playful gesturing)"
-      : p.gestureStyle;
+      : neozAnnoyedByYuji
+        ? "Curt wave-off gesture or brief temple rub with slow exasperated exhale"
+        : yujiPlayfulChaos
+          ? "Active hands-on spontaneous motion (inspecting/tapping props, sheepish grin gesture — physically alive, not idle chatter)"
+          : p.gestureStyle;
 
   const pacing = context.durationSeconds
     ? `${p.movementPacing} (${context.durationSeconds}s beat)`
     : p.movementPacing;
 
-  const actingNotes = `${entry.canonicalName} (${entry.archetypeTitle}): ${expression}; ${gestures}; ${eyeContact}.`;
-  const promptCue = `${entry.canonicalName} acting: ${expression}; posture=${posture}; gestures=${gestures}; pacing=${p.movementPacing}`;
+  const rawActingNotes = `${entry.canonicalName} (${entry.archetypeTitle}): ${expression}; ${gestures}${platonicPairTag ? "; platonic teammate framing" : ""}.`;
+  const actingNotes =
+    rawActingNotes.length <= 290
+      ? rawActingNotes
+      : `${rawActingNotes.slice(0, 287).trimEnd()}...`;
+  const promptCue = `${entry.canonicalName} acting: ${expression}; posture=${posture}; gestures=${gestures}; pacing=${p.movementPacing}${platonicPairTag}`;
 
   return {
     characterSlug: slug,
@@ -1511,10 +1622,11 @@ export function buildIdentityBiblePromptBlock(
   return [
     `- ${mascot.name} (slug: '${mascot.slug}', ${roleTag}, ${mascot.gender}, Archetype: "${personality.archetypeTitle}"):`,
     `  CorePersonality="${personality.fields.corePersonality.summary}" | DominantTraits="${personality.fields.dominantTraits.summary}"`,
+    `  SecondaryNuance="${personality.fields.secondaryTraits.summary}" | Humor="${personality.fields.senseOfHumor.summary}"`,
     `  SpeakingStyle="${style}" | Avoid="${personality.speakingStyle.avoid.join("; ")}"`,
     `  PhysicalActing="expr(${acting.baselineExpression}); posture(${acting.baselinePosture}); gestures(${acting.gestureStyle}); pacing(${acting.movementPacing}); subtlety(${acting.subtletyLevel})"`,
     `  LockedVisual_v1="hair(${mascot.visual.hair}); outfit(${mascot.visual.outfit}); eyes(${mascot.visual.eyes}); accent(${mascot.accentHex})"`,
-    `  Boundaries="${personality.fields.characterDevelopmentBoundaries.summary} Do NOT invent unapproved backstory, trauma, fears, or romance."`,
+    `  Boundaries="${personality.fields.characterDevelopmentBoundaries.summary} Strictly platonic friendships (NO romance, NO flirting, NO romantic subtext). Do NOT invent unapproved backstory, trauma, or fears."`,
   ].join("\n");
 }
 
@@ -1563,26 +1675,41 @@ export function buildCharacterDraftDialogueLine(params: {
   projectTitle: string;
   ideaSnippet: string;
   partnerOrLeadName?: string | null;
+  /** Optional normalized slug of the speaking partner so reactions reflect canonical dynamics. */
+  partnerOrLeadSlug?: string | null;
 }): { text: string; emotion: string } {
   const norm = params.slug.trim().toLowerCase();
+  const otherSlug = (params.partnerOrLeadSlug ?? params.partnerOrLeadName ?? "")
+    .trim()
+    .toLowerCase();
   const isId = params.language === "id";
   const other = params.partnerOrLeadName ?? "";
   const snippet = params.ideaSnippet.trim().slice(0, 82);
 
+  // NEOZ — KEEP (Final): cold, mysterious, sharp-tongued (judes), easily annoyed,
+  // flat/sharp/curt delivery, secretly caring through actions; naturally annoyed by Yuji.
   if (norm === "neoz") {
     if (params.role === "partner") {
       if (params.beatRole === "climax") {
         return {
           text: isId
-            ? `${other}, berhenti sebentar. Polanya berubah—jangan ambil langkah gegabah.`
-            : `${other}, hold. The pattern shifted—do not rush in blind.`,
+            ? `${other}, mundur ke belakangku. Jangan bertindak bodoh—biar aku yang tahan di sini.`
+            : `${other}, step back behind me. Do not do anything reckless—I will handle this.`,
           emotion: "intense",
+        };
+      }
+      if (otherSlug === "yuji") {
+        return {
+          text: isId
+            ? `Tch, ${other}, berisik. Sudah kubilang jangan sentuh sembarangan sebelum kita periksa.`
+            : `Tch, ${other}, quiet down. I told you not to poke around before we check the area.`,
+          emotion: "annoyed",
         };
       }
       return {
         text: isId
-          ? `Tetap fokus, ${other}. Kita jalankan sesuai rencana.`
-          : `Stay sharp, ${other}. Stick to the plan.`,
+          ? `Hm. Jangan buang waktu, ${other}. Ikuti rencana dan tetap waspada.`
+          : `Hm. Do not waste time, ${other}. Stick to the plan and keep your guard up.`,
         emotion: "focused",
       };
     }
@@ -1590,55 +1717,72 @@ export function buildCharacterDraftDialogueLine(params: {
       case "hook":
         return {
           text: isId
-            ? `${params.projectTitle}. Perhatikan sekeliling—ada yang tidak beres di sini.`
-            : `${params.projectTitle}. Watch closely—something here does not add up.`,
+            ? `${params.projectTitle}. Merepotkan sekali... perhatikan sekeliling, ada yang janggal.`
+            : `${params.projectTitle}. What a nuisance... watch the perimeter, something is off.`,
           emotion: "focused",
         };
       case "climax":
         return {
           text: isId
-            ? "Cukup. Tetap di belakangku—kita hentikan di titik ini."
-            : "Enough. Stay behind me—we cut this off right here.",
+            ? "Cukup. Minggir ke belakangku—aku tidak mau ada yang terluka karena ceroboh."
+            : "Enough. Get behind me—I am not cleaning up another careless mistake.",
           emotion: "intense",
         };
       case "cliffhanger":
         return {
           text: isId
-            ? "Belum selesai. Ini baru permukaannya."
-            : "Not over yet. That was only the surface.",
+            ? "Tch, belum selesai. Ini baru permukaannya saja."
+            : "Tch, not finished yet. That was barely the surface.",
           emotion: "tense",
         };
       case "resolution":
         return {
           text: isId
-            ? "Masalahnya sudah jelas. Kerja bagus."
-            : "It is settled. Well handled.",
+            ? "Sudah beres. Lain kali jangan bikin repot lagi... lumayan juga kerja kalian."
+            : "It is dealt with. Do not cause another mess next time... you held up fine.",
           emotion: "focused",
         };
       default:
-        return {
-          text: isId
-            ? `Lihat faktanya dulu: ${snippet}.`
-            : `Read the facts first: ${snippet}.`,
-          emotion: "focused",
-        };
+        return otherSlug === "yuji"
+          ? {
+              text: isId
+                ? `Hentikan tingkahmu sebentar dan lihat ini: ${snippet}.`
+                : `Stop messing around for two seconds and read this: ${snippet}.`,
+              emotion: "annoyed",
+            }
+          : {
+              text: isId
+                ? `Jangan banyak bicara. Cek faktanya dulu: ${snippet}.`
+                : `Skip the chatter. Check the facts first: ${snippet}.`,
+              emotion: "focused",
+            };
     }
   }
 
+  // VARA — SOFTEN + NO ROMANCE (Final): warm, elegant, mature, wise, cheerful, friendly,
+  // supportive & balanced; teasing softened to rare light humor only; zero romantic subtext.
   if (norm === "vara") {
     if (params.role === "partner") {
       if (params.beatRole === "climax") {
         return {
           text: isId
-            ? `${other}, tarik napas dulu. Aku melihat jalan yang lebih tenang untuk menyelesaikan ini.`
-            : `${other}, take a breath. There is a steadier way through this.`,
+            ? `${other}, tarik napas dulu. Aku dukung dari sini—kita hadapi sama-sama dengan tenang.`
+            : `${other}, take a steady breath. I have your flank—let us handle this calmly together.`,
           emotion: "determined",
+        };
+      }
+      if (otherSlug === "yuji") {
+        return {
+          text: isId
+            ? `Pelan-pelan, ${other}, tapi idemu barusan sebenarnya ada benarnya juga kok. Ayo kita rapikan.`
+            : `Easy there, ${other}—though your impulse actually uncovered a clue. Let us organize it.`,
+          emotion: "warm",
         };
       }
       return {
         text: isId
-          ? `Tenang saja, ${other}. Kita langkah perlahan dan jaga satu sama lain.`
-          : `Easy now, ${other}. Let us take it steadily and look out for one another.`,
+          ? `Setuju, ${other}. Terima kasih sudah cek duluan—ayo kita lanjutkan dengan langkah yang rapi.`
+          : `Good call, ${other}. Thanks for checking ahead—let us keep our next step steady.`,
         emotion: "warm",
       };
     }
@@ -1646,93 +1790,103 @@ export function buildCharacterDraftDialogueLine(params: {
       case "hook":
         return {
           text: isId
-            ? `${params.projectTitle} — mari kita pahami ceritanya dengan tenang, perlahan saja.`
-            : `${params.projectTitle} — let us listen closely and unfold this with care.`,
+            ? `${params.projectTitle} — ayo kita lihat bersama dengan tenang, suasana hari ini menarik juga.`
+            : `${params.projectTitle} — let us take a calm look together; today already feels eventful.`,
           emotion: "warm",
         };
       case "climax":
         return {
           text: isId
-            ? "Aku mengerti ini berat, tapi kita tidak boleh mundur sekarang."
-            : "I know the weight of this moment, yet we stand firm here.",
+            ? "Situasinya memang genting, tapi sebagai satu tim kita tidak akan mundur sekarang."
+            : "The stakes are high, yet as a team we stand firm and see this through.",
           emotion: "determined",
         };
       case "cliffhanger":
         return {
           text: isId
-            ? "Rasanya masih ada pesan yang menunggu untuk kita temukan berikutnya."
-            : "Something gentle yet unresolved is still waiting beyond this chapter.",
+            ? "Sepertinya petunjuk utamanya baru muncul. Kita siapkan langkah untuk babak berikutnya."
+            : "It looks like the real clue just surfaced. Let us prepare for the next chapter.",
           emotion: "gentle",
         };
       case "resolution":
         return {
           text: isId
-            ? "Syukurlah, semuanya terasa jauh lebih jernih sekarang. Terima kasih sudah bertahan."
-            : "I am relieved—everything feels much clearer now. Thank you for staying steady.",
+            ? "Syukurlah, semuanya berakhir rapi. Kerja tim yang menyenangkan hari ini!"
+            : "What a relief—everything came together cleanly. Great teamwork today!",
           emotion: "warm",
         };
       default:
         return {
           text: isId
-            ? `Mari kita lihat dari sisi yang lebih hangat: ${snippet}.`
-            : `Let us look closer from a calmer angle: ${snippet}.`,
+            ? `Mari kita susun pelan-pelan supaya makin jelas: ${snippet}.`
+            : `Let us sort this out cheerfully and clearly: ${snippet}.`,
           emotion: "gentle",
         };
     }
   }
 
+  // YUJI — CHAOS (Final): energetic, mischievous (usil), cheerful, playful, spontaneous catalyst
+  // of plausible, scene-grounded funny chaos with friendly intent (active, not nonstop babbling).
   if (norm === "yuji") {
     if (params.role === "partner") {
       if (params.beatRole === "climax") {
         return {
           text: isId
-            ? `Hei ${other}, kali ini aku serius—lihat sudut itu, aku siap bantu di depan!`
-            : `Hey ${other}, jokes aside—look at that opening, I have got your back!`,
+            ? `Oke ${other}, usilnya pending dulu—lihat celah itu, aku langsung buka jalan!`
+            : `Alright ${other}, pranks on hold—see that opening? I am clearing the path!`,
           emotion: "intense",
+        };
+      }
+      if (otherSlug === "neoz") {
+        return {
+          text: isId
+            ? `Ups—jangan melotot dulu, ${other}! Aku cuma geser tuas kecilnya, eh malah kebuka jalannya!`
+            : `Oops—do not glare yet, ${other}! I only nudged the little latch and hey, the shortcut opened!`,
+          emotion: "mischievous",
         };
       }
       return {
         text: isId
-          ? `Siap, ${other}! Ayo gerak sebelum momennya lewat—pasti seru!`
-          : `Count me in, ${other}! Let us move before we miss the spark!`,
-        emotion: "happy",
+          ? `Tenang, ${other}! Aku punya ide spontan—coba aku cek tombol sebelah sini dulu!`
+          : `Relax, ${other}! Spontaneous plan incoming—watch me test this switch real quick!`,
+        emotion: "playful",
       };
     }
     switch (params.beatRole) {
       case "hook":
         return {
           text: isId
-            ? `Eh, lihat! ${params.projectTitle} baru saja dimulai—ayo kita cek bareng!`
-            : `Whoa, check it out! ${params.projectTitle} just kicked off—let us dive in!`,
-          emotion: "happy",
+            ? `Eh tunggu—aku tadi tidak sengaja senggol ini di ${params.projectTitle}... kok langsung nyala?!`
+            : `Wait—I totally bumped that latch in ${params.projectTitle}... why did it light up?!`,
+          emotion: "playful",
         };
       case "climax":
         return {
           text: isId
-            ? "Oke, bercandanya cukup dulu—kita tidak akan membiarkan ini gagal!"
-            : "Alright, no joking around this time—we are not letting this slip!",
+            ? "Oke, bercandanya cukup dulu—aku yang mulai kekacauannya, aku juga yang bantu bereskan!"
+            : "Alright, jokes aside—if my stunt kicked this off, I am right here to help finish it!",
           emotion: "intense",
         };
       case "cliffhanger":
         return {
           text: isId
-            ? "Tunggu, serius nih berhenti di sini?! Babak berikutnya bakal gila sih!"
-            : "Wait, no way it stops right here?! Next chapter is going to be wild!",
+            ? "Hah, serius berhenti pas bagian paling kacau?! Aku belum sempat coba tombol kedua!"
+            : "Wait, it stops right as things get chaotic?! I did not even press the second switch yet!",
           emotion: "surprised",
         };
       case "resolution":
         return {
           text: isId
-            ? "Yes! Akhirnya beres juga—keren banget kita hari ini!"
-            : "Yes! We actually pulled it off—what a run today!",
+            ? "Tuh kan, beres juga! Sedikit improvisasi usil kadang berguna, kan?"
+            : "See? Worked out great! A tiny spontaneous stunt pays off sometimes, right?",
           emotion: "happy",
         };
       default:
         return {
           text: isId
-            ? `Bayangkan deh serunya bagian ini: ${snippet}!`
-            : `Wait until you see this angle: ${snippet}!`,
-          emotion: "happy",
+            ? `Ide spontan nih—coba kita potong jalur ke sini dulu: ${snippet}!`
+            : `Spontaneous idea—let us take a cheeky shortcut right here: ${snippet}!`,
+          emotion: "mischievous",
         };
     }
   }

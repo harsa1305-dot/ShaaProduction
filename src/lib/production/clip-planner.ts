@@ -223,18 +223,21 @@ export function planEpisodeClips(input: PlanEpisodeClipsInput): PlanEpisodeClips
               : scene.sceneNumber === 1 && idx === 0
                 ? "hook"
                 : "development";
-      const actingCues = scene.characterSlugs
-        .map((rawSlug) => rawSlug.trim().toLowerCase())
+      const normalizedSceneSlugs = [
+        ...new Set(scene.characterSlugs.map((rawSlug) => rawSlug.trim().toLowerCase()).filter(Boolean)),
+      ];
+      const actingCues = normalizedSceneSlugs
         .filter(isOfficialMascotSlug)
-        .filter((slug, pos, arr) => arr.indexOf(slug) === pos)
         .map((slug) => {
           const matchingCue = clipCues.find(
             (c) => c.speakerSlug.trim().toLowerCase() === slug
           );
+          const partnerSlugs = normalizedSceneSlugs.filter((other) => other !== slug);
           return resolveCharacterActingDirection(slug, {
             beatRole: inferredBeatRole,
             emotion: matchingCue?.emotion,
-            hasPartner: scene.characterSlugs.length > 1,
+            hasPartner: partnerSlugs.length > 0,
+            partnerSlugs,
             durationSeconds,
           }).promptCue;
         });

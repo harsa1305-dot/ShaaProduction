@@ -11,12 +11,14 @@ import {
   assertApprovedIdentityNotOverwritten,
   assertDistinctMascotVoiceIds,
   buildCharacterDialogueStylePrompt,
+  buildCharacterDraftDialogueLine,
   CHARACTER_IDENTITY_BIBLE,
   CHARACTER_IDENTITY_BIBLE_REQUIRED_FIELDS,
   CHARACTER_PERSONALITY_BIBLE,
   CHARACTER_REFERENCE_REVIEWS,
   CHARACTER_RELATIONSHIP_DYNAMICS,
   checkDistinctMascotVoiceIds,
+  FINAL_OWNER_PERSONALITY_DIRECTIVES,
   getRelationshipDynamicsForCast,
   PERSONALITY_BIBLE_REQUIRED_FIELDS,
   PRIVATE_REFERENCE_STORAGE_PROPOSAL,
@@ -25,6 +27,7 @@ import {
 import { getOfficialMascot, OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
 import { planEpisodeClips } from "@/lib/production/clip-planner";
 import { buildSceneVoiceTimeline } from "@/lib/production/voice-integration";
+import { buildStudioSystemPrefix } from "@/lib/providers/sumopod-deepseek";
 import { KIOSAPI_ID_INDONESIAN_VOICE_PRESETS } from "@/lib/providers/voice-presets";
 import { PAID_VIDEO_GENERATION_ENABLED } from "@/lib/video/types";
 import {
@@ -224,14 +227,261 @@ describe("18-Field Personality Bible, Relationship Dynamics & Acting Engine", ()
       expect(entry.fields.goals.status).toBe("needs_owner_approval");
       expect(entry.fields.weaknesses.status).toBe("needs_owner_approval");
       expect(entry.fields.fearsAndConcerns.status).toBe("needs_owner_approval");
-      // Prior canon differences explicitly documented for owner review
-      expect(entry.fields.secondaryTraits.priorCanonDiff).toBeTruthy();
+      // Owner-approved final personality decisions resolved cleanly with no re-approval prompt
+      expect(entry.fields.secondaryTraits.status).toBe("owner_approved");
+      expect(entry.fields.secondaryTraits.reviewQuestion).toBeUndefined();
+      expect(entry.fields.relationshipBehavior.status).toBe("owner_approved");
+      expect(entry.fields.relationshipBehavior.reviewQuestion).toBeUndefined();
     }
 
-    // Zero unapproved romantic relationships or invented shared history
+    // Zero romantic relationships, zero flirting, zero romantic subtext, zero invented history
     for (const rel of Object.values(CHARACTER_RELATIONSHIP_DYNAMICS)) {
+      expect(rel.provenance).toBe("owner_approved");
+      expect(rel.relationshipType).toBe("platonic_friends_and_teammates");
       expect(rel.romanticRelationshipApproved).toBe(false);
+      expect(rel.flirtingAllowed).toBe(false);
+      expect(rel.romanticSubtextAllowed).toBe(false);
       expect(rel.unapprovedBackstoryAllowed).toBe(false);
+    }
+  });
+
+  it("locks FINAL OWNER DIRECTIVE (NEOZ — KEEP, VARA — SOFTEN, YUJI — CHAOS, NO ROMANCE) without touching visual designs", () => {
+    expect(FINAL_OWNER_PERSONALITY_DIRECTIVES.status).toBe("OWNER-APPROVED — FINAL");
+    expect(FINAL_OWNER_PERSONALITY_DIRECTIVES.reapprovalRequired).toBe(false);
+    expect(FINAL_OWNER_PERSONALITY_DIRECTIVES.decisions).toEqual({
+      neoz: "KEEP",
+      vara: "SOFTEN",
+      yuji: "CHAOS",
+      neozVaraRelationship: "NO_ROMANCE",
+    });
+    expect(FINAL_OWNER_PERSONALITY_DIRECTIVES.visualBoundary).toEqual({
+      visualDesignsChanged: false,
+      v1VisualCanonPreserved: true,
+      v2VisualCandidatesApproved: false,
+    });
+
+    // 1. NEOZ — KEEP: cold, mysterious, judes/sharp-tongued, easily annoyed, secretly caring through actions
+    const neozBible = CHARACTER_PERSONALITY_BIBLE.neoz;
+    expect(neozBible.fields.corePersonality.summary.toLowerCase()).toContain("judes");
+    expect(neozBible.fields.corePersonality.summary.toLowerCase()).toContain("easily annoyed");
+    expect(neozBible.fields.corePersonality.summary.toLowerCase()).toContain("secretly");
+    expect(neozBible.fields.emotionalResponses.status).toBe("owner_approved");
+    expect(neozBible.speakingStyle.id.toLowerCase()).toContain("ketus");
+    expect(neozBible.speakingStyle.id.toLowerCase()).toContain("mudah kesal");
+
+    // 2. VARA — SOFTEN: warm, elegant, mature, wise, cheerful, supportive; teasing NOT dominant
+    const varaMascot = getOfficialMascot("vara");
+    expect(varaMascot.personality.id).not.toContain("Suka menggoda Neoz");
+    expect(varaMascot.personality.en).not.toContain("Loves teasing Neoz");
+    expect(varaMascot.tagline.id.toLowerCase()).toContain("ceria");
+    expect(varaMascot.tagline.id.toLowerCase()).toContain("suportif");
+    const varaBible = CHARACTER_PERSONALITY_BIBLE.vara;
+    expect(varaBible.fields.senseOfHumor.status).toBe("owner_approved");
+    expect(varaBible.fields.secondaryTraits.summary.toLowerCase()).toContain("never a dominant trait");
+    expect(varaBible.speakingStyle.avoid.join(" ").toLowerCase()).toContain("frequent teasing");
+
+    // 3. YUJI — CHAOS: energetic, mischievous (usil), playful, friendly non-malicious scene-grounded chaos
+    const yujiBible = CHARACTER_PERSONALITY_BIBLE.yuji;
+    expect(yujiBible.fields.corePersonality.summary.toLowerCase()).toContain("usil");
+    expect(yujiBible.fields.corePersonality.summary.toLowerCase()).toContain("chaos");
+    expect(yujiBible.fields.corePersonality.summary.toLowerCase()).toContain("friendly");
+    expect(yujiBible.fields.senseOfHumor.status).toBe("owner_approved");
+    expect(yujiBible.speakingStyle.avoid.join(" ").toLowerCase()).toContain("malicious");
+    expect(yujiBible.speakingStyle.avoid.join(" ").toLowerCase()).toContain("nonstop talking");
+
+    // 4. NO ROMANCE between Neoz & Vara in system prefix, dynamics, and prompts
+    const sysPrefix = buildStudioSystemPrefix("Test task").toLowerCase();
+    expect(sysPrefix).toContain("strictly platonic");
+    expect(sysPrefix).toContain("zero romance");
+    expect(sysPrefix).toContain("zero flirting");
+    expect(sysPrefix).toContain("zero romantic subtext");
+
+    const pairMsgs = buildCreativeStoryMessages({
+      project: makeProject({ mainCastSlugs: ["neoz", "vara"], dialogueLanguage: "id" }),
+    });
+    const combinedPairPrompt = `${pairMsgs[0]!.content}\n${pairMsgs[1]!.content}`.toLowerCase();
+    expect(combinedPairPrompt).toContain("no romance");
+    expect(combinedPairPrompt).toContain("platonic");
+    expect(combinedPairPrompt).toContain("zero flirting");
+    expect(combinedPairPrompt).toContain("love confessions");
+
+    // 5. Strict visual immutability: v1 visuals untouched & v2 reference candidates remain unapproved
+    const neozM = getOfficialMascot("neoz");
+    const yujiM = getOfficialMascot("yuji");
+    expect(neozM.visual.hair).toBe("Dark obsidian layered anime hair with slight bangs framing the eyes");
+    expect(neozM.visual.eyes).toBe("Sharp narrow dark-violet eyes with restrained, observant gaze");
+    expect(neozM.visual.outfit).toBe("Dark tailored jacket/coat with matte black layers and deep purple trim accents");
+    expect(varaMascot.visual.hair).toBe("Long flowing silk-like anime hair with soft pink highlights or ribbon accent");
+    expect(varaMascot.visual.eyes).toBe("Expressive rose-tinted luminous eyes with gentle curved lashes");
+    expect(varaMascot.visual.outfit).toBe("Refined modern-cinematic outfit in dark/cream tones highlighted with elegant pink accents");
+    expect(yujiM.visual.hair).toBe("Messy dynamic chestnut-brown anime hair with energetic spikes");
+    expect(yujiM.visual.eyes).toBe("Bright amber-gold eyes sparkling with curiosity and mischief");
+    expect(yujiM.visual.outfit).toBe("Sporty casual streetwear jacket/hoodie with vivid yellow accents");
+    expect(CHARACTER_REFERENCE_REVIEWS.neoz.ownerApprovalStatus).toBe("pending_owner_approval");
+    expect(CHARACTER_REFERENCE_REVIEWS.yuji.ownerApprovalStatus).toBe("pending_owner_approval");
+    expect(CHARACTER_REFERENCE_REVIEWS.vara.ownerApprovalStatus).toBe("rejected_needs_replacement");
+    expect(CHARACTER_IDENTITY_BIBLE.neoz.owner_approval_status).toBe("pending_owner_approval");
+    expect(CHARACTER_IDENTITY_BIBLE.yuji.owner_approval_status).toBe("pending_owner_approval");
+    expect(CHARACTER_IDENTITY_BIBLE.vara.owner_approval_status).toBe("rejected_needs_replacement");
+  });
+
+  it("applies Neoz annoyance toward Yuji's chaos, Yuji active mischief, and strictly platonic Neoz+Vara cues across every beat and language", () => {
+    const beats = ["hook", "development", "climax", "cliffhanger", "resolution"] as const;
+    const forbiddenRomancePattern =
+      /\b(cinta|sayangku|pacar|kekasih|romantis|cemburu|flirt|darling|sweetheart|love you|crush|kiss|romance)\b/i;
+
+    for (const lang of ["id", "en"] as const) {
+      for (const beat of beats) {
+        // Neoz + Vara dialogue across EVERY beat stays strictly non-romantic & non-flirtatious
+        const neozWithVara = buildCharacterDraftDialogueLine({
+          slug: "neoz",
+          role: "partner",
+          beatRole: beat,
+          language: lang,
+          projectTitle: "Operasi Senja",
+          ideaSnippet: "Menyelidiki sinyal di menara utara",
+          partnerOrLeadName: "Vara",
+          partnerOrLeadSlug: "vara",
+        });
+        const varaWithNeoz = buildCharacterDraftDialogueLine({
+          slug: "vara",
+          role: "partner",
+          beatRole: beat,
+          language: lang,
+          projectTitle: "Operasi Senja",
+          ideaSnippet: "Menyelidiki sinyal di menara utara",
+          partnerOrLeadName: "Neoz",
+          partnerOrLeadSlug: "neoz",
+        });
+        expect(neozWithVara.text).not.toMatch(forbiddenRomancePattern);
+        expect(varaWithNeoz.text).not.toMatch(forbiddenRomancePattern);
+        expect(neozWithVara.text).not.toBe(varaWithNeoz.text);
+
+        // Solo lead lines across ALL 5 beats remain mutually distinct across Neoz, Vara, Yuji
+        const lNeoz = buildCharacterDraftDialogueLine({
+          slug: "neoz",
+          role: "lead",
+          beatRole: beat,
+          language: lang,
+          projectTitle: "Operasi Senja",
+          ideaSnippet: "Menyelidiki sinyal di menara utara",
+        });
+        const lVara = buildCharacterDraftDialogueLine({
+          slug: "vara",
+          role: "lead",
+          beatRole: beat,
+          language: lang,
+          projectTitle: "Operasi Senja",
+          ideaSnippet: "Menyelidiki sinyal di menara utara",
+        });
+        const lYuji = buildCharacterDraftDialogueLine({
+          slug: "yuji",
+          role: "lead",
+          beatRole: beat,
+          language: lang,
+          projectTitle: "Operasi Senja",
+          ideaSnippet: "Menyelidiki sinyal di menara utara",
+        });
+        expect(new Set([lNeoz.text, lVara.text, lYuji.text]).size).toBe(3);
+      }
+
+      // Neoz reacts with natural annoyance when paired with Yuji outside climax
+      const neozAnnoyed = buildCharacterDraftDialogueLine({
+        slug: "neoz",
+        role: "partner",
+        beatRole: "development",
+        language: lang,
+        projectTitle: "Operasi Senja",
+        ideaSnippet: "Panel listrik menyala tiba-tiba",
+        partnerOrLeadName: "Yuji",
+        partnerOrLeadSlug: "yuji",
+      });
+      expect(neozAnnoyed.emotion).toBe("annoyed");
+
+      // Yuji shows playful mischievous chaos when reacting to Neoz outside climax
+      const yujiChaos = buildCharacterDraftDialogueLine({
+        slug: "yuji",
+        role: "partner",
+        beatRole: "development",
+        language: lang,
+        projectTitle: "Operasi Senja",
+        ideaSnippet: "Panel listrik menyala tiba-tiba",
+        partnerOrLeadName: "Neoz",
+        partnerOrLeadSlug: "neoz",
+      });
+      expect(yujiChaos.emotion).toBe("mischievous");
+    }
+
+    // Acting Engine: partner-aware cues for Neoz+Yuji, Yuji development chaos, and platonic Neoz+Vara
+    const neozWithYujiAct = resolveCharacterActingDirection("neoz", {
+      beatRole: "development",
+      hasPartner: true,
+      partnerNames: ["Yuji"],
+      partnerSlugs: ["yuji"],
+    });
+    expect(neozWithYujiAct.expression.toLowerCase()).toContain("exasperated");
+    expect(neozWithYujiAct.gestures.toLowerCase()).toContain("exhale");
+
+    const yujiDevAct = resolveCharacterActingDirection("yuji", {
+      beatRole: "development",
+      hasPartner: true,
+      partnerNames: ["Neoz"],
+      partnerSlugs: ["neoz"],
+    });
+    expect(yujiDevAct.expression.toLowerCase()).toContain("cheeky");
+    expect(yujiDevAct.gestures.toLowerCase()).toContain("not idle chatter");
+
+    const neozVaraClipPlan = planEpisodeClips({
+      runKey: "platonic-pair-check",
+      targetDurationSeconds: 6,
+      exportResolution: "1080p",
+      generationResolution: "768P",
+      scenes: [
+        {
+          sceneId: "sc-nv",
+          sceneNumber: 1,
+          title: "Scene 1: Development",
+          durationSeconds: 6,
+          promptVisual: "Rooftop briefing at twilight.",
+          cameraDirection: "Medium two-shot",
+          environmentLock: "Rooftop",
+          continuityNotes: "",
+          characterSlugs: ["neoz", "vara"],
+          dialogueCues: [],
+          audioDirection: {
+            mood: "focused",
+            bgmCue: "Minimal synth",
+            sfxCues: [],
+            ambientCue: "Night wind",
+            targetLufs: -14,
+            nativeAudioEnabled: true,
+          },
+          subtitleDirection: {
+            enabled: true,
+            language: "id",
+            position: "bottom_safe",
+            speakerStyled: true,
+            notes: "",
+          },
+        },
+      ],
+    });
+    expect(neozVaraClipPlan.clips[0]!.promptVisual.toLowerCase()).toContain(
+      "strictly platonic teammate framing"
+    );
+
+    // Multi-scene draft story for Neoz + Vara contains zero romantic/flirtatious lines
+    const nvDraft = buildZeroCostDraftStoryTemplate({
+      project: makeProject({
+        mainCastSlugs: ["neoz", "vara"],
+        targetDurationSeconds: 24,
+        dialogueLanguage: "id",
+      }),
+    });
+    for (const scene of nvDraft.scenes) {
+      for (const line of scene.dialogueLines) {
+        expect(line.text).not.toMatch(forbiddenRomancePattern);
+      }
     }
   });
 
