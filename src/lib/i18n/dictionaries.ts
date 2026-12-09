@@ -326,11 +326,11 @@ export const DICTIONARIES: Record<UiLanguage, StudioDictionary> = {
       renderWorkerMode: "Mode Render Worker FFmpeg",
       workerLocal: "Local Worker (Komputer Anda — Arsitektur Modular)",
       workerCloud: "Dedicated Cloud Render Worker (Siap Masa Depan)",
-      configTitle: "Status 7 Environment Variables & Endpoint Backend",
+      configTitle: "Status Environment Variables & Endpoint Backend",
       configDesc:
         "Nilai rahasia tidak pernah dikirim ke browser atau ditampilkan di log. Base URL provider sudah dikunci di backend.",
       endpointsNote:
-        "Endpoint terverifikasi di backend: Sumopod (https://ai.sumopod.com/v1) & KiosAPI (https://kiosapi.com/v1).",
+        "Endpoint terverifikasi di backend: Sumopod (https://ai.sumopod.com/v1), KiosAPI.com (https://kiosapi.com/v1), & Kiosapi.id (https://api.kiosapi.id/v1).",
       dbHealthTitle: "Kesehatan Supabase Database & Storage",
       mascotsTitle: "Referensi Visual Resmi Maskot (Neoz, Vara, Yuji)",
       mascotsDesc:
@@ -512,11 +512,11 @@ export const DICTIONARIES: Record<UiLanguage, StudioDictionary> = {
       renderWorkerMode: "FFmpeg Render Worker Mode",
       workerLocal: "Local Worker (Your Computer — Modular Architecture)",
       workerCloud: "Dedicated Cloud Render Worker (Future Ready)",
-      configTitle: "7 Environment Variables & Hardcoded Backend Endpoints",
+      configTitle: "Environment Variables & Hardcoded Backend Endpoints",
       configDesc:
         "Secrets are never sent to the browser or written to logs. Provider base URLs are locked inside backend code.",
       endpointsNote:
-        "Verified backend endpoints: Sumopod (https://ai.sumopod.com/v1) & KiosAPI (https://kiosapi.com/v1).",
+        "Verified backend endpoints: Sumopod (https://ai.sumopod.com/v1), KiosAPI.com (https://kiosapi.com/v1), & Kiosapi.id (https://api.kiosapi.id/v1).",
       dbHealthTitle: "Supabase Database & Storage Health",
       mascotsTitle: "Official Mascot Visual References (Neoz, Vara, Yuji)",
       mascotsDesc:

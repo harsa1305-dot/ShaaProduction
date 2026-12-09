@@ -1,75 +1,104 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  Clock,
+  Database,
   PlugZap,
   RefreshCw,
   Volume2,
   XCircle,
 } from "lucide-react";
-import type { ProviderConnectionStatus, ProviderEnvKeyDiagnosis } from "@/lib/env";
 import type { UiLanguage } from "@/lib/i18n/types";
-import type {
-  AudioCapabilityStatus,
-  KiosApiIdVerificationResult,
-  KiosApiVerificationResult,
-  SumopodVerificationResult,
-} from "@/lib/providers";
+import type { AudioCapabilityStatus } from "@/lib/providers/audio-adapter";
+import {
+  createSingleFlightVerifier,
+  sanitizeVerifyPayloadForClient,
+  type UnifiedProviderVerifyPayload,
+} from "@/lib/providers/env-verification";
 
-interface VerifyResponsePayload {
-  verifiedAt: string;
-  billedCostUsd: number;
-  billedCostIdr?: number;
-  runtimeEnvironment?: string;
-  connectionStatuses?: {
-    sumopod: ProviderConnectionStatus;
-    kiosapi: ProviderConnectionStatus;
-    kiosapi_id: ProviderConnectionStatus;
-  };
-  kiosapiIdDiagnosis?: ProviderEnvKeyDiagnosis;
-  sumopod: SumopodVerificationResult;
-  kiosapi: KiosApiVerificationResult;
-  kiosapiId?: KiosApiIdVerificationResult;
-  audioCapabilities: AudioCapabilityStatus;
-}
-
-interface ProviderVerificationCardProps {
+export interface ProviderVerificationCardProps {
   lang: UiLanguage;
   audioCapabilities: AudioCapabilityStatus;
+  /** Optional controlled props provided by SettingsVerificationSection for unified shared state. */
+  loading?: boolean;
+  result?: UnifiedProviderVerifyPayload | null;
+  requestError?: string | null;
+  expiredAt?: string | null;
+  onVerify?: () => void | Promise<void>;
+}
+
+function formatVerifiedTime(iso: string, lang: UiLanguage): string {
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  return parsed.toLocaleTimeString(lang === "id" ? "id-ID" : "en-US", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
 }
 
 export function ProviderVerificationCard({
   lang,
   audioCapabilities,
+  loading: controlledLoading,
+  result: controlledResult,
+  requestError: controlledError,
+  expiredAt = null,
+  onVerify,
 }: ProviderVerificationCardProps) {
-  const [loading, setLoading] = useState(false);
-  const [result, setResult] = useState<VerifyResponsePayload | null>(null);
-  const [requestError, setRequestError] = useState<string | null>(null);
+  const [internalLoading, setInternalLoading] = useState(false);
+  const [internalResult, setInternalResult] =
+    useState<UnifiedProviderVerifyPayload | null>(null);
+  const [internalError, setInternalError] = useState<string | null>(null);
 
-  const isId = lang === "id";
+  const isControlled = typeof onVerify === "function";
+  const loading = isControlled ? Boolean(controlledLoading) : internalLoading;
+  const result = isControlled ? (controlledResult ?? null) : internalResult;
+  const requestError = isControlled ? (controlledError ?? null) : internalError;
 
-  const handleVerify = async () => {
-    setLoading(true);
-    setRequestError(null);
-    try {
+  const standaloneLockRef = useRef(
+    createSingleFlightVerifier(async () => {
       const res = await fetch("/api/providers/verify", {
         method: "POST",
         headers: { Accept: "application/json" },
       });
       if (!res.ok) {
-        const errJson = (await res.json().catch(() => null)) as { error?: string } | null;
+        const errJson = (await res.json().catch(() => null)) as {
+          error?: string;
+        } | null;
         throw new Error(errJson?.error ?? `HTTP ${res.status}`);
       }
-      const data = (await res.json()) as VerifyResponsePayload;
-      setResult(data);
-    } catch (err) {
-      setRequestError(err instanceof Error ? err.message : "Verification request failed");
-    } finally {
-      setLoading(false);
+      const data = (await res.json()) as UnifiedProviderVerifyPayload;
+      return sanitizeVerifyPayloadForClient(data);
+    })
+  );
+
+  const handleVerify = useCallback(async () => {
+    if (isControlled) {
+      await onVerify();
+      return;
     }
-  };
+    if (standaloneLockRef.current.isRunning()) return;
+    setInternalLoading(true);
+    setInternalError(null);
+    try {
+      const data = await standaloneLockRef.current.run();
+      setInternalResult(data);
+    } catch (err) {
+      setInternalError(
+        err instanceof Error ? err.message : "Verification request failed"
+      );
+    } finally {
+      setInternalLoading(false);
+    }
+  }, [isControlled, onVerify]);
+
+  const isId = lang === "id";
+  const envSummary = result?.envVerification.summary;
+  const overallStatus = result?.envVerification.overallStatus;
 
   return (
     <section className="studio-card rounded-2xl p-6 space-y-5">
@@ -86,8 +115,8 @@ export function ProviderVerificationCard({
             </h2>
             <p className="text-xs text-gray-400 mt-0.5">
               {isId
-                ? "Hanya memanggil GET /v1/models ke Sumopod dan KiosAPI. Tidak pernah menjalankan generasi teks, gambar, atau video berbayar."
-                : "Calls only GET /v1/models on Sumopod and KiosAPI. Never triggers paid chat, image, or video generation."}
+                ? "Satu klik untuk memeriksa Supabase (auth + read-only SELECT), Sumopod, KiosAPI.com, dan Kiosapi.id secara gratis ($0.00 / Rp 0) serta memperbarui seluruh tabel Environment Variables."
+                : "One click verifies Supabase (owner auth + read-only SELECT), Sumopod, KiosAPI.com, and Kiosapi.id at $0.00 / Rp 0 and updates the entire Environment Variables table."}
             </p>
           </div>
         </div>
@@ -96,7 +125,8 @@ export function ProviderVerificationCard({
           type="button"
           onClick={handleVerify}
           disabled={loading}
-          className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#E11D48] hover:bg-[#F43F5E] disabled:opacity-50 px-5 py-2.5 text-xs font-bold text-white shadow-lg shadow-[#E11D48]/25 transition-all cursor-pointer shrink-0"
+          aria-busy={loading}
+          className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#E11D48] hover:bg-[#F43F5E] disabled:opacity-50 disabled:cursor-not-allowed px-5 py-2.5 text-xs font-bold text-white shadow-lg shadow-[#E11D48]/25 transition-all cursor-pointer shrink-0"
         >
           <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
           <span>
@@ -111,15 +141,101 @@ export function ProviderVerificationCard({
         </button>
       </div>
 
+      {expiredAt && !result && !loading && (
+        <div className="rounded-xl bg-[#F59E0B]/10 border border-[#F59E0B]/35 px-4 py-3 text-xs text-[#FDE68A] flex items-center gap-2">
+          <Clock className="h-4 w-4 shrink-0 text-[#F59E0B]" />
+          <span>
+            {isId
+              ? `Hasil verifikasi terakhir (${formatVerifiedTime(expiredAt, lang)}) telah kedaluwarsa. Klik "Uji Koneksi & Model ID" untuk memverifikasi ulang.`
+              : `Last verification (${formatVerifiedTime(expiredAt, lang)}) has expired. Click "Verify Connections & Models" to re-verify.`}
+          </span>
+        </div>
+      )}
+
       {requestError && (
-        <div className="rounded-xl bg-rose-500/15 border border-rose-500/40 px-4 py-3 text-xs text-rose-200 flex items-center gap-2">
+        <div
+          role="alert"
+          className="rounded-xl bg-rose-500/15 border border-rose-500/40 px-4 py-3 text-xs text-rose-200 flex items-center gap-2"
+        >
           <XCircle className="h-4 w-4 shrink-0" />
           <span>{requestError}</span>
         </div>
       )}
 
+      {result && envSummary && (
+        <div
+          className={`rounded-xl px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-2 border ${
+            overallStatus === "all_passed"
+              ? "bg-emerald-500/10 border-emerald-500/35 text-emerald-200"
+              : overallStatus === "partial_failure"
+                ? "bg-[#F59E0B]/10 border-[#F59E0B]/35 text-[#FDE68A]"
+                : "bg-rose-500/15 border-rose-500/40 text-rose-200"
+          }`}
+        >
+          <div className="flex items-center gap-2 font-semibold">
+            {overallStatus === "all_passed" ? (
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+            ) : overallStatus === "partial_failure" ? (
+              <AlertTriangle className="h-4 w-4 shrink-0 text-[#F59E0B]" />
+            ) : (
+              <XCircle className="h-4 w-4 shrink-0 text-rose-400" />
+            )}
+            <span>
+              {overallStatus === "all_passed"
+                ? isId
+                  ? `Seluruh ${envSummary.passed}/${envSummary.total} Environment Variables terverifikasi & siap.`
+                  : `All ${envSummary.passed}/${envSummary.total} Environment Variables verified & ready.`
+                : isId
+                  ? `${envSummary.passed}/${envSummary.total} variabel lulus · ${envSummary.failed} gagal · ${envSummary.notConfigured} belum dikonfigurasi.`
+                  : `${envSummary.passed}/${envSummary.total} variables passed · ${envSummary.failed} failed · ${envSummary.notConfigured} not configured.`}
+            </span>
+          </div>
+          <span className="font-mono text-[11px] opacity-85">
+            {isId ? "Terakhir diverifikasi:" : "Last verified:"}{" "}
+            {formatVerifiedTime(result.verifiedAt, lang)} · {result.runtimeEnvironment}
+          </span>
+        </div>
+      )}
+
       {result && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* Supabase Owner Auth & Read-Only Service-Role Check Card */}
+          <div className="lg:col-span-2 rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-2 font-bold text-white">
+                <Database className="h-3.5 w-3.5 text-emerald-400" />
+                <span>Supabase · Owner Auth &amp; Read-Only Service-Role Check</span>
+              </span>
+              {result.supabase.urlValid &&
+              result.supabase.connectionOk &&
+              result.supabase.publishableKeyAuthOk &&
+              result.supabase.secretKeyReadOnlySelectOk ? (
+                <span className="inline-flex items-center gap-1 text-emerald-400 font-semibold">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  {isId ? "Terverifikasi" : "Verified"}
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 text-rose-400 font-semibold">
+                  <XCircle className="h-3.5 w-3.5" />
+                  {isId ? "Verifikasi gagal" : "Verification failed"}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-x-5 gap-y-1 text-gray-400 font-mono text-[11px]">
+              <span>
+                SUPABASE_URL: {result.supabase.urlValid && result.supabase.connectionOk ? "OK" : "FAIL"}
+              </span>
+              <span>
+                PUBLISHABLE_KEY (Auth): {result.supabase.publishableKeyAuthOk ? "OK" : "FAIL"}
+              </span>
+              <span>
+                SECRET_KEY (Read-only SELECT):{" "}
+                {result.supabase.secretKeyReadOnlySelectOk ? "OK (0 writes)" : "FAIL"}
+              </span>
+              <span>Latency: {result.supabase.durationMs}ms</span>
+            </div>
+          </div>
+
           {/* Sumopod DeepSeek Card */}
           <div className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-3 text-xs">
             <div className="flex items-center justify-between gap-2">
@@ -189,7 +305,7 @@ export function ProviderVerificationCard({
           {/* KiosAPI MiniMax H3 Card */}
           <div className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-3 text-xs">
             <div className="flex items-center justify-between gap-2">
-              <span className="font-bold text-white">KiosAPI · MiniMax H3 (Video Group)</span>
+              <span className="font-bold text-white">KiosAPI.com · MiniMax H3 (Video Utama)</span>
               {result.kiosapi.ok && result.kiosapi.configuredModelFound ? (
                 <span className="inline-flex items-center gap-1 text-emerald-400 font-semibold">
                   <CheckCircle2 className="h-3.5 w-3.5" />

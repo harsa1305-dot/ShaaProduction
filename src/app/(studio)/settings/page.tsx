@@ -1,9 +1,6 @@
 import {
-  AlertTriangle,
-  CheckCircle2,
   Database,
   HardDrive,
-  KeyRound,
   ShieldCheck,
 } from "lucide-react";
 import { getStudioConfigStatus } from "@/lib/env";
@@ -17,8 +14,8 @@ import {
   requireOwnerSession,
 } from "@/lib/supabase/studio-service";
 import { ProviderBalanceMonitorLazy } from "@/components/ProviderBalanceMonitorLazy";
-import { ProviderVerificationCard } from "@/components/ProviderVerificationCard";
 import { SettingsClientPanel } from "@/components/SettingsClientPanel";
+import { SettingsVerificationSection } from "@/components/SettingsVerificationSection";
 import { VideoProviderRouterCard } from "@/components/VideoProviderRouterCard";
 import { loadProviderBalanceMonitorSnapshot } from "@/lib/billing";
 import { loadVideoProviderDashboardSnapshot } from "@/lib/video/video-repository";
@@ -67,92 +64,15 @@ export default async function SettingsPage() {
       {/* Phase 3 Dual Video Provider Router Management (KiosAPI.com Primary + Kiosapi.id Fallback) */}
       <VideoProviderRouterCard lang={lang} initialSnapshot={videoRouterSnapshot} />
 
-      {/* Live Non-Billed AI Provider & Model ID Verification */}
-      <ProviderVerificationCard
+      {/* Unified One-Click Provider Verification & Synchronized Environment Variables Table */}
+      <SettingsVerificationSection
         lang={lang}
+        initialEnvStatus={envStatus}
         audioCapabilities={getAudioCapabilityStatus()}
+        configTitle={t.settings.configTitle}
+        configDesc={t.settings.configDesc}
+        endpointsNote={t.settings.endpointsNote}
       />
-
-      {/* 7 Environment Variables & Verified Backend Endpoints */}
-      <section className="studio-card rounded-2xl p-6 space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-          <div className="flex items-start gap-3">
-            <div className="h-10 w-10 rounded-xl bg-[#E11D48]/15 border border-[#E11D48]/35 flex items-center justify-center text-[#E11D48] shrink-0">
-              <KeyRound className="h-5 w-5" />
-            </div>
-            <div>
-              <h2 className="text-lg font-bold text-white">{t.settings.configTitle}</h2>
-              <p className="text-xs text-gray-400 mt-0.5">{t.settings.configDesc}</p>
-            </div>
-          </div>
-
-          <span
-            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border self-start ${
-              envStatus.allReady
-                ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
-                : "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/35"
-            }`}
-          >
-            {envStatus.allReady ? (
-              <CheckCircle2 className="h-3.5 w-3.5" />
-            ) : (
-              <AlertTriangle className="h-3.5 w-3.5" />
-            )}
-            <span>{envStatus.allReady ? t.common.ready : t.common.attention}</span>
-          </span>
-        </div>
-
-        <div className="rounded-xl bg-[#090A0F] border border-white/8 px-4 py-3 text-xs text-gray-300 font-mono">
-          {t.settings.endpointsNote}
-        </div>
-
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead>
-              <tr className="border-b border-white/10 text-gray-400">
-                <th className="py-2.5 pr-4 font-semibold">Variable</th>
-                <th className="py-2.5 px-4 font-semibold">Group</th>
-                <th className="py-2.5 px-4 font-semibold">Status</th>
-                <th className="py-2.5 pl-4 font-semibold">Safe Preview</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-white/6">
-              {envStatus.items.map((item) => (
-                <tr key={item.key}>
-                  <td className="py-3 pr-4 font-mono text-white font-medium">
-                    {item.key}
-                  </td>
-                  <td className="py-3 px-4 uppercase text-[11px] text-gray-400">
-                    {item.group}
-                  </td>
-                  <td className="py-3 px-4">
-                    <span
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold ${
-                        item.configured && item.valid
-                          ? "bg-emerald-500/15 text-emerald-300"
-                          : "bg-rose-500/15 text-rose-300"
-                      }`}
-                    >
-                      {item.configured && item.valid
-                        ? item.isSecret
-                          ? "Configured, not verified"
-                          : t.common.ready
-                        : "Not configured"}
-                    </span>
-                  </td>
-                  <td className="py-3 pl-4 font-mono text-gray-400">
-                    {item.isSecret
-                      ? item.configured
-                        ? "•••••••• (Server-side secret)"
-                        : "—"
-                      : item.safePreview ?? "—"}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
 
       {/* Live Supabase Database, Storage & Owner Account Security */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
