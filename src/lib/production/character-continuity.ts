@@ -5,6 +5,7 @@ import {
 } from "@/lib/mascots/official-mascots";
 import { ProviderError } from "@/lib/providers/errors";
 import type { UnifiedVideoJobInput, VideoProviderId } from "@/lib/video/types";
+import { compileAnimeStyleLockedVideoPrompt } from "./anime-style-bible";
 import type {
   CharacterReferenceSummary,
   PlannedClipSpec,
@@ -105,6 +106,8 @@ export function buildContinuityPromptDirective(params: {
     | "continuityFromClipOrder"
   >;
   registry: CharacterReferenceSummary[];
+  aspectRatio?: ProductionAspectRatio;
+  hasVisualReferenceAnchor?: boolean;
 }): string {
   const bySlug = new Map(params.registry.map((c) => [c.slug.toLowerCase(), c]));
   const characterLocks: string[] = [];
@@ -121,33 +124,19 @@ export function buildContinuityPromptDirective(params: {
     }
   }
 
-  const sections: string[] = [
-    "High-budget 24 FPS cinematic Japanese TV anime style, consistent lineart & lighting.",
-    params.clip.promptVisual.trim(),
-  ];
-
-  if (characterLocks.length > 0) {
-    sections.push(`Character Identity Lock (DO NOT ALTER): ${characterLocks.join(" | ")}`);
-  }
-
-  if (params.clip.environmentLock.trim()) {
-    sections.push(`Environment Continuity Lock: ${params.clip.environmentLock.trim()}`);
-  }
-
-  if (params.clip.cameraDirection.trim()) {
-    sections.push(`Camera Direction: ${params.clip.cameraDirection.trim()}`);
-  }
-
-  if (
-    params.clip.continuityMode === "last_frame_i2v" &&
-    params.clip.continuityFromClipOrder !== null
-  ) {
-    sections.push(
-      `Action Continuity: Seamlessly continue motion, pose, lighting, and framing directly from the final frame of Clip #${params.clip.continuityFromClipOrder}.`
-    );
-  }
-
-  return sections.join("\n").slice(0, 6900);
+  return compileAnimeStyleLockedVideoPrompt({
+    sceneActionPrompt: params.clip.promptVisual,
+    characterLockLines: characterLocks,
+    environmentLock: params.clip.environmentLock,
+    cameraDirection: params.clip.cameraDirection,
+    aspectRatio: params.aspectRatio ?? "16:9",
+    hasVisualReferenceAnchor: Boolean(params.hasVisualReferenceAnchor),
+    continuityFromClipOrder:
+      params.clip.continuityMode === "last_frame_i2v"
+        ? params.clip.continuityFromClipOrder
+        : null,
+    maxLength: 6900,
+  });
 }
 
 /**
@@ -264,9 +253,22 @@ export interface BuildProviderAwareVideoInputParams {
 export function buildProviderAwareVideoInput(
   params: BuildProviderAwareVideoInputParams
 ): UnifiedVideoJobInput {
+  const hasLastFrameCandidate =
+    params.clip.continuityMode === "last_frame_i2v" && Boolean(params.lastFrameSignedUrl);
+  const validRefUrlsPreview = (params.characterReferenceSignedUrls ?? [])
+    .map((u) => u.trim())
+    .filter((u) => u.startsWith("https://"))
+    .slice(0, 9);
+  const hasVisualAnchor =
+    hasLastFrameCandidate ||
+    validRefUrlsPreview.length > 0 ||
+    Boolean(params.singleFallbackImageBytes);
+
   const prompt = buildContinuityPromptDirective({
     clip: params.clip,
     registry: params.registry,
+    aspectRatio: params.aspectRatio,
+    hasVisualReferenceAnchor: hasVisualAnchor,
   });
 
   const base: UnifiedVideoJobInput = {

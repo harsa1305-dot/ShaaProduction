@@ -1,4 +1,7 @@
 export * from "./types";
+export * from "./anime-style-bible";
+export * from "./reference-assets";
+export * from "./pilot-planner";
 export * from "./cinematography-pacing";
 export * from "./clip-planner";
 export * from "./character-continuity";
