@@ -31,6 +31,7 @@ import {
   type KiosApiIdTtsModelId,
 } from "@/lib/providers/cost-calculator";
 import type { KiosApiIdIndonesianVoiceId } from "@/lib/providers/voice-presets";
+import { checkBilingualVoiceConsistency } from "@/lib/voice/expressive-cues";
 import {
   AUDITION_EVALUATION_CRITERIA,
   AUDITION_SCRIPTS,
@@ -96,6 +97,7 @@ export function VoiceAuditionStudio({
     "minimax/speech-2.8-turbo"
   );
   const [scriptMode, setScriptMode] = useState<ScriptMode>("shared_script");
+  const [auditionLanguage, setAuditionLanguage] = useState<"id" | "en">("id");
   const [scriptText, setScriptText] = useState<string>(AUDITION_SCRIPTS.shared.text);
   const [speed, setSpeed] = useState<number>(1.0);
   const [isGenerating, setIsGenerating] = useState(false);
@@ -285,20 +287,33 @@ export function VoiceAuditionStudio({
       const shortlist = MASCOT_AUDITION_SHORTLISTS[next];
       setSelectedVoiceId(shortlist[0]);
       if (scriptMode !== "custom") {
-        setScriptText(getAuditionScriptForCharacter(next, scriptMode));
+        setScriptText(getAuditionScriptForCharacter(next, scriptMode, auditionLanguage));
       }
     } else if (scriptMode === "character_script") {
       setScriptMode("shared_script");
-      setScriptText(AUDITION_SCRIPTS.shared.text);
+      setScriptText(getAuditionScriptForCharacter("shared", "shared_script", auditionLanguage));
     }
   };
 
   const handleSelectScriptMode = (nextMode: ScriptMode) => {
     setScriptMode(nextMode);
     if (nextMode === "shared_script") {
-      setScriptText(AUDITION_SCRIPTS.shared.text);
+      setScriptText(getAuditionScriptForCharacter("shared", "shared_script", auditionLanguage));
     } else if (nextMode === "character_script") {
-      setScriptText(getAuditionScriptForCharacter(targetChar, "character_script"));
+      setScriptText(getAuditionScriptForCharacter(targetChar, "character_script", auditionLanguage));
+    }
+  };
+
+  const handleSelectAuditionLanguage = (nextLang: "id" | "en") => {
+    setAuditionLanguage(nextLang);
+    if (scriptMode !== "custom") {
+      setScriptText(
+        getAuditionScriptForCharacter(
+          targetChar === "npc_custom" ? "shared" : targetChar,
+          scriptMode,
+          nextLang
+        )
+      );
     }
   };
 
@@ -325,6 +340,7 @@ export function VoiceAuditionStudio({
         modelId,
         sampleType: scriptMode,
         scriptText: scriptText.trim(),
+        language: auditionLanguage,
         speed,
         executionMode: "mock_preview",
       }),
@@ -1241,7 +1257,21 @@ export function VoiceAuditionStudio({
                   <p className="text-xs font-bold uppercase tracking-wider text-[#F59E0B]">
                     {isId ? "4. Naskah Audisi & Kecepatan" : "4. Audition Script & Speed"}
                   </p>
-                  <div className="flex gap-1.5">
+                  <div className="flex flex-wrap gap-1.5">
+                    {(["id", "en"] as const).map((langOpt) => (
+                      <button
+                        key={langOpt}
+                        type="button"
+                        onClick={() => handleSelectAuditionLanguage(langOpt)}
+                        className={`px-2 py-1 rounded-lg text-[11px] font-mono font-semibold cursor-pointer ${
+                          auditionLanguage === langOpt
+                            ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                            : "bg-[#090A0F] text-gray-400 border border-white/10"
+                        }`}
+                      >
+                        {langOpt === "id" ? "id-ID" : "en-US"}
+                      </button>
+                    ))}
                     {(
                       [
                         {
@@ -1273,6 +1303,17 @@ export function VoiceAuditionStudio({
                     ))}
                   </div>
                 </div>
+
+                {auditionLanguage === "en" && (
+                  <p className="rounded-lg bg-[#090A0F] border border-[#F59E0B]/30 px-3 py-2 text-[11px] text-[#FDE68A] leading-relaxed">
+                    {
+                      checkBilingualVoiceConsistency({
+                        characterSlug: targetChar,
+                        voiceId: selectedVoiceId,
+                      }).disclosure
+                    }
+                  </p>
+                )}
 
                 <textarea
                   rows={4}

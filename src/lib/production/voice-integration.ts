@@ -45,6 +45,12 @@ export interface SceneVoiceTimelineEntry {
   personalityDeliveryNote?: string | null;
   /** Lip-sync/visemes must ALWAYS derive from final synthesized localized audio, never source script or ref MP3. */
   lipSyncSourceRequirement?: "final_localized_audio_only";
+  emotion?: string;
+  speed?: number;
+  pauseBeforeMs?: number;
+  pauseAfterMs?: number;
+  interruptionMode?: "none" | "tight_turn" | "overlap_interrupt";
+  actualAudioDurationSec?: number | null;
   startSec: number;
   endSec: number;
   voiceStatus: "locked_approved" | "voice_approval_required";
@@ -165,8 +171,17 @@ export function buildSceneVoiceTimeline(params: {
           spokenLanguageCode,
           personalityDeliveryNote,
           lipSyncSourceRequirement: "final_localized_audio_only",
+          emotion: cue.emotion,
+          speed: cue.speed,
+          pauseBeforeMs: cue.pauseBeforeMs,
+          pauseAfterMs: cue.pauseAfterMs,
+          interruptionMode: cue.interruptionMode,
+          actualAudioDurationSec: cue.actualAudioDurationSec ?? null,
           startSec: cue.startSec,
-          endSec: cue.endSec,
+          endSec:
+            typeof cue.actualAudioDurationSec === "number" && cue.actualAudioDurationSec > 0
+              ? Math.round((cue.startSec + cue.actualAudioDurationSec) * 1000) / 1000
+              : cue.endSec,
           voiceStatus: "voice_approval_required",
           voiceProfileId: null,
           providerVoiceId: null,
@@ -196,8 +211,17 @@ export function buildSceneVoiceTimeline(params: {
           spokenLanguageCode,
           personalityDeliveryNote,
           lipSyncSourceRequirement: "final_localized_audio_only",
+          emotion: cue.emotion,
+          speed: cue.speed,
+          pauseBeforeMs: cue.pauseBeforeMs,
+          pauseAfterMs: cue.pauseAfterMs,
+          interruptionMode: cue.interruptionMode,
+          actualAudioDurationSec: cue.actualAudioDurationSec ?? null,
           startSec: cue.startSec,
-          endSec: cue.endSec,
+          endSec:
+            typeof cue.actualAudioDurationSec === "number" && cue.actualAudioDurationSec > 0
+              ? Math.round((cue.startSec + cue.actualAudioDurationSec) * 1000) / 1000
+              : cue.endSec,
           voiceStatus: "locked_approved",
           voiceProfileId: binding.voiceProfileId,
           providerVoiceId: binding.providerVoiceId,

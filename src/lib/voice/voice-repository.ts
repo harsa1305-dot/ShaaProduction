@@ -546,6 +546,7 @@ export async function runAndPersistVoiceAudition(
       unitPrice: KIOSAPI_ID_TTS_IDR_PER_1K_CHARS[record.modelId],
       totalCost: record.isMockPreview ? 0 : record.actualCostIdr,
       inputChars: record.inputChars,
+      billingIdempotencyKey: `voice_audition:${persistedId}:${record.isMockPreview ? "estimate" : "actual"}`,
       metadata: {
         auditionId: persistedId,
         characterSlug: record.characterSlug,
@@ -1202,6 +1203,36 @@ export async function approveMascotVoiceInBible(
   );
 
   const snapshot = await loadVoiceStudioState(verifiedOwnerId);
+
+  // Bypass React.cache() by querying fresh locked mascot voice_profiles directly via service_role
+  // so concurrent approvals can NEVER lock the same Voice ID across Neoz, Vara, and Yuji.
+  const { data: freshLockedProfiles } = await admin
+    .from("voice_profiles")
+    .select("character_name, provider_voice_id, is_locked, version")
+    .eq("user_id", verifiedOwnerId)
+    .eq("is_locked", true)
+    .order("version", { ascending: false });
+
+  const freshExistingBible = snapshot.mascotBible.map((entry) => {
+    const match = (freshLockedProfiles ?? []).find(
+      (row) =>
+        typeof row.character_name === "string" &&
+        row.character_name.trim().toLowerCase() === entry.characterSlug &&
+        typeof row.provider_voice_id === "string" &&
+        row.provider_voice_id.length > 0
+    );
+    if (!match) return entry;
+    return {
+      ...entry,
+      isLocked: true,
+      approvedVoiceId: match.provider_voice_id as VoiceIdentityBibleEntry["approvedVoiceId"],
+      voiceVersion:
+        typeof match.version === "number" && match.version > entry.voiceVersion
+          ? match.version
+          : entry.voiceVersion,
+    };
+  });
+
   const validation = validateMascotVoiceApproval({
     ownerId: verifiedOwnerId,
     targetMascot: params.targetMascot,
@@ -1218,7 +1249,7 @@ export async function approveMascotVoiceInBible(
     ),
     completedPlaybackSessionVerified,
     ownerExplicitlyApproved: params.ownerExplicitlyApproved,
-    existingBible: snapshot.mascotBible,
+    existingBible: freshExistingBible,
   });
 
   const mascotSpec = OFFICIAL_MASCOTS.find((m) => m.slug === params.targetMascot);

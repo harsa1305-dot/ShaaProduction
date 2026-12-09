@@ -47,6 +47,8 @@ export interface CostRecordInput {
   unitPrice?: number;
   totalCost?: number;
   inputChars?: number | null;
+  billingIdempotencyKey?: string | null;
+  productionRunId?: string | null;
   metadata?: Record<string, unknown>;
 }
 
@@ -143,9 +145,20 @@ export async function recordCostEntry(entry: CostRecordInput): Promise<void> {
     if (entry.inputChars !== undefined) {
       payload.input_chars = entry.inputChars;
     }
+    if (entry.billingIdempotencyKey) {
+      payload.billing_idempotency_key = entry.billingIdempotencyKey;
+    }
+    if (entry.productionRunId) {
+      payload.production_run_id = entry.productionRunId;
+    }
 
     const { error } = await admin.from("cost_records").insert(payload);
     if (error) {
+      const pgCode = (error as { code?: string }).code;
+      if (pgCode === "23505" && entry.billingIdempotencyKey) {
+        // Idempotent replay: billing record with identical key already persisted (zero double-charge)
+        return;
+      }
       console.error(
         `[SHAA Billing] Failed to record cost entry (${entry.recordType}, ${currency}): ${sanitizeSecrets(error.message)}`
       );

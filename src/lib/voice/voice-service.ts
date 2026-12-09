@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { checkDistinctMascotVoiceIds } from "@/lib/mascots/character-identity-bible";
 import { OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
 import {
   calculateKiosApiIdTtsCostIdr,
@@ -7,6 +8,11 @@ import {
 import { ProviderError } from "@/lib/providers/errors";
 import type { KiosApiIdAdapter } from "@/lib/providers/kiosapi-id";
 import type { KiosApiIdIndonesianVoiceId } from "@/lib/providers/voice-presets";
+import { probeAudioDurationFromBytes } from "./audio-analysis";
+import {
+  assertVoiceBudgetCap,
+  estimateVoiceBatchWithCapIdr,
+} from "./expressive-cues";
 import { generateMockPreviewAudioWav } from "./mock-audio";
 import {
   AUDITION_EVALUATION_CRITERIA,
@@ -38,7 +44,10 @@ export const runAuditionSchema = z.object({
     .enum(["shared_script", "character_script", "custom"])
     .default("shared_script"),
   scriptText: z.string().trim().min(5).max(8000),
+  language: z.enum(["id", "en"]).default("id"),
   speed: z.number().min(0.25).max(4.0).default(1.0),
+  /** Optional hard IDR budget cap enforced before any paid audition synthesis. */
+  maxCapIdr: z.number().nonnegative().optional(),
   /**
    * 'mock_preview' is safe ($0 / Rp 0).
    * 'live_paid' is hard-blocked while PAID_VOICE_GENERATION_ENABLED === false.
@@ -321,6 +330,23 @@ export async function executeVoiceAudition(
       });
     }
 
+    if (v.maxCapIdr !== undefined) {
+      const capCheck = estimateVoiceBatchWithCapIdr({
+        items: [
+          {
+            itemId: "single_audition",
+            characterSlug: v.characterSlug,
+            voiceId: v.voiceId,
+            modelId: v.modelId,
+            language: v.language,
+            text: v.scriptText,
+          },
+        ],
+        maxCapIdr: v.maxCapIdr,
+      });
+      assertVoiceBudgetCap(capCheck);
+    }
+
     const synthesized = await deps.kiosApiIdAdapter.synthesizeSpeech({
       input: v.scriptText,
       voice: v.voiceId,
@@ -346,8 +372,12 @@ export async function executeVoiceAudition(
       });
     }
 
-    // Approximate spoken duration (~13 chars/sec for Indonesian dialogue)
-    const approxDuration = Math.max(1, Math.round((v.scriptText.length / 13) * 10) / 10);
+    // Probe actual binary MP3/WAV duration; fall back to text estimate only if mock stub bytes lack headers
+    const probed = probeAudioDurationFromBytes(synthesized.bytes, synthesized.contentType);
+    const measuredDuration =
+      probed.probed && probed.durationSeconds && probed.durationSeconds > 0
+        ? probed.durationSeconds
+        : Math.max(1, Math.round((v.scriptText.length / 13) * 10) / 10);
 
     const record: AuditionSampleRecord = {
       id: crypto.randomUUID(),
@@ -356,7 +386,7 @@ export async function executeVoiceAudition(
       provider: "kiosapi_id",
       modelId: v.modelId,
       voiceId: v.voiceId,
-      language: "id",
+      language: v.language,
       sampleType: v.sampleType,
       scriptText: v.scriptText,
       inputChars: v.scriptText.length,
@@ -364,7 +394,7 @@ export async function executeVoiceAudition(
       storageBucket: VOICE_AUDIO_STORAGE_BUCKET,
       storagePath,
       contentType: "audio/mpeg",
-      durationSeconds: approxDuration,
+      durationSeconds: measuredDuration,
       estimatedCostIdr: costEstimate.netIdr,
       actualCostIdr: synthesized.actualCostIdr ?? costEstimate.netIdr,
       isMockPreview: false,
@@ -411,7 +441,7 @@ export async function executeVoiceAudition(
     provider: "mock_preview",
     modelId: v.modelId,
     voiceId: v.voiceId,
-    language: "id",
+    language: v.language,
     sampleType: v.sampleType,
     scriptText: v.scriptText,
     inputChars: v.scriptText.length,
@@ -635,20 +665,32 @@ export function validateMascotVoiceApproval(params: {
     });
   }
 
-  // Enforce distinct Voice IDs across Neoz, Vara, and Yuji
-  const conflict = params.existingBible.find(
-    (entry) =>
-      entry.characterSlug !== params.targetMascot &&
-      entry.isLocked &&
-      entry.approvedVoiceId === params.candidateVoiceId
-  );
+  // Enforce distinct Voice IDs across Neoz, Vara, and Yuji via authoritative identity check
+  const proposedAssignments: Partial<Record<MascotSlug, string | null>> = {};
+  for (const entry of params.existingBible) {
+    if (entry.isLocked && entry.approvedVoiceId) {
+      proposedAssignments[entry.characterSlug] = entry.approvedVoiceId;
+    }
+  }
+  proposedAssignments[params.targetMascot] = params.candidateVoiceId;
 
-  if (conflict) {
+  const distinctCheck = checkDistinctMascotVoiceIds(proposedAssignments);
+  if (!distinctCheck.valid || distinctCheck.conflicts.length > 0) {
+    const conflictEntry = params.existingBible.find(
+      (entry) =>
+        entry.characterSlug !== params.targetMascot &&
+        entry.isLocked &&
+        entry.approvedVoiceId === params.candidateVoiceId
+    );
+    const conflictName =
+      conflictEntry?.characterName ??
+      distinctCheck.conflicts[0]?.characters.find((c) => c !== params.targetMascot) ??
+      "another mascot";
     throw new ProviderError({
       provider: "kiosapi_id",
       code: "VALIDATION_ERROR",
       retryable: false,
-      message: `Voice ID '${params.candidateVoiceId}' is already locked to ${conflict.characterName}. Neoz, Vara, and Yuji must each have distinct Voice IDs.`,
+      message: `Voice ID '${params.candidateVoiceId}' is already locked to ${conflictName}. Neoz, Vara, and Yuji must each have distinct Voice IDs.`,
     });
   }
 

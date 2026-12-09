@@ -184,6 +184,71 @@ export const AUDITION_SCRIPTS: Record<"shared" | MascotSlug, AuditionScriptTempl
   },
 } as const;
 
+/**
+ * Paired bilingual (`id-ID` primary + `en-US` secondary) audition scripts reflecting
+ * the owner-approved Personality Bible (Neoz KEEP, Vara SOFTEN, Yuji CHAOS, Neoz+Vara NO ROMANCE).
+ */
+export const BILINGUAL_AUDITION_SCRIPTS: Record<
+  "id" | "en",
+  Record<"shared" | MascotSlug, AuditionScriptTemplate>
+> = {
+  id: AUDITION_SCRIPTS,
+  en: {
+    shared: {
+      key: "shared",
+      sampleType: "shared_script",
+      title: {
+        id: "Naskah Umum SHAA Productions (en-US)",
+        en: "Shared SHAA Productions Script (en-US)",
+      },
+      toneNote: {
+        id: "Digunakan untuk menguji konsistensi pelafalan en-US pada Voice ID yang sama.",
+        en: "Used to evaluate en-US pronunciation consistency on the exact same Voice ID.",
+      },
+      text: "Welcome to the world of SHAA Productions. Today, our team begins a brand-new journey. Stay sharp, because something extraordinary is waiting right ahead.",
+    },
+    neoz: {
+      key: "neoz",
+      sampleType: "character_script",
+      title: {
+        id: "Naskah Khusus NEOZ (en-US — Dingin, Ketus, Diam-Diam Peduli)",
+        en: "NEOZ Character Script (en-US — Cold, Sharp-Tongued, Secretly Caring)",
+      },
+      toneNote: {
+        id: "Nada pria rendah, dingin, tajam, mudah kesal, perhatian lewat tindakan.",
+        en: "Low male tone, cold, sharp-tongued, composed irritation, caring through action.",
+      },
+      text: "Stop charging ahead like an idiot. Whatever is behind that gate is not a joke. Stay behind me and follow my lead—I am not dragging you out twice.",
+    },
+    vara: {
+      key: "vara",
+      sampleType: "character_script",
+      title: {
+        id: "Naskah Khusus VARA (en-US — Hangat, Dewasa, Suportif)",
+        en: "VARA Character Script (en-US — Warm, Mature, Supportive)",
+      },
+      toneNote: {
+        id: "Feminin hangat, lembut, dewasa, elegan, suportif dan platonik.",
+        en: "Warm gentle female tone, mature, elegant, supportive teammate (strictly platonic).",
+      },
+      text: "Take a breath—we still have time to figure this out together. Neoz sounds harsh, sure, but he always watches our backs when the team really needs him.",
+    },
+    yuji: {
+      key: "yuji",
+      sampleType: "character_script",
+      title: {
+        id: "Naskah Khusus YUJI (en-US — Enerjik, Usil, Spontan)",
+        en: "YUJI Character Script (en-US — Energetic, Playful, Mischievous)",
+      },
+      toneNote: {
+        id: "Pria muda cerah, usil, spontan, lucu dengan niat bersahabat.",
+        en: "Bright youthful male voice, energetic, mischievous chaos with friendly intent.",
+      },
+      text: "Whoa, look at that! I only touched one glowing lever—okay, maybe two—so let's move before Neoz notices! Trust me, today is going to be legendary!",
+    },
+  },
+} as const;
+
 export const AUDITION_EVALUATION_CRITERIA = [
   {
     key: "indonesian_pronunciation",
@@ -354,13 +419,15 @@ export function resolveVoiceForEpisode(params: {
 
 export function getAuditionScriptForCharacter(
   characterSlug: string,
-  sampleType: "shared_script" | "character_script"
+  sampleType: "shared_script" | "character_script",
+  language: "id" | "en" = "id"
 ): string {
+  const bank = BILINGUAL_AUDITION_SCRIPTS[language === "en" ? "en" : "id"];
   if (sampleType === "shared_script") {
-    return AUDITION_SCRIPTS.shared.text;
+    return bank.shared.text;
   }
   if (characterSlug === "neoz" || characterSlug === "vara" || characterSlug === "yuji") {
-    return AUDITION_SCRIPTS[characterSlug].text;
+    return bank[characterSlug].text;
   }
-  return AUDITION_SCRIPTS.shared.text;
+  return bank.shared.text;
 }

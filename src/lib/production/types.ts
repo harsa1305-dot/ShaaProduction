@@ -59,6 +59,14 @@ export interface DialogueCueInput {
   startSec: number;
   endSec: number;
   emotion?: string;
+  speed?: number;
+  pauseBeforeMs?: number;
+  pauseAfterMs?: number;
+  interruptionMode?: "none" | "tight_turn" | "overlap_interrupt";
+  actualAudioDurationSec?: number | null;
+  takeVersion?: number;
+  lipSyncStatus?: "audio_derived_ready" | "data_unavailable";
+  visemeCount?: number;
   voiceProfileId?: string | null;
   providerVoiceId?: string | null;
   audioAssetId?: string | null;
@@ -347,6 +355,16 @@ export interface TimelineItem {
   storageBucket?: ProductionStorageBucket | null;
   storagePath?: string | null;
   notes?: string;
+  /** Optional Phase 5 expressive & measured-audio metadata (stored inside tracks_json JSONB). */
+  emotion?: string;
+  speed?: number;
+  pauseBeforeMs?: number;
+  pauseAfterMs?: number;
+  interruptionMode?: "none" | "tight_turn" | "overlap_interrupt";
+  actualAudioDurationMs?: number | null;
+  takeVersion?: number;
+  lipSyncStatus?: "audio_derived_ready" | "data_unavailable";
+  visemeCount?: number;
 }
 
 export interface TimelineTrack {

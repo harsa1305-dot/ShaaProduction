@@ -24,6 +24,15 @@ export const timelineItemSchema = z
       .optional(),
     storagePath: z.string().max(500).nullable().optional(),
     notes: z.string().max(600).optional(),
+    emotion: z.string().max(60).optional(),
+    speed: z.number().min(0.25).max(4.0).optional(),
+    pauseBeforeMs: z.number().int().min(0).max(5000).optional(),
+    pauseAfterMs: z.number().int().min(0).max(5000).optional(),
+    interruptionMode: z.enum(["none", "tight_turn", "overlap_interrupt"]).optional(),
+    actualAudioDurationMs: z.number().int().min(50).max(86_400_000).nullable().optional(),
+    takeVersion: z.number().int().min(1).max(999).optional(),
+    lipSyncStatus: z.enum(["audio_derived_ready", "data_unavailable"]).optional(),
+    visemeCount: z.number().int().min(0).max(100_000).optional(),
   })
   .strict();
 
@@ -107,9 +116,13 @@ export function buildDefaultProductionTimeline(params: {
 
     for (const cue of clip.dialogueCues ?? []) {
       const cueStart = cursorMs + Math.round(Math.max(0, cue.startSec) * 1000);
+      const measuredMs =
+        typeof cue.actualAudioDurationSec === "number" && cue.actualAudioDurationSec > 0
+          ? Math.round(cue.actualAudioDurationSec * 1000)
+          : null;
       const cueDur = Math.max(
         250,
-        Math.round(Math.max(0.25, cue.endSec - cue.startSec) * 1000)
+        measuredMs ?? Math.round(Math.max(0.25, cue.endSec - cue.startSec) * 1000)
       );
       voiceItems.push({
         id: `voice-${clip.clipOrder}-${cue.id}`,
@@ -122,6 +135,15 @@ export function buildDefaultProductionTimeline(params: {
         sourceRefId: cue.audioAssetId ?? cue.voiceProfileId ?? null,
         speakerSlug: cue.speakerSlug,
         notes: cue.text,
+        emotion: cue.emotion,
+        speed: cue.speed,
+        pauseBeforeMs: cue.pauseBeforeMs,
+        pauseAfterMs: cue.pauseAfterMs,
+        interruptionMode: cue.interruptionMode,
+        actualAudioDurationMs: measuredMs,
+        takeVersion: cue.takeVersion,
+        lipSyncStatus: cue.lipSyncStatus,
+        visemeCount: cue.visemeCount,
       });
       subtitleItems.push({
         id: `sub-${clip.clipOrder}-${cue.id}`,
@@ -252,5 +274,140 @@ export function buildDefaultProductionTimeline(params: {
     tracks,
     inspectorNotes: "",
     updatedAt: new Date().toISOString(),
+  };
+}
+
+export interface ActualAudioTimingOverride {
+  actualDurationMs: number;
+  storagePath?: string | null;
+  sourceRefId?: string | null;
+  takeVersion?: number;
+  lipSyncStatus?: "audio_derived_ready" | "data_unavailable";
+  visemeCount?: number;
+}
+
+/**
+ * Synchronizes voice and linked subtitle timeline items to actual measured audio
+ * durations (rather than text-length estimates), honoring pauseBeforeMs, pauseAfterMs,
+ * and natural dialogue interruptionMode (`none` | `tight_turn` | `overlap_interrupt`).
+ */
+export function syncTimelineToActualAudioDurations(
+  timeline: ProductionTimelineRecord,
+  measuredByVoiceItemOrRefId: Record<string, ActualAudioTimingOverride>
+): {
+  timeline: ProductionTimelineRecord;
+  updatedVoiceItems: number;
+  updatedSubtitleItems: number;
+  totalDeltaMs: number;
+} {
+  let updatedVoiceItems = 0;
+  let updatedSubtitleItems = 0;
+  let totalDeltaMs = 0;
+
+  // Map voice item suffix (e.g. `1-cue-1` from `voice-1-cue-1`) -> updated { startMs, durationMs }
+  const syncedVoiceTimingBySuffix = new Map<string, { startMs: number; durationMs: number }>();
+
+  const nextTracks: TimelineTrack[] = timeline.tracks.map((track) => {
+    if (track.kind !== "voice") return track;
+
+    let prevEndMs = 0;
+    const nextItems = track.items.map((item, idx) => {
+      const override =
+        measuredByVoiceItemOrRefId[item.id] ??
+        (item.sourceRefId ? measuredByVoiceItemOrRefId[item.sourceRefId] : undefined) ??
+        (item.actualAudioDurationMs
+          ? { actualDurationMs: item.actualAudioDurationMs }
+          : undefined);
+
+      const newDurationMs = override
+        ? Math.max(50, Math.round(override.actualDurationMs))
+        : item.durationMs;
+
+      const mode = item.interruptionMode ?? "none";
+      const pauseBeforeMs = item.pauseBeforeMs ?? (mode === "tight_turn" ? 80 : mode === "overlap_interrupt" ? 0 : 120);
+      const pauseAfterMs = item.pauseAfterMs ?? 120;
+
+      let newStartMs = item.startMs;
+      if (idx > 0) {
+        if (mode === "overlap_interrupt") {
+          // Natural comedic/dramatic interruption overlapping the last ~250ms of the previous speaker
+          newStartMs = Math.max(0, prevEndMs - 250);
+        } else if (mode === "tight_turn") {
+          newStartMs = Math.max(0, prevEndMs + Math.min(pauseBeforeMs, 120));
+        } else {
+          newStartMs = Math.max(item.startMs, prevEndMs + pauseBeforeMs);
+        }
+      }
+
+      if (override || newStartMs !== item.startMs) {
+        updatedVoiceItems += 1;
+        totalDeltaMs += newDurationMs - item.durationMs;
+      }
+
+      prevEndMs = newStartMs + newDurationMs + (mode === "none" ? pauseAfterMs : 0);
+
+      const suffix = item.id.startsWith("voice-") ? item.id.slice("voice-".length) : item.id;
+      syncedVoiceTimingBySuffix.set(suffix, {
+        startMs: newStartMs,
+        durationMs: newDurationMs,
+      });
+
+      return {
+        ...item,
+        startMs: newStartMs,
+        durationMs: newDurationMs,
+        actualAudioDurationMs: override ? newDurationMs : item.actualAudioDurationMs,
+        sourceRefId: override?.sourceRefId ?? item.sourceRefId,
+        storageBucket: override?.storagePath ? ("audio" as const) : item.storageBucket,
+        storagePath: override?.storagePath ?? item.storagePath,
+        takeVersion: override?.takeVersion ?? item.takeVersion,
+        lipSyncStatus: override?.lipSyncStatus ?? item.lipSyncStatus,
+        visemeCount: override?.visemeCount ?? item.visemeCount,
+      };
+    });
+
+    return {
+      ...track,
+      items: nextItems,
+    };
+  });
+
+  // Lock linked subtitle items (`sub-<suffix>`) to exact synced voice startMs/durationMs
+  const finalTracks = nextTracks.map((track) => {
+    if (track.kind !== "subtitle") return track;
+    return {
+      ...track,
+      items: track.items.map((sub) => {
+        const suffix = sub.id.startsWith("sub-") ? sub.id.slice("sub-".length) : sub.id;
+        const voiceTiming = syncedVoiceTimingBySuffix.get(suffix);
+        if (!voiceTiming) return sub;
+        if (
+          sub.startMs !== voiceTiming.startMs ||
+          sub.durationMs !== voiceTiming.durationMs
+        ) {
+          updatedSubtitleItems += 1;
+        }
+        return {
+          ...sub,
+          startMs: voiceTiming.startMs,
+          durationMs: voiceTiming.durationMs,
+        };
+      }),
+    };
+  });
+
+  return {
+    timeline: {
+      ...timeline,
+      tracks: finalTracks,
+      totalDurationMs: Math.max(
+        timeline.totalDurationMs,
+        computeTimelineTotalDurationMs(finalTracks)
+      ),
+      updatedAt: new Date().toISOString(),
+    },
+    updatedVoiceItems,
+    updatedSubtitleItems,
+    totalDeltaMs,
   };
 }

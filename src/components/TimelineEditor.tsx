@@ -651,6 +651,157 @@ export function TimelineEditor({
                 <span>{isId ? "Bisukan item ini (Mute)" : "Mute this item"}</span>
               </label>
 
+              {selectedTrack.kind === "voice" && (
+                <div className="rounded-xl bg-[#090A0F] border border-white/10 p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-violet-300">
+                      {isId ? "Kontrol Ekspresif & Audio" : "Expressive & Audio Controls"}
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                        selectedItem.lipSyncStatus === "audio_derived_ready"
+                          ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+                          : "bg-white/5 text-gray-400 border-white/10"
+                      }`}
+                    >
+                      {selectedItem.lipSyncStatus === "audio_derived_ready"
+                        ? `Lip-sync (${selectedItem.visemeCount ?? 0} visemes)`
+                        : isId
+                          ? "Lip-sync: data_unavailable"
+                          : "Lip-sync: data_unavailable"}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="space-y-1">
+                      <span className="text-[11px] text-gray-400">
+                        {isId ? "Emosi" : "Emotion"}
+                      </span>
+                      <select
+                        value={selectedItem.emotion ?? "neutral"}
+                        onChange={(e) =>
+                          updateItem(selectedTrack.id, selectedItem.id, {
+                            emotion: e.target.value,
+                          })
+                        }
+                        className="w-full rounded-lg bg-[#17181F] border border-white/12 px-2 py-1 text-[11px] text-white"
+                      >
+                        {["neutral", "calm", "warm", "cold", "irritated", "energetic", "playful", "mischievous", "serious", "whisper", "urgent"].map(
+                          (emo) => (
+                            <option key={emo} value={emo}>
+                              {emo}
+                            </option>
+                          )
+                        )}
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[11px] text-gray-400">
+                        {isId ? "Interupsi" : "Interruption"}
+                      </span>
+                      <select
+                        value={selectedItem.interruptionMode ?? "none"}
+                        onChange={(e) =>
+                          updateItem(selectedTrack.id, selectedItem.id, {
+                            interruptionMode: e.target.value as
+                              | "none"
+                              | "tight_turn"
+                              | "overlap_interrupt",
+                          })
+                        }
+                        className="w-full rounded-lg bg-[#17181F] border border-white/12 px-2 py-1 text-[11px] text-white"
+                      >
+                        <option value="none">{isId ? "Normal (jeda)" : "Normal pause"}</option>
+                        <option value="tight_turn">{isId ? "Cepat (tight turn)" : "Tight turn"}</option>
+                        <option value="overlap_interrupt">{isId ? "Potong / overlap" : "Overlap interrupt"}</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  <label className="block space-y-1">
+                    <div className="flex justify-between text-[11px] text-gray-400">
+                      <span>{isId ? "Tempo / Speed (Kiosapi.id 0.25–4.0x)" : "Tempo / Speed (0.25–4.0x)"}</span>
+                      <span className="font-mono text-white">
+                        {(selectedItem.speed ?? 1.0).toFixed(2)}x
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={2.0}
+                      step={0.05}
+                      value={selectedItem.speed ?? 1.0}
+                      onChange={(e) =>
+                        updateItem(selectedTrack.id, selectedItem.id, {
+                          speed: Number(e.target.value),
+                        })
+                      }
+                      className="w-full accent-violet-400"
+                    />
+                  </label>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="space-y-1">
+                      <span className="text-[11px] text-gray-400">
+                        {isId ? "Jeda Sebelum (ms)" : "Pause Before (ms)"}
+                      </span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={5000}
+                        step={50}
+                        value={selectedItem.pauseBeforeMs ?? 150}
+                        onChange={(e) =>
+                          updateItem(selectedTrack.id, selectedItem.id, {
+                            pauseBeforeMs: Math.max(0, Math.min(5000, Number(e.target.value) || 0)),
+                          })
+                        }
+                        className="w-full rounded-lg bg-[#17181F] border border-white/12 px-2 py-1 font-mono text-[11px] text-white"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[11px] text-gray-400">
+                        {isId ? "Jeda Sesudah (ms)" : "Pause After (ms)"}
+                      </span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={5000}
+                        step={50}
+                        value={selectedItem.pauseAfterMs ?? 180}
+                        onChange={(e) =>
+                          updateItem(selectedTrack.id, selectedItem.id, {
+                            pauseAfterMs: Math.max(0, Math.min(5000, Number(e.target.value) || 0)),
+                          })
+                        }
+                        className="w-full rounded-lg bg-[#17181F] border border-white/12 px-2 py-1 font-mono text-[11px] text-white"
+                      />
+                    </label>
+                  </div>
+
+                  {selectedItem.actualAudioDurationMs && (
+                    <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/8 text-[11px]">
+                      <span className="text-gray-400 font-mono">
+                        {isId ? "Durasi aktual:" : "Actual audio:"}{" "}
+                        {(selectedItem.actualAudioDurationMs / 1000).toFixed(2)}s
+                        {selectedItem.takeVersion ? ` · v${selectedItem.takeVersion}` : ""}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateItem(selectedTrack.id, selectedItem.id, {
+                            durationMs: selectedItem.actualAudioDurationMs!,
+                          })
+                        }
+                        className="px-2 py-0.5 rounded bg-violet-500/20 hover:bg-violet-500/35 text-violet-200 font-semibold cursor-pointer"
+                      >
+                        {isId ? "Samakan Durasi" : "Snap to Audio"}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {selectedItem.notes && (
                 <div className="rounded-lg bg-[#090A0F] border border-white/8 p-2.5 text-[11px] text-gray-300">
                   {selectedItem.notes}

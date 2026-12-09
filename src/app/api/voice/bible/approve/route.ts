@@ -51,14 +51,21 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(result);
   } catch (err) {
     if (err instanceof ProviderError) {
-      const status =
-        err.code === "VALIDATION_ERROR"
+      const isDistinctVoiceConflict =
+        err.code === "VALIDATION_ERROR" &&
+        /already locked to/i.test(err.message);
+      const status = isDistinctVoiceConflict
+        ? 409
+        : err.code === "VALIDATION_ERROR"
           ? 400
           : err.code === "CONFIG_ERROR"
             ? 503
             : 500;
       return NextResponse.json(
-        { error: err.message, code: err.code },
+        {
+          error: err.message,
+          code: isDistinctVoiceConflict ? "VOICE_ID_CONFLICT" : err.code,
+        },
         { status }
       );
     }

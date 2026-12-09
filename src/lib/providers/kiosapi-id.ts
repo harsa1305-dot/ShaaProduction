@@ -838,9 +838,19 @@ export class KiosApiIdAdapter {
     const started = Date.now();
 
     const retryConfig: RetryPolicyOptions = {
-      maxAttempts: options.retry?.maxAttempts ?? 2,
+      // Never auto-retry paid POST /v1/audio/speech on timeout/5xx to prevent duplicate IDR billing
+      maxAttempts: options.retry?.maxAttempts ?? 1,
       ...options.retry,
     };
+
+    const mimeByFormat: Record<string, string> = {
+      mp3: "audio/mpeg",
+      wav: "audio/wav",
+      opus: "audio/ogg",
+      aac: "audio/aac",
+      flac: "audio/flac",
+    };
+    const expectedMime = mimeByFormat[built.payload.response_format] ?? "audio/mpeg";
 
     return executeWithRetry(async () => {
       let response: Response;
@@ -850,7 +860,7 @@ export class KiosApiIdAdapter {
           headers: {
             Authorization: `Bearer ${this.apiKey}`,
             "Content-Type": "application/json",
-            Accept: "audio/mpeg, application/json",
+            Accept: `${expectedMime}, application/json`,
           },
           body: JSON.stringify(built.payload),
           signal: AbortSignal.timeout(timeoutMs),
@@ -899,7 +909,7 @@ export class KiosApiIdAdapter {
       return {
         model: built.payload.model,
         voice: built.payload.voice,
-        contentType: response.headers.get("content-type") ?? "audio/mpeg",
+        contentType: response.headers.get("content-type") ?? expectedMime,
         bytes,
         byteLength: bytes.byteLength,
         inputChars: built.inputChars,

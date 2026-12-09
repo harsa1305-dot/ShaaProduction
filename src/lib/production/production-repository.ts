@@ -1686,10 +1686,60 @@ export async function loadProductionRoomSnapshot(
     }),
   ];
 
+  const { data: audioAssetRows } = await supabase
+    .from("audio_assets")
+    .select(
+      "id, scene_id, speaker_slug, dialogue_line_id, duration_seconds, offset_ms, volume_gain, storage_path, metadata"
+    )
+    .eq("user_id", verifiedOwnerId)
+    .eq("project_id", projectId)
+    .order("created_at", { ascending: true })
+    .limit(200);
+
+  const audioSegments = Array.isArray(audioAssetRows)
+    ? (audioAssetRows as Array<Record<string, unknown>>)
+        .filter((row) => {
+          const meta =
+            row.metadata && typeof row.metadata === "object"
+              ? (row.metadata as Record<string, unknown>)
+              : {};
+          return meta.isActiveTake !== false;
+        })
+        .map((row, idx) => {
+          const meta =
+            row.metadata && typeof row.metadata === "object"
+              ? (row.metadata as Record<string, unknown>)
+              : {};
+          const lipSync =
+            meta.lipSync && typeof meta.lipSync === "object"
+              ? (meta.lipSync as Record<string, unknown>)
+              : null;
+          const dur = toNum(row.duration_seconds, 0);
+          return {
+            id: String(row.id ?? `audio-${idx + 1}`),
+            kind: "voice" as const,
+            sceneId: typeof row.scene_id === "string" ? row.scene_id : null,
+            speakerSlug: typeof row.speaker_slug === "string" ? row.speaker_slug : null,
+            label: `${String(row.speaker_slug ?? "Voice")} · ${String(row.dialogue_line_id ?? `Cue ${idx + 1}`)}`,
+            startSec: 0,
+            expectedDurationSec: dur > 0 ? dur : 1,
+            actualAudioDurationSec: dur > 0 ? dur : null,
+            hasAudioStream: Boolean(row.storage_path),
+            offsetMs: Math.round(toNum(row.offset_ms, 0)),
+            volume: toNum(row.volume_gain, 1),
+            muted: false,
+            hasVisemeTimestamps:
+              lipSync?.status === "audio_derived_ready" &&
+              Array.isArray(lipSync.visemeTimestamps) &&
+              lipSync.visemeTimestamps.length > 0,
+          };
+        })
+    : [];
+
   const syncPlan = buildAudioSyncPlan({
     audioMode,
     clips: plannedForEstimate,
-    segments: [],
+    segments: audioSegments,
   });
 
   const storySummary =
