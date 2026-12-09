@@ -6,6 +6,7 @@ import {
 } from "@/lib/creative";
 import { createSumopodAdapter, ProviderError } from "@/lib/providers";
 import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
+import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { assertNoClientUserIdOverride } from "@/lib/voice";
 
 const SECURITY_HEADERS = {
@@ -70,12 +71,59 @@ export async function POST(request: NextRequest) {
     const adapter =
       parsed.data.executionMode === "live_deepseek" ? createSumopodAdapter() : null;
 
+    // Load previously persisted Stage 1 research_sources for this project so Stage 2 never drops them
+    const persistedSources: Array<{
+      title: string;
+      sourceUrl: string;
+      publisher?: string;
+      summary?: string;
+      keyFacts?: string[];
+    }> = [];
+    if (project.contentType === "informational") {
+      const supabase = await createSupabaseServerClient();
+      if (supabase) {
+        const { data: srcRows } = await supabase
+          .from("research_sources")
+          .select("title, source_url, publisher, summary, key_facts")
+          .eq("user_id", auth.ownerId)
+          .eq("project_id", project.id)
+          .order("created_at", { ascending: true })
+          .limit(30);
+        for (const row of (srcRows ?? []) as Array<Record<string, unknown>>) {
+          if (typeof row.title === "string" && typeof row.source_url === "string") {
+            persistedSources.push({
+              title: row.title,
+              sourceUrl: row.source_url,
+              publisher: typeof row.publisher === "string" ? row.publisher : undefined,
+              summary: typeof row.summary === "string" ? row.summary : undefined,
+              keyFacts: Array.isArray(row.key_facts) ? row.key_facts.map(String) : undefined,
+            });
+          }
+        }
+      }
+    }
+
+    const mergedSourceMap = new Map<
+      string,
+      {
+        title: string;
+        sourceUrl: string;
+        publisher?: string;
+        summary?: string;
+        keyFacts?: string[];
+      }
+    >();
+    for (const src of [...persistedSources, ...(parsed.data.informationalSources ?? [])]) {
+      mergedSourceMap.set(src.sourceUrl.trim().toLowerCase(), src);
+    }
+    const mergedSources = [...mergedSourceMap.values()];
+
     const generated = await generateStructuredStoryBundle({
       project,
       executionMode: parsed.data.executionMode,
       confirmDeepSeekCall: parsed.data.confirmDeepSeekCall,
       revisionFeedback: parsed.data.revisionFeedback,
-      verifiedSources: parsed.data.informationalSources,
+      verifiedSources: mergedSources.length > 0 ? mergedSources : undefined,
       deepseekAdapter: adapter,
     });
 

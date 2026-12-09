@@ -21,6 +21,7 @@ import {
   type VideoGenerationResolution,
 } from "@/lib/providers/cost-calculator";
 import { ProviderError } from "@/lib/providers/errors";
+import { selectPurposefulCinematographyShot } from "./cinematography-pacing";
 import {
   PHASE4_MAX_CLIP_SECONDS,
   PHASE4_MIN_CLIP_SECONDS,
@@ -30,6 +31,7 @@ import {
   type DualCurrencyProductionEstimate,
   type PlannedClipSpec,
   type ProductionApprovalGateInput,
+  type ProductionAspectRatio,
   type ProductionAudioMode,
 } from "./types";
 
@@ -112,6 +114,7 @@ export interface PlanEpisodeClipsInput {
    * If omitted (legacy callers), defaults to `768P` for `720p` export or `2K` for `1080p` export.
    */
   generationResolution?: VideoGenerationResolution;
+  aspectRatio?: ProductionAspectRatio;
   preferredClipSeconds?: number;
   scenes: CreativeSceneInput[];
 }
@@ -211,7 +214,11 @@ export function planEpisodeClips(input: PlanEpisodeClipsInput): PlanEpisodeClips
       const partSuffix =
         chunks.length > 1 ? ` [Beat ${idx + 1}/${chunks.length}]` : "";
 
-      // Append character-aware acting cues strictly for official mascots present in this scene
+      // Wire storyboard panels & purposeful cinematography into clip direction
+      const matchingPanel =
+        scene.storyboards && scene.storyboards.length > 0
+          ? scene.storyboards[Math.min(idx, scene.storyboards.length - 1)]
+          : undefined;
       const sceneTitleLower = scene.title.toLowerCase();
       const inferredBeatRole =
         sceneTitleLower.includes("climax") || sceneTitleLower.includes("twist")
@@ -226,6 +233,14 @@ export function planEpisodeClips(input: PlanEpisodeClipsInput): PlanEpisodeClips
       const normalizedSceneSlugs = [
         ...new Set(scene.characterSlugs.map((rawSlug) => rawSlug.trim().toLowerCase()).filter(Boolean)),
       ];
+      const purposefulShot = selectPurposefulCinematographyShot({
+        beatRole: inferredBeatRole,
+        characterCount: normalizedSceneSlugs.length || 1,
+        aspectRatio: input.aspectRatio ?? "16:9",
+      });
+      const panelFramingHint = matchingPanel
+        ? `Storyboard (${matchingPanel.shotType}): ${matchingPanel.framingNotes} — ${matchingPanel.actionDescription}`
+        : `Cinematography (${purposefulShot.shotType}, ${purposefulShot.cameraMovement}): ${purposefulShot.framingRule}`;
       const actingCues = normalizedSceneSlugs
         .filter(isOfficialMascotSlug)
         .map((slug) => {
@@ -244,12 +259,22 @@ export function planEpisodeClips(input: PlanEpisodeClipsInput): PlanEpisodeClips
 
       const basePrompt = scene.promptVisual.trim();
       const promptParts = [basePrompt];
+      if (!basePrompt.includes("Storyboard (") && !basePrompt.includes("Cinematography (")) {
+        promptParts.push(panelFramingHint);
+      }
       if (actingCues.length > 0 && !basePrompt.includes("Acting:")) {
         promptParts.push(`Acting: ${actingCues.join("; ")}`);
       }
       if (scene.continuityNotes.trim()) {
         promptParts.push(`Continuity: ${scene.continuityNotes.trim()}`);
       }
+
+      const baseCam = scene.cameraDirection.trim();
+      const effectiveCamera = baseCam
+        ? matchingPanel
+          ? `${baseCam} [${matchingPanel.shotType}]`
+          : baseCam
+        : `${purposefulShot.shotType} (${purposefulShot.cameraMovement})`;
 
       clips.push({
         clipOrder,
@@ -265,7 +290,7 @@ export function planEpisodeClips(input: PlanEpisodeClipsInput): PlanEpisodeClips
         startOffsetSeconds: runningOffset,
         endOffsetSeconds: runningOffset + durationSeconds,
         promptVisual: promptParts.join(" | "),
-        cameraDirection: scene.cameraDirection.trim(),
+        cameraDirection: effectiveCamera,
         environmentLock: scene.environmentLock.trim(),
         continuityMode,
         continuityFromClipOrder,

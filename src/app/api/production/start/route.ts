@@ -107,8 +107,11 @@ export async function POST(request: NextRequest) {
 
   try {
     const orchestrator = createServerProductionOrchestrator();
-    // Always verify persistent Stage 5 Production Approval on server
-    await orchestrator.assertServerApprovalGate(auth.ownerId, projectId);
+    // Paid dispatch modes ALWAYS require persistent Stage 5 Production Approval on server;
+    // $0.00 `plan_only` is allowed before paid sign-off so the owner can inspect the clip plan & itemized costs first.
+    if (mode !== "plan_only") {
+      await orchestrator.assertServerApprovalGate(auth.ownerId, projectId);
+    }
 
     const snapshot = await loadProductionRoomSnapshot(auth.ownerId, projectId);
     if (!snapshot.project || snapshot.project.id !== projectId) {

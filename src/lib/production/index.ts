@@ -1,4 +1,5 @@
 export * from "./types";
+export * from "./cinematography-pacing";
 export * from "./clip-planner";
 export * from "./character-continuity";
 export * from "./voice-integration";

@@ -174,6 +174,8 @@ export function buildFfmpegAssemblyArgs(params: {
   fps: number;
   totalDurationSeconds: number;
   targetLufs?: number;
+  /** `pad` preserves exact aspect ratio with dark #090A0F bars; `crop_fill` cleanly center-crops 16:9->9:16 teasers. */
+  framingMode?: "pad" | "crop_fill";
   branding?: Partial<VideoBrandingSpec>;
 }): { args: string[]; width: number; height: number; branding: VideoBrandingSpec } {
   const { width, height } = computeExportDimensions(
@@ -192,10 +194,20 @@ export function buildFfmpegAssemblyArgs(params: {
   const centerFontSize = params.exportResolution === "720p" ? 44 : 62;
   const cornerY = branding.cornerPosition === "bottom_right" ? "h-th-28" : "28";
 
+  const framingFilters =
+    params.framingMode === "crop_fill"
+      ? [
+          `scale=${width}:${height}:flags=lanczos:force_original_aspect_ratio=increase`,
+          `crop=${width}:${height}`,
+        ]
+      : [
+          // Aspect-ratio-preserving scale + dark cinematic pad (NEVER stretches characters)
+          `scale=${width}:${height}:flags=lanczos:force_original_aspect_ratio=decrease`,
+          `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=#090A0F`,
+        ];
+
   const videoFilters: string[] = [
-    // Aspect-ratio-preserving scale + dark cinematic pad (NEVER stretches characters)
-    `scale=${width}:${height}:flags=lanczos:force_original_aspect_ratio=decrease`,
-    `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=#090A0F`,
+    ...framingFilters,
     `fps=${fps}`,
     "setsar=1",
   ];

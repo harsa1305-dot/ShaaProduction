@@ -98,6 +98,12 @@ function asRunStage(val: unknown): ProductionRunStage {
 
 function mapApprovalRow(row: Record<string, unknown>): ProductionApprovalRecord {
   const nowIso = new Date().toISOString();
+  const snap =
+    row.snapshot_json && typeof row.snapshot_json === "object"
+      ? (row.snapshot_json as Record<string, unknown>)
+      : {};
+  const optNum = (v: unknown): number | null =>
+    typeof v === "number" && Number.isFinite(v) ? v : null;
   return {
     id: String(row.id ?? ""),
     userId: String(row.user_id ?? ""),
@@ -116,6 +122,14 @@ function mapApprovalRow(row: Record<string, unknown>): ProductionApprovalRecord 
     costEstimateApproved: Boolean(row.cost_estimate_approved),
     estimatedCostUsd: toNum(row.estimated_cost_usd, 0),
     estimatedCostIdr: toNum(row.estimated_cost_idr, 0),
+    maxBudgetUsd: optNum(snap.maxBudgetUsd),
+    maxBudgetIdr: optNum(snap.maxBudgetIdr),
+    maxClipAttempts: optNum(snap.maxClipAttempts),
+    maxConsecutiveFailures: optNum(snap.maxConsecutiveFailures),
+    stopOnCapExceeded:
+      typeof snap.stopOnCapExceeded === "boolean" ? snap.stopOnCapExceeded : undefined,
+    stopOnReconciliation:
+      typeof snap.stopOnReconciliation === "boolean" ? snap.stopOnReconciliation : undefined,
     approvedByUserId:
       typeof row.approved_by_user_id === "string" ? row.approved_by_user_id : null,
     feedbackNotes: typeof row.feedback_notes === "string" ? row.feedback_notes : "",
@@ -461,6 +475,12 @@ export class SupabaseProductionStore implements ProductionStore {
         feedback_notes: input.feedbackNotes ?? "",
         snapshot_json: {
           productionRunId: input.productionRunId ?? null,
+          maxBudgetUsd: input.maxBudgetUsd ?? null,
+          maxBudgetIdr: input.maxBudgetIdr ?? null,
+          maxClipAttempts: input.maxClipAttempts ?? null,
+          maxConsecutiveFailures: input.maxConsecutiveFailures ?? null,
+          stopOnCapExceeded: input.stopOnCapExceeded ?? true,
+          stopOnReconciliation: input.stopOnReconciliation ?? false,
           paidVideoGenerationEnabled: PAID_VIDEO_GENERATION_ENABLED,
           paidVoiceGenerationEnabled: PAID_VOICE_GENERATION_ENABLED,
         },

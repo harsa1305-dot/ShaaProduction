@@ -248,6 +248,7 @@ export function buildFfmpegArgs({
   subtitlePath = null,
   exportResolution = "1080p",
   aspectRatio = "16:9",
+  framingMode = "pad",
   fps = 24,
   totalDurationSeconds = 24,
   targetLufs = -14,
@@ -266,12 +267,20 @@ export function buildFfmpegArgs({
   const cornerY = cornerPosition === "bottom_right" ? "h-th-28" : "28";
   const brandText = "ShaaProduction";
 
-  const videoFilters = [
-    `scale=${width}:${height}:flags=lanczos:force_original_aspect_ratio=decrease`,
-    `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=#090A0F`,
-    `fps=${safeFps}`,
-    "setsar=1",
-  ];
+  const videoFilters =
+    framingMode === "crop_fill"
+      ? [
+          `scale=${width}:${height}:flags=lanczos:force_original_aspect_ratio=increase`,
+          `crop=${width}:${height}:(iw-${width})/2:(ih-${height})/2`,
+          `fps=${safeFps}`,
+          "setsar=1",
+        ]
+      : [
+          `scale=${width}:${height}:flags=lanczos:force_original_aspect_ratio=decrease`,
+          `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=#090A0F`,
+          `fps=${safeFps}`,
+          "setsar=1",
+        ];
 
   if (subtitlePath) {
     videoFilters.push(`ass='${escapePathForFfmpegFilter(subtitlePath)}'`);
@@ -615,6 +624,7 @@ export function createRealFfmpegAssembler(options = {}) {
       nativeResolution,
       exportResolution,
       aspectRatio,
+      framingMode = "pad",
       fps,
       targetLufs,
       endingWindowSeconds,
@@ -663,6 +673,7 @@ export function createRealFfmpegAssembler(options = {}) {
         subtitlePath: safeSubPath,
         exportResolution,
         aspectRatio,
+        framingMode,
         fps,
         totalDurationSeconds,
         targetLufs,
@@ -785,7 +796,13 @@ export async function runWorkerTick({
 
   try {
     const payload = job.payload ?? {};
-    const clipEntries = Array.isArray(payload.clips) ? payload.clips : [];
+    // Accept both canonical orchestrator `clipPaths` ({ bucket, path }) and legacy `clips` ({ storageBucket, storagePath })
+    const rawClipEntries = Array.isArray(payload.clipPaths)
+      ? payload.clipPaths
+      : Array.isArray(payload.clips)
+        ? payload.clips
+        : [];
+    const clipEntries = rawClipEntries;
     if (clipEntries.length === 0) {
       const err = new Error("Assembly job request_payload contains zero clips.");
       err.code = "VALIDATION_ERROR";
@@ -800,8 +817,14 @@ export async function runWorkerTick({
     for (let i = 0; i < clipEntries.length; i += 1) {
       const c = clipEntries[i];
       const clipOrder = Math.max(1, Number(c.clipOrder ?? i + 1));
-      const storagePath = validateStorageObjectPath(job.userId, String(c.storagePath ?? ""));
-      const bucket = typeof c.storageBucket === "string" ? c.storageBucket : "clips";
+      const rawPath = typeof c.path === "string" && c.path.length > 0 ? c.path : c.storagePath;
+      const storagePath = validateStorageObjectPath(job.userId, String(rawPath ?? ""));
+      const bucket =
+        typeof c.bucket === "string" && c.bucket.length > 0
+          ? c.bucket
+          : typeof c.storageBucket === "string" && c.storageBucket.length > 0
+            ? c.storageBucket
+            : "clips";
       const bytes = await storage.download({ ownerId: job.userId, bucket, storagePath });
       downloadedTotalBytes += bytes.byteLength;
       if (downloadedTotalBytes > MAX_TEMP_DIR_BYTES) {
@@ -821,14 +844,19 @@ export async function runWorkerTick({
     }
 
     let subtitleLocalPath = null;
-    if (payload.subtitleStoragePath) {
+    const rawSubtitlePath = payload.subtitlePath ?? payload.subtitleStoragePath ?? null;
+    if (rawSubtitlePath) {
       const safeSubStorage = validateStorageObjectPath(
         job.userId,
-        String(payload.subtitleStoragePath)
+        String(rawSubtitlePath)
       );
+      const subtitleBucket =
+        typeof payload.subtitleBucket === "string" && payload.subtitleBucket.length > 0
+          ? payload.subtitleBucket
+          : "subtitles";
       const subBytes = await storage.download({
         ownerId: job.userId,
-        bucket: "subtitles",
+        bucket: subtitleBucket,
         storagePath: safeSubStorage,
       });
       if (subBytes.byteLength > MAX_SUBTITLE_BYTES) {
@@ -845,8 +873,15 @@ export async function runWorkerTick({
 
     const exportResolution = payload.exportResolution === "720p" ? "720p" : "1080p";
     const nativeResolution =
-      payload.nativeResolution === "768P" || exportResolution === "720p" ? "768P" : "2K";
+      payload.nativeResolution === "2K"
+        ? "2K"
+        : payload.nativeResolution === "768P"
+          ? "768P"
+          : exportResolution === "720p"
+            ? "768P"
+            : "2K";
     const aspectRatio = payload.aspectRatio === "9:16" ? "9:16" : "16:9";
+    const framingMode = payload.framingMode === "crop_fill" ? "crop_fill" : "pad";
     const fps = Number(payload.fps ?? 24);
     const targetLufs = Number(payload.targetLufs ?? -14);
     const outputFileName =
@@ -860,6 +895,7 @@ export async function runWorkerTick({
       nativeResolution,
       exportResolution,
       aspectRatio,
+      framingMode,
       fps,
       targetLufs,
       endingWindowSeconds: payload.branding?.endingWindowSeconds ?? 3.5,

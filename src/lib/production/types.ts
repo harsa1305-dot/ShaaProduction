@@ -200,6 +200,13 @@ export const productionApprovalGateSchema = z
     costEstimateApproved: z.boolean(),
     estimatedCostUsd: z.number().min(0),
     estimatedCostIdr: z.number().min(0),
+    /** Optional explicit currency-separated spending caps & stop conditions (Phase 6 WS 6.12). */
+    maxBudgetUsd: z.number().min(0).optional(),
+    maxBudgetIdr: z.number().min(0).optional(),
+    maxClipAttempts: z.number().int().min(1).max(5).optional(),
+    maxConsecutiveFailures: z.number().int().min(1).max(10).optional(),
+    stopOnCapExceeded: z.boolean().optional(),
+    stopOnReconciliation: z.boolean().optional(),
     feedbackNotes: z.string().max(1500).optional().default(""),
   })
   .strict();
@@ -219,6 +226,12 @@ export interface ProductionApprovalRecord {
   costEstimateApproved: boolean;
   estimatedCostUsd: number;
   estimatedCostIdr: number;
+  maxBudgetUsd?: number | null;
+  maxBudgetIdr?: number | null;
+  maxClipAttempts?: number | null;
+  maxConsecutiveFailures?: number | null;
+  stopOnCapExceeded?: boolean;
+  stopOnReconciliation?: boolean;
   approvedByUserId: string | null;
   feedbackNotes: string;
   decidedAt: string | null;

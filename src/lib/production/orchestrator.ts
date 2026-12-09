@@ -23,6 +23,7 @@ import {
   generateAnimeAssSubtitle,
 } from "./subtitle-generator";
 import { buildDefaultProductionTimeline } from "./timeline-service";
+import { buildPublishingPackage } from "./publishing-package";
 import {
   PHASE4_DEFAULT_FPS,
   type CharacterReferenceSummary,
@@ -270,6 +271,9 @@ export interface ClipDispatchOutcome {
     | "skipped_completed"
     | "deduplicated_in_flight"
     | "needs_reconciliation"
+    | "max_attempts_reached"
+    | "halted_budget_cap"
+    | "halted_stop_condition"
     | "failed";
   provider: VideoProviderId | null;
   fallbackTriggered: boolean;
@@ -487,6 +491,7 @@ export class ProductionOrchestrator {
       targetDurationSeconds: input.targetDurationSeconds,
       exportResolution: input.exportResolution,
       generationResolution: input.generationResolution,
+      aspectRatio: input.aspectRatio,
       preferredClipSeconds: input.preferredClipSeconds,
       scenes: input.scenes,
     });
@@ -597,6 +602,12 @@ export class ProductionOrchestrator {
     options: {
       characterRegistry: CharacterReferenceSummary[];
       onlyFailed?: boolean;
+      maxBudgetUsd?: number;
+      maxBudgetIdr?: number;
+      maxClipAttempts?: number;
+      maxConsecutiveFailures?: number;
+      stopOnCapExceeded?: boolean;
+      stopOnReconciliation?: boolean;
       resolveReferenceSignedUrls?: (clip: ProductionClipRecord) => Promise<{
         lastFrameSignedUrl?: string | null;
         characterReferenceSignedUrls?: string[];
@@ -652,6 +663,48 @@ export class ProductionOrchestrator {
     const clips = await this.store.listClipsForRun(ownerId, run.id);
     const outcomes: ClipDispatchOutcome[] = [];
 
+    const maxClipAttempts = Math.max(
+      1,
+      options.maxClipAttempts ?? approval.maxClipAttempts ?? 3
+    );
+    const maxConsecutiveFailures = Math.max(
+      1,
+      options.maxConsecutiveFailures ?? approval.maxConsecutiveFailures ?? 3
+    );
+    const stopOnCapExceeded =
+      options.stopOnCapExceeded ?? approval.stopOnCapExceeded ?? true;
+    const stopOnReconciliation =
+      options.stopOnReconciliation ?? approval.stopOnReconciliation ?? false;
+    const maxBudgetUsd =
+      typeof options.maxBudgetUsd === "number"
+        ? options.maxBudgetUsd
+        : typeof approval.maxBudgetUsd === "number"
+          ? approval.maxBudgetUsd
+          : null;
+    const maxBudgetIdr =
+      typeof options.maxBudgetIdr === "number"
+        ? options.maxBudgetIdr
+        : typeof approval.maxBudgetIdr === "number"
+          ? approval.maxBudgetIdr
+          : null;
+
+    // Track already-committed USD and IDR separately (NEVER summed across currencies).
+    let committedUsd = 0;
+    let committedIdr = 0;
+    for (const existing of clips) {
+      if (existing.status === "completed" || existing.status === "processing") {
+        if (existing.boundProvider === "kiosapi_id") {
+          committedIdr += existing.actualCostIdr ?? existing.estimatedCostIdr;
+        } else {
+          committedUsd += existing.actualCostUsd ?? existing.estimatedCostUsd;
+        }
+      }
+    }
+
+    let consecutiveFailures = 0;
+    let haltReason: string | null = null;
+    let haltAction: "halted_budget_cap" | "halted_stop_condition" | null = null;
+
     for (const clip of clips) {
       // NEVER regenerate completed clips!
       if (clip.status === "completed") {
@@ -692,6 +745,10 @@ export class ProductionOrchestrator {
           fallbackTriggered: false,
           videoProviderJobId: clip.videoProviderJobId,
         });
+        if (stopOnReconciliation && !haltReason) {
+          haltReason = `Stopped on clip #${clip.clipOrder} needing reconciliation.`;
+          haltAction = "halted_stop_condition";
+        }
         continue;
       }
 
@@ -708,9 +765,93 @@ export class ProductionOrchestrator {
         continue;
       }
 
+      // Hard stop if a prior clip tripped a spending cap or consecutive-failure stop condition
+      if (haltReason && haltAction) {
+        outcomes.push({
+          clipId: clip.id,
+          clipOrder: clip.clipOrder,
+          action: haltAction,
+          provider: clip.boundProvider,
+          fallbackTriggered: false,
+          videoProviderJobId: clip.videoProviderJobId,
+          errorCode:
+            haltAction === "halted_budget_cap"
+              ? "SPENDING_CAP_EXCEEDED"
+              : "STOP_CONDITION_TRIGGERED",
+          errorMessage: haltReason,
+        });
+        continue;
+      }
+
+      // Bounded retry guard: never retry a clip beyond maxClipAttempts
+      if (clip.attemptCount >= maxClipAttempts) {
+        outcomes.push({
+          clipId: clip.id,
+          clipOrder: clip.clipOrder,
+          action: "max_attempts_reached",
+          provider: clip.boundProvider,
+          fallbackTriggered: false,
+          videoProviderJobId: clip.videoProviderJobId,
+          errorCode: "MAX_ATTEMPTS_REACHED",
+          errorMessage: `Clip #${clip.clipOrder} reached bounded retry limit (${clip.attemptCount}/${maxClipAttempts}).`,
+        });
+        continue;
+      }
+
       const providerState = await this.videoRouter.getProviderState(ownerId);
       const targetProvider: VideoProviderId =
         clip.boundProvider ?? providerState.activeProvider;
+
+      // Per-currency spending cap check before dispatching new clip
+      if (stopOnCapExceeded) {
+        const projectedUsd = roundUsd(committedUsd + clip.estimatedCostUsd);
+        const projectedIdr = roundIdr(committedIdr + clip.estimatedCostIdr);
+        if (
+          targetProvider === "kiosapi" &&
+          maxBudgetUsd !== null &&
+          projectedUsd > maxBudgetUsd
+        ) {
+          haltReason = `Projected USD spend ($${projectedUsd.toFixed(3)}) exceeds approved USD cap ($${maxBudgetUsd.toFixed(3)}) before clip #${clip.clipOrder}.`;
+          haltAction = "halted_budget_cap";
+          outcomes.push({
+            clipId: clip.id,
+            clipOrder: clip.clipOrder,
+            action: "halted_budget_cap",
+            provider: targetProvider,
+            fallbackTriggered: false,
+            videoProviderJobId: clip.videoProviderJobId,
+            errorCode: "SPENDING_CAP_EXCEEDED",
+            errorMessage: haltReason,
+          });
+          continue;
+        }
+        if (
+          targetProvider === "kiosapi_id" &&
+          maxBudgetIdr !== null &&
+          projectedIdr > maxBudgetIdr
+        ) {
+          haltReason = `Projected IDR spend (Rp ${projectedIdr.toLocaleString("id-ID")}) exceeds approved IDR cap (Rp ${maxBudgetIdr.toLocaleString("id-ID")}) before clip #${clip.clipOrder}.`;
+          haltAction = "halted_budget_cap";
+          outcomes.push({
+            clipId: clip.id,
+            clipOrder: clip.clipOrder,
+            action: "halted_budget_cap",
+            provider: targetProvider,
+            fallbackTriggered: false,
+            videoProviderJobId: clip.videoProviderJobId,
+            errorCode: "SPENDING_CAP_EXCEEDED",
+            errorMessage: haltReason,
+          });
+          continue;
+        }
+      }
+
+      // Failed clips get an attempt-scoped dispatch key so bounded retries can execute
+      // without regenerating completed/in-flight/reconciliation clips.
+      const dispatchIdempotencyKey =
+        clip.status === "failed" && clip.attemptCount > 0
+          ? `${clip.idempotencyKey}:retry-${clip.attemptCount + 1}`
+          : clip.idempotencyKey;
 
       const childJobRes = await this.store.enqueueJob({
         userId: ownerId,
@@ -722,15 +863,17 @@ export class ProductionOrchestrator {
         productionRunId: run.id,
         clipIndex: clip.clipOrder,
         jobType: "clip_video",
-        idempotencyKey: `child-clip:${clip.idempotencyKey}`,
+        idempotencyKey: `child-clip:${dispatchIdempotencyKey}`,
         provider: targetProvider,
         status: options.onlyFailed ? "retrying" : "processing",
         progress: 10,
+        maxAttempts: maxClipAttempts,
         requestPayload: {
           clipId: clip.id,
           clipOrder: clip.clipOrder,
           durationSeconds: clip.durationSeconds,
           continuityMode: clip.continuityMode,
+          attemptNumber: clip.attemptCount + 1,
         },
       });
 
@@ -743,7 +886,7 @@ export class ProductionOrchestrator {
         sceneId: clip.sceneId ?? run.projectId,
         sceneNumber: clip.clipOrder,
         sceneTitle: clip.sceneTitle,
-        idempotencyKey: clip.idempotencyKey,
+        idempotencyKey: dispatchIdempotencyKey,
         durationSeconds: clip.durationSeconds,
         startOffsetSeconds: 0,
         endOffsetSeconds: clip.durationSeconds,
@@ -799,7 +942,20 @@ export class ProductionOrchestrator {
             fallbackTriggered: submitted.fallbackTriggered,
             videoProviderJobId: submitted.job.id,
           });
+          if (stopOnReconciliation) {
+            haltReason = `Stopped on clip #${clip.clipOrder} needing reconciliation.`;
+            haltAction = "halted_stop_condition";
+          }
           continue;
+        }
+
+        consecutiveFailures = 0;
+        if (!submitted.deduplicated) {
+          if (submitted.job.provider === "kiosapi_id") {
+            committedIdr = roundIdr(committedIdr + clip.estimatedCostIdr);
+          } else {
+            committedUsd = roundUsd(committedUsd + clip.estimatedCostUsd);
+          }
         }
 
         await this.store.updateClip(ownerId, clip.id, {
@@ -843,6 +999,8 @@ export class ProductionOrchestrator {
           ? "needs_reconciliation"
           : "failed";
 
+        consecutiveFailures += 1;
+
         await this.store.updateClip(ownerId, clip.id, {
           status: nextStatus,
           childJobId: childJobRes.job.id,
@@ -867,6 +1025,14 @@ export class ProductionOrchestrator {
           errorCode: providerErr.code,
           errorMessage: providerErr.message,
         });
+
+        if (needsReconcile && stopOnReconciliation) {
+          haltReason = `Stopped on clip #${clip.clipOrder} needing reconciliation (${providerErr.code}).`;
+          haltAction = "halted_stop_condition";
+        } else if (consecutiveFailures >= maxConsecutiveFailures) {
+          haltReason = `Halted dispatch after ${consecutiveFailures} consecutive clip failure(s).`;
+          haltAction = "halted_stop_condition";
+        }
       }
     }
 
@@ -881,6 +1047,17 @@ export class ProductionOrchestrator {
       progress: rollup.progress,
       actualCostUsd: run.isMockRun ? 0 : rollup.actualCostUsd,
       actualCostIdr: run.isMockRun ? 0 : rollup.actualCostIdr,
+      diagnostics: haltReason
+        ? {
+            ...(run.diagnostics ?? {}),
+            haltReason,
+            haltAction,
+            committedUsd,
+            committedIdr,
+            maxClipAttempts,
+            maxConsecutiveFailures,
+          }
+        : run.diagnostics,
     });
 
     return { run: updatedRun, outcomes };
@@ -1206,6 +1383,189 @@ export class ProductionOrchestrator {
       subtitleStoragePath: uploadedSub.path,
       subtitleCueCount: generated.cueCount,
       assemblyJob: assemblyJobRes.job,
+    };
+  }
+
+  /**
+   * Enqueues a separate ~30-second vertical `9:16` TikTok promotional teaser assembly job
+   * derived strictly from already-completed & archived clips of a production run (ZERO new
+   * paid video generation calls!).
+   *
+   * Uses `framingMode: "crop_fill"` when reframing a 16:9 YouTube episode to 9:16 TikTok,
+   * and enforces exact `ShaaProduction` corner watermark + 2–5s centered ending text
+   * (`separateEndCard: false`).
+   */
+  async enqueueTikTokTeaserAssembly(
+    ownerId: string,
+    runId: string,
+    options?: {
+      clipOrders?: number[];
+      maxTeaserSeconds?: number;
+      genres?: string[];
+    }
+  ): Promise<{
+    run: ProductionRunRecord;
+    teaserSubtitlePath: string;
+    teaserSubtitleCueCount: number;
+    selectedClipOrders: number[];
+    selectedDurationSeconds: number;
+    teaserJob: PersistedProductionJobRecord;
+    created: boolean;
+  }> {
+    const run = await this.store.getRunById(ownerId, runId);
+    if (!run) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: `Production run '${runId}' not found.`,
+      });
+    }
+
+    const allClips = (await this.store.listClipsForRun(ownerId, run.id)).sort(
+      (a, b) => a.clipOrder - b.clipOrder
+    );
+    if (allClips.length === 0) {
+      throw new ProviderError({
+        provider: "ffmpeg",
+        code: "TASK_NOT_READY",
+        retryable: false,
+        message: "Cannot enqueue TikTok teaser: production run has no planned clips.",
+      });
+    }
+
+    const pkg = buildPublishingPackage({
+      productionRunId: run.id,
+      projectId: run.projectId,
+      projectTitle: run.title,
+      storySummary: run.storySummary,
+      genres: options?.genres ?? [],
+      presenterSlug: null,
+      language: run.dialogueLanguage,
+      clips: allClips,
+    });
+
+    const requestedOrders =
+      options?.clipOrders && options.clipOrders.length > 0
+        ? options.clipOrders
+        : pkg.tiktokTeaser30s.clipOrders;
+    const maxSec = Math.max(6, Math.min(35, options?.maxTeaserSeconds ?? 30));
+
+    const selectedClips: ProductionClipRecord[] = [];
+    let selectedDurationSeconds = 0;
+    for (const order of requestedOrders) {
+      const hit = allClips.find((c) => c.clipOrder === order);
+      if (!hit) continue;
+      if (
+        selectedClips.length > 0 &&
+        selectedDurationSeconds + hit.durationSeconds > maxSec
+      ) {
+        break;
+      }
+      selectedClips.push(hit);
+      selectedDurationSeconds += hit.durationSeconds;
+    }
+
+    const incomplete = selectedClips.filter(
+      (c) => c.status !== "completed" || !c.storagePath
+    );
+    if (selectedClips.length === 0 || incomplete.length > 0) {
+      throw new ProviderError({
+        provider: "ffmpeg",
+        code: "TASK_NOT_READY",
+        retryable: false,
+        message: `Cannot enqueue TikTok 30s teaser: ${incomplete.length} selected teaser clip(s) are not completed and archived in private Storage yet.`,
+      });
+    }
+
+    let cursor = 0;
+    const offsetClips = selectedClips.map((c) => {
+      const entry = {
+        startOffsetSeconds: cursor,
+        durationSeconds: c.durationSeconds,
+        dialogueCues: c.dialogueCues,
+      };
+      cursor += c.durationSeconds;
+      return entry;
+    });
+
+    const cues = extractGlobalSubtitleCuesFromClips(offsetClips, run.dialogueLanguage);
+    const generated = generateAnimeAssSubtitle({
+      ownerId,
+      runId: run.id,
+      title: `${run.title} — 30s Teaser`,
+      language: run.dialogueLanguage,
+      aspectRatio: "9:16",
+      cues,
+    });
+
+    const teaserSubPath = `${ownerId}/runs/${run.id}/teaser-30s-${run.dialogueLanguage}.ass`;
+    const uploadedSub = await this.storage.upload({
+      ownerId,
+      bucket: "subtitles",
+      path: teaserSubPath,
+      bytes: new Uint8Array(Buffer.from(generated.content, "utf8")),
+      contentType: "text/plain; charset=utf-8",
+      upsert: true,
+    });
+
+    const teaserJobRes = await this.store.enqueueJob({
+      userId: ownerId,
+      projectId: run.projectId,
+      episodeId: run.episodeId,
+      approvalId: run.approvalId,
+      parentJobId: run.parentJobId,
+      productionRunId: run.id,
+      jobType: "teaser_assembly",
+      idempotencyKey: `teaser:${run.id}:v1`,
+      provider: "local_ffmpeg",
+      status: "queued",
+      progress: 0,
+      maxAttempts: 3,
+      requestPayload: {
+        runId: run.id,
+        projectId: run.projectId,
+        episodeId: run.episodeId,
+        title: pkg.tiktokTeaser30s.hookTitle,
+        clipPaths: selectedClips.map((c) => ({
+          clipOrder: c.clipOrder,
+          bucket: c.storageBucket,
+          path: c.storagePath!,
+          durationSeconds: c.durationSeconds,
+        })),
+        subtitleBucket: "subtitles",
+        subtitlePath: uploadedSub.path,
+        exportResolution: run.exportResolution,
+        nativeResolution: run.nativeResolution,
+        aspectRatio: "9:16",
+        framingMode: run.aspectRatio === "16:9" ? "crop_fill" : "pad",
+        fps: run.fps,
+        branding: {
+          cornerWatermarkText: "ShaaProduction",
+          endingCenterText: "ShaaProduction",
+          endingWindowSeconds: 3,
+          separateEndCard: false,
+        },
+      },
+    });
+
+    const updatedRun = await this.store.updateRun(ownerId, run.id, {
+      diagnostics: {
+        ...(run.diagnostics ?? {}),
+        teaserJobId: teaserJobRes.job.id,
+        teaserClipOrders: selectedClips.map((c) => c.clipOrder),
+        teaserDurationSeconds: selectedDurationSeconds,
+      },
+    });
+
+    return {
+      run: updatedRun,
+      teaserSubtitlePath: uploadedSub.path,
+      teaserSubtitleCueCount: generated.cueCount,
+      selectedClipOrders: selectedClips.map((c) => c.clipOrder),
+      selectedDurationSeconds,
+      teaserJob: teaserJobRes.job,
+      created: teaserJobRes.created,
     };
   }
 }

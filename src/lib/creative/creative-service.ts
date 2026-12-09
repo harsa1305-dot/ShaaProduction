@@ -10,6 +10,7 @@ import {
   OFFICIAL_MASCOTS,
   type MascotSlug,
 } from "@/lib/mascots/official-mascots";
+import { enforceProjectCastDiscipline } from "@/lib/production/cinematography-pacing";
 import { splitDurationIntoDualProviderClips } from "@/lib/production/clip-planner";
 import { normalizeGenerationResolution } from "@/lib/providers/cost-calculator";
 import { ProviderError } from "@/lib/providers/errors";
@@ -84,7 +85,8 @@ export function filterProtectedNewCharacters(
  */
 export function normalizeStorySceneDurations(
   story: StructuredStoryOutput,
-  targetDurationSeconds: number
+  targetDurationSeconds: number,
+  fallbackCharacterSlug = "neoz"
 ): StructuredStoryOutput {
   const clampedScenes = story.scenes.map((scene, idx) => {
     const dur = Math.max(4, Math.min(12, Math.round(scene.durationSeconds)));
@@ -123,7 +125,7 @@ export function normalizeStorySceneDurations(
       ...scene,
       sceneNumber: idx + 1,
       durationSeconds: dur,
-      characterSlugs: normalizedSlugs.length > 0 ? normalizedSlugs : ["neoz"],
+      characterSlugs: normalizedSlugs.length > 0 ? normalizedSlugs : [fallbackCharacterSlug],
       characterAssignments: normalizedAssignments,
       dialogueLines: safeDialogue,
     };
@@ -674,8 +676,25 @@ export async function generateStructuredStoryBundle(params: {
       revisionFeedback: params.revisionFeedback,
       verifiedSources: params.verifiedSources,
     });
+    const safeMainCast = Array.isArray(params.project.mainCastSlugs)
+      ? params.project.mainCastSlugs
+      : [];
+    const fallbackSlug =
+      params.project.presenterSlug ?? safeMainCast[0] ?? "neoz";
+    const normalizedDraft = normalizeStorySceneDurations(
+      draft,
+      params.project.targetDurationSeconds,
+      fallbackSlug
+    );
+    const enforcedDraft =
+      safeMainCast.length > 0 || params.project.presenterSlug
+        ? enforceProjectCastDiscipline(normalizedDraft, {
+            presenterSlug: params.project.presenterSlug,
+            mainCastSlugs: safeMainCast,
+          })
+        : { story: normalizedDraft, correctedDisallowedSlugs: [] };
     return {
-      story: normalizeStorySceneDurations(draft, params.project.targetDurationSeconds),
+      story: enforcedDraft.story,
       generationSource: "draft_template",
       strippedOfficialSlugs: [],
       deepseekMeta: null,
@@ -732,17 +751,30 @@ export async function generateStructuredStoryBundle(params: {
           verified: s.verified ?? true,
         }));
 
+  const safeMainCastLive = Array.isArray(params.project.mainCastSlugs)
+    ? params.project.mainCastSlugs
+    : [];
+  const fallbackSlug =
+    params.project.presenterSlug ?? safeMainCastLive[0] ?? "neoz";
   const normalized = normalizeStorySceneDurations(
     {
       ...data,
       newCharacters: filteredChars.allowed,
       researchSources: mergedSources,
     },
-    params.project.targetDurationSeconds
+    params.project.targetDurationSeconds,
+    fallbackSlug
   );
+  const enforced =
+    safeMainCastLive.length > 0 || params.project.presenterSlug
+      ? enforceProjectCastDiscipline(normalized, {
+          presenterSlug: params.project.presenterSlug,
+          mainCastSlugs: safeMainCastLive,
+        })
+      : { story: normalized, correctedDisallowedSlugs: [] };
 
   return {
-    story: normalized,
+    story: enforced.story,
     generationSource: "deepseek",
     strippedOfficialSlugs: filteredChars.strippedOfficialSlugs,
     deepseekMeta: meta,
