@@ -15,6 +15,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
+import type { RuntimeEnvironmentKind } from "@/lib/env";
 import type { StudioDictionary } from "@/lib/i18n/dictionaries";
 import type { UiLanguage } from "@/lib/i18n/types";
 import { signOutOwnerAction } from "@/app/login/actions";
@@ -24,8 +25,31 @@ interface StudioShellProps {
   ownerEmail: string;
   ownerDisplayName: string;
   lang: UiLanguage;
+  runtimeEnvironment?: RuntimeEnvironmentKind;
   brand: Pick<StudioDictionary["brand"], "name" | "videoMark" | "tagline">;
   nav: StudioDictionary["nav"];
+}
+
+function getEnvPillMeta(env?: RuntimeEnvironmentKind): {
+  label: string;
+  className: string;
+} {
+  if (env === "vercel_production") {
+    return {
+      label: "PROD",
+      className: "bg-emerald-500/15 text-emerald-300 border-emerald-500/35",
+    };
+  }
+  if (env === "vercel_preview") {
+    return {
+      label: "PREVIEW",
+      className: "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/40",
+    };
+  }
+  return {
+    label: "LOCAL",
+    className: "bg-sky-500/15 text-sky-300 border-sky-500/35",
+  };
 }
 
 export function StudioShell({
@@ -33,11 +57,13 @@ export function StudioShell({
   ownerEmail,
   ownerDisplayName,
   lang,
+  runtimeEnvironment,
   brand,
   nav,
 }: StudioShellProps) {
   const pathname = usePathname();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const envPill = getEnvPillMeta(runtimeEnvironment);
 
   // Strictly the exact 6 navigation items defined in Bagian 6
   const navItems = [
@@ -115,6 +141,12 @@ export function StudioShell({
             <p className="text-[11px] text-gray-400 truncate">{ownerEmail}</p>
             <div className="mt-2 flex items-center justify-between text-[11px] text-gray-400">
               <span>UI: {lang.toUpperCase()}</span>
+              <span
+                className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold border ${envPill.className}`}
+                title={`Runtime: ${runtimeEnvironment ?? "local"}`}
+              >
+                {envPill.label}
+              </span>
               <span className="text-emerald-400">RLS Active</span>
             </div>
           </div>

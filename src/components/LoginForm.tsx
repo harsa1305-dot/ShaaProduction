@@ -118,7 +118,11 @@ export function LoginForm({
                 ? dict.login.bootstrapFailed
                 : effectiveError === "supabase_unconfigured"
                   ? dict.login.supabaseMissingBody
-                  : dict.login.invalidCredentials}
+                  : effectiveError === "rate_limited"
+                    ? lang === "id"
+                      ? "Terlalu banyak percobaan login. Tunggu 1 menit sebelum mencoba kembali."
+                      : "Too many login attempts. Please wait 1 minute before trying again."
+                    : dict.login.invalidCredentials}
           </div>
         )}
 

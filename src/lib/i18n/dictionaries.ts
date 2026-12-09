@@ -205,7 +205,7 @@ export const DICTIONARIES: Record<UiLanguage, StudioDictionary> = {
       saving: "Menyimpan...",
       saved: "Tersimpan",
       upload: "Unggah & Kunci Referensi",
-      phase1Active: "Fondasi Phase 1 Aktif",
+      phase1Active: "Studio Produksi Aktif",
       upcomingPhase: "Aktif di Fase Berikutnya",
       active: "Aktif",
       none: "Belum Ada",
@@ -249,9 +249,9 @@ export const DICTIONARIES: Record<UiLanguage, StudioDictionary> = {
     create: {
       title: "Create New Anime",
       subtitle: "Stage 1 — Tentukan ide, tipe konten, genre, format serial, presenter, dan target produksi.",
-      phaseNoticeTitle: "Fondasi Route & Skema Database Siap (Aktif Penuh di Phase 3)",
+      phaseNoticeTitle: "Creative Flow & Skema Database Aktif",
       phaseNoticeBody:
-        "Skema tabel series, projects, episodes, dan constraint serial aktif tunggal sudah selesai di Phase 1. Formulir kreatif interaktif yang terhubung ke DeepSeek V4.1 Flash akan diaktifkan setelah Phase 2 (Integrasi AI) selesai.",
+        "Skema serial, proyek, episode, Multi-Character Main Cast, dan integrasi Sumopod DeepSeek V4.1 Flash aktif penuh dengan kontrol biaya owner-only.",
       specChecklistTitle: "Spesifikasi Stage 1 yang Terkunci di Arsitektur",
       specs: [
         "Content Type: Entertainment (Fantasy, Comedy, Action, dll.) & Informational (Riset sumber terverifikasi terisolasi per proyek).",
@@ -265,7 +265,7 @@ export const DICTIONARIES: Record<UiLanguage, StudioDictionary> = {
     review: {
       title: "Creative Review",
       subtitle: "Stage 2–4 — Tinjau cerita, dialog, sumber riset, Character Bible, dan kunci desain karakter baru.",
-      phaseNoticeTitle: "Gerbang Approval & Character Identity Lock Siap di Database (Aktif di Phase 3)",
+      phaseNoticeTitle: "Gerbang Approval & Character Identity Lock Aktif",
       phaseNoticeBody:
         "Tabel scripts, research_sources, characters, character_references, voice_profiles, environments, dan approvals sudah terstruktur lengkap dengan RLS pemilik tunggal.",
       gatesTitle: "Dua Gerbang Kualitas Kreatif Sebelum Produksi",
@@ -295,7 +295,7 @@ export const DICTIONARIES: Record<UiLanguage, StudioDictionary> = {
     usage: {
       title: "Usage & Cost",
       subtitle: "Transparansi penuh estimasi vs biaya aktual seluruh API dan proses produksi.",
-      phaseNoticeTitle: "Ledger Biaya cost_records & provider_logs Aktif (Terisi Mulai Phase 2–4)",
+      phaseNoticeTitle: "Ledger Biaya cost_records & provider_logs Aktif",
       phaseNoticeBody:
         "Seluruh estimasi sebelum produksi, biaya aktual setelah produksi, dan refund otomatis KiosAPI akan dicatat secara terstruktur tanpa membatasi anggaran proyek secara otomatis.",
       cards: {
@@ -392,7 +392,7 @@ export const DICTIONARIES: Record<UiLanguage, StudioDictionary> = {
       saving: "Saving...",
       saved: "Saved",
       upload: "Upload & Lock Reference",
-      phase1Active: "Phase 1 Foundation Active",
+      phase1Active: "Production Studio Active",
       upcomingPhase: "Activates in Next Phase",
       active: "Active",
       none: "None Yet",
@@ -435,9 +435,9 @@ export const DICTIONARIES: Record<UiLanguage, StudioDictionary> = {
     create: {
       title: "Create New Anime",
       subtitle: "Stage 1 — Define idea, content type, genres, series structure, presenter, and export target.",
-      phaseNoticeTitle: "Route & Database Schema Ready (Fully Interactive in Phase 3)",
+      phaseNoticeTitle: "Creative Flow & Database Schema Active",
       phaseNoticeBody:
-        "The series, projects, episodes tables and single-active-series constraint are live in Phase 1. DeepSeek V4.1 Flash creative generation activates after Phase 2 AI integration.",
+        "Series, projects, episodes, Multi-Character Main Cast, and Sumopod DeepSeek V4.1 Flash creative generation are active under strict owner-only controls.",
       specChecklistTitle: "Locked Stage 1 Specifications",
       specs: [
         "Content Type: Entertainment (Fantasy, Comedy, Action, etc.) & Informational (verified per-project isolated research).",
@@ -451,7 +451,7 @@ export const DICTIONARIES: Record<UiLanguage, StudioDictionary> = {
     review: {
       title: "Creative Review",
       subtitle: "Stages 2–4 — Review story, dialogue, research sources, Character Bible, and approve new character designs.",
-      phaseNoticeTitle: "Approval Gates & Character Identity Lock Ready in DB (Activates in Phase 3)",
+      phaseNoticeTitle: "Approval Gates & Character Identity Lock Active",
       phaseNoticeBody:
         "The scripts, research_sources, characters, character_references, voice_profiles, environments, and approvals tables are ready under strict single-owner RLS.",
       gatesTitle: "Two Creative Quality Gates Before Production",

@@ -3,6 +3,7 @@ import {
   classifyProviderConnectionStatus,
   diagnoseKiosApiIdEnvKey,
   sanitizeSecrets,
+  shouldPersistOperationalWrites,
   type ProviderConnectionStatus,
   type ProviderEnvKeyDiagnosis,
   type RuntimeEnvironmentKind,
@@ -622,27 +623,31 @@ export class ProviderBalanceMonitorService {
               }
             : lastKnownTier;
 
-          await this.store
-            .upsertSnapshot(ownerId, {
-              provider: "kiosapi_id",
-              sourceType: "live_cache",
-              currency: "IDR",
-              balanceUsd: null,
-              balanceIdr: saldo.balanceRupiah,
-              aiBalanceUsd: null,
-              mainBillingCreditUsd: null,
-              apiKeySpendingLimitUsd: null,
-              tierName: resolvedTier?.name ?? null,
-              discountPct: resolvedTier?.effectiveDiscountPct ?? null,
-              monthSpendIdr: saldo.monthSpendRupiah,
-              bonusTokens: saldo.bonusTokens,
-              monthlyCapIdr: saldo.monthlyCapRupiah,
-              notes: "",
-              lastError: partialErrors.length > 0 ? partialErrors.join(" | ") : null,
-              capturedAt: nowIso,
-              metadata: { usageDays: safeDays },
-            })
-            .catch(() => null);
+          // Fail-closed isolation: skip DB live_cache mutation in Vercel Preview
+          // so Preview balance refreshes never write to the shared Production Supabase DB.
+          if (shouldPersistOperationalWrites(this.envSource)) {
+            await this.store
+              .upsertSnapshot(ownerId, {
+                provider: "kiosapi_id",
+                sourceType: "live_cache",
+                currency: "IDR",
+                balanceUsd: null,
+                balanceIdr: saldo.balanceRupiah,
+                aiBalanceUsd: null,
+                mainBillingCreditUsd: null,
+                apiKeySpendingLimitUsd: null,
+                tierName: resolvedTier?.name ?? null,
+                discountPct: resolvedTier?.effectiveDiscountPct ?? null,
+                monthSpendIdr: saldo.monthSpendRupiah,
+                bonusTokens: saldo.bonusTokens,
+                monthlyCapIdr: saldo.monthlyCapRupiah,
+                notes: "",
+                lastError: partialErrors.length > 0 ? partialErrors.join(" | ") : null,
+                capturedAt: nowIso,
+                metadata: { usageDays: safeDays },
+              })
+              .catch(() => null);
+          }
 
           kiosIdBlock = {
             provider: "kiosapi_id",

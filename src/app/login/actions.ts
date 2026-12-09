@@ -7,6 +7,7 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { resolveOwnerLoginEmail } from "@/lib/supabase/owner-auth";
 import { bootstrapOwnerStudioData } from "@/lib/supabase/studio-service";
 import { normalizeUiLanguage, UI_LANG_COOKIE, type UiLanguage } from "@/lib/i18n/types";
+import { checkApiRouteRateLimit, STUDIO_RATE_LIMITS } from "@/lib/security/rate-limit";
 
 const loginSchema = z.object({
   identifier: z.string().trim().min(3).max(254),
@@ -20,6 +21,7 @@ export interface LoginActionState {
     | "supabase_unconfigured"
     | "owner_mismatch"
     | "bootstrap_failed"
+    | "rate_limited"
     | null;
 }
 
@@ -41,6 +43,14 @@ export async function signInOwnerAction(
 
   if (!parsed.success) {
     return { error: "invalid_credentials" };
+  }
+
+  const loginRate = checkApiRouteRateLimit(
+    `owner-login:${parsed.data.identifier}`,
+    STUDIO_RATE_LIMITS.ownerLogin
+  );
+  if (!loginRate.allowed) {
+    return { error: "rate_limited" };
   }
 
   const resolved = await resolveOwnerLoginEmail(parsed.data.identifier);

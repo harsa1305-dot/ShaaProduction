@@ -1785,6 +1785,7 @@ export async function loadProductionRoomSnapshot(
           language: dialogueLanguage,
           clips: clips.length > 0 ? clips : plannedForEstimate,
           finalExportStoragePath: finalVideoAsset?.storagePath ?? null,
+          teaserExportStoragePath: teaserVideoAsset?.storagePath ?? null,
         })
       : null;
 

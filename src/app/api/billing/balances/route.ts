@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { createServerBalanceMonitorService } from "@/lib/billing";
+import { checkApiRouteRateLimit, STUDIO_RATE_LIMITS } from "@/lib/security/rate-limit";
 import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
 
 const SECURITY_HEADERS = {
@@ -18,6 +19,23 @@ const SECURITY_HEADERS = {
 export async function GET(request: NextRequest) {
   const auth = await requireVerifiedOwnerApi({ headers: SECURITY_HEADERS });
   if (!auth.ok) return auth.response;
+
+  const rate = checkApiRouteRateLimit(
+    `balance-refresh:${auth.ownerId}`,
+    STUDIO_RATE_LIMITS.balanceRefresh
+  );
+  if (!rate.allowed) {
+    return NextResponse.json(
+      {
+        error: `Terlalu banyak permintaan refresh saldo. Coba lagi dalam ${rate.retryAfterSec} detik.`,
+        code: "RATE_LIMITED",
+      },
+      {
+        status: 429,
+        headers: { ...SECURITY_HEADERS, "Retry-After": String(rate.retryAfterSec) },
+      }
+    );
+  }
 
   const url = request.nextUrl;
   const refreshParam = url.searchParams.get("refresh");

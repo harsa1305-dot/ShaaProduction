@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { ProviderError } from "@/lib/providers";
+import { checkApiRouteRateLimit, STUDIO_RATE_LIMITS } from "@/lib/security/rate-limit";
 import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
 import {
   assertNoClientUserIdOverride,
@@ -11,17 +12,39 @@ import {
   runAndPersistVoiceAudition,
 } from "@/lib/voice/voice-repository";
 
+const SECURITY_HEADERS = {
+  "Cache-Control": "private, no-store",
+  "Referrer-Policy": "no-referrer",
+} as const;
+
 export async function GET() {
-  const auth = await requireVerifiedOwnerApi();
+  const auth = await requireVerifiedOwnerApi({ headers: SECURITY_HEADERS });
   if (!auth.ok) return auth.response;
 
   const snapshot = await loadVoiceStudioState(auth.ownerId);
-  return NextResponse.json(snapshot);
+  return NextResponse.json(snapshot, { headers: SECURITY_HEADERS });
 }
 
 export async function POST(request: NextRequest) {
-  const auth = await requireVerifiedOwnerApi();
+  const auth = await requireVerifiedOwnerApi({ headers: SECURITY_HEADERS });
   if (!auth.ok) return auth.response;
+
+  const rate = checkApiRouteRateLimit(
+    `voice-audition:${auth.ownerId}`,
+    STUDIO_RATE_LIMITS.voiceAudition
+  );
+  if (!rate.allowed) {
+    return NextResponse.json(
+      {
+        error: `Terlalu banyak permintaan audisi suara. Coba lagi dalam ${rate.retryAfterSec} detik.`,
+        code: "RATE_LIMITED",
+      },
+      {
+        status: 429,
+        headers: { ...SECURITY_HEADERS, "Retry-After": String(rate.retryAfterSec) },
+      }
+    );
+  }
 
   let body: RunAuditionInput;
   try {
@@ -29,7 +52,7 @@ export async function POST(request: NextRequest) {
   } catch {
     return NextResponse.json(
       { error: "Invalid JSON request payload." },
-      { status: 400 }
+      { status: 400, headers: SECURITY_HEADERS }
     );
   }
 
@@ -42,25 +65,25 @@ export async function POST(request: NextRequest) {
         error: err instanceof Error ? err.message : "user_id cannot be set by client.",
         code: "VALIDATION_ERROR",
       },
-      { status: 400 }
+      { status: 400, headers: SECURITY_HEADERS }
     );
   }
 
-  // Extra top-level guard guaranteeing ZERO accidental paid voice charges in Phase 2
+  // Extra top-level guard guaranteeing ZERO accidental paid voice charges
   if (body?.executionMode === "live_paid" && !PAID_VOICE_GENERATION_ENABLED) {
     return NextResponse.json(
       {
         error:
-          "Live paid Kiosapi.id audio generation is disabled in Phase 2 until explicit studio owner approval. Use mock_preview mode for Rp 0 testing.",
+          "Live paid Kiosapi.id audio generation is disabled at the server execution boundary (PAID_VOICE_GENERATION_ENABLED=false) until explicit studio owner approval. Use mock_preview mode for Rp 0 testing.",
         code: "UNSUPPORTED_CAPABILITY",
       },
-      { status: 403 }
+      { status: 403, headers: SECURITY_HEADERS }
     );
   }
 
   try {
     const result = await runAndPersistVoiceAudition(auth.ownerId, body);
-    return NextResponse.json(result, { status: 201 });
+    return NextResponse.json(result, { status: 201, headers: SECURITY_HEADERS });
   } catch (err) {
     if (err instanceof ProviderError) {
       const status =
@@ -73,12 +96,12 @@ export async function POST(request: NextRequest) {
               : 500;
       return NextResponse.json(
         { error: err.message, code: err.code },
-        { status }
+        { status, headers: SECURITY_HEADERS }
       );
     }
     return NextResponse.json(
       { error: "Failed to run voice audition sample." },
-      { status: 500 }
+      { status: 500, headers: SECURITY_HEADERS }
     );
   }
 }

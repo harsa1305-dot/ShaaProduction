@@ -441,6 +441,12 @@ export interface PublishingPackageRecord {
     hashtags: string[];
   };
   generatedFromCreativeFlowOnly: true;
+  /** Distinguishes draft metadata derived from clip plans vs metadata grounded to an assembled final MP4. */
+  groundingStatus?: "draft_from_plan" | "grounded_to_final_video";
+  finalVideoStoragePath?: string | null;
+  teaserVideoStoragePath?: string | null;
+  /** Strictly false: owner downloads and publishes manually (zero automated social posting). */
+  autoPublishEnabled?: false;
 }
 
 export interface CharacterReferenceSummary {

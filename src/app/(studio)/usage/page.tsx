@@ -1,7 +1,12 @@
 import { AlertTriangle, Coins, Receipt } from "lucide-react";
 import { ProviderBalanceMonitorLazy } from "@/components/ProviderBalanceMonitorLazy";
+import { SpendingControlsCard } from "@/components/SpendingControlsCard";
 import { VideoProviderRouterCard } from "@/components/VideoProviderRouterCard";
-import { loadProviderBalanceMonitorSnapshot } from "@/lib/billing";
+import {
+  getOwnerPaymentReadinessReport,
+  getOwnerSpendingControls,
+  loadProviderBalanceMonitorSnapshot,
+} from "@/lib/billing";
 import { getServerI18n } from "@/lib/i18n/server";
 import {
   getOwnerStudioSettings,
@@ -41,6 +46,8 @@ export default async function UsageAndCostPage() {
       loadProviderBalanceMonitorSnapshot(owner.id),
     ]);
   const costs = summarizeUsdActualCostsByCategory(ledgerSummary);
+  const spendingControls = getOwnerSpendingControls(owner.id);
+  const paymentReadiness = getOwnerPaymentReadinessReport();
   const isPartial = costs.isTruncated || !costs.isComplete;
   const { lang, t } = await getServerI18n(settings.uiLanguage);
   const isId = lang === "id";
@@ -134,7 +141,14 @@ export default async function UsageAndCostPage() {
       {/* Provider Balance & Budget Monitor (Live Kiosapi.id IDR + Manual USD Snapshots) */}
       <ProviderBalanceMonitorLazy lang={lang} initialSnapshot={balanceSnapshot} />
 
-      {/* Phase 3 Dual Video Provider Status & Separated USD / IDR Cost Overview */}
+      {/* Spending Controls & Honest Single-Owner Top-Up / QRIS Readiness */}
+      <SpendingControlsCard
+        lang={lang}
+        initialControls={spendingControls}
+        paymentReadiness={paymentReadiness}
+      />
+
+      {/* Dual Video Provider Status & Separated USD / IDR Cost Overview */}
       <VideoProviderRouterCard lang={lang} initialSnapshot={videoRouterSnapshot} />
 
       <section className="studio-card rounded-2xl p-6 space-y-3">

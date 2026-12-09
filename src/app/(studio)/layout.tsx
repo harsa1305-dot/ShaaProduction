@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { redirect } from "next/navigation";
 import { StudioShell } from "@/components/StudioShell";
+import { detectRuntimeEnvironment } from "@/lib/env";
 import { getServerI18n } from "@/lib/i18n/server";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import {
@@ -34,11 +35,14 @@ export default async function StudioProtectedLayout({
     bootstrap.migrated ? settings.uiLanguage : undefined
   );
 
+  const runtimeEnvironment = detectRuntimeEnvironment();
+
   return (
     <StudioShell
       ownerEmail={owner.email}
       ownerDisplayName={owner.displayName}
       lang={lang}
+      runtimeEnvironment={runtimeEnvironment}
       brand={t.brand}
       nav={t.nav}
     >

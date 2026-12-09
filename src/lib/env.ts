@@ -124,6 +124,59 @@ export function detectRuntimeEnvironment(
 }
 
 /**
+ * Strictly fail-closed guard determining whether operational diagnostic/cache writes
+ * (e.g. `provider_logs` verification inserts, `provider_balance_snapshots` live cache)
+ * should mutate the shared Supabase database.
+ *
+ * Returns `true` ONLY under two explicit, non-contradictory conditions:
+ *   A. Explicit Production:
+ *      - `VERCEL_ENV === "production"`
+ *      - `VERCEL_TARGET_ENV` is empty or `"production"`
+ *   B. Explicit local development:
+ *      - `VERCEL !== "1"`
+ *      - `NODE_ENV !== "production"`
+ *      - `VERCEL_ENV` is empty or `"development"`
+ *      - `VERCEL_TARGET_ENV` is empty or `"development"`
+ *
+ * Every other condition (Preview, missing System Environment Variables under
+ * `NODE_ENV="production"`, `VERCEL="1"` without explicit Production, unknown/custom
+ * environments like `"staging"`/`"qa"`/`"custom"`, or conflicting indicators)
+ * fails CLOSED (`false`). Never relies on Git branch names.
+ */
+export function shouldPersistOperationalWrites(
+  source: Record<string, string | undefined> = process.env
+): boolean {
+  const vercel = (source.VERCEL ?? "").trim();
+  const vercelEnv = (source.VERCEL_ENV ?? "").trim().toLowerCase();
+  const vercelTargetEnv = (source.VERCEL_TARGET_ENV ?? "").trim().toLowerCase();
+  const nodeEnv = (source.NODE_ENV ?? "").trim().toLowerCase();
+
+  if (vercelEnv === "preview" || vercelTargetEnv === "preview") {
+    return false;
+  }
+
+  if (
+    vercelEnv === "production" &&
+    (vercelTargetEnv === "" || vercelTargetEnv === "production")
+  ) {
+    return true;
+  }
+
+  const isLocalVercelEnv = vercelEnv === "" || vercelEnv === "development";
+  const isLocalTargetEnv = vercelTargetEnv === "" || vercelTargetEnv === "development";
+  if (
+    vercel !== "1" &&
+    nodeEnv !== "production" &&
+    isLocalVercelEnv &&
+    isLocalTargetEnv
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
  * Classifies provider connectivity strictly into the 5 canonical states:
  * `not_configured` | `configured_not_verified` | `verified` | `unauthorized` | `provider_unavailable`.
  */

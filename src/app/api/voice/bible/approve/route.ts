@@ -5,6 +5,11 @@ import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
 import { assertNoClientUserIdOverride } from "@/lib/voice";
 import { approveMascotVoiceInBible } from "@/lib/voice/voice-repository";
 
+const SECURITY_HEADERS = {
+  "Cache-Control": "private, no-store",
+  "Referrer-Policy": "no-referrer",
+} as const;
+
 const approveRequestSchema = z
   .object({
     targetMascot: z.enum(["neoz", "vara", "yuji"]),
@@ -16,14 +21,17 @@ const approveRequestSchema = z
   .strict();
 
 export async function POST(request: NextRequest) {
-  const auth = await requireVerifiedOwnerApi();
+  const auth = await requireVerifiedOwnerApi({ headers: SECURITY_HEADERS });
   if (!auth.ok) return auth.response;
 
   let json: unknown;
   try {
     json = await request.json();
   } catch {
-    return NextResponse.json({ error: "Invalid JSON payload." }, { status: 400 });
+    return NextResponse.json(
+      { error: "Invalid JSON payload." },
+      { status: 400, headers: SECURITY_HEADERS }
+    );
   }
 
   try {
@@ -34,7 +42,7 @@ export async function POST(request: NextRequest) {
         error: err instanceof Error ? err.message : "user_id cannot be set by client.",
         code: "VALIDATION_ERROR",
       },
-      { status: 400 }
+      { status: 400, headers: SECURITY_HEADERS }
     );
   }
 
@@ -42,13 +50,13 @@ export async function POST(request: NextRequest) {
   if (!parsed.success) {
     return NextResponse.json(
       { error: parsed.error.issues.map((i) => i.message).join("; ") },
-      { status: 400 }
+      { status: 400, headers: SECURITY_HEADERS }
     );
   }
 
   try {
     const result = await approveMascotVoiceInBible(auth.ownerId, parsed.data);
-    return NextResponse.json(result);
+    return NextResponse.json(result, { headers: SECURITY_HEADERS });
   } catch (err) {
     if (err instanceof ProviderError) {
       const isDistinctVoiceConflict =
@@ -66,12 +74,12 @@ export async function POST(request: NextRequest) {
           error: err.message,
           code: isDistinctVoiceConflict ? "VOICE_ID_CONFLICT" : err.code,
         },
-        { status }
+        { status, headers: SECURITY_HEADERS }
       );
     }
     return NextResponse.json(
       { error: "Failed to approve Voice Identity Bible entry." },
-      { status: 500 }
+      { status: 500, headers: SECURITY_HEADERS }
     );
   }
 }

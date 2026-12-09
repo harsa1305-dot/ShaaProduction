@@ -137,8 +137,8 @@ export function VideoProviderRouterCard({
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-lg font-bold text-white">
                 {isId
-                  ? "Phase 3 · Video Provider Router (Dual MiniMax H3)"
-                  : "Phase 3 · Video Provider Router (Dual MiniMax H3)"}
+                  ? "Video Provider Router (Dual MiniMax H3)"
+                  : "Video Provider Router (Dual MiniMax H3)"}
               </h2>
               <span
                 className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${

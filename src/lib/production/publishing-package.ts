@@ -48,6 +48,7 @@ export function buildPublishingPackage(params: {
     > & { storagePath?: string | null }
   >;
   finalExportStoragePath?: string | null;
+  teaserExportStoragePath?: string | null;
 }): PublishingPackageRecord {
   const isId = params.language === "id";
   const cleanTitle = params.projectTitle.trim() || "SHAA Productions Anime";
@@ -199,5 +200,11 @@ export function buildPublishingPackage(params: {
       hashtags: [...new Set([...teaserHashtags, "#YouTubeShorts"])],
     },
     generatedFromCreativeFlowOnly: true,
+    groundingStatus: params.finalExportStoragePath
+      ? "grounded_to_final_video"
+      : "draft_from_plan",
+    finalVideoStoragePath: params.finalExportStoragePath ?? null,
+    teaserVideoStoragePath: params.teaserExportStoragePath ?? null,
+    autoPublishEnabled: false,
   };
 }

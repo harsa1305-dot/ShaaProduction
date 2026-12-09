@@ -940,6 +940,7 @@ export class SupabaseCreativeStore implements CreativeStore {
         },
       });
 
+      const billingKey = `llm_script:${project.id}:v${nextVersion}`;
       const { error: costErr } = await admin.from("cost_records").insert({
         user_id: ownerId,
         project_id: project.id,
@@ -961,6 +962,7 @@ export class SupabaseCreativeStore implements CreativeStore {
         total_cost_usd: deepseekMeta.usage.estimatedCostUsd,
         unit_price_idr: 0,
         total_cost_idr: 0,
+        billing_idempotency_key: billingKey,
         metadata: {
           scriptVersion: nextVersion,
           promptTokens: deepseekMeta.usage.promptTokens,
@@ -969,7 +971,7 @@ export class SupabaseCreativeStore implements CreativeStore {
         },
       });
 
-      if (costErr) {
+      if (costErr && costErr.code !== "23505") {
         console.error(
           `[SHAA Billing] Failed to record DeepSeek LLM cost: ${sanitizeSecrets(costErr.message)}`
         );

@@ -5,6 +5,7 @@ import {
   SupabaseCreativeStore,
 } from "@/lib/creative";
 import { createSumopodAdapter, ProviderError } from "@/lib/providers";
+import { checkApiRouteRateLimit, STUDIO_RATE_LIMITS } from "@/lib/security/rate-limit";
 import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { assertNoClientUserIdOverride } from "@/lib/voice";
@@ -24,6 +25,23 @@ const SECURITY_HEADERS = {
 export async function POST(request: NextRequest) {
   const auth = await requireVerifiedOwnerApi({ headers: SECURITY_HEADERS });
   if (!auth.ok) return auth.response;
+
+  const rate = checkApiRouteRateLimit(
+    `creative-generate:${auth.ownerId}`,
+    STUDIO_RATE_LIMITS.creativeGenerate
+  );
+  if (!rate.allowed) {
+    return NextResponse.json(
+      {
+        error: `Terlalu banyak permintaan generate cerita. Coba lagi dalam ${rate.retryAfterSec} detik.`,
+        code: "RATE_LIMITED",
+      },
+      {
+        status: 429,
+        headers: { ...SECURITY_HEADERS, "Retry-After": String(rate.retryAfterSec) },
+      }
+    );
+  }
 
   let json: unknown;
   try {

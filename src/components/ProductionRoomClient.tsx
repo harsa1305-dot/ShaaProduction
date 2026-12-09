@@ -162,6 +162,8 @@ export function ProductionRoomClient({
   const [isPlaying, setIsPlaying] = useState(false);
   const [videoProgressPct, setVideoProgressPct] = useState(0);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [enqueuingTeaser, setEnqueuingTeaser] = useState(false);
+  const [loadingTeaserUrl, setLoadingTeaserUrl] = useState(false);
 
   const allFiveChecked =
     gateCreative && gateCharacter && gateVoice && gatePlan && gateCost;
@@ -174,6 +176,71 @@ export function ProductionRoomClient({
       setTimeout(() => setCopiedKey(null), 1800);
     } catch {
       // Clipboard blocked in non-HTTPS context
+    }
+  };
+
+  const handleEnqueueTeaser = async () => {
+    if (!snapshot.activeRun) return;
+    setEnqueuingTeaser(true);
+    setActionBanner(null);
+    try {
+      const res = await fetch("/api/production/teaser", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ runId: snapshot.activeRun.id }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        selectedDurationSeconds?: number;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setActionBanner({
+          tone: "err",
+          text:
+            data.error ??
+            (isId
+              ? "Gagal menjadwalkan teaser TikTok 30 detik."
+              : "Failed to enqueue 30s TikTok teaser."),
+        });
+      } else {
+        setActionBanner({
+          tone: "ok",
+          text: isId
+            ? `Job Teaser TikTok 9:16 (${data.selectedDurationSeconds ?? 30}s) berhasil masuk antrean FFmpeg Worker ($0.00 biaya provider tambahan).`
+            : `9:16 TikTok Teaser job (${data.selectedDurationSeconds ?? 30}s) enqueued for FFmpeg Worker ($0.00 extra provider cost).`,
+        });
+      }
+    } catch {
+      setActionBanner({
+        tone: "err",
+        text: isId
+          ? "Kesalahan jaringan saat menjadwalkan teaser."
+          : "Network error while enqueuing teaser.",
+      });
+    } finally {
+      setEnqueuingTeaser(false);
+    }
+  };
+
+  const handleDownloadTeaserAsset = async () => {
+    if (!snapshot.teaserVideoAsset) return;
+    setLoadingTeaserUrl(true);
+    try {
+      const res = await fetch(
+        `/api/production/assets/${snapshot.teaserVideoAsset.id}/url?download=1`
+      );
+      const data = (await res.json()) as { signedUrl?: string; error?: string };
+      if (res.ok && data.signedUrl) {
+        window.open(data.signedUrl, "_blank", "noopener,noreferrer");
+      } else {
+        setActionBanner({
+          tone: "err",
+          text: data.error ?? (isId ? "Gagal memuat signed URL teaser." : "Failed to load teaser signed URL."),
+        });
+      }
+    } finally {
+      setLoadingTeaserUrl(false);
     }
   };
 
@@ -1700,13 +1767,32 @@ export function ProductionRoomClient({
 
           {/* Publishing Package (Derived Strictly from Creative Flow, Zero Paid Image Gen) */}
           <section className="studio-card rounded-2xl p-6 space-y-4">
-            <div className="flex items-center gap-2">
-              <Share2 className="h-4 w-4 text-[#F59E0B]" />
-              <h3 className="text-base font-bold text-white">
-                {isId
-                  ? "Publishing Package (YouTube, Shorts & Teaser TikTok 30 Detik)"
-                  : "Publishing Package (YouTube, Shorts & 30s TikTok Teaser)"}
-              </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Share2 className="h-4 w-4 text-[#F59E0B]" />
+                <h3 className="text-base font-bold text-white">
+                  {isId
+                    ? "Publishing Package (YouTube, Shorts & Teaser TikTok 30 Detik)"
+                    : "Publishing Package (YouTube, Shorts & 30s TikTok Teaser)"}
+                </h3>
+              </div>
+              {snapshot.publishingPackage && (
+                <span
+                  className={`px-2.5 py-0.5 rounded-full text-[10px] font-mono font-semibold border ${
+                    snapshot.publishingPackage.groundingStatus === "grounded_to_final_video"
+                      ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+                      : "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/35"
+                  }`}
+                >
+                  {snapshot.publishingPackage.groundingStatus === "grounded_to_final_video"
+                    ? isId
+                      ? "TERHUBUNG KE VIDEO FINAL"
+                      : "GROUNDED TO FINAL MP4"
+                    : isId
+                      ? "DRAFT DARI RENCANA KLIP"
+                      : "DRAFT FROM PLAN"}
+                </span>
+              )}
             </div>
 
             {snapshot.publishingPackage ? (
@@ -1733,16 +1819,28 @@ export function ProductionRoomClient({
                 <div className="rounded-xl bg-[#090A0F] border border-white/8 p-4 space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-gray-400 font-semibold">Description</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void copyText("desc", snapshot.publishingPackage!.description)
-                      }
-                      className="inline-flex items-center gap-1 text-[11px] text-[#FBBF24] cursor-pointer"
-                    >
-                      <Copy className="h-3 w-3" />
-                      {copiedKey === "desc" ? "Copied" : "Copy"}
-                    </button>
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void copyText("caption", snapshot.publishingPackage!.caption)
+                        }
+                        className="inline-flex items-center gap-1 text-[11px] text-gray-300 hover:text-white cursor-pointer"
+                      >
+                        <Copy className="h-3 w-3" />
+                        {copiedKey === "caption" ? "Copied Caption" : "Copy Caption"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void copyText("desc", snapshot.publishingPackage!.description)
+                        }
+                        className="inline-flex items-center gap-1 text-[11px] text-[#FBBF24] cursor-pointer"
+                      >
+                        <Copy className="h-3 w-3" />
+                        {copiedKey === "desc" ? "Copied" : "Copy Description"}
+                      </button>
+                    </div>
                   </div>
                   <pre className="whitespace-pre-wrap font-sans text-gray-200 leading-relaxed">
                     {snapshot.publishingPackage.description}
@@ -1750,10 +1848,25 @@ export function ProductionRoomClient({
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                  <div className="rounded-xl bg-[#090A0F] border border-white/8 p-4 space-y-1.5">
-                    <p className="font-bold text-white">
-                      {isId ? "Teaser TikTok 30 Detik" : "30s TikTok Teaser Plan"}
-                    </p>
+                  <div className="rounded-xl bg-[#090A0F] border border-white/8 p-4 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="font-bold text-white">
+                        {isId ? "Teaser TikTok 30 Detik" : "30s TikTok Teaser Plan"}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void copyText(
+                            "teaser_caption",
+                            snapshot.publishingPackage!.tiktokTeaser30s.caption
+                          )
+                        }
+                        className="inline-flex items-center gap-1 text-[11px] text-[#FBBF24] cursor-pointer"
+                      >
+                        <Copy className="h-3 w-3" />
+                        {copiedKey === "teaser_caption" ? "Copied" : "Copy Caption"}
+                      </button>
+                    </div>
                     <p className="text-gray-300">
                       {snapshot.publishingPackage.tiktokTeaser30s.hookTitle}
                     </p>
@@ -1765,6 +1878,40 @@ export function ProductionRoomClient({
                       · {snapshot.publishingPackage.tiktokTeaser30s.selectedSeconds}s / 30s
                       · 9:16
                     </p>
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      {snapshot.activeRun && (
+                        <button
+                          type="button"
+                          disabled={enqueuingTeaser || snapshot.activeRun.completedClips === 0}
+                          onClick={() => void handleEnqueueTeaser()}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] disabled:opacity-45 border border-white/12 px-3 py-1.5 text-[11px] font-semibold text-white cursor-pointer"
+                        >
+                          <Film className="h-3.5 w-3.5 text-[#E11D48]" />
+                          <span>
+                            {enqueuingTeaser
+                              ? isId
+                                ? "Menjadwalkan..."
+                                : "Enqueuing..."
+                              : isId
+                                ? "Antrekan Render Teaser 30s ($0.00)"
+                                : "Enqueue 30s Teaser Render ($0.00)"}
+                          </span>
+                        </button>
+                      )}
+                      {snapshot.teaserVideoAsset && (
+                        <button
+                          type="button"
+                          disabled={loadingTeaserUrl}
+                          onClick={() => void handleDownloadTeaserAsset()}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          <span>
+                            {loadingTeaserUrl ? "Loading..." : "Download Teaser 9:16 MP4"}
+                          </span>
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   <div className="rounded-xl bg-[#090A0F] border border-white/8 p-4 space-y-1.5">
@@ -1780,10 +1927,15 @@ export function ProductionRoomClient({
                       Paid Image Generation: OFF ($0.00) · Frame @{" "}
                       {snapshot.publishingPackage.thumbnail.frameTimestampSeconds}s
                     </p>
+                    <p className="text-[11px] text-gray-500">
+                      {isId
+                        ? "Auto-posting sosial media nonaktif (unduh & unggah manual oleh owner)."
+                        : "Automated social posting disabled (owner downloads & publishes manually)."}
+                    </p>
                   </div>
                 </div>
 
-                <div className="flex flex-wrap gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   {snapshot.publishingPackage.hashtags.map((tag) => (
                     <span
                       key={tag}
@@ -1792,6 +1944,19 @@ export function ProductionRoomClient({
                       {tag}
                     </span>
                   ))}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void copyText(
+                        "hashtags",
+                        snapshot.publishingPackage!.hashtags.join(" ")
+                      )
+                    }
+                    className="ml-auto inline-flex items-center gap-1 text-[11px] text-[#FBBF24] cursor-pointer"
+                  >
+                    <Copy className="h-3 w-3" />
+                    {copiedKey === "hashtags" ? "Copied Hashtags" : "Copy Hashtags"}
+                  </button>
                 </div>
               </div>
             ) : (

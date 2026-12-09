@@ -1,6 +1,10 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import {
+  evaluateSpendingGuardrail,
+  getOwnerSpendingControls,
+} from "@/lib/billing";
+import {
   createServerProductionOrchestrator,
   loadProductionRoomSnapshot,
 } from "@/lib/production/production-repository";
@@ -9,6 +13,7 @@ import {
   PAID_VOICE_GENERATION_ENABLED,
 } from "@/lib/production/types";
 import { ProviderError } from "@/lib/providers/errors";
+import { checkApiRouteRateLimit, STUDIO_RATE_LIMITS } from "@/lib/security/rate-limit";
 import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
 import { assertNoClientUserIdOverride } from "@/lib/voice";
 
@@ -38,6 +43,23 @@ const startRequestSchema = z
 export async function POST(request: NextRequest) {
   const auth = await requireVerifiedOwnerApi({ headers: SECURITY_HEADERS });
   if (!auth.ok) return auth.response;
+
+  const rate = checkApiRouteRateLimit(
+    `production-start:${auth.ownerId}`,
+    STUDIO_RATE_LIMITS.productionStart
+  );
+  if (!rate.allowed) {
+    return NextResponse.json(
+      {
+        error: `Terlalu banyak permintaan produksi. Coba lagi dalam ${rate.retryAfterSec} detik.`,
+        code: "RATE_LIMITED",
+      },
+      {
+        status: 429,
+        headers: { ...SECURITY_HEADERS, "Retry-After": String(rate.retryAfterSec) },
+      }
+    );
+  }
 
   let json: unknown;
   try {
@@ -103,6 +125,33 @@ export async function POST(request: NextRequest) {
       },
       { status: 409, headers: SECURITY_HEADERS }
     );
+  }
+
+  // Server-side spending guardrail pre-check before any paid dispatch (zero effect on $0.00 plan_only)
+  if (mode !== "plan_only") {
+    const controls = getOwnerSpendingControls(auth.ownerId);
+    const snapshotForBudget = await loadProductionRoomSnapshot(auth.ownerId, projectId);
+    const activeProvider = snapshotForBudget.activeVideoProvider;
+    const isIdrActive = activeProvider === "kiosapi_id";
+    const projectedCost = isIdrActive
+      ? (snapshotForBudget.estimate?.idr.subtotalWhenFallbackActiveIdr ?? 0)
+      : (snapshotForBudget.estimate?.usd.subtotalUsd ?? 0);
+    const guard = evaluateSpendingGuardrail({
+      config: controls,
+      currency: isIdrActive ? "IDR" : "USD",
+      projectedJobCost: projectedCost,
+      currentMonthSpend: 0,
+    });
+    if (guard.decision === "block") {
+      return NextResponse.json(
+        {
+          error: guard.message,
+          code: "SPENDING_CAP_EXCEEDED",
+          guardrail: guard,
+        },
+        { status: 409, headers: SECURITY_HEADERS }
+      );
+    }
   }
 
   try {
