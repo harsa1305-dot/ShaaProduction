@@ -1,0 +1,29 @@
+{
+  "$comment": "REFERENCE ONLY — DO NOT rename to root vercel.json without owner approval & Vercel Pro plan upgrade. Vercel Daemons (Public Beta) requires 2 GiB RAM (~1,460 GB-hours/mo 24/7), which exceeds the Vercel Hobby 420 GB-hour monthly quota in ~9 days.",
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "daemons": {
+    "ffmpeg_worker": {
+      "root": ".",
+      "entrypoint": "worker/Dockerfile",
+      "instances": {
+        "iad1": 1
+      },
+      "resources": {
+        "requests": {
+          "memory": "2Gi"
+        }
+      },
+      "terminationGracePeriodSeconds": 60,
+      "livenessProbe": {
+        "httpGet": {
+          "port": 8080,
+          "path": "/health"
+        },
+        "initialDelaySeconds": 15,
+        "periodSeconds": 30,
+        "timeoutSeconds": 3,
+        "failureThreshold": 3
+      }
+    }
+  }
+}

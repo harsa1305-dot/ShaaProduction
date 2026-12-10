@@ -1,0 +1,16 @@
+{
+  "name": "shaa-ffmpeg-cloud-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone Cloud FFmpeg 9.1 Assembly Worker for SHAA Productions (Supabase queue + private Storage only; zero paid AI calls).",
+  "scripts": {
+    "check": "node scripts/ffmpeg-worker.mjs --check",
+    "start": "node scripts/ffmpeg-worker.mjs --poll=10",
+    "once": "node scripts/ffmpeg-worker.mjs --once",
+    "test:mock": "node scripts/ffmpeg-worker.mjs --mock-self-test"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.99.0"
+  }
+}

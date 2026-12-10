@@ -24,6 +24,7 @@ import {
 } from "./subtitle-generator";
 import { buildDefaultProductionTimeline } from "./timeline-service";
 import { buildPublishingPackage } from "./publishing-package";
+import type { AssemblyAudioPathPayload } from "@/lib/worker/types";
 import {
   PHASE4_DEFAULT_FPS,
   type CharacterReferenceSummary,
@@ -1252,12 +1253,19 @@ export class ProductionOrchestrator {
    */
   async prepareSubtitlesAndEnqueueAssembly(
     ownerId: string,
-    runId: string
+    runId: string,
+    options?: {
+      audioPaths?: AssemblyAudioPathPayload[];
+      framingMode?: "pad" | "crop_fill";
+      includeNativeClipAudio?: boolean;
+      nativeAudioVolume?: number;
+    }
   ): Promise<{
     run: ProductionRunRecord;
     subtitleStoragePath: string;
     subtitleCueCount: number;
     assemblyJob: PersistedProductionJobRecord;
+    created: boolean;
   }> {
     const run = await this.store.getRunById(ownerId, runId);
     if (!run) {
@@ -1330,6 +1338,13 @@ export class ProductionOrchestrator {
       },
     });
 
+    const validAudioPaths = (options?.audioPaths ?? []).filter(
+      (a) => Boolean(a && !a.muted && typeof a.path === "string" && a.path.trim().length > 0)
+    );
+    const hasExternalVoiceTrack = validAudioPaths.some((a) => a.kind === "voice");
+    const defaultNativeVol =
+      run.audioMode === "voice_bible_tts_mix" && hasExternalVoiceTrack ? 0.12 : 1.0;
+
     const assemblyJobRes = await this.store.enqueueJob({
       userId: ownerId,
       projectId: run.projectId,
@@ -1356,12 +1371,16 @@ export class ProductionOrchestrator {
             path: c.storagePath!,
             durationSeconds: c.durationSeconds,
           })),
+        audioPaths: validAudioPaths,
         subtitleBucket: "subtitles",
         subtitlePath: uploadedSub.path,
         exportResolution: run.exportResolution,
         nativeResolution: run.nativeResolution,
         aspectRatio: run.aspectRatio,
+        framingMode: options?.framingMode === "crop_fill" ? "crop_fill" : "pad",
         fps: run.fps,
+        includeNativeClipAudio: options?.includeNativeClipAudio ?? true,
+        nativeAudioVolume: options?.nativeAudioVolume ?? defaultNativeVol,
         branding: {
           cornerWatermarkText: "ShaaProduction",
           endingCenterText: "ShaaProduction",
@@ -1383,6 +1402,7 @@ export class ProductionOrchestrator {
       subtitleStoragePath: uploadedSub.path,
       subtitleCueCount: generated.cueCount,
       assemblyJob: assemblyJobRes.job,
+      created: assemblyJobRes.created,
     };
   }
 

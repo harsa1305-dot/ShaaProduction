@@ -1,8 +1,12 @@
-# SHAA Productions — Local Modular FFmpeg Worker Setup (Phase 4)
+# SHAA Productions — Local Manual FFmpeg Worker Setup (Arsitektur Aktif · $0.00/bln)
 
-Worker assembly video SHAA Productions berjalan **terpisah** dari Vercel Serverless Functions (di komputer lokal owner, Docker container, atau VPS khusus) agar tidak terbentur batas memori/timeout serverless dan tetap `$0.00 / Rp 0` untuk rendering lokal.
+Arsitektur rendering resmi SHAA Productions adalah **LOCAL MANUAL FFmpeg WORKER**:
+- **Website Next.js** berjalan di **Vercel** (`https://shaa-productions.vercel.app`).
+- **Supabase** menyimpan database, antrean pekerjaan (`public.production_jobs`), dan private Storage (`clips`, `audio`, `subtitles`, `exports`).
+- **FFmpeg Worker** dijalankan **secara manual oleh owner melalui terminal Windows lokal** menggunakan `npm run worker:ffmpeg:poll` (**\$0.00 / Rp 0** biaya server tambahan — tanpa Railway, Render, Vercel Daemons, atau VPS berbayar).
+- Ketika terminal worker aktif, worker otomatis mengambil job dari antrean Supabase, menjalankan FFmpeg 9.1 (video concat, mixing multi-track audio `voice`/`bgm`/`sfx`, subtitle `.ass`, 2× watermark `ShaaProduction`, normalisasi `-14 LUFS`), lalu mengunggah MP4 final ke private bucket `exports` sehingga Production Room UI otomatis memperbarui status (auto-sync 5 detik) dan menampilkan pemutar video.
 
-> **Penting:** Worker ini **tidak pernah** memanggil API berbayar (KiosAPI.com, Kiosapi.id, atau DeepSeek). Worker hanya mengunduh klip/subtitle `.ass` dari private Supabase Storage (`clips`, `subtitles`), merakit video melalui binary `ffmpeg` lokal, lalu mengunggah hasil akhir `.mp4` ke private bucket `exports`.
+> **Penting:** Worker ini **tidak pernah** memanggil API berbayar (KiosAPI.com, Kiosapi.id, atau DeepSeek). Folder `worker/` (`Dockerfile`, `railway.json`, `vercel-daemon.example.json`) bersifat **opsional & tidak digunakan**.
 
 ---
 
@@ -75,19 +79,6 @@ node scripts/ffmpeg-worker.mjs --poll=15 --worker-id=studio-pc-01 --lease-sec=30
 
 ---
 
-## 5. Portabilitas Docker / VPS Masa Depan
+## 5. Catatan Arsip Opsional (Tidak Digunakan)
 
-Worker ini tidak bergantung pada Windows maupun Next.js build output. Contoh Dockerfile minimal:
-
-```dockerfile
-FROM node:22-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
-WORKDIR /app
-COPY package.json package-lock.json ./
-RUN npm ci --omit=dev
-COPY scripts/ffmpeg-worker.mjs ./scripts/ffmpeg-worker.mjs
-ENV NODE_ENV=production
-CMD ["node", "scripts/ffmpeg-worker.mjs", "--poll=10"]
-```
-
-Jalankan dengan environment server-only `SUPABASE_URL` dan `SUPABASE_SECRET_KEY` (jangan pernah embed secret ke dalam image).
+Folder `worker/` (`Dockerfile`, `package.json`, `railway.json`, `vercel-daemon.example.json`) serta `docs/CLOUD_FFMPEG_WORKER.md` disimpan hanya sebagai referensi opsional dan **tidak diaktifkan maupun digunakan** pada arsitektur aktif **Local Manual FFmpeg Worker**. Tidak ada layanan Cloud Worker berbayar yang dikonfigurasi.

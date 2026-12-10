@@ -29,6 +29,7 @@ import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,9 +42,122 @@ export const MAX_TEMP_DIR_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB per job temp w
 export const MAX_SUBTITLE_BYTES = 16 * 1024 * 1024; // 16 MB per .ass file
 export const DEFAULT_LEASE_SECONDS = 300;
 export const DEFAULT_POLL_SECONDS = 10;
+export const DEFAULT_SHUTDOWN_GRACE_SECONDS = 25;
 export const DEFAULT_FFMPEG_TIMEOUT_MS = 15 * 60 * 1000;
 export const WINDOWS_INSTALL_HINT =
-  "FFmpeg belum terpasang di PATH Windows. Pasang secara manual: `winget install Gyan.FFmpeg` (lalu buka terminal baru) dan cek dengan `ffmpeg -version`. Panduan: docs/FFMPEG_WORKER_SETUP.md.";
+  "FFmpeg belum terpasang di PATH Windows (atau atur FFMPEG_PATH di .env.local). Pasang secara manual: `winget install Gyan.FFmpeg` (lalu buka terminal baru) dan cek dengan `ffmpeg -version`. Panduan: docs/FFMPEG_WORKER_SETUP.md.";
+
+const ALLOWED_AUDIO_EXTENSIONS = new Set([".mp3", ".wav", ".aac", ".m4a", ".ogg", ".flac"]);
+
+function sanitizeExecutableOrFontPath(raw) {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.trim().replace(/^['"]|['"]$/g, "").trim();
+  if (!cleaned || /[\x00-\x1f\x7f]/.test(cleaned)) return null;
+  return cleaned;
+}
+
+export function resolveFfmpegBinaryPath(explicitBinaryPath, env = process.env) {
+  const fromArg = sanitizeExecutableOrFontPath(explicitBinaryPath);
+  if (fromArg) return fromArg;
+  const fromEnv = sanitizeExecutableOrFontPath(env?.FFMPEG_PATH);
+  if (fromEnv) return fromEnv;
+  return "ffmpeg";
+}
+
+export function resolveFfprobeBinaryPath(
+  ffmpegBinaryPath,
+  env = process.env,
+  fileExists = fs.existsSync
+) {
+  const resolved = resolveFfmpegBinaryPath(ffmpegBinaryPath, env);
+  if (resolved.includes("/") || resolved.includes("\\")) {
+    const dir = path.dirname(resolved);
+    const exeName = path.basename(resolved).toLowerCase().endsWith(".exe")
+      ? "ffprobe.exe"
+      : "ffprobe";
+    const sibling = path.join(dir, exeName);
+    if (fileExists(sibling)) return sibling;
+  }
+  return "ffprobe";
+}
+
+export function resolveFfmpegFontFile({
+  explicitFontFile,
+  env = process.env,
+  platform = process.platform,
+  fileExists = fs.existsSync,
+} = {}) {
+  if (explicitFontFile === null) return null;
+  const fromArg = sanitizeExecutableOrFontPath(explicitFontFile);
+  if (fromArg) return fromArg;
+
+  const fromEnv = sanitizeExecutableOrFontPath(env?.FFMPEG_FONT_FILE);
+  if (fromEnv && fileExists(fromEnv)) return fromEnv;
+
+  const candidates = [];
+  if (platform === "win32") {
+    const winDir = sanitizeExecutableOrFontPath(env?.WINDIR) || "C:\\Windows";
+    candidates.push(
+      path.win32.join(winDir, "Fonts", "arial.ttf"),
+      path.win32.join(winDir, "Fonts", "segoeui.ttf"),
+      path.win32.join(winDir, "Fonts", "calibri.ttf"),
+      path.win32.join(winDir, "Fonts", "tahoma.ttf")
+    );
+  } else if (platform === "darwin") {
+    candidates.push(
+      "/System/Library/Fonts/Supplemental/Arial.ttf",
+      "/System/Library/Fonts/Helvetica.ttc"
+    );
+  } else {
+    candidates.push(
+      "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+      "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+      "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+      "/usr/share/fonts/TTF/DejaVuSans.ttf"
+    );
+  }
+
+  for (const candidate of candidates) {
+    if (fileExists(candidate)) return candidate;
+  }
+  return null;
+}
+
+export function defaultVolumeForAudioTrackKind(kind) {
+  if (kind === "bgm" || kind === "music") return 0.28;
+  if (kind === "ambient") return 0.22;
+  if (kind === "sfx") return 0.85;
+  return 1.0;
+}
+
+function resolveSafeAudioExtension(storagePath) {
+  const ext = path.extname(String(storagePath ?? "")).toLowerCase();
+  return ALLOWED_AUDIO_EXTENSIONS.has(ext) ? ext : ".mp3";
+}
+
+export async function probeMediaHasAudioStream(mediaPath, ffprobeBinary = "ffprobe") {
+  try {
+    const { stdout } = await execFileAsync(
+      ffprobeBinary,
+      [
+        "-v",
+        "error",
+        "-select_streams",
+        "a",
+        "-show_entries",
+        "stream=index",
+        "-of",
+        "csv=p=0",
+        mediaPath,
+      ],
+      { shell: false, timeout: 10_000, windowsHide: true }
+    );
+    return (stdout || "").trim().length > 0;
+  } catch {
+    return true;
+  }
+}
 
 /**
  * Redacts API keys, JWTs, bearer tokens, and Supabase secret keys before logging/storing.
@@ -79,15 +193,43 @@ export function loadEnvLocal(rootDir) {
 }
 
 /**
- * Parses CLI flags into normalized runtime options.
+ * Parses CLI flags and optional cloud environment variables into normalized runtime options.
+ * CLI flags take precedence over environment variables.
  */
-export function parseCliArgs(argv) {
+export function parseCliArgs(argv, env = process.env) {
+  const envPoll = Number(env?.WORKER_POLL_SECONDS);
+  const envLease = Number(env?.WORKER_LEASE_SECONDS);
+  const envGrace = Number(env?.WORKER_SHUTDOWN_GRACE_SEC);
+  const envHealthPort = Number(env?.WORKER_HEALTH_PORT);
+  const envWorkerId = typeof env?.WORKER_ID === "string" ? env.WORKER_ID.trim() : "";
+  const envTempDir = typeof env?.WORKER_TEMP_DIR === "string" ? env.WORKER_TEMP_DIR.trim() : "";
+
   const opts = {
     mode: "check",
-    pollSeconds: DEFAULT_POLL_SECONDS,
-    leaseSeconds: DEFAULT_LEASE_SECONDS,
-    workerId: `shaa-worker-${os.hostname()}-${process.pid}`.replace(/[^A-Za-z0-9._-]/g, "_"),
-    tempDir: path.join(os.tmpdir(), "shaa-ffmpeg-worker"),
+    pollSeconds:
+      Number.isFinite(envPoll) && envPoll > 0
+        ? Math.max(2, Math.min(300, Math.round(envPoll)))
+        : DEFAULT_POLL_SECONDS,
+    leaseSeconds:
+      Number.isFinite(envLease) && envLease > 0
+        ? Math.max(30, Math.min(1800, Math.round(envLease)))
+        : DEFAULT_LEASE_SECONDS,
+    shutdownGraceSeconds:
+      Number.isFinite(envGrace) && envGrace > 0
+        ? Math.max(5, Math.min(300, Math.round(envGrace)))
+        : DEFAULT_SHUTDOWN_GRACE_SECONDS,
+    healthPort:
+      Number.isFinite(envHealthPort) && envHealthPort >= 1024 && envHealthPort <= 65535
+        ? Math.round(envHealthPort)
+        : null,
+    workerId: (
+      envWorkerId || `shaa-worker-${os.hostname()}-${process.pid}`
+    )
+      .replace(/[^A-Za-z0-9._-]/g, "_")
+      .slice(0, 80),
+    tempDir: envTempDir
+      ? path.resolve(envTempDir)
+      : path.join(os.tmpdir(), "shaa-ffmpeg-worker"),
   };
 
   for (const arg of argv) {
@@ -116,10 +258,60 @@ export function parseCliArgs(argv) {
       if (Number.isFinite(parsed)) {
         opts.leaseSeconds = Math.max(30, Math.min(1800, Math.round(parsed)));
       }
+    } else if (arg.startsWith("--shutdown-grace-sec=")) {
+      const parsed = Number(arg.slice("--shutdown-grace-sec=".length));
+      if (Number.isFinite(parsed)) {
+        opts.shutdownGraceSeconds = Math.max(5, Math.min(300, Math.round(parsed)));
+      }
+    } else if (arg.startsWith("--health-port=")) {
+      const parsed = Number(arg.slice("--health-port=".length));
+      if (Number.isFinite(parsed) && parsed >= 1024 && parsed <= 65535) {
+        opts.healthPort = Math.round(parsed);
+      }
     }
   }
 
   return opts;
+}
+
+/**
+ * Starts a strictly localhost-bound (`127.0.0.1`) liveness endpoint for Docker `HEALTHCHECK`
+ * or Vercel Daemons `livenessProbe`. NEVER binds `0.0.0.0`, NEVER accepts mutations, and
+ * NEVER exposes credentials or environment secrets.
+ */
+export async function startLocalHealthServer({ port, getStatus }) {
+  const server = http.createServer((req, res) => {
+    const pathname = (req.url || "/").split("?")[0];
+    if (req.method === "GET" && (pathname === "/health" || pathname === "/")) {
+      const body = JSON.stringify(getStatus());
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(body);
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: false, error: "Not Found" }));
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  const boundPort = typeof addr === "object" && addr ? addr.port : port;
+  return {
+    port: boundPort,
+    close: () =>
+      new Promise((resolve) => {
+        server.close(() => resolve());
+      }),
+  };
 }
 
 /**
@@ -225,10 +417,16 @@ export function computeExportDimensions(exportResolution, aspectRatio) {
 
 export function buildHonestResolutionDisclosure(nativeResolution, exportResolution, fps) {
   if (nativeResolution === "2K" && exportResolution === "1080p") {
-    return `Source ${nativeResolution} downscaled to ${exportResolution} @ ${fps} FPS (NOT claimed as native 1080p source).`;
+    return `Downscaled 1080P — Native Source 2K (${nativeResolution} downscaled to ${exportResolution} @ ${fps} FPS via Lanczos; NOT claimed as native 1080p source).`;
   }
   if (nativeResolution === "768P" && exportResolution === "720p") {
-    return `Source ${nativeResolution} downscaled to ${exportResolution} @ ${fps} FPS (NOT claimed as native 720p source).`;
+    return `Downscaled 720P — Native Source 768P (${nativeResolution} downscaled to ${exportResolution} @ ${fps} FPS via Lanczos; NOT claimed as native 720p source).`;
+  }
+  if (nativeResolution === "768P" && exportResolution === "1080p") {
+    return `Upscaled 1080P — Native Source 768P (${nativeResolution} upscaled to ${exportResolution} @ ${fps} FPS via Lanczos; NOT claimed as native 1080p source).`;
+  }
+  if (nativeResolution === "2K" && exportResolution === "720p") {
+    return `Downscaled 720P — Native Source 2K (${nativeResolution} downscaled to ${exportResolution} @ ${fps} FPS via Lanczos; NOT claimed as native 720p source).`;
   }
   return `Source ${nativeResolution} converted to ${exportResolution} @ ${fps} FPS (honest resolution disclosure: source is ${nativeResolution}, not native ${exportResolution}).`;
 }
@@ -236,16 +434,22 @@ export function buildHonestResolutionDisclosure(nativeResolution, exportResoluti
 /**
  * Builds deterministic, shell-free FFmpeg arguments matching `src/lib/worker/ffmpeg-assembler.ts`:
  *   - 24 FPS output
- *   - Aspect-ratio-preserving Lanczos downscale + `#090A0F` cinematic pad (ZERO stretching)
+ *   - Aspect-ratio-preserving Lanczos scaling (`pad` `#090A0F` or `crop_fill` center crop)
  *   - Optional `.ass` anime subtitle burn-in
- *   - Subtle persistent corner watermark `ShaaProduction`
- *   - Centered `ShaaProduction` text during final 2–5 seconds (NO separate end card!)
- *   - EBU R128 `-14 LUFS` audio normalization (`aresample=48000`) & stereo AAC 192k
+ *   - Cross-OS `fontfile` resolution for `drawtext` (prevents Windows Fontconfig crash)
+ *   - Subtle persistent corner watermark `ShaaProduction` + 2–5s centered ending text (NO end card)
+ *   - Multi-track external audio mixing (`voice`, `bgm`, `sfx`, `ambient`) via `-filter_complex`
+ *     (`adelay`, `volume`, `afade`, `amix`, `apad`, `atrim`, `loudnorm`) supporting videos
+ *     both WITH and WITHOUT native audio!
  */
 export function buildFfmpegArgs({
   concatListPath,
   outputPath,
   subtitlePath = null,
+  audioTracks = [],
+  hasNativeClipAudio = true,
+  includeNativeClipAudio = true,
+  nativeAudioVolume = 1.0,
   exportResolution = "1080p",
   aspectRatio = "16:9",
   framingMode = "pad",
@@ -254,6 +458,7 @@ export function buildFfmpegArgs({
   targetLufs = -14,
   endingWindowSeconds = 3.5,
   cornerPosition = "top_right",
+  fontFile = undefined,
 }) {
   const { width, height } = computeExportDimensions(exportResolution, aspectRatio);
   const safeFps = Math.max(1, Math.min(60, Math.round(fps || 24)));
@@ -266,6 +471,12 @@ export function buildFfmpegArgs({
   const centerFontSize = exportResolution === "720p" ? 44 : 62;
   const cornerY = cornerPosition === "bottom_right" ? "h-th-28" : "28";
   const brandText = "ShaaProduction";
+
+  const resolvedFontFile =
+    fontFile === undefined ? resolveFfmpegFontFile() : fontFile;
+  const fontArg = resolvedFontFile
+    ? `:fontfile='${escapePathForFfmpegFilter(resolvedFontFile)}'`
+    : "";
 
   const videoFilters =
     framingMode === "crop_fill"
@@ -288,15 +499,160 @@ export function buildFfmpegArgs({
 
   // Persistent corner watermark `ShaaProduction`
   videoFilters.push(
-    `drawtext=text='${brandText}':fontsize=${cornerFontSize}:fontcolor=white@0.48:borderw=1.5:bordercolor=0x090A0F@0.65:x=w-tw-32:y=${cornerY}`
+    `drawtext=text='${brandText}'${fontArg}:fontsize=${cornerFontSize}:fontcolor=white@0.48:borderw=1.5:bordercolor=0x090A0F@0.65:x=w-tw-32:y=${cornerY}`
   );
 
   // Centered `ShaaProduction` overlay during final 2–5s before video ends (NO separate end card!)
   videoFilters.push(
-    `drawtext=text='${brandText}':fontsize=${centerFontSize}:fontcolor=white@0.92:borderw=3:bordercolor=0x090A0F@0.85:shadowx=0:shadowy=4:shadowcolor=0xE11D48@0.45:x=(w-text_w)/2:y=(h-text_h)/2:enable='between(t,${endWindowStart},${endWindowEnd})'`
+    `drawtext=text='${brandText}'${fontArg}:fontsize=${centerFontSize}:fontcolor=white@0.92:borderw=3:bordercolor=0x090A0F@0.85:shadowx=0:shadowy=4:shadowcolor=0xE11D48@0.45:x=(w-text_w)/2:y=(h-text_h)/2:enable='between(t,${endWindowStart},${endWindowEnd})'`
   );
 
   const audioFilter = `loudnorm=I=${Number(targetLufs) || -14}:TP=-1.5:LRA=7,aresample=48000`;
+
+  const activeAudioTracks = (Array.isArray(audioTracks) ? audioTracks : []).filter(
+    (t) => Boolean(t && !t.muted && typeof t.localPath === "string" && t.localPath.trim().length > 0)
+  );
+  const useNativeAudio = hasNativeClipAudio !== false && includeNativeClipAudio !== false;
+
+  if (activeAudioTracks.length > 0) {
+    const args = [
+      "-y",
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-f",
+      "concat",
+      "-safe",
+      "0",
+      "-i",
+      concatListPath,
+    ];
+
+    for (const track of activeAudioTracks) {
+      if (track.loop) {
+        args.push("-stream_loop", "-1");
+      }
+      args.push("-i", track.localPath);
+    }
+
+    const filterParts = [`[0:v]${videoFilters.join(",")}[vout]`];
+    const mixInputs = [];
+
+    if (useNativeAudio) {
+      const nativeVol = Math.max(
+        0,
+        Math.min(2, Number.isFinite(Number(nativeAudioVolume)) ? Number(nativeAudioVolume) : 1.0)
+      );
+      filterParts.push(
+        `[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=${nativeVol.toFixed(3)}[anative]`
+      );
+      mixInputs.push("[anative]");
+    }
+
+    activeAudioTracks.forEach((track, idx) => {
+      const inputIdx = idx + 1;
+      const startSec = Math.max(
+        0,
+        (Number.isFinite(Number(track.startOffsetSeconds)) ? Number(track.startOffsetSeconds) : 0) +
+          (Number.isFinite(Number(track.offsetMs)) ? Number(track.offsetMs) / 1000 : 0)
+      );
+      const delayMs = Math.max(0, Math.round(startSec * 1000));
+      const vol = Math.max(
+        0,
+        Math.min(
+          2,
+          track.volume !== undefined && Number.isFinite(Number(track.volume))
+            ? Number(track.volume)
+            : defaultVolumeForAudioTrackKind(track.kind)
+        )
+      );
+      const fadeIn = Math.max(
+        0,
+        Math.min(10, Number.isFinite(Number(track.fadeInSeconds)) ? Number(track.fadeInSeconds) : 0)
+      );
+      const fadeOut = Math.max(
+        0,
+        Math.min(10, Number.isFinite(Number(track.fadeOutSeconds)) ? Number(track.fadeOutSeconds) : 0)
+      );
+
+      const chain = ["aformat=sample_rates=48000:channel_layouts=stereo"];
+      if (track.loop) {
+        chain.push(`atrim=0:${totalDur.toFixed(3)}`, "asetpts=PTS-STARTPTS");
+      }
+      chain.push(`volume=${vol.toFixed(3)}`);
+      if (fadeIn > 0) {
+        chain.push(`afade=t=in:st=0:d=${fadeIn.toFixed(2)}`);
+      }
+      if (fadeOut > 0) {
+        const trackDur =
+          track.durationSeconds !== null &&
+          track.durationSeconds !== undefined &&
+          Number.isFinite(Number(track.durationSeconds)) &&
+          Number(track.durationSeconds) > 0
+            ? Number(track.durationSeconds)
+            : Math.max(fadeOut, totalDur - startSec);
+        const fadeOutStart = Math.max(0, Math.round((trackDur - fadeOut) * 100) / 100);
+        chain.push(`afade=t=out:st=${fadeOutStart.toFixed(2)}:d=${fadeOut.toFixed(2)}`);
+      }
+      if (delayMs > 0) {
+        chain.push(`adelay=${delayMs}|${delayMs}`);
+      }
+
+      const outLabel = `[atrak${idx}]`;
+      filterParts.push(`[${inputIdx}:a]${chain.join(",")}${outLabel}`);
+      mixInputs.push(outLabel);
+    });
+
+    if (mixInputs.length === 1) {
+      filterParts.push(
+        `${mixInputs[0]}apad=whole_dur=${totalDur.toFixed(3)},atrim=0:${totalDur.toFixed(3)},asetpts=PTS-STARTPTS,${audioFilter}[aout]`
+      );
+    } else {
+      filterParts.push(
+        `${mixInputs.join("")}amix=inputs=${mixInputs.length}:duration=longest:dropout_transition=0:normalize=0,apad=whole_dur=${totalDur.toFixed(3)},atrim=0:${totalDur.toFixed(3)},asetpts=PTS-STARTPTS,${audioFilter}[aout]`
+      );
+    }
+
+    args.push(
+      "-filter_complex",
+      filterParts.join(";"),
+      "-map",
+      "[vout]",
+      "-map",
+      "[aout]",
+      "-r",
+      String(safeFps),
+      "-c:v",
+      "libx264",
+      "-preset",
+      "medium",
+      "-crf",
+      "18",
+      "-pix_fmt",
+      "yuv420p",
+      "-movflags",
+      "+faststart",
+      "-c:a",
+      "aac",
+      "-b:a",
+      "192k",
+      "-ar",
+      "48000",
+      "-ac",
+      "2",
+      outputPath
+    );
+
+    return {
+      args,
+      width,
+      height,
+      fps: safeFps,
+      separateEndCard: false,
+      fontFile: resolvedFontFile,
+      usesFilterComplex: true,
+    };
+  }
 
   const args = [
     "-y",
@@ -311,51 +667,83 @@ export function buildFfmpegArgs({
     concatListPath,
     "-vf",
     videoFilters.join(","),
-    "-af",
-    audioFilter,
-    "-r",
-    String(safeFps),
-    "-c:v",
-    "libx264",
-    "-preset",
-    "medium",
-    "-crf",
-    "18",
-    "-pix_fmt",
-    "yuv420p",
-    "-movflags",
-    "+faststart",
-    "-c:a",
-    "aac",
-    "-b:a",
-    "192k",
-    "-ar",
-    "48000",
-    "-ac",
-    "2",
-    outputPath,
   ];
 
-  return { args, width, height, fps: safeFps, separateEndCard: false };
+  if (useNativeAudio) {
+    args.push(
+      "-af",
+      audioFilter,
+      "-r",
+      String(safeFps),
+      "-c:v",
+      "libx264",
+      "-preset",
+      "medium",
+      "-crf",
+      "18",
+      "-pix_fmt",
+      "yuv420p",
+      "-movflags",
+      "+faststart",
+      "-c:a",
+      "aac",
+      "-b:a",
+      "192k",
+      "-ar",
+      "48000",
+      "-ac",
+      "2",
+      outputPath
+    );
+  } else {
+    args.push(
+      "-an",
+      "-r",
+      String(safeFps),
+      "-c:v",
+      "libx264",
+      "-preset",
+      "medium",
+      "-crf",
+      "18",
+      "-pix_fmt",
+      "yuv420p",
+      "-movflags",
+      "+faststart",
+      outputPath
+    );
+  }
+
+  return {
+    args,
+    width,
+    height,
+    fps: safeFps,
+    separateEndCard: false,
+    fontFile: resolvedFontFile,
+    usesFilterComplex: false,
+  };
 }
 
 /**
  * Checks whether FFmpeg binary is available using `execFile(..., { shell: false })`.
- * NEVER auto-installs software.
+ * Respects `FFMPEG_PATH` env override when `binaryPath` is omitted. NEVER auto-installs software.
  */
-export async function checkFfmpegBinary(binaryPath = "ffmpeg") {
+export async function checkFfmpegBinary(binaryPath) {
+  const resolvedBinary = resolveFfmpegBinaryPath(binaryPath);
   try {
-    const { stdout } = await execFileAsync(binaryPath, ["-version"], {
+    const { stdout } = await execFileAsync(resolvedBinary, ["-version"], {
       shell: false,
       timeout: 5000,
       windowsHide: true,
     });
     return {
       available: true,
+      binaryPath: resolvedBinary,
       version: (stdout || "").split(/\r?\n/)[0]?.trim() || "ffmpeg available",
     };
   } catch {
-    return { available: false, version: null };
+    return { available: false, binaryPath: resolvedBinary, version: null };
   }
 }
 
@@ -607,10 +995,12 @@ export function createSupabaseStorageAdapter(supabaseClient) {
 }
 
 /**
- * Default real FFmpeg assembler backed strictly by `execFile("ffmpeg", args, { shell: false })`.
+ * Default real FFmpeg assembler backed strictly by `execFile(binaryPath, args, { shell: false })`.
  */
 export function createRealFfmpegAssembler(options = {}) {
-  const binaryPath = options.binaryPath ?? "ffmpeg";
+  const binaryPath = resolveFfmpegBinaryPath(options.binaryPath);
+  const ffprobePath = resolveFfprobeBinaryPath(binaryPath);
+  const defaultFontFile = options.fontFile;
   const timeoutMs = options.timeoutMs ?? DEFAULT_FFMPEG_TIMEOUT_MS;
 
   return {
@@ -619,6 +1009,7 @@ export function createRealFfmpegAssembler(options = {}) {
     async assemble({
       workDir,
       clips,
+      audioTracks = [],
       subtitleLocalPath,
       outputFileName,
       nativeResolution,
@@ -627,8 +1018,13 @@ export function createRealFfmpegAssembler(options = {}) {
       framingMode = "pad",
       fps,
       targetLufs,
+      includeNativeClipAudio = true,
+      nativeAudioVolume = 1.0,
+      hasNativeClipAudio,
+      fontFile,
       endingWindowSeconds,
       cornerPosition,
+      abortSignal,
     }) {
       const sorted = [...clips].sort((a, b) => a.clipOrder - b.clipOrder);
       let totalInputBytes = 0;
@@ -645,6 +1041,23 @@ export function createRealFfmpegAssembler(options = {}) {
         verifiedPaths.push(checked.resolvedPath);
       }
 
+      const verifiedAudioTracks = [];
+      for (const track of Array.isArray(audioTracks) ? audioTracks : []) {
+        if (!track || track.muted) continue;
+        const checkedAudio = await validateLocalFile(workDir, track.localPath, MAX_FILE_BYTES);
+        totalInputBytes += checkedAudio.sizeBytes;
+        if (totalInputBytes > MAX_TEMP_DIR_BYTES) {
+          const err = new Error("Total input media bytes exceed 2 GB worker temp cap.");
+          err.code = "VALIDATION_ERROR";
+          err.retryable = false;
+          throw err;
+        }
+        verifiedAudioTracks.push({
+          ...track,
+          localPath: checkedAudio.resolvedPath,
+        });
+      }
+
       let safeSubPath = null;
       if (subtitleLocalPath) {
         const checkedSub = await validateLocalFile(
@@ -655,8 +1068,54 @@ export function createRealFfmpegAssembler(options = {}) {
         safeSubPath = checkedSub.resolvedPath;
       }
 
+      const clipAudioFlags = await Promise.all(
+        verifiedPaths.map((p) => probeMediaHasAudioStream(p, ffprobePath))
+      );
+      const anyClipHasAudio = clipAudioFlags.some(Boolean);
+      const allClipsHaveAudio = clipAudioFlags.every(Boolean);
+      const concatReadyPaths = [...verifiedPaths];
+
+      if (anyClipHasAudio && !allClipsHaveAudio && includeNativeClipAudio !== false) {
+        for (let i = 0; i < concatReadyPaths.length; i += 1) {
+          if (!clipAudioFlags[i]) {
+            const paddedPath = ensureSafeChildPath(
+              workDir,
+              `clip-silent-padded-${String(i + 1).padStart(4, "0")}.mp4`
+            );
+            await execFileAsync(
+              binaryPath,
+              [
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                concatReadyPaths[i],
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=channel_layout=stereo:sample_rate=48000",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-shortest",
+                paddedPath,
+              ],
+              { shell: false, timeout: 60_000, windowsHide: true }
+            );
+            concatReadyPaths[i] = paddedPath;
+          }
+        }
+      }
+
+      const effectiveHasNativeClipAudio =
+        hasNativeClipAudio !== undefined ? hasNativeClipAudio : anyClipHasAudio;
+
       const concatListPath = ensureSafeChildPath(workDir, "concat-list.txt");
-      const concatBody = verifiedPaths
+      const concatBody = concatReadyPaths
         .map((p) => `file '${p.replace(/\\/g, "/").replace(/'/g, "'\\''")}'`)
         .join("\n");
       await fsp.writeFile(concatListPath, `${concatBody}\n`, "utf8");
@@ -671,6 +1130,10 @@ export function createRealFfmpegAssembler(options = {}) {
         concatListPath,
         outputPath,
         subtitlePath: safeSubPath,
+        audioTracks: verifiedAudioTracks,
+        hasNativeClipAudio: effectiveHasNativeClipAudio,
+        includeNativeClipAudio,
+        nativeAudioVolume,
         exportResolution,
         aspectRatio,
         framingMode,
@@ -679,16 +1142,27 @@ export function createRealFfmpegAssembler(options = {}) {
         targetLufs,
         endingWindowSeconds,
         cornerPosition,
+        fontFile: fontFile !== undefined ? fontFile : defaultFontFile,
       });
 
       try {
         await execFileAsync(binaryPath, args, {
           shell: false,
           timeout: timeoutMs,
+          signal: abortSignal,
           windowsHide: true,
           maxBuffer: 10 * 1024 * 1024,
         });
       } catch (err) {
+        if (abortSignal?.aborted || (err && typeof err === "object" && err.name === "AbortError")) {
+          const aborted = new Error(
+            "Worker shutdown signal received during FFmpeg assembly; releasing job immediately for recovery."
+          );
+          aborted.code = "WORKER_RESTARTED";
+          aborted.retryable = true;
+          aborted.immediateRecovery = true;
+          throw aborted;
+        }
         const wrapped = new Error(
           `FFmpeg assembly failed: ${sanitizeSecrets(err instanceof Error ? err.message : String(err))}`
         );
@@ -737,6 +1211,8 @@ export async function runWorkerTick({
   leaseDurationMs = DEFAULT_LEASE_SECONDS * 1000,
   nowFn = () => new Date(),
   heartbeatIntervalMs = 0,
+  abortSignal,
+  onJobLifecycle,
 }) {
   const nowIso = nowFn().toISOString();
   const job = await queue.claimNextAssemblyJob({
@@ -748,6 +1224,8 @@ export async function runWorkerTick({
   if (!job) {
     return { status: "idle", jobId: null, workDirCleaned: true };
   }
+
+  onJobLifecycle?.("claimed", job.id);
 
   await fsp.mkdir(tempRootDir, { recursive: true });
   const safeJobToken = `${job.id}-${crypto.randomBytes(4).toString("hex")}`.replace(
@@ -869,6 +1347,51 @@ export async function runWorkerTick({
       await fsp.writeFile(subtitleLocalPath, subBytes);
     }
 
+    const localAudioTracks = [];
+    const rawAudioEntries = Array.isArray(payload.audioPaths) ? payload.audioPaths : [];
+    for (let i = 0; i < rawAudioEntries.length; i += 1) {
+      const a = rawAudioEntries[i];
+      if (!a || a.muted) continue;
+      const rawAudioPath =
+        typeof a.path === "string" && a.path.length > 0 ? a.path : a.storagePath;
+      const safeAudioStorage = validateStorageObjectPath(job.userId, String(rawAudioPath ?? ""));
+      const audioBucket =
+        typeof a.bucket === "string" && a.bucket.length > 0
+          ? a.bucket
+          : typeof a.storageBucket === "string" && a.storageBucket.length > 0
+            ? a.storageBucket
+            : "audio";
+      const audioBytes = await storage.download({
+        ownerId: job.userId,
+        bucket: audioBucket,
+        storagePath: safeAudioStorage,
+      });
+      downloadedTotalBytes += audioBytes.byteLength;
+      if (downloadedTotalBytes > MAX_TEMP_DIR_BYTES) {
+        const err = new Error("Downloaded clips and audio exceed 2 GB worker workspace cap.");
+        err.code = "VALIDATION_ERROR";
+        err.retryable = false;
+        throw err;
+      }
+      const ext = resolveSafeAudioExtension(safeAudioStorage);
+      const localAudioName = `audio-${String(i + 1).padStart(4, "0")}${ext}`;
+      const localAudioPath = ensureSafeChildPath(workDir, localAudioName);
+      await fsp.writeFile(localAudioPath, audioBytes);
+      localAudioTracks.push({
+        id: a.id,
+        kind: a.kind || "voice",
+        localPath: localAudioPath,
+        startOffsetSeconds: a.startOffsetSeconds,
+        offsetMs: a.offsetMs,
+        durationSeconds: a.durationSeconds,
+        volume: a.volume,
+        fadeInSeconds: a.fadeInSeconds,
+        fadeOutSeconds: a.fadeOutSeconds,
+        loop: Boolean(a.loop),
+        muted: false,
+      });
+    }
+
     await pushProgress(40);
 
     const exportResolution = payload.exportResolution === "720p" ? "720p" : "1080p";
@@ -884,12 +1407,16 @@ export async function runWorkerTick({
     const framingMode = payload.framingMode === "crop_fill" ? "crop_fill" : "pad";
     const fps = Number(payload.fps ?? 24);
     const targetLufs = Number(payload.targetLufs ?? -14);
+    const includeNativeClipAudio = payload.includeNativeClipAudio !== false;
+    const nativeAudioVolume =
+      payload.nativeAudioVolume !== undefined ? Number(payload.nativeAudioVolume) : 1.0;
     const outputFileName =
       job.jobType === "teaser_assembly" ? "teaser-30s.mp4" : "episode-final.mp4";
 
     const assembled = await assembler.assemble({
       workDir,
       clips: localClips,
+      audioTracks: localAudioTracks,
       subtitleLocalPath,
       outputFileName,
       nativeResolution,
@@ -898,8 +1425,11 @@ export async function runWorkerTick({
       framingMode,
       fps,
       targetLufs,
+      includeNativeClipAudio,
+      nativeAudioVolume,
       endingWindowSeconds: payload.branding?.endingWindowSeconds ?? 3.5,
       cornerPosition: payload.branding?.cornerPosition ?? "top_right",
+      abortSignal,
     });
 
     await pushProgress(80);
@@ -956,18 +1486,31 @@ export async function runWorkerTick({
       workDirCleaned: true,
     };
   } catch (err) {
-    const errorCode =
-      err && typeof err === "object" && "code" in err && typeof err.code === "string"
+    const isShutdownRecovery = Boolean(
+      abortSignal?.aborted ||
+        (err &&
+          typeof err === "object" &&
+          ("immediateRecovery" in err && err.immediateRecovery === true ||
+            ("code" in err && err.code === "WORKER_RESTARTED")))
+    );
+    const errorCode = isShutdownRecovery
+      ? "WORKER_RESTARTED"
+      : err && typeof err === "object" && "code" in err && typeof err.code === "string"
         ? err.code
         : "WORKER_ERROR";
-    const retryable =
-      err && typeof err === "object" && "retryable" in err ? Boolean(err.retryable) : true;
+    const retryable = isShutdownRecovery
+      ? true
+      : err && typeof err === "object" && "retryable" in err
+        ? Boolean(err.retryable)
+        : true;
     const errorMessage = sanitizeSecrets(err instanceof Error ? err.message : String(err));
 
-    const shouldRetry = retryable && job.attemptCount < job.maxAttempts;
+    const shouldRetry = isShutdownRecovery || (retryable && job.attemptCount < job.maxAttempts);
     const nextStatus = shouldRetry ? "retrying" : "failed";
     const nextRetryAt = shouldRetry
-      ? new Date(nowFn().getTime() + computeRetryBackoffMs(job.attemptCount)).toISOString()
+      ? isShutdownRecovery
+        ? nowFn().toISOString()
+        : new Date(nowFn().getTime() + computeRetryBackoffMs(job.attemptCount)).toISOString()
       : null;
 
     await queue.failAssemblyJob({
@@ -989,6 +1532,7 @@ export async function runWorkerTick({
       workDirCleaned: true,
     };
   } finally {
+    onJobLifecycle?.("released", job.id);
     if (heartbeatTimer) clearInterval(heartbeatTimer);
     await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
   }
@@ -1370,6 +1914,7 @@ async function main() {
   }
 
   const ff = await checkFfmpegBinary();
+  const resolvedFont = resolveFfmpegFontFile();
   const supabaseUrl = process.env.SUPABASE_URL;
   const supabaseSecretKey = process.env.SUPABASE_SECRET_KEY;
   const hasSupabase = Boolean(supabaseUrl && supabaseSecretKey);
@@ -1379,7 +1924,10 @@ async function main() {
   console.log(`  - Mode           : ${opts.mode}`);
   console.log(`  - Temp Root      : ${opts.tempDir}`);
   console.log(
-    `  - FFmpeg binary  : ${ff.available ? `READY (${ff.version})` : "NOT INSTALLED ON PATH"}`
+    `  - FFmpeg binary  : ${ff.available ? `READY (${ff.binaryPath} -> ${ff.version})` : `NOT INSTALLED ON PATH (${ff.binaryPath})`}`
+  );
+  console.log(
+    `  - Drawtext font  : ${resolvedFont ? `READY (${resolvedFont})` : "DEFAULT FONTCONFIG (set FFMPEG_FONT_FILE if needed)"}`
   );
   console.log(
     `  - Supabase queue : ${hasSupabase ? "CONFIGURED (service_role server-only)" : "MISSING"}`
@@ -1441,57 +1989,115 @@ async function main() {
     return;
   }
 
-  // Polling loop with graceful SIGINT / SIGTERM shutdown
+  // Polling loop with graceful SIGINT / SIGTERM shutdown, fast restart lease release, and optional localhost liveness probe
   let stopping = false;
   let wakeSleep = null;
+  let activeJobId = null;
+  let lastPollAt = new Date().toISOString();
+  const startedAtMs = Date.now();
+  let activeAbortController = null;
+  let shutdownGraceTimer = null;
+
+  let healthServer = null;
+  if (opts.healthPort) {
+    healthServer = await startLocalHealthServer({
+      port: opts.healthPort,
+      getStatus: () => ({
+        ok: true,
+        status: stopping ? "stopping" : activeJobId ? "processing" : "idle",
+        workerId: opts.workerId,
+        activeJobId,
+        lastPollAt,
+        uptimeSeconds: Math.round((Date.now() - startedAtMs) / 1000),
+        ffmpegAvailable: ff.available,
+        paidApiCalls: 0,
+      }),
+    });
+    console.log(
+      `[SHAA FFmpeg Worker] Local liveness endpoint listening on http://127.0.0.1:${healthServer.port}/health`
+    );
+  }
+
   const handleSignal = (sig) => {
     if (stopping) return;
     stopping = true;
-    console.log(`\n[SHAA FFmpeg Worker] Received ${sig}; finishing active job then shutting down...`);
+    console.log(
+      `\n[SHAA FFmpeg Worker] Received ${sig}; stopping new claims (grace=${opts.shutdownGraceSeconds}s)...`
+    );
     if (wakeSleep) wakeSleep();
+    if (activeJobId && activeAbortController) {
+      shutdownGraceTimer = setTimeout(() => {
+        if (activeJobId && activeAbortController && !activeAbortController.signal.aborted) {
+          console.warn(
+            `[SHAA FFmpeg Worker] Grace window (${opts.shutdownGraceSeconds}s) reached; releasing job=${activeJobId} immediately for next cloud instance...`
+          );
+          activeAbortController.abort();
+        }
+      }, opts.shutdownGraceSeconds * 1000);
+      shutdownGraceTimer.unref?.();
+    }
   };
   process.on("SIGINT", () => handleSignal("SIGINT"));
   process.on("SIGTERM", () => handleSignal("SIGTERM"));
 
   console.log(
-    `[SHAA FFmpeg Worker] Polling every ${opts.pollSeconds}s (lease=${opts.leaseSeconds}s). Press Ctrl+C to stop.`
+    `[SHAA FFmpeg Worker] Polling every ${opts.pollSeconds}s (lease=${opts.leaseSeconds}s, concurrency=1, grace=${opts.shutdownGraceSeconds}s). Press Ctrl+C to stop.`
   );
 
-  while (!stopping) {
-    try {
-      const res = await runWorkerTick({
-        queue,
-        storage,
-        assembler,
-        workerId: opts.workerId,
-        tempRootDir: opts.tempDir,
-        leaseDurationMs,
-        heartbeatIntervalMs,
-      });
-      if (res.status !== "idle") {
-        console.log(
-          `[SHAA FFmpeg Worker] job=${res.jobId} status=${res.status}${res.exportStoragePath ? ` path=${res.exportStoragePath}` : ""}`
+  try {
+    while (!stopping) {
+      lastPollAt = new Date().toISOString();
+      activeAbortController = new AbortController();
+      try {
+        const res = await runWorkerTick({
+          queue,
+          storage,
+          assembler,
+          workerId: opts.workerId,
+          tempRootDir: opts.tempDir,
+          leaseDurationMs,
+          heartbeatIntervalMs,
+          abortSignal: activeAbortController.signal,
+          onJobLifecycle: (phase, jobId) => {
+            activeJobId = phase === "claimed" ? jobId : null;
+          },
+        });
+        if (res.status !== "idle") {
+          console.log(
+            `[SHAA FFmpeg Worker] job=${res.jobId} status=${res.status}${res.exportStoragePath ? ` path=${res.exportStoragePath}` : ""}`
+          );
+          if (!stopping) continue; // Immediately check for next queued job when busy
+        }
+      } catch (err) {
+        console.error(
+          `[SHAA FFmpeg Worker] Poll cycle error: ${sanitizeSecrets(err instanceof Error ? err.message : String(err))}`
         );
-        continue; // Immediately check for next queued job when busy
+      } finally {
+        activeJobId = null;
+        activeAbortController = null;
+        if (shutdownGraceTimer) {
+          clearTimeout(shutdownGraceTimer);
+          shutdownGraceTimer = null;
+        }
       }
-    } catch (err) {
-      console.error(
-        `[SHAA FFmpeg Worker] Poll cycle error: ${sanitizeSecrets(err instanceof Error ? err.message : String(err))}`
-      );
-    }
 
-    if (stopping) break;
-    await new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        wakeSleep = null;
-        resolve();
-      }, opts.pollSeconds * 1000);
-      wakeSleep = () => {
-        clearTimeout(timer);
-        wakeSleep = null;
-        resolve();
-      };
-    });
+      if (stopping) break;
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          wakeSleep = null;
+          resolve();
+        }, opts.pollSeconds * 1000);
+        wakeSleep = () => {
+          clearTimeout(timer);
+          wakeSleep = null;
+          resolve();
+        };
+      });
+    }
+  } finally {
+    if (healthServer) {
+      await healthServer.close();
+    }
   }
 
   console.log("[SHAA FFmpeg Worker] Stopped cleanly.");

@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -17,6 +18,8 @@ import {
   validateLocalMediaFile,
 } from "./path-safety";
 import type {
+  AssemblyAudioInputFile,
+  AssemblyAudioTrackKind,
   AssemblyRequest,
   AssemblyResult,
   FfmpegAvailabilityResult,
@@ -27,7 +30,159 @@ import type {
 const execFileAsync = promisify(execFile);
 
 export const FFMPEG_WINDOWS_INSTALL_HINT =
-  "FFmpeg belum terpasang di PATH Windows. Pasang secara manual: `winget install Gyan.FFmpeg` (lalu buka terminal baru) dan cek dengan `ffmpeg -version`. Lihat panduan lengkap di docs/FFMPEG_WORKER_SETUP.md.";
+  "FFmpeg belum terpasang di PATH Windows (atau atur FFMPEG_PATH di .env.local). Pasang secara manual: `winget install Gyan.FFmpeg` (lalu buka terminal baru) dan cek dengan `ffmpeg -version`. Lihat panduan lengkap di docs/FFMPEG_WORKER_SETUP.md.";
+
+export const FFMPEG_CLOUD_WORKER_HINT =
+  "Vercel Serverless tidak menjalankan FFmpeg. SHAA Productions memakai Local Manual FFmpeg Worker ($0.00/bulan): jalankan `npm run worker:ffmpeg:poll` secara manual di terminal Windows lokal Anda untuk memproses antrean render dari Supabase.";
+
+function sanitizeExecutableOrFontPath(raw: string | undefined | null): string | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.trim().replace(/^['"]|['"]$/g, "").trim();
+  if (!cleaned || /[\x00-\x1f\x7f]/.test(cleaned)) return null;
+  return cleaned;
+}
+
+/**
+ * Resolves the FFmpeg executable path cleanly across Windows & Linux:
+ *   1. Explicit `binaryPath` parameter (when provided and non-empty)
+ *   2. `FFMPEG_PATH` environment variable
+ *   3. Default `"ffmpeg"` (resolved via OS `PATH`)
+ * NEVER uses a shell; always passed to `execFile(..., { shell: false })`.
+ */
+export function resolveFfmpegBinaryPath(
+  explicitBinaryPath?: string | null,
+  source: Record<string, string | undefined> = process.env
+): string {
+  const fromArg = sanitizeExecutableOrFontPath(explicitBinaryPath);
+  if (fromArg) return fromArg;
+  const fromEnv = sanitizeExecutableOrFontPath(source.FFMPEG_PATH);
+  if (fromEnv) return fromEnv;
+  return "ffmpeg";
+}
+
+function defaultFileExists(filePath: string): boolean {
+  return fsSync.existsSync(/*turbopackIgnore: true*/ filePath);
+}
+
+/**
+ * Resolves the companion `ffprobe` executable path from a resolved `ffmpeg` path.
+ */
+export function resolveFfprobeBinaryPath(
+  ffmpegBinaryPath?: string | null,
+  source: Record<string, string | undefined> = process.env,
+  fileExists: (p: string) => boolean = defaultFileExists
+): string {
+  const resolved = resolveFfmpegBinaryPath(ffmpegBinaryPath, source);
+  if (resolved.includes("/") || resolved.includes("\\")) {
+    const dir = path.dirname(resolved);
+    const exeName = path.basename(resolved).toLowerCase().endsWith(".exe")
+      ? "ffprobe.exe"
+      : "ffprobe";
+    const sibling = path.join(dir, exeName);
+    if (fileExists(sibling)) return sibling;
+  }
+  return "ffprobe";
+}
+
+/**
+ * Resolves a valid TrueType/OpenType font file for FFmpeg `drawtext` across Windows,
+ * Linux, and macOS so Windows builds (e.g. Gyan FFmpeg 9.1 without Fontconfig `fonts.conf`)
+ * NEVER crash with `Fontconfig error: Cannot load default config file`.
+ */
+export function resolveFfmpegFontFile(options?: {
+  explicitFontFile?: string | null;
+  env?: Record<string, string | undefined>;
+  platform?: NodeJS.Platform;
+  fileExists?: (p: string) => boolean;
+}): string | null {
+  if (options?.explicitFontFile === null) return null;
+  const env = options?.env ?? process.env;
+  const platform = options?.platform ?? process.platform;
+  const fileExists = options?.fileExists ?? defaultFileExists;
+
+  const explicit = sanitizeExecutableOrFontPath(options?.explicitFontFile);
+  if (explicit) {
+    return explicit;
+  }
+
+  const envFont = sanitizeExecutableOrFontPath(env.FFMPEG_FONT_FILE);
+  if (envFont && fileExists(envFont)) {
+    return envFont;
+  }
+
+  const candidates: string[] = [];
+  if (platform === "win32") {
+    const winDir = sanitizeExecutableOrFontPath(env.WINDIR) ?? "C:\\Windows";
+    candidates.push(
+      path.win32.join(winDir, "Fonts", "arial.ttf"),
+      path.win32.join(winDir, "Fonts", "segoeui.ttf"),
+      path.win32.join(winDir, "Fonts", "calibri.ttf"),
+      path.win32.join(winDir, "Fonts", "tahoma.ttf")
+    );
+  } else if (platform === "darwin") {
+    candidates.push(
+      "/System/Library/Fonts/Supplemental/Arial.ttf",
+      "/System/Library/Fonts/Helvetica.ttc"
+    );
+  } else {
+    candidates.push(
+      "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+      "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+      "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+      "/usr/share/fonts/TTF/DejaVuSans.ttf"
+    );
+  }
+
+  for (const candidate of candidates) {
+    if (fileExists(candidate)) {
+      return candidate;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Probes whether a local media file contains at least one audio stream via `ffprobe` (`shell: false`).
+ * Defaults to `true` only if `ffprobe` itself is unavailable (to preserve legacy behavior).
+ */
+export async function probeMediaHasAudioStream(
+  mediaPath: string,
+  ffprobeBinary = "ffprobe"
+): Promise<boolean> {
+  try {
+    const { stdout } = await execFileAsync(
+      ffprobeBinary,
+      [
+        "-v",
+        "error",
+        "-select_streams",
+        "a",
+        "-show_entries",
+        "stream=index",
+        "-of",
+        "csv=p=0",
+        mediaPath,
+      ],
+      {
+        shell: false,
+        timeout: 10_000,
+        windowsHide: true,
+      }
+    );
+    return stdout.trim().length > 0;
+  } catch {
+    return true;
+  }
+}
+
+export function defaultVolumeForAudioTrackKind(kind: AssemblyAudioTrackKind): number {
+  if (kind === "bgm" || kind === "music") return 0.28;
+  if (kind === "ambient") return 0.22;
+  if (kind === "sfx") return 0.85;
+  return 1.0;
+}
 
 export function computeExportDimensions(
   exportResolution: TargetExportResolution,
@@ -92,24 +247,25 @@ const ffmpegAvailabilityCache = new Map<
  * process on every SSR `/production` load. NEVER attempts to auto-install software.
  */
 export async function checkFfmpegAvailability(
-  binaryPath = "ffmpeg",
+  binaryPath?: string,
   options?: { bypassCache?: boolean }
 ): Promise<FfmpegAvailabilityResult> {
   const now = Date.now();
   const checkedAt = new Date(now).toISOString();
+  const resolvedBinary = resolveFfmpegBinaryPath(binaryPath);
 
-  if (process.env.VERCEL === "1" && binaryPath === "ffmpeg") {
+  if (process.env.VERCEL === "1" && (binaryPath === undefined || binaryPath === "ffmpeg")) {
     return {
       available: false,
-      binaryPath,
+      binaryPath: binaryPath ?? resolvedBinary,
       versionLine: null,
       checkedAt,
-      installHint: FFMPEG_WINDOWS_INSTALL_HINT,
+      installHint: FFMPEG_CLOUD_WORKER_HINT,
     };
   }
 
   if (!options?.bypassCache) {
-    const cached = ffmpegAvailabilityCache.get(binaryPath);
+    const cached = ffmpegAvailabilityCache.get(resolvedBinary);
     if (cached && cached.expiresAt > now) {
       return cached.result;
     }
@@ -117,7 +273,7 @@ export async function checkFfmpegAvailability(
 
   let result: FfmpegAvailabilityResult;
   try {
-    const { stdout } = await execFileAsync(binaryPath, ["-version"], {
+    const { stdout } = await execFileAsync(resolvedBinary, ["-version"], {
       shell: false,
       timeout: 5000,
       windowsHide: true,
@@ -125,7 +281,7 @@ export async function checkFfmpegAvailability(
     const firstLine = (stdout ?? "").split(/\r?\n/)[0]?.trim() || "ffmpeg detected";
     result = {
       available: true,
-      binaryPath,
+      binaryPath: resolvedBinary,
       versionLine: firstLine,
       checkedAt,
       installHint: "",
@@ -133,14 +289,14 @@ export async function checkFfmpegAvailability(
   } catch {
     result = {
       available: false,
-      binaryPath,
+      binaryPath: resolvedBinary,
       versionLine: null,
       checkedAt,
       installHint: FFMPEG_WINDOWS_INSTALL_HINT,
     };
   }
 
-  ffmpegAvailabilityCache.set(binaryPath, {
+  ffmpegAvailabilityCache.set(resolvedBinary, {
     expiresAt: now + FFMPEG_CACHE_TTL_MS,
     result,
   });
@@ -169,6 +325,10 @@ export function buildFfmpegAssemblyArgs(params: {
   concatListPath: string;
   outputPath: string;
   subtitlePath?: string | null;
+  audioTracks?: AssemblyAudioInputFile[];
+  hasNativeClipAudio?: boolean;
+  includeNativeClipAudio?: boolean;
+  nativeAudioVolume?: number;
   exportResolution: TargetExportResolution;
   aspectRatio: ProductionAspectRatio;
   fps: number;
@@ -176,8 +336,16 @@ export function buildFfmpegAssemblyArgs(params: {
   targetLufs?: number;
   /** `pad` preserves exact aspect ratio with dark #090A0F bars; `crop_fill` cleanly center-crops 16:9->9:16 teasers. */
   framingMode?: "pad" | "crop_fill";
+  fontFile?: string | null;
   branding?: Partial<VideoBrandingSpec>;
-}): { args: string[]; width: number; height: number; branding: VideoBrandingSpec } {
+}): {
+  args: string[];
+  width: number;
+  height: number;
+  branding: VideoBrandingSpec;
+  fontFile: string | null;
+  usesFilterComplex: boolean;
+} {
   const { width, height } = computeExportDimensions(
     params.exportResolution,
     params.aspectRatio
@@ -194,11 +362,17 @@ export function buildFfmpegAssemblyArgs(params: {
   const centerFontSize = params.exportResolution === "720p" ? 44 : 62;
   const cornerY = branding.cornerPosition === "bottom_right" ? "h-th-28" : "28";
 
+  const resolvedFontFile =
+    params.fontFile === undefined ? resolveFfmpegFontFile() : params.fontFile;
+  const fontArg = resolvedFontFile
+    ? `:fontfile='${escapePathForFfmpegFilter(resolvedFontFile)}'`
+    : "";
+
   const framingFilters =
     params.framingMode === "crop_fill"
       ? [
           `scale=${width}:${height}:flags=lanczos:force_original_aspect_ratio=increase`,
-          `crop=${width}:${height}`,
+          `crop=${width}:${height}:(iw-${width})/2:(ih-${height})/2`,
         ]
       : [
           // Aspect-ratio-preserving scale + dark cinematic pad (NEVER stretches characters)
@@ -216,14 +390,14 @@ export function buildFfmpegAssemblyArgs(params: {
     videoFilters.push(`ass='${escapePathForFfmpegFilter(params.subtitlePath)}'`);
   }
 
-  // Persistent corner watermark `ShaaProduction`
+  // Persistent corner watermark `ShaaProduction` (keeps `drawtext=text='ShaaProduction'` prefix + cross-OS `fontfile`)
   videoFilters.push(
-    `drawtext=text='${cornerText}':fontsize=${cornerFontSize}:fontcolor=white@0.48:borderw=1.5:bordercolor=0x090A0F@0.65:x=w-tw-32:y=${cornerY}`
+    `drawtext=text='${cornerText}'${fontArg}:fontsize=${cornerFontSize}:fontcolor=white@0.48:borderw=1.5:bordercolor=0x090A0F@0.65:x=w-tw-32:y=${cornerY}`
   );
 
   // Centered `ShaaProduction` overlay during final 2–5 seconds before video ends (no separate end card!)
   videoFilters.push(
-    `drawtext=text='${centerText}':fontsize=${centerFontSize}:fontcolor=white@0.92:borderw=3:bordercolor=0x090A0F@0.85:shadowx=0:shadowy=4:shadowcolor=0xE11D48@0.45:x=(w-text_w)/2:y=(h-text_h)/2:enable='between(t,${endWindowStart},${endWindowEnd})'`
+    `drawtext=text='${centerText}'${fontArg}:fontsize=${centerFontSize}:fontcolor=white@0.92:borderw=3:bordercolor=0x090A0F@0.85:shadowx=0:shadowy=4:shadowcolor=0xE11D48@0.45:x=(w-text_w)/2:y=(h-text_h)/2:enable='between(t,${endWindowStart},${endWindowEnd})'`
   );
 
   const audioFilter = buildFfmpegAudioNormalizeFilter({
@@ -231,6 +405,152 @@ export function buildFfmpegAssemblyArgs(params: {
     targetIntegratedLufs: params.targetLufs ?? DEFAULT_ANIME_AUDIO_POSTPROCESS.targetIntegratedLufs,
   });
 
+  const activeAudioTracks = (params.audioTracks ?? []).filter(
+    (t) => Boolean(t && !t.muted && typeof t.localPath === "string" && t.localPath.trim().length > 0)
+  );
+  const hasNativeAudio = params.hasNativeClipAudio !== false;
+  const includeNativeAudio = hasNativeAudio && params.includeNativeClipAudio !== false;
+
+  // Multi-track external audio mixing (voice-over, BGM, SFX, ambient) via `-filter_complex`
+  if (activeAudioTracks.length > 0) {
+    const args: string[] = [
+      "-y",
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-f",
+      "concat",
+      "-safe",
+      "0",
+      "-i",
+      params.concatListPath,
+    ];
+
+    for (const track of activeAudioTracks) {
+      if (track.loop) {
+        args.push("-stream_loop", "-1");
+      }
+      args.push("-i", track.localPath);
+    }
+
+    const filterParts: string[] = [`[0:v]${videoFilters.join(",")}[vout]`];
+    const mixInputs: string[] = [];
+
+    if (includeNativeAudio) {
+      const nativeVol = Math.max(
+        0,
+        Math.min(2, Number.isFinite(params.nativeAudioVolume) ? Number(params.nativeAudioVolume) : 1.0)
+      );
+      filterParts.push(
+        `[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=${nativeVol.toFixed(3)}[anative]`
+      );
+      mixInputs.push("[anative]");
+    }
+
+    activeAudioTracks.forEach((track, idx) => {
+      const inputIdx = idx + 1;
+      const startSec = Math.max(
+        0,
+        (Number.isFinite(track.startOffsetSeconds) ? Number(track.startOffsetSeconds) : 0) +
+          (Number.isFinite(track.offsetMs) ? Number(track.offsetMs) / 1000 : 0)
+      );
+      const delayMs = Math.max(0, Math.round(startSec * 1000));
+      const vol = Math.max(
+        0,
+        Math.min(
+          2,
+          Number.isFinite(track.volume)
+            ? Number(track.volume)
+            : defaultVolumeForAudioTrackKind(track.kind)
+        )
+      );
+      const fadeIn = Math.max(
+        0,
+        Math.min(10, Number.isFinite(track.fadeInSeconds) ? Number(track.fadeInSeconds) : 0)
+      );
+      const fadeOut = Math.max(
+        0,
+        Math.min(10, Number.isFinite(track.fadeOutSeconds) ? Number(track.fadeOutSeconds) : 0)
+      );
+
+      const chain: string[] = ["aformat=sample_rates=48000:channel_layouts=stereo"];
+      if (track.loop) {
+        chain.push(`atrim=0:${totalDur.toFixed(3)}`, "asetpts=PTS-STARTPTS");
+      }
+      chain.push(`volume=${vol.toFixed(3)}`);
+      if (fadeIn > 0) {
+        chain.push(`afade=t=in:st=0:d=${fadeIn.toFixed(2)}`);
+      }
+      if (fadeOut > 0) {
+        const trackDur =
+          typeof track.durationSeconds === "number" &&
+          Number.isFinite(track.durationSeconds) &&
+          track.durationSeconds > 0
+            ? track.durationSeconds
+            : Math.max(fadeOut, totalDur - startSec);
+        const fadeOutStart = Math.max(0, Math.round((trackDur - fadeOut) * 100) / 100);
+        chain.push(`afade=t=out:st=${fadeOutStart.toFixed(2)}:d=${fadeOut.toFixed(2)}`);
+      }
+      if (delayMs > 0) {
+        chain.push(`adelay=${delayMs}|${delayMs}`);
+      }
+
+      const outLabel = `[atrak${idx}]`;
+      filterParts.push(`[${inputIdx}:a]${chain.join(",")}${outLabel}`);
+      mixInputs.push(outLabel);
+    });
+
+    if (mixInputs.length === 1) {
+      filterParts.push(
+        `${mixInputs[0]}apad=whole_dur=${totalDur.toFixed(3)},atrim=0:${totalDur.toFixed(3)},asetpts=PTS-STARTPTS,${audioFilter}[aout]`
+      );
+    } else {
+      filterParts.push(
+        `${mixInputs.join("")}amix=inputs=${mixInputs.length}:duration=longest:dropout_transition=0:normalize=0,apad=whole_dur=${totalDur.toFixed(3)},atrim=0:${totalDur.toFixed(3)},asetpts=PTS-STARTPTS,${audioFilter}[aout]`
+      );
+    }
+
+    args.push(
+      "-filter_complex",
+      filterParts.join(";"),
+      "-map",
+      "[vout]",
+      "-map",
+      "[aout]",
+      "-r",
+      String(fps),
+      "-c:v",
+      "libx264",
+      "-preset",
+      "medium",
+      "-crf",
+      "18",
+      "-pix_fmt",
+      "yuv420p",
+      "-movflags",
+      "+faststart",
+      "-c:a",
+      "aac",
+      "-b:a",
+      `${DEFAULT_ANIME_AUDIO_POSTPROCESS.audioBitrateKbps}k`,
+      "-ar",
+      String(DEFAULT_ANIME_AUDIO_POSTPROCESS.sampleRateHz),
+      "-ac",
+      "2",
+      params.outputPath
+    );
+
+    return {
+      args,
+      width,
+      height,
+      branding,
+      fontFile: resolvedFontFile,
+      usesFilterComplex: true,
+    };
+  }
+
+  // Single-stream path (zero external audio tracks)
   const args: string[] = [
     "-y",
     "-hide_banner",
@@ -244,32 +564,61 @@ export function buildFfmpegAssemblyArgs(params: {
     params.concatListPath,
     "-vf",
     videoFilters.join(","),
-    "-af",
-    audioFilter,
-    "-r",
-    String(fps),
-    "-c:v",
-    "libx264",
-    "-preset",
-    "medium",
-    "-crf",
-    "18",
-    "-pix_fmt",
-    "yuv420p",
-    "-movflags",
-    "+faststart",
-    "-c:a",
-    "aac",
-    "-b:a",
-    `${DEFAULT_ANIME_AUDIO_POSTPROCESS.audioBitrateKbps}k`,
-    "-ar",
-    String(DEFAULT_ANIME_AUDIO_POSTPROCESS.sampleRateHz),
-    "-ac",
-    "2",
-    params.outputPath,
   ];
 
-  return { args, width, height, branding };
+  if (includeNativeAudio) {
+    args.push(
+      "-af",
+      audioFilter,
+      "-r",
+      String(fps),
+      "-c:v",
+      "libx264",
+      "-preset",
+      "medium",
+      "-crf",
+      "18",
+      "-pix_fmt",
+      "yuv420p",
+      "-movflags",
+      "+faststart",
+      "-c:a",
+      "aac",
+      "-b:a",
+      `${DEFAULT_ANIME_AUDIO_POSTPROCESS.audioBitrateKbps}k`,
+      "-ar",
+      String(DEFAULT_ANIME_AUDIO_POSTPROCESS.sampleRateHz),
+      "-ac",
+      "2",
+      params.outputPath
+    );
+  } else {
+    args.push(
+      "-an",
+      "-r",
+      String(fps),
+      "-c:v",
+      "libx264",
+      "-preset",
+      "medium",
+      "-crf",
+      "18",
+      "-pix_fmt",
+      "yuv420p",
+      "-movflags",
+      "+faststart",
+      params.outputPath
+    );
+  }
+
+  return {
+    args,
+    width,
+    height,
+    branding,
+    fontFile: resolvedFontFile,
+    usesFilterComplex: false,
+  };
 }
 
 /**
@@ -279,10 +628,14 @@ export function buildFfmpegAssemblyArgs(params: {
 export class LocalFfmpegAssembler implements MediaAssembler {
   public readonly id = "local_ffmpeg";
   private readonly binaryPath: string;
+  private readonly ffprobePath: string;
+  private readonly fontFile?: string | null;
   private readonly timeoutMs: number;
 
-  constructor(options?: { binaryPath?: string; timeoutMs?: number }) {
-    this.binaryPath = options?.binaryPath ?? "ffmpeg";
+  constructor(options?: { binaryPath?: string; fontFile?: string | null; timeoutMs?: number }) {
+    this.binaryPath = resolveFfmpegBinaryPath(options?.binaryPath);
+    this.ffprobePath = resolveFfprobeBinaryPath(this.binaryPath);
+    this.fontFile = options?.fontFile;
     this.timeoutMs = options?.timeoutMs ?? 15 * 60 * 1000; // 15 min ceiling
   }
 
@@ -307,7 +660,7 @@ export class LocalFfmpegAssembler implements MediaAssembler {
         provider: "ffmpeg",
         code: "CONFIG_ERROR",
         retryable: false,
-        message: FFMPEG_WINDOWS_INSTALL_HINT,
+        message: avail.installHint || FFMPEG_WINDOWS_INSTALL_HINT,
       });
     }
 
@@ -329,6 +682,26 @@ export class LocalFfmpegAssembler implements MediaAssembler {
       validatedPaths.push(checked.resolvedPath);
     }
 
+    // Validate optional external audio tracks (`voice`, `bgm`, `sfx`, `ambient`) strictly inside workDir
+    const validatedAudioTracks: AssemblyAudioInputFile[] = [];
+    for (const track of request.audioTracks ?? []) {
+      if (track.muted) continue;
+      const checkedAudio = await validateLocalMediaFile(request.workDir, track.localPath);
+      totalInputBytes += checkedAudio.sizeBytes;
+      if (totalInputBytes > MAX_WORKER_TEMP_DIR_BYTES) {
+        throw new ProviderError({
+          provider: "ffmpeg",
+          code: "VALIDATION_ERROR",
+          retryable: false,
+          message: `Total input media bytes exceed worker temp cap (${MAX_WORKER_TEMP_DIR_BYTES} bytes).`,
+        });
+      }
+      validatedAudioTracks.push({
+        ...track,
+        localPath: checkedAudio.resolvedPath,
+      });
+    }
+
     let safeSubtitlePath: string | null = null;
     if (request.subtitleLocalPath) {
       const checkedSub = await validateLocalMediaFile(
@@ -339,10 +712,61 @@ export class LocalFfmpegAssembler implements MediaAssembler {
       safeSubtitlePath = checkedSub.resolvedPath;
     }
 
+    // Detect whether input clips contain native audio; normalize mixed silent/audio clips before concat
+    const clipAudioFlags = await Promise.all(
+      validatedPaths.map((p) => probeMediaHasAudioStream(p, this.ffprobePath))
+    );
+    const anyClipHasAudio = clipAudioFlags.some(Boolean);
+    const allClipsHaveAudio = clipAudioFlags.every(Boolean);
+    const concatReadyPaths: string[] = [...validatedPaths];
+
+    if (anyClipHasAudio && !allClipsHaveAudio && request.includeNativeClipAudio !== false) {
+      for (let i = 0; i < concatReadyPaths.length; i += 1) {
+        if (!clipAudioFlags[i]) {
+          const paddedPath = ensurePathInsideDir(
+            request.workDir,
+            `clip-silent-padded-${String(i + 1).padStart(4, "0")}.mp4`
+          );
+          await execFileAsync(
+            this.binaryPath,
+            [
+              "-y",
+              "-hide_banner",
+              "-loglevel",
+              "error",
+              "-i",
+              concatReadyPaths[i]!,
+              "-f",
+              "lavfi",
+              "-i",
+              "anullsrc=channel_layout=stereo:sample_rate=48000",
+              "-c:v",
+              "copy",
+              "-c:a",
+              "aac",
+              "-b:a",
+              "192k",
+              "-shortest",
+              paddedPath,
+            ],
+            {
+              shell: false,
+              timeout: 60_000,
+              windowsHide: true,
+            }
+          );
+          concatReadyPaths[i] = paddedPath;
+        }
+      }
+    }
+
+    const effectiveHasNativeClipAudio =
+      request.hasNativeClipAudio !== undefined ? request.hasNativeClipAudio : anyClipHasAudio;
+
     const safeOutputPath = ensurePathInsideDir(request.workDir, request.outputPath);
     const concatListPath = ensurePathInsideDir(request.workDir, "concat-list.txt");
 
-    const concatBody = validatedPaths
+    const concatBody = concatReadyPaths
       .map((p) => `file '${p.replace(/\\/g, "/").replace(/'/g, "'\\''")}'`)
       .join("\n");
     await fs.writeFile(concatListPath, `${concatBody}\n`, "utf8");
@@ -352,11 +776,17 @@ export class LocalFfmpegAssembler implements MediaAssembler {
       concatListPath,
       outputPath: safeOutputPath,
       subtitlePath: safeSubtitlePath,
+      audioTracks: validatedAudioTracks,
+      hasNativeClipAudio: effectiveHasNativeClipAudio,
+      includeNativeClipAudio: request.includeNativeClipAudio,
+      nativeAudioVolume: request.nativeAudioVolume,
       exportResolution: request.exportResolution,
       aspectRatio: request.aspectRatio,
+      framingMode: request.framingMode,
       fps: request.fps,
       totalDurationSeconds,
       targetLufs: request.targetLufs,
+      fontFile: request.fontFile !== undefined ? request.fontFile : this.fontFile,
       branding: request.branding,
     });
 
@@ -456,17 +886,33 @@ export class MockFixtureAssembler implements MediaAssembler {
       safeSubtitlePath = checkedSub.resolvedPath;
     }
 
+    const validatedAudioTracks: AssemblyAudioInputFile[] = [];
+    for (const track of request.audioTracks ?? []) {
+      if (track.muted) continue;
+      const checkedAudio = await validateLocalMediaFile(request.workDir, track.localPath);
+      validatedAudioTracks.push({
+        ...track,
+        localPath: checkedAudio.resolvedPath,
+      });
+    }
+
     const safeOutputPath = ensurePathInsideDir(request.workDir, request.outputPath);
     const totalDurationSeconds = sorted.reduce((acc, c) => acc + c.durationSeconds, 0);
     const { args, width, height } = buildFfmpegAssemblyArgs({
       concatListPath: path.join(request.workDir, "concat-list.txt"),
       outputPath: safeOutputPath,
       subtitlePath: safeSubtitlePath,
+      audioTracks: validatedAudioTracks,
+      hasNativeClipAudio: request.hasNativeClipAudio,
+      includeNativeClipAudio: request.includeNativeClipAudio,
+      nativeAudioVolume: request.nativeAudioVolume,
       exportResolution: request.exportResolution,
       aspectRatio: request.aspectRatio,
+      framingMode: request.framingMode,
       fps: request.fps,
       totalDurationSeconds,
       targetLufs: request.targetLufs,
+      fontFile: request.fontFile,
       branding: request.branding,
     });
 

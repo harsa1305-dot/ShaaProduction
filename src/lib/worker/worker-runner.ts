@@ -16,12 +16,20 @@ import {
   MAX_WORKER_TEMP_DIR_BYTES,
 } from "./path-safety";
 import type {
+  AssemblyAudioInputFile,
   AssemblyClipInputFile,
   AssemblyResult,
   ClaimedAssemblyJob,
   MediaAssembler,
   WorkerQueuePort,
 } from "./types";
+
+const ALLOWED_AUDIO_EXTENSIONS = new Set([".mp3", ".wav", ".aac", ".m4a", ".ogg", ".flac"]);
+
+function resolveSafeAudioExtension(storagePath: string): string {
+  const ext = path.extname(storagePath).toLowerCase();
+  return ALLOWED_AUDIO_EXTENSIONS.has(ext) ? ext : ".mp3";
+}
 
 export interface ProductionWorkerRunnerOptions {
   workerId?: string;
@@ -198,6 +206,48 @@ export class ProductionWorkerRunner {
         await fs.writeFile(subtitleLocalPath, subDl.bytes);
       }
 
+      // 2b. Download optional external audio tracks (`voice`, `bgm`, `sfx`, `ambient`) from private `audio` bucket
+      const localAudioTracks: AssemblyAudioInputFile[] = [];
+      const rawAudioEntries = Array.isArray(job.payload.audioPaths) ? job.payload.audioPaths : [];
+      for (let i = 0; i < rawAudioEntries.length; i += 1) {
+        const entry = rawAudioEntries[i]!;
+        if (entry.muted) continue;
+        const audioBucket = entry.bucket ?? "audio";
+        const audioDl = await this.storage.download({
+          ownerId: job.userId,
+          bucket: audioBucket,
+          path: entry.path,
+        });
+        downloadedTotalBytes += audioDl.byteLength;
+        if (downloadedTotalBytes > MAX_WORKER_TEMP_DIR_BYTES) {
+          throw new ProviderError({
+            provider: "ffmpeg",
+            code: "VALIDATION_ERROR",
+            retryable: false,
+            message: "Downloaded audio & clip bytes exceed worker temporary directory cap.",
+          });
+        }
+        const ext = resolveSafeAudioExtension(entry.path);
+        const audioFileName = assertSafeFileNameSegment(
+          `audio-${String(i + 1).padStart(3, "0")}${ext}`
+        );
+        const audioLocalPath = ensurePathInsideDir(jobDir, audioFileName);
+        await fs.writeFile(audioLocalPath, audioDl.bytes);
+        localAudioTracks.push({
+          id: entry.id,
+          kind: entry.kind,
+          localPath: audioLocalPath,
+          startOffsetSeconds: entry.startOffsetSeconds,
+          offsetMs: entry.offsetMs,
+          durationSeconds: entry.durationSeconds,
+          volume: entry.volume,
+          fadeInSeconds: entry.fadeInSeconds,
+          fadeOutSeconds: entry.fadeOutSeconds,
+          loop: entry.loop,
+          muted: false,
+        });
+      }
+
       await renew(30);
 
       // 3. Execute decoupled MediaAssembler (`LocalFfmpegAssembler` / `MockFixtureAssembler`)
@@ -210,13 +260,17 @@ export class ProductionWorkerRunner {
         workDir: jobDir,
         outputPath: outputLocalPath,
         clips: localClips,
+        audioTracks: localAudioTracks,
         subtitleLocalPath,
         nativeResolution: job.payload.nativeResolution,
         exportResolution: job.payload.exportResolution,
         aspectRatio: job.payload.aspectRatio,
+        framingMode: job.payload.framingMode,
         fps: job.payload.fps || 24,
         targetLufs: job.payload.targetLufs ?? PHASE4_DEFAULT_AUDIO_LUFS,
         clipCrossfadeSeconds: job.payload.clipCrossfadeSeconds ?? 0.18,
+        includeNativeClipAudio: job.payload.includeNativeClipAudio,
+        nativeAudioVolume: job.payload.nativeAudioVolume,
         branding: normalizeBrandingSpec(job.payload.branding),
         onProgress: async (pct) => {
           const mapped = 30 + Math.round((pct / 100) * 55);

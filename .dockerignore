@@ -1,0 +1,40 @@
+# Strict Docker build context allowlist-by-exclusion for `worker/Dockerfile`
+# Guarantees ZERO secrets, local `.env*`, Git history, Next.js build output, or private media
+# ever enter the Cloud FFmpeg Worker container image.
+
+.git
+.gitignore
+.next
+.vercel
+.vscode
+node_modules
+out
+coverage
+dist
+tmp
+temp
+
+# NEVER copy environment secrets or keys into any container image
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Exclude Next.js web application, tests, migrations, and local media assets
+src
+tests
+public
+supabase
+docs
+*.md
+*.log
+*.tsbuildinfo
+*.mp4
+*.mp3
+*.wav
+*.webp
+*.jpg
+*.jpeg
+*.png
+*.zip

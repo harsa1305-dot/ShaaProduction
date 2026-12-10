@@ -25,6 +25,37 @@ export interface VideoBrandingSpec {
   cornerPosition?: "top_right" | "bottom_right";
 }
 
+export type AssemblyAudioTrackKind = "voice" | "bgm" | "music" | "sfx" | "ambient";
+
+export interface AssemblyAudioPathPayload {
+  id?: string;
+  kind: AssemblyAudioTrackKind;
+  bucket?: ProductionStorageBucket;
+  path: string;
+  startOffsetSeconds?: number;
+  offsetMs?: number;
+  durationSeconds?: number | null;
+  volume?: number;
+  fadeInSeconds?: number;
+  fadeOutSeconds?: number;
+  loop?: boolean;
+  muted?: boolean;
+}
+
+export interface AssemblyAudioInputFile {
+  id?: string;
+  kind: AssemblyAudioTrackKind;
+  localPath: string;
+  startOffsetSeconds?: number;
+  offsetMs?: number;
+  durationSeconds?: number | null;
+  volume?: number;
+  fadeInSeconds?: number;
+  fadeOutSeconds?: number;
+  loop?: boolean;
+  muted?: boolean;
+}
+
 export interface AssemblyClipInputFile {
   clipOrder: number;
   localPath: string;
@@ -35,13 +66,19 @@ export interface AssemblyRequest {
   workDir: string;
   outputPath: string;
   clips: AssemblyClipInputFile[];
+  audioTracks?: AssemblyAudioInputFile[];
   subtitleLocalPath?: string | null;
   nativeResolution: "768P" | "2K";
   exportResolution: TargetExportResolution;
   aspectRatio: ProductionAspectRatio;
+  framingMode?: "pad" | "crop_fill";
   fps: number;
   targetLufs: number;
   clipCrossfadeSeconds: number;
+  includeNativeClipAudio?: boolean;
+  nativeAudioVolume?: number;
+  hasNativeClipAudio?: boolean;
+  fontFile?: string | null;
   branding: VideoBrandingSpec;
   onProgress?: (percent: number, stageLabel: string) => Promise<void> | void;
 }
@@ -98,14 +135,18 @@ export interface ClaimedAssemblyJob {
       path: string;
       durationSeconds: number;
     }>;
+    audioPaths?: AssemblyAudioPathPayload[];
     subtitleBucket?: ProductionStorageBucket | null;
     subtitlePath?: string | null;
     exportResolution: TargetExportResolution;
     nativeResolution: "768P" | "2K";
     aspectRatio: ProductionAspectRatio;
+    framingMode?: "pad" | "crop_fill";
     fps: number;
     targetLufs?: number;
     clipCrossfadeSeconds?: number;
+    includeNativeClipAudio?: boolean;
+    nativeAudioVolume?: number;
     branding?: Partial<VideoBrandingSpec>;
   };
 }

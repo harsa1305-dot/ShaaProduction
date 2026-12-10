@@ -114,7 +114,9 @@ export function escapePathForFfmpegFilter(resolvedPath: string): string {
   return resolvedPath
     .replace(/\\/g, "/")
     .replace(/:/g, "\\:")
-    .replace(/'/g, "\\'");
+    .replace(/'/g, "\\'")
+    .replace(/\[/g, "\\[")
+    .replace(/\]/g, "\\]");
 }
 
 /**

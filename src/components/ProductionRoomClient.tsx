@@ -1,6 +1,6 @@
 "use client";
 
-import { startTransition, useMemo, useRef, useState } from "react";
+import { startTransition, useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import {
@@ -162,8 +162,74 @@ export function ProductionRoomClient({
   const [isPlaying, setIsPlaying] = useState(false);
   const [videoProgressPct, setVideoProgressPct] = useState(0);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [enqueuingAssembly, setEnqueuingAssembly] = useState(false);
   const [enqueuingTeaser, setEnqueuingTeaser] = useState(false);
   const [loadingTeaserUrl, setLoadingTeaserUrl] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+
+  const shouldAutoPollCloudWorker = Boolean(
+    snapshot.project?.id &&
+      snapshot.activeRun &&
+      (snapshot.activeRun.status === "queued" ||
+        snapshot.activeRun.status === "processing" ||
+        snapshot.activeRun.status === "retrying" ||
+        snapshot.activeRun.stage === "assembling")
+  );
+
+  useEffect(() => {
+    const projectId = snapshot.project?.id;
+    if (!shouldAutoPollCloudWorker || !projectId) return;
+
+    let cancelled = false;
+    let activeController: AbortController | null = null;
+
+    const pollSnapshot = async () => {
+      if (cancelled) return;
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+        return;
+      }
+      activeController?.abort();
+      activeController = new AbortController();
+      try {
+        const res = await fetch(
+          `/api/production/snapshot?project=${encodeURIComponent(projectId)}`,
+          {
+            method: "GET",
+            headers: { Accept: "application/json" },
+            cache: "no-store",
+            signal: activeController.signal,
+          }
+        );
+        if (!res.ok || cancelled) return;
+        const fresh = (await res.json()) as ProductionRoomSnapshot;
+        if (cancelled) return;
+        startTransition(() => {
+          setSnapshot(fresh);
+          setLastSyncedAt(new Date().toISOString());
+        });
+      } catch {
+        // Ignore aborted or transient polling errors; next 5s tick will retry safely
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void pollSnapshot();
+    }, 5_000);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void pollSnapshot();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      activeController?.abort();
+    };
+  }, [shouldAutoPollCloudWorker, snapshot.project?.id]);
 
   const allFiveChecked =
     gateCreative && gateCharacter && gateVoice && gatePlan && gateCost;
@@ -176,6 +242,63 @@ export function ProductionRoomClient({
       setTimeout(() => setCopiedKey(null), 1800);
     } catch {
       // Clipboard blocked in non-HTTPS context
+    }
+  };
+
+  const handleEnqueueFullAssembly = async () => {
+    if (!snapshot.activeRun) return;
+    setEnqueuingAssembly(true);
+    setActionBanner(null);
+    try {
+      const res = await fetch("/api/production/assemble", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ runId: snapshot.activeRun.id }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        run?: ProductionRoomSnapshot["activeRun"];
+        subtitleStoragePath?: string;
+        subtitleCueCount?: number;
+        audioTrackCount?: number;
+        created?: boolean;
+        assemblyJob?: { id?: string; status?: string };
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setActionBanner({
+          tone: "err",
+          text:
+            data.error ??
+            (isId
+              ? "Gagal mengantrekan render episode penuh ke FFmpeg Worker."
+              : "Failed to enqueue full episode assembly for FFmpeg Worker."),
+        });
+      } else {
+        setSnapshot((prev) => ({
+          ...prev,
+          activeRun: data.run ?? prev.activeRun,
+          subtitleStoragePath: data.subtitleStoragePath ?? prev.subtitleStoragePath,
+        }));
+        const jobLabel = data.assemblyJob?.id
+          ? ` (Job ${data.assemblyJob.id.slice(0, 8)})`
+          : "";
+        setActionBanner({
+          tone: "ok",
+          text: isId
+            ? `Job Render Episode Penuh${jobLabel} ${data.created === false ? "sudah ada di antrean (idempoten)" : "berhasil masuk antrean"} · ${data.subtitleCueCount ?? 0} subtitle cue · ${data.audioTrackCount ?? 0} track audio eksternal ($0.00). Jalankan \`npm run worker:ffmpeg:poll\` secara manual di terminal Windows untuk memproses antrean.`
+            : `Full Episode Assembly${jobLabel} ${data.created === false ? "already queued (idempotent)" : "enqueued"} · ${data.subtitleCueCount ?? 0} subtitle cues · ${data.audioTrackCount ?? 0} external audio tracks ($0.00). Run \`npm run worker:ffmpeg:poll\` manually in your Windows terminal to process the queue.`,
+        });
+      }
+    } catch {
+      setActionBanner({
+        tone: "err",
+        text: isId
+          ? "Kesalahan jaringan saat mengantrekan render episode penuh."
+          : "Network error while enqueuing full episode assembly.",
+      });
+    } finally {
+      setEnqueuingAssembly(false);
     }
   };
 
@@ -640,10 +763,22 @@ export function ProductionRoomClient({
           <Terminal className="h-3.5 w-3.5" />
           {snapshot.ffmpegAvailable
             ? "Local FFmpeg: Ready"
-            : isId
-              ? "Local FFmpeg: Belum Terpasang"
-              : "Local FFmpeg: Not Installed"}
+            : snapshot.ffmpegInstallHint.includes("Vercel Serverless")
+              ? isId
+                ? "FFmpeg Worker: Lokal Manual (Terminal)"
+                : "FFmpeg Worker: Local Manual (Terminal)"
+              : isId
+                ? "Local FFmpeg: Belum Terpasang"
+                : "Local FFmpeg: Not Installed"}
         </span>
+        {shouldAutoPollCloudWorker && (
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border bg-sky-500/15 text-sky-300 border-sky-500/35">
+            <RefreshCw className="h-3 w-3 animate-spin" />
+            {isId
+              ? `Auto-sync Worker Lokal aktif (5 dtk)${lastSyncedAt ? ` · ${new Date(lastSyncedAt).toLocaleTimeString()}` : ""}`
+              : `Local Worker live sync (5s)${lastSyncedAt ? ` · ${new Date(lastSyncedAt).toLocaleTimeString()}` : ""}`}
+          </span>
+        )}
       </div>
 
       {/* Pending Phase 4 Migration Banner (graceful degradation) */}
@@ -1506,13 +1641,38 @@ export function ProductionRoomClient({
 
           {/* Local Modular FFmpeg Worker Card */}
           <section className="studio-card rounded-2xl p-6 space-y-3 text-xs">
-            <div className="flex items-center gap-2 font-bold text-white text-sm">
-              <Terminal className="h-4 w-4 text-[#F59E0B]" />
-              <span>
-                {isId
-                  ? "Local Modular FFmpeg Worker (Terpisah dari Vercel Serverless)"
-                  : "Local Modular FFmpeg Worker (Decoupled from Vercel Serverless)"}
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 font-bold text-white text-sm">
+                <Terminal className="h-4 w-4 text-[#F59E0B]" />
+                <span>
+                  {isId
+                    ? "Local Manual FFmpeg Worker (Dijalankan Manual via Terminal Windows · $0.00/bln)"
+                    : "Local Manual FFmpeg Worker (Started Manually via Windows Terminal · $0.00/mo)"}
+                </span>
+              </div>
+              {snapshot.activeRun && (
+                <button
+                  type="button"
+                  disabled={
+                    enqueuingAssembly ||
+                    snapshot.activeRun.totalClips === 0 ||
+                    snapshot.activeRun.completedClips < snapshot.activeRun.totalClips
+                  }
+                  onClick={() => void handleEnqueueFullAssembly()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:bg-white/[0.06] disabled:text-gray-500 disabled:cursor-not-allowed px-3.5 py-2 text-xs font-bold text-white transition cursor-pointer"
+                >
+                  <Film className="h-3.5 w-3.5" />
+                  <span>
+                    {enqueuingAssembly
+                      ? isId
+                        ? "Mengantrekan..."
+                        : "Enqueuing..."
+                      : isId
+                        ? `Antrekan Render Episode Penuh ($0.00 · ${snapshot.activeRun.completedClips}/${snapshot.activeRun.totalClips} klip)`
+                        : `Enqueue Full Episode Assembly ($0.00 · ${snapshot.activeRun.completedClips}/${snapshot.activeRun.totalClips} clips)`}
+                  </span>
+                </button>
+              )}
             </div>
             <p className="text-gray-300">
               {snapshot.ffmpegAvailable
@@ -1520,15 +1680,16 @@ export function ProductionRoomClient({
                 : snapshot.ffmpegInstallHint}
             </p>
             <div className="rounded-xl bg-[#090A0F] border border-white/8 p-3.5 font-mono text-[11px] text-gray-300 space-y-1">
-              <p># 1. Cek FFmpeg & konfigurasi worker ($0.00):</p>
+              <p># 1. Jalankan worker manual di terminal Windows (otomatis ambil antrean Supabase &amp; unggah hasil ke Storage):</p>
+              <p className="text-sky-300 font-bold">npm run worker:ffmpeg:poll</p>
+              <p className="pt-1"># 2. Cek FFmpeg 9.1, font drawtext &amp; konfigurasi lokal ($0.00):</p>
               <p className="text-[#FBBF24]">npm run worker:ffmpeg</p>
-              <p className="pt-1"># 2. Self-test runtime worker lokal tanpa FFmpeg ($0.00):</p>
-              <p className="text-emerald-300">npm run worker:ffmpeg:test</p>
-              <p className="pt-1"># 3. Proses 1 job / polling tiap 10 detik (setelah FFmpeg & migration siap):</p>
-              <p className="text-sky-300">npm run worker:ffmpeg:once   # atau: npm run worker:ffmpeg:poll</p>
+              <p className="pt-1"># 3. Opsi lain — proses 1 job saja atau self-test tanpa DB ($0.00):</p>
+              <p className="text-emerald-300">npm run worker:ffmpeg:once   # atau: npm run worker:ffmpeg:test</p>
               <p className="pt-1 text-gray-500">
-                Output: 24 FPS · -14 LUFS · Watermark sudut ShaaProduction · Teks tengah
-                2–5s akhir (tanpa end card) · Bucket privat exports
+                Mode aktif: Local Manual Worker ($0.00/bln, tanpa Cloud Worker berbayar) · Output: 24 FPS ·
+                -14 LUFS (multi-track voice/BGM/SFX + video native/silent) · Watermark sudut ShaaProduction ·
+                Teks tengah 2–5s akhir (tanpa end card) · Bucket privat exports
               </p>
             </div>
           </section>
