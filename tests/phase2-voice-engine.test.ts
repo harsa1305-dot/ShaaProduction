@@ -54,16 +54,16 @@ describe("Phase 2 — Verified 9 Indonesian Presets, Shortlists & IDR Cost Estim
     }
     expect(isVerifiedIndonesianVoiceId("Indonesian_InventedHero")).toBe(false);
 
-    // Exact owner-approved shortlists (Phase 2 Rule #3)
+    // Exact owner-approved shortlists aligned 1:1 with character-identity-bible.ts
     expect(MASCOT_AUDITION_SHORTLISTS.neoz).toEqual([
-      "Indonesian_ReservedYoungMan",
       "Indonesian_BossyLeader",
+      "Indonesian_ReservedYoungMan",
       "Indonesian_CaringMan",
     ]);
     expect(MASCOT_AUDITION_SHORTLISTS.vara).toEqual([
       "Indonesian_CalmWoman",
-      "Indonesian_ConfidentWoman",
       "Indonesian_GentleGirl",
+      "Indonesian_ConfidentWoman",
     ]);
     expect(MASCOT_AUDITION_SHORTLISTS.yuji).toEqual([
       "Indonesian_DeterminedBoy",

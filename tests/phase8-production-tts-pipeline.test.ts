@@ -677,6 +677,7 @@ describe("Prioritas P0 — Production TTS Pipeline (KiosAPI.id MiniMax Speech 2.
     );
 
     // Verified KiosAPI.id payload uses ONLY OpenAPI-supported fields & response_format="mp3"
+    // Neoz canonical baseline speed (0.94) + "cold" emotion delta (-0.08) = 0.86 (clamped within 0.75–1.35)
     expect(fetchCalls).toHaveLength(1);
     expect(fetchCalls[0]!.body).toEqual({
       model: "minimax/speech-2.8-turbo",
@@ -684,7 +685,7 @@ describe("Prioritas P0 — Production TTS Pipeline (KiosAPI.id MiniMax Speech 2.
       voice: "Indonesian_BossyLeader",
       option: "standard",
       response_format: "mp3",
-      speed: 0.92,
+      speed: 0.86,
     });
     expect(harness.uploadSpy).toHaveBeenCalledTimes(1);
     expect(harness.tables.audio_assets).toHaveLength(1);

@@ -31,15 +31,26 @@ import {
   type KiosApiIdTtsModelId,
 } from "@/lib/providers/cost-calculator";
 import type { KiosApiIdIndonesianVoiceId } from "@/lib/providers/voice-presets";
-import { checkBilingualVoiceConsistency } from "@/lib/voice/expressive-cues";
+import Link from "next/link";
+import {
+  checkBilingualVoiceConsistency,
+  clampExpressiveSpeed,
+  computeMascotBilingualAuditionStatus,
+  EXPRESSIVE_SPEED_MAX,
+  EXPRESSIVE_SPEED_MIN,
+  getCharacterBaselineSpeed,
+} from "@/lib/voice/expressive-cues";
 import {
   AUDITION_EVALUATION_CRITERIA,
   AUDITION_SCRIPTS,
   computeAuditionOverallScore,
+  detectVoicePresetConflicts,
   getAuditionScriptForCharacter,
   getAvailableNpcVoicePresets,
+  getFocusedAuditionPlanEstimateIdr,
   getStandardAuditionPlanEstimateIdr,
   MASCOT_AUDITION_SHORTLISTS,
+  MASCOT_VOICE_CANDIDATE_PLANS,
   resolveVoiceForEpisode,
   VERIFIED_INDONESIAN_VOICE_PRESETS,
   VOICE_TTS_MODELS,
@@ -671,6 +682,11 @@ export function VoiceAuditionStudio({
     setApprovingId(item.id);
     setStatusMessage(null);
     try {
+      const clampedApprovedSpeed = clampExpressiveSpeed(
+        typeof item.speed === "number" && Number.isFinite(item.speed)
+          ? item.speed
+          : getCharacterBaselineSpeed(item.characterSlug)
+      );
       const res = await fetch("/api/voice/bible/approve", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -680,6 +696,7 @@ export function VoiceAuditionStudio({
           candidateVoiceId: item.voiceId,
           candidateModelId: item.modelId,
           ownerExplicitlyApproved: true,
+          approvedSpeed: clampedApprovedSpeed,
         }),
       });
       const data = (await res.json()) as {
@@ -1310,6 +1327,15 @@ export function VoiceAuditionStudio({
                       checkBilingualVoiceConsistency({
                         characterSlug: targetChar,
                         voiceId: selectedVoiceId,
+                        hasEnglishAuditionApproved: auditions.some(
+                          (a) =>
+                            a.characterSlug === targetChar &&
+                            a.voiceId === selectedVoiceId &&
+                            a.language === "en" &&
+                            !a.isMockPreview &&
+                            a.provider === "kiosapi_id" &&
+                            Boolean(a.playbackCompletedAt && a.listenedAt)
+                        ),
                       }).disclosure
                     }
                   </p>
@@ -1330,9 +1356,9 @@ export function VoiceAuditionStudio({
                     <span>{isId ? "Kecepatan:" : "Speed:"}</span>
                     <input
                       type="range"
-                      min={0.75}
-                      max={1.5}
-                      step={0.05}
+                      min={EXPRESSIVE_SPEED_MIN}
+                      max={EXPRESSIVE_SPEED_MAX}
+                      step={0.01}
                       value={speed}
                       onChange={(e) => setSpeed(Number(e.target.value))}
                       className="accent-[#E11D48] w-24"
@@ -1957,41 +1983,161 @@ export function VoiceAuditionStudio({
       {/* =====================================================================
           TAB 2: VOICE IDENTITY BIBLE (NEOZ, VARA, YUJI — NEVER AUTO-LOCKED)
       ===================================================================== */}
-      {activeTab === "bible" && (
+      {activeTab === "bible" && (() => {
+        const livePresetConflicts = detectVoicePresetConflicts({
+          mascotBible,
+          npcAssignments,
+        });
+        const focusedEstimate = getFocusedAuditionPlanEstimateIdr(0);
+
+        return (
         <div className="space-y-5">
-          <div className="rounded-2xl bg-[#17181F] border border-[#F59E0B]/35 p-5 flex items-start gap-3 text-xs sm:text-sm text-gray-300">
-            <ShieldCheck className="h-5 w-5 text-[#F59E0B] shrink-0 mt-0.5" />
-            <div className="space-y-1">
-              <p className="font-bold text-white">
-                {isId
-                  ? "Aturan Perlindungan Identitas Suara SHAA Productions"
-                  : "SHAA Productions Voice Identity Protection Rules"}
-              </p>
-              <p className="text-gray-400 leading-relaxed">
-                {isId
-                  ? "Voice ID untuk Neoz, Vara, dan Yuji TIDAK PERNAH dikunci secara otomatis. Setiap karakter utama wajib menggunakan Voice ID berbeda, melalui sampel MP3 live yang selesai diputar pada sesi playback terverifikasi server, dan setiap pembaruan otomatis membuat Voice Version baru tanpa mengubah seluruh isi versi historis. Batasan teknis: verifikasi playback memastikan pengiriman audio privat, token sesi valid, dan durasi pemutaran selesai — namun sistem web tidak dapat membuktikan secara fisik apakah manusia benar-benar mendengarkan, sehingga persetujuan eksplisit pemilik tetap wajib."
-                  : "Voice IDs for Neoz, Vara, and Yuji are NEVER locked automatically. Each main character requires a distinct Voice ID, a live MP3 sample completing a server-verified playback session, and full-row immutable Voice Version Protection. Technical limitation: server-verified playback confirms authenticated private audio delivery, valid session tokens, and completed playback duration — no web system can physically prove human attentiveness, so explicit owner confirmation remains mandatory."}
-              </p>
+          {/* Governance & Conflict Status Banner */}
+          <div className="rounded-2xl bg-[#17181F] border border-[#F59E0B]/35 p-5 flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4 text-xs sm:text-sm text-gray-300">
+            <div className="flex items-start gap-3">
+              <ShieldCheck className="h-5 w-5 text-[#F59E0B] shrink-0 mt-0.5" />
+              <div className="space-y-1.5">
+                <p className="font-bold text-white">
+                  {isId
+                    ? "Aturan Perlindungan Identitas Suara SHAA Productions (KiosAPI.id · MiniMax Speech 2.8)"
+                    : "SHAA Productions Voice Identity Protection Rules (KiosAPI.id · MiniMax Speech 2.8)"}
+                </p>
+                <p className="text-xs text-gray-400 leading-relaxed">
+                  {isId
+                    ? "Voice ID untuk Neoz (KEEP), Vara (SOFTEN), dan Yuji (CHAOS) TIDAK PERNAH dikunci otomatis berdasarkan nama preset saja. Wajib audisi nyata KiosAPI.id (bukan mock preview), pemutaran terverifikasi server, bebas konflik antar-maskot maupun NPC retroaktif, serta full-row immutable versioning. API hanya mendukung speed (clamp 0.75–1.35x); volume ditangani FFmpeg; pitch, intonation, dan language_boost tidak tersedia di API."
+                    : "Voice IDs for Neoz (KEEP), Vara (SOFTEN), and Yuji (CHAOS) are NEVER auto-locked by preset name. Requires real non-mock KiosAPI.id auditions, server-verified playback, zero mascot/retroactive NPC conflicts, and immutable versioning. API supports speed only (0.75–1.35x clamped); FFmpeg handles volume; pitch, intonation, and language_boost are unavailable."}
+                </p>
+                <p className="text-[11px] font-mono text-[#FBBF24]">
+                  {isId
+                    ? `Estimasi Audisi Terfokus (Neoz 2 kandidat + Vara 1 + Yuji 1): Karakter ID Turbo ${formatIdr(focusedEstimate.focusedIdCharacterOnlyTurbo.totalEstimatedIdr)} · Shared+Karakter ID Turbo ${formatIdr(focusedEstimate.focusedIdSharedAndCharacterTurbo.totalEstimatedIdr)} · Paket Lengkap ID+EN+HD ${formatIdr(focusedEstimate.completeFocusedIdEnAndHd.totalEstimatedIdr)}`
+                    : `Focused Audition Est. (Neoz 2 + Vara 1 + Yuji 1): ID Character Turbo ${formatIdr(focusedEstimate.focusedIdCharacterOnlyTurbo.totalEstimatedIdr)} · Shared+Character ID Turbo ${formatIdr(focusedEstimate.focusedIdSharedAndCharacterTurbo.totalEstimatedIdr)} · Complete ID+EN+HD ${formatIdr(focusedEstimate.completeFocusedIdEnAndHd.totalEstimatedIdr)}`}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <span
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-bold border ${
+                  livePresetConflicts.length === 0
+                    ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+                    : "bg-rose-500/15 text-rose-300 border-rose-500/40"
+                }`}
+              >
+                {livePresetConflicts.length === 0 ? (
+                  <>
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    {isId ? "Konflik Preset: 0 (Aman)" : "Preset Conflicts: 0 (Clean)"}
+                  </>
+                ) : (
+                  <>
+                    <ShieldAlert className="h-3.5 w-3.5" />
+                    {isId
+                      ? `${livePresetConflicts.length} Konflik Preset Terdeteksi`
+                      : `${livePresetConflicts.length} Preset Conflict(s) Detected`}
+                  </>
+                )}
+              </span>
+
+              <Link
+                href="/production"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 text-[11px] font-semibold text-gray-200 transition-colors"
+              >
+                <Mic className="h-3.5 w-3.5 text-[#E11D48]" />
+                <span>{isId ? "Buka Production TTS" : "Open Production TTS"}</span>
+              </Link>
             </div>
           </div>
+
+          {/* Explicit Blocking Conflict Alert (Mascot↔Mascot or Retroactive Mascot↔NPC) */}
+          {livePresetConflicts.length > 0 && (
+            <div className="rounded-2xl bg-rose-500/12 border border-rose-500/40 p-4 space-y-1.5 text-xs text-rose-200">
+              <p className="font-bold flex items-center gap-1.5 text-rose-100">
+                <AlertTriangle className="h-4 w-4 text-rose-300" />
+                {isId
+                  ? "Konflik Preset Suara Terdeteksi — Harus Diselesaikan Sebelum Kunci / Produksi"
+                  : "Voice Preset Conflicts Detected — Resolve Before Locking / Production"}
+              </p>
+              <ul className="list-disc pl-5 space-y-1">
+                {livePresetConflicts.map((c, idx) => (
+                  <li key={`${c.kind}-${c.voiceId}-${idx}`}>{c.message}</li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
             {mascotBible.map((entry) => {
               const mascotMeta = OFFICIAL_MASCOTS.find(
                 (m) => m.slug === entry.characterSlug
               );
+              const plan = MASCOT_VOICE_CANDIDATE_PLANS[entry.characterSlug];
               const shortlist = MASCOT_AUDITION_SHORTLISTS[entry.characterSlug];
+              const liveBilingual = computeMascotBilingualAuditionStatus({
+                characterSlug: entry.characterSlug,
+                approvedVoiceId: entry.approvedVoiceId,
+                isLocked: entry.isLocked,
+                auditions,
+              });
+              const mascotConflicts = livePresetConflicts.filter((c) =>
+                c.participants.some(
+                  (p) => p.toLowerCase() === entry.characterName.toLowerCase()
+                )
+              );
+              const candidateNpcCollisions = shortlist.filter((vid) =>
+                npcAssignments.some((n) => n.isActive && n.voiceId === vid)
+              );
+              const baselineSpeed =
+                entry.approvedSpeed ??
+                entry.baselineSpeed ??
+                plan.baselineSpeed;
+              const versionHistory = entry.versionHistory ?? [];
+              const ttsReady =
+                entry.isLocked &&
+                Boolean(entry.approvedVoiceId) &&
+                mascotConflicts.length === 0;
+
+              const langBadge = (
+                state: typeof liveBilingual.idStatus,
+                code: "id-ID" | "en-US"
+              ) => {
+                if (state === "approved_real_audition") {
+                  return {
+                    label: `${code}: ${isId ? "Teruji & Disetujui" : "Audited & Approved"}`,
+                    cls: "bg-emerald-500/15 text-emerald-300 border-emerald-500/35",
+                  };
+                }
+                if (state === "real_audition_completed_pending_lock") {
+                  return {
+                    label: `${code}: ${isId ? "Audisi Nyata · Menunggu Kunci" : "Real Audition · Pending Lock"}`,
+                    cls: "bg-sky-500/15 text-sky-300 border-sky-500/35",
+                  };
+                }
+                if (state === "audition_required") {
+                  return {
+                    label: `${code}: ${isId ? "Perlu Audisi Nyata" : "Real Audition Required"}`,
+                    cls: "bg-amber-500/15 text-amber-300 border-amber-500/35",
+                  };
+                }
+                return {
+                  label: `${code}: ${isId ? "Belum Diaudisi" : "Not Audited"}`,
+                  cls: "bg-white/[0.05] text-gray-300 border-white/15",
+                };
+              };
+
+              const idBadge = langBadge(liveBilingual.idStatus, "id-ID");
+              const enBadge = langBadge(liveBilingual.enStatus, "en-US");
 
               return (
                 <article
                   key={entry.characterSlug}
-                  className="studio-card rounded-2xl p-5 space-y-4 flex flex-col justify-between"
+                  className="studio-card rounded-2xl p-5 space-y-4 flex flex-col justify-between border border-white/10"
                 >
-                  <div className="space-y-3">
+                  <div className="space-y-3.5">
+                    {/* Header: Mascot Identity + Lock Status */}
                     <div className="flex items-start justify-between gap-2">
                       <div>
                         <p className="text-[11px] uppercase tracking-widest text-[#F59E0B] font-semibold">
-                          {isId ? "Maskot Resmi" : "Official Mascot"} · v{entry.voiceVersion}
+                          {isId ? "Maskot Resmi" : "Official Mascot"} · {plan.personalityCanon} · v{entry.voiceVersion}
                         </p>
                         <h3 className="text-xl font-extrabold text-white mt-0.5">
                           {entry.characterName}
@@ -2033,30 +2179,138 @@ export function VoiceAuditionStudio({
                       ))}
                     </div>
 
-                    {/* Locked / Current Voice Spec */}
-                    <div className="rounded-xl bg-[#090A0F] border border-white/10 p-3.5 space-y-1.5 text-xs">
-                      <div className="flex justify-between">
-                        <span className="text-gray-400">Provider</span>
-                        <span className="font-mono text-white">Kiosapi.id</span>
+                    {/* Core Voice Spec + Baseline Speed + Conflict & TTS Readiness */}
+                    <div className="rounded-xl bg-[#090A0F] border border-white/10 p-3.5 space-y-2 text-xs">
+                      <div className="flex justify-between gap-2">
+                        <span className="text-gray-400">Provider / Model</span>
+                        <span className="font-mono text-gray-200 text-right">
+                          KiosAPI.id · {entry.modelId.replace("minimax/", "")}
+                        </span>
                       </div>
-                      <div className="flex justify-between">
-                        <span className="text-gray-400">Model</span>
-                        <span className="font-mono text-gray-200">{entry.modelId}</span>
-                      </div>
-                      <div className="flex justify-between">
+                      <div className="flex justify-between gap-2">
                         <span className="text-gray-400">Approved Voice ID</span>
                         <span
-                          className={`font-mono font-bold ${
+                          className={`font-mono font-bold text-right ${
                             entry.approvedVoiceId ? "text-emerald-300" : "text-amber-300"
                           }`}
                         >
                           {entry.approvedVoiceId ??
-                            (isId ? "Menunggu Audisi" : "Pending Audition")}
+                            (isId ? "Menunggu Audisi Nyata" : "Pending Real Audition")}
+                        </span>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <span className="text-gray-400">
+                          {isId ? "Baseline Speed" : "Baseline Speed"}
+                        </span>
+                        <span className="font-mono text-white text-right">
+                          {baselineSpeed.toFixed(2)}x{" "}
+                          <span className="text-[10px] text-gray-400">
+                            {entry.approvedSpeed
+                              ? isId
+                                ? "(disetujui owner · clamp 0.75–1.35x)"
+                                : "(owner-approved · 0.75–1.35x clamp)"
+                              : isId
+                                ? "(default maskot · clamp 0.75–1.35x)"
+                                : "(mascot default · 0.75–1.35x clamp)"}
+                          </span>
+                        </span>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <span className="text-gray-400">
+                          {isId ? "Status Audisi" : "Audition Evidence"}
+                        </span>
+                        <span className="font-mono text-right">
+                          <span className="text-emerald-300">
+                            {liveBilingual.idRealCompletedAuditionCount +
+                              liveBilingual.enRealCompletedAuditionCount}{" "}
+                            {isId ? "nyata" : "real"}
+                          </span>
+                          {" · "}
+                          <span className="text-amber-300/90">
+                            {liveBilingual.mockPreviewAuditionCount} mock (Rp 0)
+                          </span>
+                        </span>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <span className="text-gray-400">
+                          {isId ? "Konflik Preset" : "Preset Conflicts"}
+                        </span>
+                        <span
+                          className={`font-semibold text-right ${
+                            mascotConflicts.length > 0
+                              ? "text-rose-300"
+                              : candidateNpcCollisions.length > 0
+                                ? "text-amber-300"
+                                : "text-emerald-300"
+                          }`}
+                        >
+                          {mascotConflicts.length > 0
+                            ? isId
+                              ? `${mascotConflicts.length} Bentrok Aktif`
+                              : `${mascotConflicts.length} Active Conflict`
+                            : candidateNpcCollisions.length > 0
+                              ? isId
+                                ? `Kandidat dipakai NPC (${candidateNpcCollisions.join(", ")})`
+                                : `Candidate used by NPC (${candidateNpcCollisions.join(", ")})`
+                              : isId
+                                ? "Bebas Konflik"
+                                : "No Conflicts"}
+                        </span>
+                      </div>
+                      <div className="flex justify-between gap-2 pt-1 border-t border-white/8">
+                        <span className="text-gray-400">
+                          {isId ? "Kesiapan Production TTS" : "Production TTS Readiness"}
+                        </span>
+                        <span
+                          className={`font-bold text-right ${
+                            ttsReady
+                              ? initialSnapshot.paidVoiceGenerationEnabled
+                                ? "text-emerald-300"
+                                : "text-[#FBBF24]"
+                              : "text-rose-300"
+                          }`}
+                        >
+                          {ttsReady
+                            ? initialSnapshot.paidVoiceGenerationEnabled
+                              ? isId
+                                ? "Siap Sintesis TTS"
+                                : "Ready for TTS"
+                              : isId
+                                ? "Voice Terkunci · Paid Gate OFF"
+                                : "Voice Locked · Paid Gate OFF"
+                            : isId
+                              ? "Belum Siap (Perlu Approval)"
+                              : "Not Ready (Approval Needed)"}
                         </span>
                       </div>
                     </div>
 
-                    <div className="space-y-1.5 text-xs">
+                    {/* Bilingual Language Audit Status (Strictly Real Non-Mock Auditions) */}
+                    <div className="space-y-1.5">
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                        {isId
+                          ? "Bahasa Teruji (Voice ID Sama · Non-Mock)"
+                          : "Audited Languages (Same Voice ID · Non-Mock)"}
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${idBadge.cls}`}
+                        >
+                          {idBadge.label}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${enBadge.cls}`}
+                        >
+                          {enBadge.label}
+                        </span>
+                      </div>
+                      <p className="text-[10px] text-gray-400 leading-relaxed">
+                        {liveBilingual.disclosure}
+                      </p>
+                    </div>
+
+                    {/* Voice Guidance */}
+                    <div className="space-y-1 text-xs">
                       <p className="text-gray-300 leading-relaxed">
                         <span className="font-semibold text-emerald-400">
                           {isId ? "Target Suara:" : "Target Voice:"}
@@ -2070,33 +2324,111 @@ export function VoiceAuditionStudio({
                         {entry.personalityProfile.avoid}
                       </p>
                     </div>
+
+                    {/* Immutable Version History */}
+                    <div className="rounded-xl bg-[#090A0F]/80 border border-white/8 p-3 space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                          {isId ? "Riwayat Versi Immutable" : "Immutable Version History"}
+                        </p>
+                        <span className="text-[10px] font-mono text-gray-500">
+                          {versionHistory.length} {isId ? "versi" : "versions"}
+                        </span>
+                      </div>
+                      {versionHistory.length === 0 ? (
+                        <p className="text-[11px] text-gray-500">
+                          {isId
+                            ? "Belum ada versi terkunci (v1 draft). Persetujuan owner pertama akan membuat snapshot permanen."
+                            : "No locked versions yet (v1 draft). First owner approval creates an immutable snapshot."}
+                        </p>
+                      ) : (
+                        <ul className="space-y-1 max-h-28 overflow-y-auto pr-1">
+                          {versionHistory.map((h) => (
+                            <li
+                              key={`${entry.characterSlug}-v${h.version}-${h.language}`}
+                              className="flex items-center justify-between gap-2 text-[10px] font-mono bg-[#17181F] rounded-md px-2 py-1 border border-white/8"
+                            >
+                              <span className="text-gray-200 truncate">
+                                v{h.version} · {h.voiceId ?? "draft"} · {h.language.toUpperCase()}
+                                {h.approvedSpeed ? ` · ${h.approvedSpeed.toFixed(2)}x` : ""}
+                              </span>
+                              <span
+                                className={
+                                  h.isLocked ? "text-emerald-300 shrink-0" : "text-amber-300 shrink-0"
+                                }
+                              >
+                                {h.isLocked ? "LOCKED" : h.approvedStatus.toUpperCase()}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
                   </div>
 
-                  {/* Approved Shortlist */}
+                  {/* Aligned Audition Candidate Shortlist (Primary vs Backup) */}
                   <div className="pt-3 border-t border-white/8 space-y-2">
-                    <p className="text-[11px] font-bold uppercase tracking-wider text-gray-400">
-                      {isId ? "Shortlist Audisi Resmi" : "Approved Audition Shortlist"}
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-gray-400">
+                        {isId ? "Kandidat Audisi Resmi" : "Official Audition Candidates"}
+                      </p>
+                      <span className="text-[10px] text-gray-500">
+                        {isId ? "Klik untuk audisi" : "Click to audition"}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-gray-400 leading-snug">
+                      {isId ? plan.rationale.id : plan.rationale.en}
                     </p>
                     <div className="flex flex-wrap gap-1.5">
-                      {shortlist.map((presetId) => (
-                        <button
-                          key={presetId}
-                          type="button"
-                          onClick={() => {
-                            handleSelectCharacter(entry.characterSlug);
-                            setSelectedVoiceId(presetId);
-                            setActiveTab("audition");
-                          }}
-                          style={{
-                            borderColor: mascotMeta?.accentHex
-                              ? `${mascotMeta.accentHex}55`
-                              : undefined,
-                          }}
-                          className="font-mono text-[10px] px-2 py-1 rounded-lg bg-[#090A0F] hover:bg-white/[0.08] border border-white/15 text-gray-200 cursor-pointer"
-                        >
-                          {presetId}
-                        </button>
-                      ))}
+                      {shortlist.map((presetId) => {
+                        const isPrimaryCandidate =
+                          plan.primaryAuditionCandidates.includes(presetId);
+                        const usedByNpc = npcAssignments.find(
+                          (n) => n.isActive && n.voiceId === presetId
+                        );
+                        return (
+                          <button
+                            key={presetId}
+                            type="button"
+                            onClick={() => {
+                              handleSelectCharacter(entry.characterSlug);
+                              setSelectedVoiceId(presetId);
+                              setSpeed(baselineSpeed);
+                              setActiveTab("audition");
+                            }}
+                            style={{
+                              borderColor: mascotMeta?.accentHex
+                                ? `${mascotMeta.accentHex}55`
+                                : undefined,
+                            }}
+                            className={`font-mono text-[10px] px-2 py-1 rounded-lg bg-[#090A0F] hover:bg-white/[0.08] border cursor-pointer inline-flex items-center gap-1 ${
+                              usedByNpc
+                                ? "border-amber-500/50 text-amber-200"
+                                : "border-white/15 text-gray-200"
+                            }`}
+                          >
+                            <span>{presetId}</span>
+                            <span
+                              className={`px-1 rounded text-[9px] font-sans font-bold ${
+                                isPrimaryCandidate
+                                  ? "bg-[#E11D48]/25 text-rose-200"
+                                  : "bg-white/[0.06] text-gray-400"
+                              }`}
+                            >
+                              {isPrimaryCandidate
+                                ? isId
+                                  ? "Utama"
+                                  : "Primary"
+                                : isId
+                                  ? "Cadangan"
+                                  : "Backup"}
+                            </span>
+                            {usedByNpc && (
+                              <span className="text-[9px] text-amber-300">· NPC</span>
+                            )}
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
                 </article>
@@ -2104,7 +2436,8 @@ export function VoiceAuditionStudio({
             })}
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* =====================================================================
           TAB 3: NPC VOICE ASSIGNMENT & CROSS-EPISODE CONSISTENCY

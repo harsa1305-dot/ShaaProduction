@@ -8,7 +8,12 @@ import type {
   VideoGenerationResolution,
 } from "@/lib/providers/cost-calculator";
 import { PAID_VIDEO_GENERATION_ENABLED, type VideoProviderId } from "@/lib/video/types";
-import { PAID_VOICE_GENERATION_ENABLED } from "@/lib/voice/presets";
+import type { MascotBilingualAuditionStatus } from "@/lib/voice/expressive-cues";
+import {
+  PAID_VOICE_GENERATION_ENABLED,
+  type VoicePresetConflictItem,
+} from "@/lib/voice/presets";
+import type { VoiceIdentityVersionHistoryItem } from "@/lib/voice/voice-service";
 
 export { PAID_VIDEO_GENERATION_ENABLED, PAID_VOICE_GENERATION_ENABLED };
 
@@ -465,6 +470,10 @@ export interface CharacterReferenceSummary {
   npcAssignmentId?: string | null;
   providerVoiceId: string | null;
   voiceModelId: string | null;
+  approvedSpeed?: number | null;
+  baselineSpeed?: number;
+  voiceVersionHistory?: VoiceIdentityVersionHistoryItem[];
+  bilingualStatus?: MascotBilingualAuditionStatus;
 }
 
 export interface ProductionAudioAssetTakeSummary {
@@ -553,6 +562,8 @@ export interface ProductionRoomSnapshot {
   voiceAudioTakes?: ProductionAudioAssetTakeSummary[];
   /** Owner-configured IDR spending guardrail for KiosAPI.id TTS synthesis. */
   voiceBudgetControl?: ProductionVoiceBudgetControlSummary;
+  /** Detected mascot↔mascot or mascot↔NPC voice preset conflicts (empty = clean). */
+  voicePresetConflicts?: VoicePresetConflictItem[];
   voiceReadiness: {
     ready: boolean;
     status: "ready" | "voice_approval_required";

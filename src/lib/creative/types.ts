@@ -135,6 +135,12 @@ export const structuredDialogueLineSchema = z.object({
   startSec: z.number().min(0).max(15),
   endSec: z.number().min(0.2).max(15),
   emotion: z.string().trim().max(60).optional().default("neutral"),
+  pauseBeforeMs: z.number().int().min(0).max(5000).optional(),
+  pauseAfterMs: z.number().int().min(0).max(5000).optional(),
+  interruptionMode: z
+    .enum(["none", "tight_turn", "overlap_interrupt"])
+    .optional(),
+  emotionNormalizationWarning: z.string().trim().max(400).optional(),
   faceSafeZone: z
     .enum(["bottom_safe", "lower_occupied"])
     .optional()
@@ -476,6 +482,10 @@ export interface SceneWithStoryboardsRecord {
     startSec: number;
     endSec: number;
     emotion?: string;
+    pauseBeforeMs?: number;
+    pauseAfterMs?: number;
+    interruptionMode?: "none" | "tight_turn" | "overlap_interrupt";
+    emotionNormalizationWarning?: string;
     faceSafeZone?: "bottom_safe" | "lower_occupied";
   }>;
   audioDirection: Record<string, unknown>;

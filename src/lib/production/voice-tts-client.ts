@@ -4,6 +4,10 @@ import {
   roundIdr,
   type KiosApiIdTtsModelId,
 } from "@/lib/providers/cost-calculator";
+import {
+  getCharacterBaselineSpeed,
+  mapExpressiveCueToProviderAndMix,
+} from "@/lib/voice/expressive-cues";
 import type {
   CharacterReferenceSummary,
   ProductionAudioAssetTakeSummary,
@@ -41,6 +45,10 @@ export interface ProductionVoiceCueState {
   startOffsetSeconds: number;
   offsetMs: number;
   emotion?: string;
+  canonicalEmotion?: string;
+  emotionNormalizationWarning?: string | null;
+  baselineSpeed?: number;
+  resolvedSpeed?: number;
   speed?: number;
   pauseBeforeMs?: number;
   pauseAfterMs?: number;
@@ -242,6 +250,19 @@ export function buildInitialProductionVoiceCueStates(
       const startOffsetSeconds =
         Math.round(Math.max(0, cumulativeSceneStartSec + Math.max(0, cue.startSec)) * 1000) /
         1000;
+      const baselineSpeed = getCharacterBaselineSpeed(
+        normalizedSlug,
+        char?.approvedSpeed ?? char?.baselineSpeed ?? null
+      );
+      const expressivePreview = mapExpressiveCueToProviderAndMix({
+        emotion: cue.emotion,
+        speed: cue.speed,
+        characterSlug: normalizedSlug,
+        baselineSpeed,
+        pauseBeforeMs: cue.pauseBeforeMs,
+        pauseAfterMs: cue.pauseAfterMs,
+        interruptionMode: cue.interruptionMode,
+      });
 
       items.push({
         sceneId: scene.sceneId,
@@ -257,6 +278,10 @@ export function buildInitialProductionVoiceCueStates(
         startOffsetSeconds: persistedTake?.startOffsetSeconds ?? startOffsetSeconds,
         offsetMs: persistedTake?.offsetMs ?? 0,
         emotion: cue.emotion,
+        canonicalEmotion: expressivePreview.postProcessMix.emotion,
+        emotionNormalizationWarning: expressivePreview.warning,
+        baselineSpeed,
+        resolvedSpeed: expressivePreview.providerPayload.speed,
         speed: cue.speed,
         pauseBeforeMs: cue.pauseBeforeMs,
         pauseAfterMs: cue.pauseAfterMs,

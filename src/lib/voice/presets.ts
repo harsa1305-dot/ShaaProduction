@@ -11,6 +11,7 @@ import type {
   NpcVoiceAssignmentRecord,
   VoiceIdentityBibleEntry,
 } from "./voice-service";
+import { MASCOT_BASELINE_SPEEDS } from "./expressive-cues";
 
 /**
  * HARD SAFETY GATE (Phase 2 Rule #9):
@@ -94,27 +95,83 @@ export function isVerifiedIndonesianVoiceId(
 }
 
 /**
- * Owner-approved audition shortlists per main mascot (Phase 2 Rule #3).
+ * Owner-approved audition shortlists per main mascot (aligned 1:1 with `character-identity-bible.ts`).
+ * Order reflects audition priority ONLY — NEVER auto-selected or auto-locked by preset name.
  */
 export const MASCOT_AUDITION_SHORTLISTS: Record<
   MascotSlug,
   readonly KiosApiIdIndonesianVoiceId[]
 > = {
   neoz: [
-    "Indonesian_ReservedYoungMan",
     "Indonesian_BossyLeader",
+    "Indonesian_ReservedYoungMan",
     "Indonesian_CaringMan",
   ],
   vara: [
     "Indonesian_CalmWoman",
-    "Indonesian_ConfidentWoman",
     "Indonesian_GentleGirl",
+    "Indonesian_ConfidentWoman",
   ],
   yuji: [
     "Indonesian_DeterminedBoy",
     "Indonesian_CaringMan",
     "Indonesian_ReservedYoungMan",
   ],
+} as const;
+
+export interface MascotVoiceCandidatePlan {
+  characterSlug: MascotSlug;
+  personalityCanon: "KEEP" | "SOFTEN" | "CHAOS";
+  primaryAuditionCandidates: readonly KiosApiIdIndonesianVoiceId[];
+  backupAuditionCandidates: readonly KiosApiIdIndonesianVoiceId[];
+  baselineSpeed: number;
+  neverLockByPresetNameOnly: true;
+  rationale: { id: string; en: string };
+}
+
+/**
+ * Structured shortlist & candidate comparison guide for Neoz, Vara, and Yuji.
+ * Preserves owner-approved initial candidates without locking any Voice ID prior to real audition.
+ */
+export const MASCOT_VOICE_CANDIDATE_PLANS: Readonly<
+  Record<MascotSlug, MascotVoiceCandidatePlan>
+> = {
+  neoz: {
+    characterSlug: "neoz",
+    personalityCanon: "KEEP",
+    primaryAuditionCandidates: ["Indonesian_BossyLeader", "Indonesian_ReservedYoungMan"],
+    backupAuditionCandidates: ["Indonesian_CaringMan"],
+    baselineSpeed: MASCOT_BASELINE_SPEEDS.neoz,
+    neverLockByPresetNameOnly: true,
+    rationale: {
+      id: "Bandingkan langsung Indonesian_BossyLeader (wibawa dingin/tegas) vs Indonesian_ReservedYoungMan (lebih tenang/tertahan) lewat audisi nyata sebelum mengunci Voice ID Neoz.",
+      en: "Compare Indonesian_BossyLeader (cold authority) vs Indonesian_ReservedYoungMan (quiet restraint) side-by-side in real auditions before locking Neoz's Voice ID.",
+    },
+  },
+  vara: {
+    characterSlug: "vara",
+    personalityCanon: "SOFTEN",
+    primaryAuditionCandidates: ["Indonesian_CalmWoman"],
+    backupAuditionCandidates: ["Indonesian_GentleGirl", "Indonesian_ConfidentWoman"],
+    baselineSpeed: MASCOT_BASELINE_SPEEDS.vara,
+    neverLockByPresetNameOnly: true,
+    rationale: {
+      id: "Indonesian_CalmWoman menjadi kandidat utama untuk karakter hangat, lembut, dewasa, dan bijaksana; Indonesian_GentleGirl & Indonesian_ConfidentWoman disiapkan sebagai pembanding cadangan.",
+      en: "Indonesian_CalmWoman is the primary audition candidate for warm, gentle, mature poise; Indonesian_GentleGirl & Indonesian_ConfidentWoman serve as comparison backups.",
+    },
+  },
+  yuji: {
+    characterSlug: "yuji",
+    personalityCanon: "CHAOS",
+    primaryAuditionCandidates: ["Indonesian_DeterminedBoy"],
+    backupAuditionCandidates: ["Indonesian_CaringMan", "Indonesian_ReservedYoungMan"],
+    baselineSpeed: MASCOT_BASELINE_SPEEDS.yuji,
+    neverLockByPresetNameOnly: true,
+    rationale: {
+      id: "Indonesian_DeterminedBoy menjadi kandidat utama untuk pria muda energik, ceria, jahil, dan spontan; cadangan hanya dipakai jika tidak bentrok dengan Neoz.",
+      en: "Indonesian_DeterminedBoy is the primary audition candidate for youthful, energetic, playful chaos; backups are only eligible if distinct from Neoz.",
+    },
+  },
 } as const;
 
 export interface AuditionScriptTemplate {
@@ -339,6 +396,183 @@ export function getStandardAuditionPlanEstimateIdr(discountPct = 0) {
     round1TurboFullShortlist: turboFullShortlist,
     completeShortlistPlusHdFinalists: turboPlusHdFinalists,
   };
+}
+
+/**
+ * Focused owner audition plan cost estimate:
+ * - Neoz: 2 primary candidates (`Indonesian_BossyLeader` + `Indonesian_ReservedYoungMan`)
+ * - Vara: 1 primary candidate (`Indonesian_CalmWoman`)
+ * - Yuji: 1 primary candidate (`Indonesian_DeterminedBoy`)
+ * Computed strictly from verified Kiosapi.id tariffs (Rp 2.500/1k Turbo, Rp 4.000/1k HD).
+ */
+export function getFocusedAuditionPlanEstimateIdr(discountPct = 0) {
+  const idSharedLen = BILINGUAL_AUDITION_SCRIPTS.id.shared.text.length;
+  const idLens: Record<MascotSlug, number> = {
+    neoz: BILINGUAL_AUDITION_SCRIPTS.id.neoz.text.length,
+    vara: BILINGUAL_AUDITION_SCRIPTS.id.vara.text.length,
+    yuji: BILINGUAL_AUDITION_SCRIPTS.id.yuji.text.length,
+  };
+  const enLens: Record<MascotSlug, number> = {
+    neoz: BILINGUAL_AUDITION_SCRIPTS.en.neoz.text.length,
+    vara: BILINGUAL_AUDITION_SCRIPTS.en.vara.text.length,
+    yuji: BILINGUAL_AUDITION_SCRIPTS.en.yuji.text.length,
+  };
+
+  // Minimal Phase 1: 4 Indonesian character scripts on Turbo (2 Neoz + 1 Vara + 1 Yuji)
+  const focusedIdCharacterOnlyTurbo = estimateVoiceAuditionBatchIdr({
+    turboSamplesChars: [idLens.neoz, idLens.neoz, idLens.vara, idLens.yuji],
+    discountPct,
+  });
+
+  // Recommended Phase 1: Shared + Character scripts for all 4 candidates on Turbo (8 samples)
+  const focusedIdSharedAndCharacterTurbo = estimateVoiceAuditionBatchIdr({
+    turboSamplesChars: [
+      idSharedLen,
+      idSharedLen,
+      idSharedLen,
+      idSharedLen,
+      idLens.neoz,
+      idLens.neoz,
+      idLens.vara,
+      idLens.yuji,
+    ],
+    discountPct,
+  });
+
+  // Phase 2 Optional HD Comparison: 3 finalists (1 Neoz + 1 Vara + 1 Yuji) on Speech 2.8 HD
+  const finalistsHdComparison = estimateVoiceAuditionBatchIdr({
+    turboSamplesChars: [],
+    hdSamplesChars: [idLens.neoz, idLens.vara, idLens.yuji],
+    discountPct,
+  });
+
+  // Phase 3 Optional Bilingual EN verification: 3 finalists on Turbo in en-US
+  const finalistsEnVerificationTurbo = estimateVoiceAuditionBatchIdr({
+    turboSamplesChars: [enLens.neoz, enLens.vara, enLens.yuji],
+    discountPct,
+  });
+
+  // Complete End-to-End Focused Package: 8 ID Turbo + 3 ID HD + 3 EN Turbo
+  const completeFocusedIdEnAndHd = estimateVoiceAuditionBatchIdr({
+    turboSamplesChars: [
+      idSharedLen,
+      idSharedLen,
+      idSharedLen,
+      idSharedLen,
+      idLens.neoz,
+      idLens.neoz,
+      idLens.vara,
+      idLens.yuji,
+      enLens.neoz,
+      enLens.vara,
+      enLens.yuji,
+    ],
+    hdSamplesChars: [idLens.neoz, idLens.vara, idLens.yuji],
+    discountPct,
+  });
+
+  return {
+    candidateCounts: { neoz: 2, vara: 1, yuji: 1, totalPrimaryCandidates: 4 },
+    scriptChars: { idShared: idSharedLen, id: idLens, en: enLens },
+    focusedIdCharacterOnlyTurbo,
+    focusedIdSharedAndCharacterTurbo,
+    finalistsHdComparison,
+    finalistsEnVerificationTurbo,
+    completeFocusedIdEnAndHd,
+  };
+}
+
+export interface VoicePresetConflictItem {
+  kind: "mascot_vs_mascot" | "mascot_vs_npc";
+  voiceId: KiosApiIdIndonesianVoiceId;
+  participants: string[];
+  severity: "blocking";
+  message: string;
+}
+
+/**
+ * Pure conflict auditor detecting:
+ * 1. Locked mascots sharing the same Voice ID (`mascot_vs_mascot`).
+ * 2. Active NPC assignments colliding with a locked mascot Voice ID or a proposed mascot lock
+ *    (`mascot_vs_npc`, including retroactive conflict checks).
+ */
+export function detectVoicePresetConflicts(params: {
+  mascotBible: readonly VoiceIdentityBibleEntry[];
+  npcAssignments: readonly NpcVoiceAssignmentRecord[];
+  proposedMascotLock?: {
+    characterSlug: MascotSlug;
+    characterName?: string;
+    voiceId: KiosApiIdIndonesianVoiceId;
+  } | null;
+}): VoicePresetConflictItem[] {
+  const conflicts: VoicePresetConflictItem[] = [];
+  const effectiveMascots: Array<{
+    slug: MascotSlug;
+    name: string;
+    voiceId: KiosApiIdIndonesianVoiceId;
+  }> = [];
+
+  for (const entry of params.mascotBible) {
+    if (
+      params.proposedMascotLock &&
+      entry.characterSlug === params.proposedMascotLock.characterSlug
+    ) {
+      continue;
+    }
+    if (entry.isLocked && entry.approvedVoiceId) {
+      effectiveMascots.push({
+        slug: entry.characterSlug,
+        name: entry.characterName,
+        voiceId: entry.approvedVoiceId,
+      });
+    }
+  }
+
+  if (params.proposedMascotLock) {
+    effectiveMascots.push({
+      slug: params.proposedMascotLock.characterSlug,
+      name:
+        params.proposedMascotLock.characterName ??
+        params.proposedMascotLock.characterSlug.toUpperCase(),
+      voiceId: params.proposedMascotLock.voiceId,
+    });
+  }
+
+  // 1. Check Mascot vs Mascot collisions
+  const mascotsByVoice = new Map<KiosApiIdIndonesianVoiceId, string[]>();
+  for (const m of effectiveMascots) {
+    const list = mascotsByVoice.get(m.voiceId) ?? [];
+    list.push(m.name);
+    mascotsByVoice.set(m.voiceId, list);
+  }
+  for (const [voiceId, names] of mascotsByVoice.entries()) {
+    if (names.length > 1) {
+      conflicts.push({
+        kind: "mascot_vs_mascot",
+        voiceId,
+        participants: names,
+        severity: "blocking",
+        message: `Konflik preset antar-maskot: ${names.join(" & ")} sama-sama menggunakan ${voiceId}.`,
+      });
+    }
+  }
+
+  // 2. Check Mascot vs Active NPC collisions (including retroactive conflicts)
+  const activeNpcs = params.npcAssignments.filter((n) => n.isActive);
+  for (const m of effectiveMascots) {
+    const collidingNpcs = activeNpcs.filter((n) => n.voiceId === m.voiceId);
+    for (const npc of collidingNpcs) {
+      conflicts.push({
+        kind: "mascot_vs_npc",
+        voiceId: m.voiceId,
+        participants: [m.name, `NPC: ${npc.npcName}`],
+        severity: "blocking",
+        message: `Konflik preset retroaktif: ${m.name} bentrok dengan NPC aktif "${npc.npcName}" (${npc.npcRole}) pada preset ${m.voiceId}.`,
+      });
+    }
+  }
+
+  return conflicts;
 }
 
 /**

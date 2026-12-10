@@ -1218,6 +1218,10 @@ export async function loadProductionRoomSnapshot(
       npcAssignmentId: null,
       providerVoiceId: voice?.approvedVoiceId ?? null,
       voiceModelId: voice?.modelId ?? null,
+      approvedSpeed: voice?.approvedSpeed ?? null,
+      baselineSpeed: voice?.baselineSpeed,
+      voiceVersionHistory: voice?.versionHistory ?? [],
+      bilingualStatus: voice?.bilingualStatus,
     };
   });
 
@@ -1255,6 +1259,7 @@ export async function loadProductionRoomSnapshot(
     publishingPackage: null,
     voiceAudioTakes: [],
     voiceBudgetControl,
+    voicePresetConflicts: voiceSnap.presetConflicts ?? [],
     voiceReadiness: {
       ready: characters.every((c) => c.voiceApproved),
       status: characters.every((c) => c.voiceApproved)
@@ -1505,6 +1510,25 @@ export async function loadProductionRoomSnapshot(
             const speaker = String(
               obj.speaker ?? obj.speakerSlug ?? presenterSlug ?? mainCastSlugs[0] ?? "neoz"
             );
+            const rawPauseBefore =
+              typeof obj.pauseBeforeMs === "number" && Number.isFinite(obj.pauseBeforeMs)
+                ? Math.max(0, Math.min(5000, Math.round(obj.pauseBeforeMs)))
+                : undefined;
+            const rawPauseAfter =
+              typeof obj.pauseAfterMs === "number" && Number.isFinite(obj.pauseAfterMs)
+                ? Math.max(0, Math.min(5000, Math.round(obj.pauseAfterMs)))
+                : undefined;
+            const rawSpeed =
+              typeof obj.speed === "number" && Number.isFinite(obj.speed)
+                ? obj.speed
+                : undefined;
+            const rawInterrupt =
+              obj.interruptionMode === "tight_turn" ||
+              obj.interruptionMode === "overlap_interrupt"
+                ? obj.interruptionMode
+                : obj.interruptionMode === "none"
+                  ? "none"
+                  : undefined;
             return {
               id: String(obj.id ?? `s${s.scene_number}-line-${idx + 1}`),
               speakerSlug: speaker.toLowerCase(),
@@ -1514,6 +1538,10 @@ export async function loadProductionRoomSnapshot(
               startSec: toNum(obj.startSec, idx * 2),
               endSec: toNum(obj.endSec, idx * 2 + 1.8),
               emotion: typeof obj.emotion === "string" ? obj.emotion : undefined,
+              speed: rawSpeed,
+              pauseBeforeMs: rawPauseBefore,
+              pauseAfterMs: rawPauseAfter,
+              interruptionMode: rawInterrupt,
               faceSafeZone:
                 obj.faceSafeZone === "lower_occupied" ? "lower_occupied" : "bottom_safe",
             };
@@ -1973,6 +2001,7 @@ export async function loadProductionRoomSnapshot(
     publishingPackage,
     voiceAudioTakes,
     voiceBudgetControl,
+    voicePresetConflicts: voiceSnap.presetConflicts ?? [],
     voiceReadiness: {
       ready: voicePlan.ready,
       status: voicePlan.status,

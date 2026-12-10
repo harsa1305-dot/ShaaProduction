@@ -11,7 +11,13 @@ import type { KiosApiIdIndonesianVoiceId } from "@/lib/providers/voice-presets";
 import { probeAudioDurationFromBytes } from "./audio-analysis";
 import {
   assertVoiceBudgetCap,
+  clampExpressiveSpeed,
+  computeMascotBilingualAuditionStatus,
   estimateVoiceBatchWithCapIdr,
+  EXPRESSIVE_SPEED_MAX,
+  EXPRESSIVE_SPEED_MIN,
+  getCharacterBaselineSpeed,
+  type MascotBilingualAuditionStatus,
 } from "./expressive-cues";
 import { generateMockPreviewAudioWav } from "./mock-audio";
 import {
@@ -198,6 +204,17 @@ export const playbackCompletionSchema = z
   })
   .strict();
 
+export interface VoiceIdentityVersionHistoryItem {
+  version: number;
+  voiceId: KiosApiIdIndonesianVoiceId | null;
+  modelId: KiosApiIdTtsModelId;
+  language: "id" | "en";
+  approvedSpeed: number | null;
+  approvedStatus: "draft" | "auditioning" | "approved" | "rejected";
+  isLocked: boolean;
+  approvedAt: string | null;
+}
+
 export interface VoiceIdentityBibleEntry {
   characterSlug: MascotSlug;
   characterName: string;
@@ -208,11 +225,20 @@ export interface VoiceIdentityBibleEntry {
   approvedStatus: "draft" | "auditioning" | "approved" | "rejected";
   isLocked: boolean;
   approvedAt: string | null;
+  /** Owner-approved speaking speed stored in `voice_profiles.personality_profile.approvedSpeed`. */
+  approvedSpeed?: number | null;
+  /** Effective baseline speed (`approvedSpeed` when set, otherwise canonical mascot baseline). */
+  baselineSpeed?: number;
+  /** Immutable version history from `voice_profiles` (newest version first). */
+  versionHistory?: VoiceIdentityVersionHistoryItem[];
+  /** Per-language (`id-ID` / `en-US`) audition readiness computed strictly from real non-mock auditions. */
+  bilingualStatus?: MascotBilingualAuditionStatus;
   personalityProfile: {
     traitsId: string[];
     traitsEn: string[];
     desiredVoice: string;
     avoid: string;
+    approvedSpeed?: number | null;
   };
 }
 
@@ -560,12 +586,17 @@ export function validateMascotVoiceApproval(params: {
   completedPlaybackSessionVerified: boolean;
   ownerExplicitlyApproved: boolean;
   existingBible: VoiceIdentityBibleEntry[];
+  /** Active NPC voice assignments checked retroactively so no mascot locks a preset already used by an active NPC. */
+  existingNpcAssignments?: readonly NpcVoiceAssignmentRecord[];
+  /** Optional owner-approved baseline speaking speed (clamped/validated within 0.75–1.35). */
+  approvedSpeed?: number | null;
 }): {
   approved: true;
   nextVersion: number;
   requiresNewVersionInsert: boolean;
   voiceId: KiosApiIdIndonesianVoiceId;
   modelId: KiosApiIdTtsModelId;
+  approvedSpeed: number;
 } {
   if (!params.ownerExplicitlyApproved) {
     throw new ProviderError({
@@ -694,6 +725,38 @@ export function validateMascotVoiceApproval(params: {
     });
   }
 
+  // Retroactive NPC Conflict Protection: block locking a mascot preset already used by an active NPC
+  const collidingNpc = (params.existingNpcAssignments ?? []).find(
+    (npc) => npc.isActive && npc.voiceId === params.candidateVoiceId
+  );
+  if (collidingNpc) {
+    throw new ProviderError({
+      provider: "kiosapi_id",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: `Voice ID '${params.candidateVoiceId}' is already assigned to active NPC '${collidingNpc.npcName}' (${collidingNpc.npcRole}). Reassign or deactivate that NPC voice before locking it to ${params.targetMascot}.`,
+    });
+  }
+
+  // Validate optional owner-approved baseline speed within bounded 0.75–1.35 expressive range
+  let resolvedApprovedSpeed = getCharacterBaselineSpeed(params.targetMascot);
+  if (params.approvedSpeed !== undefined && params.approvedSpeed !== null) {
+    if (
+      typeof params.approvedSpeed !== "number" ||
+      !Number.isFinite(params.approvedSpeed) ||
+      params.approvedSpeed < EXPRESSIVE_SPEED_MIN ||
+      params.approvedSpeed > EXPRESSIVE_SPEED_MAX
+    ) {
+      throw new ProviderError({
+        provider: "kiosapi_id",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: `approvedSpeed must be between ${EXPRESSIVE_SPEED_MIN} and ${EXPRESSIVE_SPEED_MAX} (received ${String(params.approvedSpeed)}).`,
+      });
+    }
+    resolvedApprovedSpeed = clampExpressiveSpeed(params.approvedSpeed);
+  }
+
   const current = params.existingBible.find(
     (entry) => entry.characterSlug === params.targetMascot
   );
@@ -708,6 +771,7 @@ export function validateMascotVoiceApproval(params: {
     requiresNewVersionInsert,
     voiceId: params.candidateVoiceId,
     modelId: params.candidateModelId,
+    approvedSpeed: resolvedApprovedSpeed,
   };
 }
 
@@ -734,23 +798,36 @@ export function buildInitialMascotVoiceBible(): VoiceIdentityBibleEntry[] {
     },
   };
 
-  return OFFICIAL_MASCOTS.map((mascot) => ({
-    characterSlug: mascot.slug,
-    characterName: mascot.name,
-    provider: "kiosapi_id",
-    modelId: "minimax/speech-2.8-turbo",
-    approvedVoiceId: null,
-    voiceVersion: 1,
-    approvedStatus: "draft",
-    isLocked: false,
-    approvedAt: null,
-    personalityProfile: {
-      traitsId: mascot.personality.id,
-      traitsEn: mascot.personality.en,
-      desiredVoice: voiceGuidance[mascot.slug].desiredVoice,
-      avoid: voiceGuidance[mascot.slug].avoid,
-    },
-  }));
+  return OFFICIAL_MASCOTS.map((mascot) => {
+    const baselineSpeed = getCharacterBaselineSpeed(mascot.slug);
+    return {
+      characterSlug: mascot.slug,
+      characterName: mascot.name,
+      provider: "kiosapi_id",
+      modelId: "minimax/speech-2.8-turbo",
+      approvedVoiceId: null,
+      voiceVersion: 1,
+      approvedStatus: "draft",
+      isLocked: false,
+      approvedAt: null,
+      approvedSpeed: null,
+      baselineSpeed,
+      versionHistory: [],
+      bilingualStatus: computeMascotBilingualAuditionStatus({
+        characterSlug: mascot.slug,
+        approvedVoiceId: null,
+        isLocked: false,
+        auditions: [],
+      }),
+      personalityProfile: {
+        traitsId: mascot.personality.id,
+        traitsEn: mascot.personality.en,
+        desiredVoice: voiceGuidance[mascot.slug].desiredVoice,
+        avoid: voiceGuidance[mascot.slug].avoid,
+        approvedSpeed: null,
+      },
+    };
+  });
 }
 
 export const npcVoiceAssignmentSchema = z.object({
@@ -762,6 +839,7 @@ export const npcVoiceAssignmentSchema = z.object({
     .enum(["minimax/speech-2.8-turbo", "minimax/speech-2.8-hd"])
     .default("minimax/speech-2.8-turbo"),
   voiceId: z.string().trim().min(1),
+  language: z.enum(["id", "en"]).default("id"),
   emotionNotes: z.string().trim().max(400).default(""),
   firstEpisodeNumber: z.number().int().min(1).default(1),
   lastEpisodeNumber: z.number().int().min(1).nullable().optional(),

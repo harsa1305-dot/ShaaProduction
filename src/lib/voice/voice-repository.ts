@@ -16,9 +16,17 @@ import {
 } from "@/lib/supabase/server";
 import { checkSupabaseInfrastructure } from "@/lib/supabase/studio-service";
 import {
+  clampExpressiveSpeed,
+  computeMascotBilingualAuditionStatus,
+  getCharacterBaselineSpeed,
+  type AuditionLanguageEvidenceInput,
+} from "./expressive-cues";
+import {
+  detectVoicePresetConflicts,
   isVerifiedIndonesianVoiceId,
   PAID_VOICE_GENERATION_ENABLED,
   type AuditionEvaluationScores,
+  type VoicePresetConflictItem,
 } from "./presets";
 import {
   assertNoClientUserIdOverride,
@@ -35,6 +43,7 @@ import {
   type NpcVoiceAssignmentRecord,
   type RunAuditionInput,
   type VoiceIdentityBibleEntry,
+  type VoiceIdentityVersionHistoryItem,
 } from "./voice-service";
 
 export interface AuditionSampleWithUrl extends AuditionSampleRecord {
@@ -55,6 +64,7 @@ export interface VoiceStudioSnapshot {
   mascotBible: VoiceIdentityBibleEntry[];
   auditions: AuditionSampleWithUrl[];
   npcAssignments: NpcVoiceAssignmentRecord[];
+  presetConflicts?: VoicePresetConflictItem[];
   totalAuditionEstimatedCostIdr: number;
   totalAuditionActualCostIdr: number;
 }
@@ -153,28 +163,95 @@ export async function verifyPrivateAudioObjectExists(
 }
 
 const VOICE_PROFILE_SELECT =
-  "character_id, version, model_id, provider_voice_id, is_locked, approved_status, approved_at";
+  "character_id, version, model_id, provider_voice_id, is_locked, approved_status, approved_at, personality_profile, language";
 const NPC_VOICE_ASSIGNMENT_SELECT =
   "id, series_id, npc_name, npc_role, is_recurring, model_id, voice_id, language, emotion_notes, first_episode_number, last_episode_number, is_active";
 const VOICE_AUDITION_SELECT =
   "id, character_slug, character_name, provider, model_id, voice_id, language, sample_type, script_text, input_chars, speed, storage_path, duration_seconds, estimated_cost_idr, actual_cost_idr, is_mock_preview, evaluation_scores, overall_score, evaluation_notes, audio_accessed_at, playback_completed_at, listened_at, owner_decision, created_at";
+const VOICE_AUDITION_BILINGUAL_EVIDENCE_SELECT =
+  "character_slug, voice_id, language, provider, is_mock_preview, playback_completed_at, listened_at";
+
+function extractApprovedSpeedFromPersonalityProfile(raw: unknown): number | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = (raw as Record<string, unknown>).approvedSpeed;
+  if (typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0) {
+    return clampExpressiveSpeed(candidate);
+  }
+  return null;
+}
+
+function asApprovedStatus(
+  val: unknown
+): VoiceIdentityBibleEntry["approvedStatus"] {
+  if (val === "auditioning" || val === "approved" || val === "rejected") {
+    return val;
+  }
+  return "draft";
+}
 
 function hydrateMascotVoiceBible(
   mascots: Array<{ id: unknown; slug: unknown }> | null | undefined,
-  profiles: Array<Record<string, unknown>> | null | undefined
+  profiles: Array<Record<string, unknown>> | null | undefined,
+  auditions: readonly AuditionLanguageEvidenceInput[] = []
 ): VoiceIdentityBibleEntry[] {
   const mascotBible: VoiceIdentityBibleEntry[] = buildInitialMascotVoiceBible().map(
-    (entry) => ({ ...entry })
+    (entry) => ({
+      ...entry,
+      personalityProfile: { ...entry.personalityProfile },
+      versionHistory: [],
+    })
   );
 
   if (!mascots || mascots.length === 0 || !profiles || profiles.length === 0) {
-    return mascotBible;
+    return mascotBible.map((entry) => ({
+      ...entry,
+      bilingualStatus: computeMascotBilingualAuditionStatus({
+        characterSlug: entry.characterSlug,
+        approvedVoiceId: entry.approvedVoiceId,
+        isLocked: entry.isLocked,
+        auditions,
+      }),
+    }));
   }
 
   for (const entry of mascotBible) {
     const dbChar = mascots.find((c) => c.slug === entry.characterSlug);
     if (!dbChar) continue;
-    const latestProfile = profiles.find((p) => p.character_id === dbChar.id);
+
+    const charProfiles = profiles
+      .filter((p) => p.character_id === dbChar.id)
+      .sort((a, b) => toNumber(b.version, 0) - toNumber(a.version, 0));
+
+    const versionHistory: VoiceIdentityVersionHistoryItem[] = charProfiles.map((p) => {
+      const vid =
+        typeof p.provider_voice_id === "string" &&
+        isVerifiedIndonesianVoiceId(p.provider_voice_id)
+          ? p.provider_voice_id
+          : null;
+      return {
+        version: Math.max(1, toNumber(p.version, 1)),
+        voiceId: vid,
+        modelId: asModelId(p.model_id),
+        language: p.language === "en" ? "en" : "id",
+        approvedSpeed: extractApprovedSpeedFromPersonalityProfile(p.personality_profile),
+        approvedStatus: asApprovedStatus(p.approved_status),
+        isLocked: Boolean(p.is_locked),
+        approvedAt: typeof p.approved_at === "string" ? p.approved_at : null,
+      };
+    });
+    entry.versionHistory = versionHistory;
+
+    // Prefer latest explicitly locked & approved row across all languages (same Voice ID invariant)
+    const latestApproved = charProfiles.find((p) => {
+      const rawVid = typeof p.provider_voice_id === "string" ? p.provider_voice_id : null;
+      return (
+        Boolean(p.is_locked) &&
+        p.approved_status === "approved" &&
+        Boolean(p.approved_at) &&
+        Boolean(rawVid && isVerifiedIndonesianVoiceId(rawVid))
+      );
+    });
+    const latestProfile = latestApproved ?? charProfiles[0];
     if (!latestProfile) continue;
 
     const rawVoiceId =
@@ -191,8 +268,24 @@ function hydrateMascotVoiceBible(
       approvedStatusRaw === "approved" &&
       Boolean(latestProfile.approved_at);
 
-    entry.voiceVersion = Math.max(1, toNumber(latestProfile.version, 1));
+    const savedApprovedSpeed = extractApprovedSpeedFromPersonalityProfile(
+      latestProfile.personality_profile
+    );
+
+    entry.voiceVersion = Math.max(
+      1,
+      toNumber(charProfiles[0]?.version, toNumber(latestProfile.version, 1))
+    );
     entry.modelId = asModelId(latestProfile.model_id);
+    entry.approvedSpeed = savedApprovedSpeed;
+    entry.baselineSpeed = getCharacterBaselineSpeed(
+      entry.characterSlug,
+      savedApprovedSpeed
+    );
+    entry.personalityProfile = {
+      ...entry.personalityProfile,
+      approvedSpeed: savedApprovedSpeed,
+    };
 
     if (
       explicitlyLockedAndApproved &&
@@ -215,7 +308,30 @@ function hydrateMascotVoiceBible(
     }
   }
 
-  return mascotBible;
+  return mascotBible.map((entry) => ({
+    ...entry,
+    bilingualStatus: computeMascotBilingualAuditionStatus({
+      characterSlug: entry.characterSlug,
+      approvedVoiceId: entry.approvedVoiceId,
+      isLocked: entry.isLocked,
+      auditions,
+    }),
+  }));
+}
+
+function attachBilingualAuditionStatus(
+  mascotBible: VoiceIdentityBibleEntry[],
+  auditions: readonly AuditionLanguageEvidenceInput[]
+): VoiceIdentityBibleEntry[] {
+  return mascotBible.map((entry) => ({
+    ...entry,
+    bilingualStatus: computeMascotBilingualAuditionStatus({
+      characterSlug: entry.characterSlug,
+      approvedVoiceId: entry.approvedVoiceId,
+      isLocked: entry.isLocked,
+      auditions,
+    }),
+  }));
 }
 
 function mapNpcVoiceAssignments(
@@ -270,7 +386,6 @@ export const loadMascotVoiceBibleSummary = cache(
         .from("voice_profiles")
         .select(VOICE_PROFILE_SELECT)
         .eq("user_id", verifiedOwnerId)
-        .eq("language", "id")
         .order("version", { ascending: false }),
     ]);
 
@@ -294,16 +409,18 @@ export const loadVoiceBindingsForProduction = cache(
   ): Promise<{
     mascotBible: VoiceIdentityBibleEntry[];
     npcAssignments: NpcVoiceAssignmentRecord[];
+    presetConflicts: VoicePresetConflictItem[];
   }> => {
     const supabase = await createSupabaseServerClient();
     if (!supabase) {
       return {
         mascotBible: buildInitialMascotVoiceBible(),
         npcAssignments: [],
+        presetConflicts: [],
       };
     }
 
-    const [mascotBible, npcsRes] = await Promise.all([
+    const [rawMascotBible, npcsRes, realAuditionsRes] = await Promise.all([
       loadMascotVoiceBibleSummary(verifiedOwnerId),
       supabase
         .from("npc_voice_assignments")
@@ -311,13 +428,47 @@ export const loadVoiceBindingsForProduction = cache(
         .eq("user_id", verifiedOwnerId)
         .order("created_at", { ascending: false })
         .limit(100),
+      supabase
+        .from("voice_auditions")
+        .select(VOICE_AUDITION_BILINGUAL_EVIDENCE_SELECT)
+        .eq("user_id", verifiedOwnerId)
+        .eq("is_mock_preview", false)
+        .order("created_at", { ascending: false })
+        .limit(60),
     ]);
+
+    const realAuditionEvidence: AuditionLanguageEvidenceInput[] =
+      !realAuditionsRes.error && Array.isArray(realAuditionsRes.data)
+        ? (realAuditionsRes.data as Array<Record<string, unknown>>).map((row) => ({
+            characterSlug: String(row.character_slug ?? ""),
+            voiceId: String(row.voice_id ?? ""),
+            language: row.language === "en" ? "en" : "id",
+            provider: String(row.provider ?? ""),
+            isMockPreview: Boolean(row.is_mock_preview),
+            playbackCompletedAt:
+              typeof row.playback_completed_at === "string"
+                ? row.playback_completed_at
+                : null,
+            listenedAt: typeof row.listened_at === "string" ? row.listened_at : null,
+          }))
+        : [];
+
+    const mascotBible = attachBilingualAuditionStatus(
+      rawMascotBible,
+      realAuditionEvidence
+    );
+    const npcAssignments = !npcsRes.error
+      ? mapNpcVoiceAssignments(npcsRes.data as Array<Record<string, unknown>> | null)
+      : [];
+    const presetConflicts = detectVoicePresetConflicts({
+      mascotBible,
+      npcAssignments,
+    });
 
     return {
       mascotBible,
-      npcAssignments: !npcsRes.error
-        ? mapNpcVoiceAssignments(npcsRes.data as Array<Record<string, unknown>> | null)
-        : [],
+      npcAssignments,
+      presetConflicts,
     };
   }
 );
@@ -429,6 +580,12 @@ export const loadVoiceStudioState = cache(
       ? mapNpcVoiceAssignments(npcsRes.data as Array<Record<string, unknown>> | null)
       : [];
 
+    const hydratedMascotBible = attachBilingualAuditionStatus(mascotBible, auditions);
+    const presetConflicts = detectVoicePresetConflicts({
+      mascotBible: hydratedMascotBible,
+      npcAssignments,
+    });
+
     const totalAuditionEstimatedCostIdr =
       Math.round(auditions.reduce((sum, a) => sum + a.estimatedCostIdr, 0) * 100) / 100;
     const totalAuditionActualCostIdr =
@@ -438,9 +595,10 @@ export const loadVoiceStudioState = cache(
       paidVoiceGenerationEnabled: PAID_VOICE_GENERATION_ENABLED,
       voiceTablesReady,
       audioBucketReady,
-      mascotBible,
+      mascotBible: hydratedMascotBible,
       auditions,
       npcAssignments,
+      presetConflicts,
       totalAuditionEstimatedCostIdr,
       totalAuditionActualCostIdr,
     };
@@ -1107,6 +1265,7 @@ export async function approveMascotVoiceInBible(
     candidateVoiceId: string;
     candidateModelId: KiosApiIdTtsModelId;
     ownerExplicitlyApproved: boolean;
+    approvedSpeed?: number | null;
   }
 ): Promise<{
   entry: VoiceIdentityBibleEntry;
@@ -1204,14 +1363,26 @@ export async function approveMascotVoiceInBible(
 
   const snapshot = await loadVoiceStudioState(verifiedOwnerId);
 
-  // Bypass React.cache() by querying fresh locked mascot voice_profiles directly via service_role
-  // so concurrent approvals can NEVER lock the same Voice ID across Neoz, Vara, and Yuji.
-  const { data: freshLockedProfiles } = await admin
-    .from("voice_profiles")
-    .select("character_name, provider_voice_id, is_locked, version")
-    .eq("user_id", verifiedOwnerId)
-    .eq("is_locked", true)
-    .order("version", { ascending: false });
+  // Bypass React.cache() by querying fresh locked mascot voice_profiles AND active NPC assignments
+  // directly via service_role so concurrent approvals can NEVER create mascot↔mascot or retroactive mascot↔NPC collisions.
+  const [{ data: freshLockedProfiles }, { data: freshActiveNpcRows }] = await Promise.all([
+    admin
+      .from("voice_profiles")
+      .select("character_name, provider_voice_id, is_locked, version")
+      .eq("user_id", verifiedOwnerId)
+      .eq("is_locked", true)
+      .order("version", { ascending: false }),
+    admin
+      .from("npc_voice_assignments")
+      .select(NPC_VOICE_ASSIGNMENT_SELECT)
+      .eq("user_id", verifiedOwnerId)
+      .eq("is_active", true)
+      .limit(100),
+  ]);
+
+  const freshActiveNpcs = mapNpcVoiceAssignments(
+    freshActiveNpcRows as Array<Record<string, unknown>> | null
+  );
 
   const freshExistingBible = snapshot.mascotBible.map((entry) => {
     const match = (freshLockedProfiles ?? []).find(
@@ -1233,6 +1404,13 @@ export async function approveMascotVoiceInBible(
     };
   });
 
+  const auditionDerivedSpeed =
+    typeof auditionRow.speed === "number" && Number.isFinite(auditionRow.speed)
+      ? clampExpressiveSpeed(auditionRow.speed)
+      : getCharacterBaselineSpeed(params.targetMascot);
+  const requestedOrDerivedSpeed =
+    params.approvedSpeed !== undefined ? params.approvedSpeed : auditionDerivedSpeed;
+
   const validation = validateMascotVoiceApproval({
     ownerId: verifiedOwnerId,
     targetMascot: params.targetMascot,
@@ -1250,6 +1428,8 @@ export async function approveMascotVoiceInBible(
     completedPlaybackSessionVerified,
     ownerExplicitlyApproved: params.ownerExplicitlyApproved,
     existingBible: freshExistingBible,
+    existingNpcAssignments: freshActiveNpcs,
+    approvedSpeed: requestedOrDerivedSpeed,
   });
 
   const mascotSpec = OFFICIAL_MASCOTS.find((m) => m.slug === params.targetMascot);
@@ -1285,14 +1465,13 @@ export async function approveMascotVoiceInBible(
     (e) => e.characterSlug === params.targetMascot
   )!;
 
-  // Full-Row Voice Version Protection:
-  // Never overwrite or delete an existing locked/approved row; always insert a brand-new version.
+  // Full-Row Voice Version Protection across all languages (never hardcode language='id'):
+  // Never overwrite or delete an existing locked/approved row; always insert a brand-new monotonic version.
   const { data: latestExisting } = await admin
     .from("voice_profiles")
-    .select("id, version, is_locked, approved_status")
+    .select("id, version, is_locked, approved_status, language")
     .eq("user_id", verifiedOwnerId)
     .eq("character_id", dbChar.id)
-    .eq("language", "id")
     .order("version", { ascending: false })
     .limit(1)
     .maybeSingle();
@@ -1305,6 +1484,12 @@ export async function approveMascotVoiceInBible(
     ? Math.max(validation.nextVersion, toNumber(latestExisting?.version, 1) + 1)
     : Math.max(1, toNumber(latestExisting?.version, 1));
 
+  const auditionLanguage: "id" | "en" = auditionRow.language === "en" ? "en" : "id";
+  const persistedPersonalityProfile = {
+    ...baseEntry.personalityProfile,
+    approvedSpeed: validation.approvedSpeed,
+  };
+
   const profilePayload = {
     user_id: verifiedOwnerId,
     character_id: dbChar.id,
@@ -1315,9 +1500,9 @@ export async function approveMascotVoiceInBible(
     model_id: validation.modelId,
     provider_voice_id: validation.voiceId,
     approved_status: "approved",
-    personality_profile: baseEntry.personalityProfile,
+    personality_profile: persistedPersonalityProfile,
     is_recurring_npc: false,
-    language: "id",
+    language: auditionLanguage,
     pitch: mascotSpec.voiceBaseline.pitch,
     timbre: mascotSpec.voiceBaseline.timbre,
     resonance: mascotSpec.voiceBaseline.resonance,
@@ -1360,6 +1545,21 @@ export async function approveMascotVoiceInBible(
     .eq("id", params.auditionId)
     .eq("user_id", verifiedOwnerId);
 
+  const newHistoryItem: VoiceIdentityVersionHistoryItem = {
+    version: targetVersion,
+    voiceId: validation.voiceId,
+    modelId: validation.modelId,
+    language: auditionLanguage,
+    approvedSpeed: validation.approvedSpeed,
+    approvedStatus: "approved",
+    isLocked: true,
+    approvedAt: nowIso,
+  };
+  const updatedHistory = [
+    newHistoryItem,
+    ...(baseEntry.versionHistory ?? []).filter((h) => h.version !== targetVersion),
+  ];
+
   return {
     entry: {
       ...baseEntry,
@@ -1369,6 +1569,16 @@ export async function approveMascotVoiceInBible(
       approvedStatus: "approved",
       isLocked: true,
       approvedAt: nowIso,
+      approvedSpeed: validation.approvedSpeed,
+      baselineSpeed: validation.approvedSpeed,
+      versionHistory: updatedHistory,
+      bilingualStatus: computeMascotBilingualAuditionStatus({
+        characterSlug: params.targetMascot,
+        approvedVoiceId: validation.voiceId,
+        isLocked: true,
+        auditions: snapshot.auditions,
+      }),
+      personalityProfile: persistedPersonalityProfile,
     },
     persistedToDb: true,
   };
@@ -1406,7 +1616,7 @@ export async function createAndPersistNpcVoiceAssignment(
         provider: "kiosapi_id",
         model_id: validated.modelId,
         voice_id: validated.voiceId,
-        language: "id",
+        language: validated.language,
         emotion_notes: validated.emotionNotes,
         first_episode_number: validated.firstEpisodeNumber,
         last_episode_number: validated.lastEpisodeNumber,
@@ -1431,7 +1641,7 @@ export async function createAndPersistNpcVoiceAssignment(
       provider: "kiosapi_id",
       modelId: validated.modelId,
       voiceId: validated.voiceId,
-      language: "id",
+      language: validated.language,
       emotionNotes: validated.emotionNotes,
       firstEpisodeNumber: validated.firstEpisodeNumber,
       lastEpisodeNumber: validated.lastEpisodeNumber,

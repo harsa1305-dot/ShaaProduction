@@ -190,6 +190,8 @@ export interface SynthesizeAudioTakeInput {
   language?: "id" | "en" | SpokenLanguageCode;
   text: string;
   expressive?: ExpressiveDialogueCueConfig;
+  /** Optional owner-approved baseline speaking speed from Voice Identity Bible (`0.75–1.35`). */
+  baselineSpeed?: number | null;
   /** Timeline anchor in seconds for FFmpeg multi-track assembly (default: 0). */
   startOffsetSeconds?: number;
   /** Optional explicit fine offset in ms; defaults to expressive pause/overlap delta. */
@@ -262,7 +264,11 @@ export async function synthesizeOrReuseAudioTake(
   const spokenLang = toBcp47SpokenLanguage(shortLang);
   const responseFormat = input.responseFormat ?? "mp3";
   const executionMode = input.executionMode ?? "mock_preview";
-  const expressive = mapExpressiveCueToProviderAndMix(input.expressive ?? {});
+  const expressive = mapExpressiveCueToProviderAndMix({
+    ...(input.expressive ?? {}),
+    characterSlug: input.expressive?.characterSlug ?? input.characterSlug,
+    baselineSpeed: input.expressive?.baselineSpeed ?? input.baselineSpeed,
+  });
   const speed = expressive.providerPayload.speed;
   const startOffsetSeconds =
     typeof input.startOffsetSeconds === "number" && Number.isFinite(input.startOffsetSeconds)

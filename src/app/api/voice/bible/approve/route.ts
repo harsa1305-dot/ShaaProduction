@@ -17,6 +17,7 @@ const approveRequestSchema = z
     candidateVoiceId: z.string().trim().min(1),
     candidateModelId: z.enum(["minimax/speech-2.8-turbo", "minimax/speech-2.8-hd"]),
     ownerExplicitlyApproved: z.boolean(),
+    approvedSpeed: z.number().min(0.75).max(1.35).optional(),
   })
   .strict();
 
@@ -61,7 +62,7 @@ export async function POST(request: NextRequest) {
     if (err instanceof ProviderError) {
       const isDistinctVoiceConflict =
         err.code === "VALIDATION_ERROR" &&
-        /already locked to/i.test(err.message);
+        /already locked to|already assigned to active npc|conflicts with/i.test(err.message);
       const status = isDistinctVoiceConflict
         ? 409
         : err.code === "VALIDATION_ERROR"

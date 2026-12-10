@@ -250,6 +250,7 @@ export async function handleProductionVoiceSynthesize(
         language: data.language,
         text: data.text,
         expressive: data.expressive,
+        baselineSpeed: approvedVoice.baselineSpeed,
         startOffsetSeconds: data.startOffsetSeconds,
         offsetMs: data.offsetMs,
         responseFormat: "mp3",
@@ -322,6 +323,9 @@ export async function handleProductionVoiceSynthesize(
         costHeaderVerified: result.costHeaderVerified,
         billingRecorded: result.billingRecorded,
         expressive: result.take.expressive,
+        approvedSpeed: approvedVoice.approvedSpeed,
+        baselineSpeed: approvedVoice.baselineSpeed,
+        emotionNormalizationWarning: result.take.expressive.warning,
         ffmpegAudioTrackPayload: buildFfmpegVoiceTrackPayload(result.take),
       },
       {

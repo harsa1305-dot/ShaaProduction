@@ -20,6 +20,11 @@ import {
   type DeepSeekCompletionResult,
   type SumopodDeepSeekAdapter,
 } from "@/lib/providers/sumopod-deepseek";
+import {
+  CANONICAL_DIALOGUE_EMOTIONS,
+  normalizeDialogueEmotion,
+  normalizeInterruptionMode,
+} from "@/lib/voice/expressive-cues";
 import { buildIndonesianLocalizationPromptRules } from "@/lib/voice/localization";
 import {
   resolveEffectiveCastSelection,
@@ -93,11 +98,28 @@ export function normalizeStorySceneDurations(
     const safeDialogue = scene.dialogueLines.map((line) => {
       const start = Math.max(0, Math.min(dur - 0.5, line.startSec));
       const end = Math.max(start + 0.3, Math.min(dur, line.endSec));
+      const normalizedEmotion = normalizeDialogueEmotion(line.emotion);
+      const interruptionMode = normalizeInterruptionMode(line.interruptionMode);
+      const pauseBeforeMs =
+        typeof line.pauseBeforeMs === "number" && Number.isFinite(line.pauseBeforeMs)
+          ? Math.max(0, Math.min(5000, Math.round(line.pauseBeforeMs)))
+          : undefined;
+      const pauseAfterMs =
+        typeof line.pauseAfterMs === "number" && Number.isFinite(line.pauseAfterMs)
+          ? Math.max(0, Math.min(5000, Math.round(line.pauseAfterMs)))
+          : undefined;
       return {
         ...line,
         speakerSlug: line.speakerSlug.trim().toLowerCase(),
         startSec: Math.round(start * 100) / 100,
         endSec: Math.round(end * 100) / 100,
+        emotion: normalizedEmotion.canonicalEmotion,
+        interruptionMode,
+        ...(pauseBeforeMs !== undefined ? { pauseBeforeMs } : {}),
+        ...(pauseAfterMs !== undefined ? { pauseAfterMs } : {}),
+        ...(normalizedEmotion.warning
+          ? { emotionNormalizationWarning: normalizedEmotion.warning }
+          : {}),
       };
     });
     const normalizedSlugs = [
@@ -239,6 +261,7 @@ export function buildCreativeStoryMessages(params: {
       ? "INFORMATIONAL MODE: Base factual claims ONLY on verified sources provided by the owner. NEVER fabricate URLs or unverified citations."
       : "ENTERTAINMENT MODE: Craft compelling hook, conflict, plot twist, emotional climax, and satisfying ending.",
     `ALL dialogue lines MUST be written strictly in ${params.project.dialogueLanguage === "id" ? "natural Indonesian (Bahasa Indonesia)" : "natural English"}.`,
+    `VOICE & EXPRESSIVE DIALOGUE DIRECTION (KiosAPI.id MiniMax Speech 2.8 compatible): For EVERY dialogueLines item, set \`emotion\` strictly to one of the 17 canonical emotions [${CANONICAL_DIALOGUE_EMOTIONS.join(", ")}], set \`pauseBeforeMs\` (integer 0..5000) and \`pauseAfterMs\` (integer 0..5000) for conversational breath timing, and set \`interruptionMode\` to "none", "tight_turn" (quick banter reply), or "overlap_interrupt" (energetic cutoff/interruption such as Yuji cutting in). Shape natural TTS cadence using clean natural dialogue punctuation (commas, ellipses "...", em-dashes "—", exclamation/question marks) — NEVER write SSML tags or unsupported pitch/intonation markup.`,
     "PERSONALITY & ACTING CONTINUITY (OWNER-APPROVED FINAL): Keep every selected character's personality, speaking cadence, and physical acting tendencies unmistakably distinct and consistent across every scene, episode, genre, and language. Never flatten dialogue into interchangeable lines. Keep all official mascot bonds strictly platonic friendship/teamwork — NEVER add romance, couple framing, flirting, romantic jealousy, love confessions, or romantic subtext, and NEVER invent unapproved trauma, fears, or backstory.",
     localizationRules,
   ].join("\n");
@@ -275,7 +298,7 @@ export function buildCreativeStoryMessages(params: {
     sourcesText,
     revisionText,
     "",
-    "Return ONLY a JSON object with keys: title, synopsis, hook, storyOutline, conflict, plotTwist, climax, ending, researchSources[], newCharacters[], environments[], scenes[] (each with sceneNumber, title, durationSeconds 4..12, environmentName, promptVisual, cameraDirection, actingDirection{expression,posture,pacing}, dialogueLines[{id,speakerSlug,speakerName,text,startSec,endSec,emotion,faceSafeZone}], audioDirection{mood,bgmCue,sfxCues[],ambientCue,nativeAudioEnabled}, subtitleDirection{position,speakerStyled,notes}, continuityNotes, characterSlugs[], characterAssignments[{characterSlug,role,actingNotes,interactionNotes}], inputMode, storyboards[{panelOrder,shotType,framingNotes,actionDescription}]).",
+    "Return ONLY a JSON object with keys: title, synopsis, hook, storyOutline, conflict, plotTwist, climax, ending, researchSources[], newCharacters[], environments[], scenes[] (each with sceneNumber, title, durationSeconds 4..12, environmentName, promptVisual, cameraDirection, actingDirection{expression,posture,pacing}, dialogueLines[{id,speakerSlug,speakerName,text,startSec,endSec,emotion,pauseBeforeMs,pauseAfterMs,interruptionMode,faceSafeZone}], audioDirection{mood,bgmCue,sfxCues[],ambientCue,nativeAudioEnabled}, subtitleDirection{position,speakerStyled,notes}, continuityNotes, characterSlugs[], characterAssignments[{characterSlug,role,actingNotes,interactionNotes}], inputMode, storyboards[{panelOrder,shotType,framingNotes,actionDescription}]).",
   ]
     .filter(Boolean)
     .join("\n");
@@ -424,7 +447,10 @@ export function buildZeroCostDraftStoryTemplate(params: {
         text: primaryLine,
         startSec: 0.4,
         endSec: Math.round(firstEnd * 100) / 100,
-        emotion: primaryDraft.emotion,
+        emotion: normalizeDialogueEmotion(primaryDraft.emotion).canonicalEmotion,
+        pauseBeforeMs: 120,
+        pauseAfterMs: 160,
+        interruptionMode: "none",
         faceSafeZone: "bottom_safe",
       },
     ];
@@ -432,6 +458,10 @@ export function buildZeroCostDraftStoryTemplate(params: {
     if (partnerSlug && partnerName && partnerLine && partnerDraft) {
       const pStart = Math.min(dur - 1.2, Math.round((firstEnd + 0.25) * 100) / 100);
       const pEnd = Math.min(dur - 0.25, Math.max(pStart + 0.8, dur * 0.92));
+      const partnerInterruptMode: "tight_turn" | "overlap_interrupt" =
+        partnerSlug === "yuji" && leadSlug === "neoz"
+          ? "overlap_interrupt"
+          : "tight_turn";
       dialogueLines.push({
         id: `s${idx + 1}-l2`,
         speakerSlug: partnerSlug,
@@ -439,7 +469,10 @@ export function buildZeroCostDraftStoryTemplate(params: {
         text: partnerLine,
         startSec: pStart,
         endSec: Math.round(pEnd * 100) / 100,
-        emotion: partnerDraft.emotion,
+        emotion: normalizeDialogueEmotion(partnerDraft.emotion).canonicalEmotion,
+        pauseBeforeMs: partnerInterruptMode === "overlap_interrupt" ? 0 : 80,
+        pauseAfterMs: 180,
+        interruptionMode: partnerInterruptMode,
         faceSafeZone: "bottom_safe",
       });
     }

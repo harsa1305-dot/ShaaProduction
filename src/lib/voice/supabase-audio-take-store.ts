@@ -14,7 +14,11 @@ import {
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
 import type { AssemblyAudioPathPayload } from "@/lib/worker/types";
 import type { AudioTakeRecord, AudioTakeStore } from "./audio-take-service";
-import { mapExpressiveCueToProviderAndMix } from "./expressive-cues";
+import {
+  clampExpressiveSpeed,
+  getCharacterBaselineSpeed,
+  mapExpressiveCueToProviderAndMix,
+} from "./expressive-cues";
 import { toBcp47SpokenLanguage, toShortLanguageCode } from "./localization";
 import { isVerifiedIndonesianVoiceId } from "./presets";
 
@@ -487,6 +491,10 @@ export interface ResolvedApprovedProductionVoice {
   voiceId: KiosApiIdIndonesianVoiceId;
   modelId: KiosApiIdTtsModelId;
   approvedAt: string | null;
+  /** Owner-approved speed stored in `voice_profiles.personality_profile.approvedSpeed` (null if not set). */
+  approvedSpeed: number | null;
+  /** Effective baseline speed (`approvedSpeed` if present, otherwise canonical mascot baseline). */
+  baselineSpeed: number;
 }
 
 /**
@@ -603,7 +611,7 @@ export async function resolveApprovedVoiceForProductionSynthesis(
     const { data: profileRow } = await admin
       .from("voice_profiles")
       .select(
-        "id, version, provider, model_id, provider_voice_id, is_locked, approved_status, approved_at"
+        "id, version, provider, model_id, provider_voice_id, is_locked, approved_status, approved_at, personality_profile"
       )
       .eq("user_id", params.ownerId)
       .eq("character_id", String(mascotRow.id))
@@ -644,6 +652,21 @@ export async function resolveApprovedVoiceForProductionSynthesis(
       });
     }
 
+    const rawPersonality =
+      profileRow.personality_profile &&
+      typeof profileRow.personality_profile === "object"
+        ? (profileRow.personality_profile as Record<string, unknown>)
+        : null;
+    const rawApprovedSpeed =
+      rawPersonality && typeof rawPersonality.approvedSpeed === "number"
+        ? rawPersonality.approvedSpeed
+        : null;
+    const approvedSpeed =
+      rawApprovedSpeed !== null && Number.isFinite(rawApprovedSpeed) && rawApprovedSpeed > 0
+        ? clampExpressiveSpeed(rawApprovedSpeed)
+        : null;
+    const baselineSpeed = getCharacterBaselineSpeed(normalizedSlug, approvedSpeed);
+
     return {
       speakerSlug: normalizedSlug,
       speakerName: String(mascotRow.name ?? normalizedSlug),
@@ -653,6 +676,8 @@ export async function resolveApprovedVoiceForProductionSynthesis(
       voiceId: lockedVoiceId,
       modelId: params.requestedModelId ?? asTtsModelId(profileRow.model_id),
       approvedAt: typeof profileRow.approved_at === "string" ? profileRow.approved_at : null,
+      approvedSpeed,
+      baselineSpeed,
     };
   }
 
@@ -738,6 +763,8 @@ export async function resolveApprovedVoiceForProductionSynthesis(
     voiceId: npcVoiceId,
     modelId: params.requestedModelId ?? asTtsModelId(matchedNpc.model_id),
     approvedAt: null,
+    approvedSpeed: null,
+    baselineSpeed: 1.0,
   };
 }
 

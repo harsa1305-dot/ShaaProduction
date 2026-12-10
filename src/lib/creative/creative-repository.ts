@@ -2135,6 +2135,11 @@ export async function loadCreativeReviewSnapshot(
         language: selectedProject.dialogueLanguage,
         startSec: d.startSec,
         endSec: d.endSec,
+        emotion: d.emotion,
+        pauseBeforeMs: d.pauseBeforeMs,
+        pauseAfterMs: d.pauseAfterMs,
+        interruptionMode: d.interruptionMode,
+        faceSafeZone: d.faceSafeZone,
       })),
       audioDirection: {
         mood: String(s.audioDirection.mood ?? "cinematic"),

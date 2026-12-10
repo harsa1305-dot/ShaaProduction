@@ -11,11 +11,108 @@ import type { KiosApiIdIndonesianVoiceId } from "@/lib/providers/voice-presets";
 export const KIOSAPI_ID_SPEED_MIN = 0.25 as const;
 export const KIOSAPI_ID_SPEED_MAX = 4.0 as const;
 
+/** Bounded natural expressive speech speed range for baseline + scene emotion delta. */
+export const EXPRESSIVE_SPEED_MIN = 0.75 as const;
+export const EXPRESSIVE_SPEED_MAX = 1.35 as const;
+
+/**
+ * Standardized 17 canonical dialogue emotions shared across DeepSeek story direction,
+ * Voice Identity Bible, Production TTS, and FFmpeg mixing.
+ */
+export const CANONICAL_DIALOGUE_EMOTIONS = [
+  "neutral",
+  "calm",
+  "warm",
+  "cold",
+  "irritated",
+  "sharp",
+  "focused",
+  "serious",
+  "energetic",
+  "playful",
+  "mischievous",
+  "excited",
+  "whisper",
+  "urgent",
+  "tense",
+  "angry",
+  "sad",
+] as const;
+
+export type CanonicalDialogueEmotion = (typeof CANONICAL_DIALOGUE_EMOTIONS)[number];
+
+const CANONICAL_EMOTION_SET = new Set<string>(CANONICAL_DIALOGUE_EMOTIONS);
+
+/**
+ * Indonesian (and common bilingual) emotion aliases mapped deterministically
+ * to the 17 canonical emotions. Unknown emotions NEVER silently become neutral
+ * without a recorded normalization warning.
+ */
+export const INDONESIAN_EMOTION_ALIASES: Readonly<Record<string, CanonicalDialogueEmotion>> = {
+  netral: "neutral",
+  datar: "cold",
+  tenang: "calm",
+  santai: "calm",
+  hangat: "warm",
+  lembut: "warm",
+  ramah: "warm",
+  dingin: "cold",
+  kesal: "irritated",
+  judes: "irritated",
+  ketus: "sharp",
+  tajam: "sharp",
+  fokus: "focused",
+  serius: "serious",
+  wibawa: "serious",
+  energik: "energetic",
+  semangat: "energetic",
+  ceria: "playful",
+  usil: "mischievous",
+  jahil: "mischievous",
+  antusias: "excited",
+  bersemangat: "excited",
+  berbisik: "whisper",
+  bisik: "whisper",
+  pelan: "whisper",
+  mendesak: "urgent",
+  darurat: "urgent",
+  tegang: "tense",
+  cemas: "tense",
+  marah: "angry",
+  murka: "angry",
+  sedih: "sad",
+  murung: "sad",
+};
+
+/**
+ * Canonical default baseline speaking speeds per official mascot (before owner
+ * approves a custom `approvedSpeed` into `voice_profiles.personality_profile`).
+ */
+export const MASCOT_BASELINE_SPEEDS: Readonly<Record<MascotSlug, number>> = {
+  neoz: 0.94,
+  vara: 0.98,
+  yuji: 1.07,
+};
+
 export type InterruptionMode = "none" | "tight_turn" | "overlap_interrupt";
+
+export interface NormalizedDialogueEmotionResult {
+  rawEmotion: string | null;
+  canonicalEmotion: CanonicalDialogueEmotion;
+  wasAliased: boolean;
+  wasUnknownFallback: boolean;
+  matchedAlias: string | null;
+  warning: string | null;
+}
 
 export interface ExpressiveDialogueCueConfig {
   emotion?: string | null;
+  /** Optional explicit OpenAPI speed override (clamped to verified Kiosapi.id 0.25–4.0 range). */
   speed?: number | null;
+  /** Optional mascot slug used to apply canonical mascot baseline speed when `baselineSpeed` is omitted. */
+  characterSlug?: MascotSlug | string | null;
+  /** Optional owner-approved baseline speed from `voice_profiles.personality_profile.approvedSpeed`. */
+  baselineSpeed?: number | null;
   pauseBeforeMs?: number | null;
   pauseAfterMs?: number | null;
   interruptionMode?: InterruptionMode | null;
@@ -28,36 +125,125 @@ export interface MappedExpressiveCueResult {
   };
   /** Local FFmpeg / Timeline mixing controls (never sent as invented API params). */
   postProcessMix: {
-    emotion: string;
+    emotion: CanonicalDialogueEmotion;
+    rawEmotion: string | null;
+    baselineSpeed: number;
+    emotionSpeedDelta: number;
+    speedSource: "explicit_override" | "baseline_plus_emotion";
     pauseBeforeMs: number;
     pauseAfterMs: number;
     interruptionMode: InterruptionMode;
     gainDb: number;
     overlapLeadMs: number;
+    volumeControlEngine: "ffmpeg";
+    pitchControlSupported: false;
+    intonationControlSupported: false;
   };
+  emotionNormalization: NormalizedDialogueEmotionResult;
+  warning: string | null;
   apiLimitationNote: string;
 }
 
-const EMOTION_TEMPO_NUDGE: Record<string, { speed: number; gainDb: number }> = {
-  neutral: { speed: 1.0, gainDb: 0 },
-  calm: { speed: 0.94, gainDb: -0.5 },
-  warm: { speed: 0.96, gainDb: 0 },
-  cold: { speed: 0.92, gainDb: -0.5 },
-  irritated: { speed: 1.04, gainDb: 0.5 },
-  sharp: { speed: 1.05, gainDb: 0.5 },
-  energetic: { speed: 1.12, gainDb: 1.0 },
-  playful: { speed: 1.08, gainDb: 0.5 },
-  mischievous: { speed: 1.1, gainDb: 0.5 },
-  excited: { speed: 1.15, gainDb: 1.0 },
-  whisper: { speed: 0.88, gainDb: -3.5 },
-  urgent: { speed: 1.18, gainDb: 1.5 },
-  serious: { speed: 0.95, gainDb: 0 },
+export const EMOTION_EXPRESSIVE_PROFILES: Readonly<
+  Record<CanonicalDialogueEmotion, { speedDelta: number; gainDb: number }>
+> = {
+  neutral: { speedDelta: 0.0, gainDb: 0 },
+  calm: { speedDelta: -0.06, gainDb: -0.5 },
+  warm: { speedDelta: -0.04, gainDb: 0 },
+  cold: { speedDelta: -0.08, gainDb: -0.5 },
+  irritated: { speedDelta: 0.04, gainDb: 0.5 },
+  sharp: { speedDelta: 0.05, gainDb: 0.5 },
+  focused: { speedDelta: -0.02, gainDb: 0 },
+  serious: { speedDelta: -0.05, gainDb: 0 },
+  energetic: { speedDelta: 0.12, gainDb: 1.0 },
+  playful: { speedDelta: 0.08, gainDb: 0.5 },
+  mischievous: { speedDelta: 0.1, gainDb: 0.5 },
+  excited: { speedDelta: 0.15, gainDb: 1.0 },
+  whisper: { speedDelta: -0.12, gainDb: -3.5 },
+  urgent: { speedDelta: 0.18, gainDb: 1.5 },
+  tense: { speedDelta: 0.06, gainDb: 0.5 },
+  angry: { speedDelta: 0.1, gainDb: 1.5 },
+  sad: { speedDelta: -0.1, gainDb: -1.5 },
 };
 
 export function clampKiosApiIdSpeed(speed: number): number {
   if (!Number.isFinite(speed)) return 1.0;
   const clamped = Math.max(KIOSAPI_ID_SPEED_MIN, Math.min(KIOSAPI_ID_SPEED_MAX, speed));
   return Math.round(clamped * 100) / 100;
+}
+
+export function clampExpressiveSpeed(speed: number): number {
+  if (!Number.isFinite(speed)) return 1.0;
+  const clamped = Math.max(EXPRESSIVE_SPEED_MIN, Math.min(EXPRESSIVE_SPEED_MAX, speed));
+  return Math.round(clamped * 100) / 100;
+}
+
+export function getCharacterBaselineSpeed(
+  characterSlug?: string | null,
+  approvedSpeed?: number | null
+): number {
+  if (typeof approvedSpeed === "number" && Number.isFinite(approvedSpeed) && approvedSpeed > 0) {
+    return clampExpressiveSpeed(approvedSpeed);
+  }
+  const normalized = (characterSlug ?? "").trim().toLowerCase();
+  if (normalized === "neoz" || normalized === "vara" || normalized === "yuji") {
+    return MASCOT_BASELINE_SPEEDS[normalized];
+  }
+  return 1.0;
+}
+
+/**
+ * Normalizes Indonesian or English dialogue emotions to the 17 canonical values.
+ * NEVER silently converts unknown emotions to `neutral`: unknown values ALWAYS emit
+ * `wasUnknownFallback: true` and an explicit `warning` string.
+ */
+export function normalizeDialogueEmotion(
+  rawEmotion: string | null | undefined
+): NormalizedDialogueEmotionResult {
+  const trimmed = typeof rawEmotion === "string" ? rawEmotion.trim() : "";
+  if (!trimmed) {
+    return {
+      rawEmotion: null,
+      canonicalEmotion: "neutral",
+      wasAliased: false,
+      wasUnknownFallback: false,
+      matchedAlias: null,
+      warning: null,
+    };
+  }
+
+  const normalizedKey = trimmed.toLowerCase().replace(/[\s-]+/g, "_");
+  if (CANONICAL_EMOTION_SET.has(normalizedKey)) {
+    return {
+      rawEmotion: trimmed,
+      canonicalEmotion: normalizedKey as CanonicalDialogueEmotion,
+      wasAliased: false,
+      wasUnknownFallback: false,
+      matchedAlias: null,
+      warning: null,
+    };
+  }
+
+  const aliased = INDONESIAN_EMOTION_ALIASES[normalizedKey];
+  if (aliased) {
+    return {
+      rawEmotion: trimmed,
+      canonicalEmotion: aliased,
+      wasAliased: true,
+      wasUnknownFallback: false,
+      matchedAlias: normalizedKey,
+      warning: null,
+    };
+  }
+
+  return {
+    rawEmotion: trimmed,
+    canonicalEmotion: "neutral",
+    wasAliased: false,
+    wasUnknownFallback: true,
+    matchedAlias: null,
+    warning: `Emosi tidak dikenal "${trimmed}" tidak termasuk dalam 17 emosi kanonik atau alias Bahasa Indonesia; dinormalisasi secara eksplisit ke "neutral" (delta kecepatan 0.00).`,
+  };
 }
 
 export function normalizeInterruptionMode(
@@ -69,19 +255,32 @@ export function normalizeInterruptionMode(
 
 /**
  * Safely maps internal expressive dialogue cue controls to ONLY OpenAPI-verified
- * Kiosapi.id fields (`speed` in [0.25, 4.0]) plus local timeline/FFmpeg mixing metadata.
- * Never invents unsupported Kiosapi.id fields (`emotion`, `pitch`, SSML tags).
+ * Kiosapi.id fields (`speed`) plus local timeline/FFmpeg mixing metadata.
+ * - Combines mascot baseline speed (`approvedSpeed` or canonical mascot baseline) with
+ *   bounded scene emotion delta clamped strictly to `0.75–1.35`.
+ * - Preserves explicit OpenAPI speed override clamping (`0.25–4.0`) when `cue.speed` is supplied.
+ * - NEVER invents unsupported Kiosapi.id fields (`emotion`, `pitch`, `intonation`, `language_boost`, or SSML).
+ * - Volume is handled solely by FFmpeg; pitch and intonation are explicitly marked unsupported by API.
  */
 export function mapExpressiveCueToProviderAndMix(
   cue: ExpressiveDialogueCueConfig
 ): MappedExpressiveCueResult {
-  const emotionKey = (cue.emotion ?? "neutral").trim().toLowerCase() || "neutral";
-  const profile = EMOTION_TEMPO_NUDGE[emotionKey] ?? EMOTION_TEMPO_NUDGE.neutral!;
+  const emotionNormalization = normalizeDialogueEmotion(cue.emotion);
+  const profile = EMOTION_EXPRESSIVE_PROFILES[emotionNormalization.canonicalEmotion];
 
-  const speed =
-    typeof cue.speed === "number" && Number.isFinite(cue.speed)
-      ? clampKiosApiIdSpeed(cue.speed)
-      : clampKiosApiIdSpeed(profile.speed);
+  const hasBaselineContext =
+    (typeof cue.baselineSpeed === "number" &&
+      Number.isFinite(cue.baselineSpeed) &&
+      cue.baselineSpeed > 0) ||
+    Boolean(cue.characterSlug && cue.characterSlug.trim().length > 0);
+  const baselineSpeed = hasBaselineContext
+    ? getCharacterBaselineSpeed(cue.characterSlug, cue.baselineSpeed)
+    : 1.0;
+
+  const hasExplicitSpeed = typeof cue.speed === "number" && Number.isFinite(cue.speed);
+  const speed = hasExplicitSpeed
+    ? clampKiosApiIdSpeed(cue.speed as number)
+    : clampExpressiveSpeed(baselineSpeed + profile.speedDelta);
 
   const interruptionMode = normalizeInterruptionMode(cue.interruptionMode);
   const pauseBeforeMs =
@@ -101,15 +300,24 @@ export function mapExpressiveCueToProviderAndMix(
   return {
     providerPayload: { speed },
     postProcessMix: {
-      emotion: emotionKey,
+      emotion: emotionNormalization.canonicalEmotion,
+      rawEmotion: emotionNormalization.rawEmotion,
+      baselineSpeed,
+      emotionSpeedDelta: profile.speedDelta,
+      speedSource: hasExplicitSpeed ? "explicit_override" : "baseline_plus_emotion",
       pauseBeforeMs,
       pauseAfterMs,
       interruptionMode,
       gainDb: profile.gainDb,
       overlapLeadMs,
+      volumeControlEngine: "ffmpeg",
+      pitchControlSupported: false,
+      intonationControlSupported: false,
     },
+    emotionNormalization,
+    warning: emotionNormalization.warning,
     apiLimitationNote:
-      "Kiosapi.id POST /v1/audio/speech accepts speed (0.25-4.0) only; pause, interruption overlap, and gain are applied deterministically in the studio timeline and FFmpeg mixer.",
+      "Kiosapi.id POST /v1/audio/speech hanya mendukung parameter speed (tidak mendukung emotion, pitch, intonation, language_boost, atau SSML). Delta emosi + baseline maskot di-clamp ke 0.75–1.35; volume, jeda, dan overlap ditangani deterministik oleh timeline & FFmpeg.",
   };
 }
 
@@ -405,19 +613,146 @@ export function assertVoiceBudgetCap(estimate: VoiceBatchCapEstimateResult): voi
   }
 }
 
+export type LanguageAuditionState =
+  | "approved_real_audition"
+  | "real_audition_completed_pending_lock"
+  | "audition_required"
+  | "unverified";
+
+export interface AuditionLanguageEvidenceInput {
+  characterSlug: string;
+  voiceId: string;
+  language: "id" | "en";
+  provider: string;
+  isMockPreview: boolean;
+  playbackCompletedAt: string | null;
+  listenedAt: string | null;
+}
+
+export interface MascotBilingualAuditionStatus {
+  characterSlug: MascotSlug | string;
+  voiceId: KiosApiIdIndonesianVoiceId | null;
+  sameVoiceAcrossLanguages: boolean;
+  idStatus: LanguageAuditionState;
+  enStatus: LanguageAuditionState;
+  idRealCompletedAuditionCount: number;
+  enRealCompletedAuditionCount: number;
+  mockPreviewAuditionCount: number;
+  testedLanguages: Array<"id-ID" | "en-US">;
+  pendingLanguages: Array<"id-ID" | "en-US">;
+  languageBoostSupported: false;
+  disclosure: string;
+}
+
+/**
+ * Computes honest per-language (`id-ID` & `en-US`) audition readiness strictly from
+ * completed, non-mock `kiosapi_id` auditions in `voice_auditions`.
+ * - Mock previews NEVER count as real language verification.
+ * - English is NEVER claimed as approved/supported prior to a real completed non-mock `en` audition
+ *   using the exact same Voice ID.
+ * - Never invents `language_boost`.
+ */
+export function computeMascotBilingualAuditionStatus(params: {
+  characterSlug: MascotSlug | string;
+  approvedVoiceId: KiosApiIdIndonesianVoiceId | null;
+  isLocked: boolean;
+  auditions: readonly AuditionLanguageEvidenceInput[];
+}): MascotBilingualAuditionStatus {
+  const normalizedSlug = params.characterSlug.trim().toLowerCase();
+  const charAuditions = params.auditions.filter(
+    (a) => a.characterSlug.trim().toLowerCase() === normalizedSlug
+  );
+
+  const mockPreviewAuditionCount = charAuditions.filter(
+    (a) => a.isMockPreview || a.provider !== "kiosapi_id"
+  ).length;
+
+  const realCompleted = charAuditions.filter((a) => {
+    if (a.isMockPreview || a.provider !== "kiosapi_id") return false;
+    if (!a.playbackCompletedAt || !a.listenedAt) return false;
+    if (params.isLocked && params.approvedVoiceId) {
+      return a.voiceId === params.approvedVoiceId;
+    }
+    return true;
+  });
+
+  const idRealCompletedAuditionCount = realCompleted.filter((a) => a.language === "id").length;
+  const enRealCompletedAuditionCount = realCompleted.filter((a) => a.language === "en").length;
+
+  const hasLockedVoice = Boolean(params.isLocked && params.approvedVoiceId);
+  const idStatus: LanguageAuditionState = hasLockedVoice
+    ? idRealCompletedAuditionCount > 0
+      ? "approved_real_audition"
+      : "audition_required"
+    : idRealCompletedAuditionCount > 0
+      ? "real_audition_completed_pending_lock"
+      : "unverified";
+
+  const enStatus: LanguageAuditionState = hasLockedVoice
+    ? enRealCompletedAuditionCount > 0
+      ? "approved_real_audition"
+      : "audition_required"
+    : enRealCompletedAuditionCount > 0
+      ? "real_audition_completed_pending_lock"
+      : "unverified";
+
+  const testedLanguages: Array<"id-ID" | "en-US"> = [];
+  const pendingLanguages: Array<"id-ID" | "en-US"> = [];
+
+  if (idRealCompletedAuditionCount > 0) {
+    testedLanguages.push("id-ID");
+  } else {
+    pendingLanguages.push("id-ID");
+  }
+  if (enRealCompletedAuditionCount > 0) {
+    testedLanguages.push("en-US");
+  } else {
+    pendingLanguages.push("en-US");
+  }
+
+  let disclosure: string;
+  if (!hasLockedVoice) {
+    disclosure =
+      "Belum ada Voice ID terkunci untuk karakter ini. Audisi nyata (bukan mock) pada id-ID dan en-US diperlukan sebelum persetujuan owner. Parameter language_boost tidak tersedia di KiosAPI.id.";
+  } else if (enRealCompletedAuditionCount > 0 && idRealCompletedAuditionCount > 0) {
+    disclosure = `Voice ID ${params.approvedVoiceId} dipertahankan konsisten untuk id-ID dan en-US dan keduanya telah melalui audisi KiosAPI.id non-mock yang selesai diputar. Parameter language_boost tidak digunakan.`;
+  } else if (idRealCompletedAuditionCount > 0) {
+    disclosure = `Voice ID ${params.approvedVoiceId} telah diaudisi & dikunci untuk id-ID. Pergantian ke en-US mempertahankan Voice ID yang sama tanpa substitusi, namun pelafalan en-US masih memerlukan audisi nyata non-mock (parameter language_boost tidak tersedia).`;
+  } else {
+    disclosure = `Voice ID ${params.approvedVoiceId} dikunci, namun bukti audisi nyata per bahasa belum lengkap; selesaikan audisi nyata pada bahasa yang tertunda.`;
+  }
+
+  return {
+    characterSlug: normalizedSlug,
+    voiceId: hasLockedVoice ? params.approvedVoiceId : null,
+    sameVoiceAcrossLanguages: hasLockedVoice,
+    idStatus,
+    enStatus,
+    idRealCompletedAuditionCount,
+    enRealCompletedAuditionCount,
+    mockPreviewAuditionCount,
+    testedLanguages,
+    pendingLanguages,
+    languageBoostSupported: false,
+    disclosure,
+  };
+}
+
 export interface BilingualVoiceConsistencyCheck {
   characterSlug: MascotSlug | string;
   voiceId: KiosApiIdIndonesianVoiceId | null;
   idSupported: boolean;
-  enSupported: "audition_required" | "unverified";
+  enSupported: "approved" | "audition_required" | "unverified";
   sameVoiceAcrossLanguages: boolean;
   silentlySubstituted: false;
+  languageBoostSupported: false;
   disclosure: string;
 }
 
 /**
  * Validates bilingual voice consistency for `id-ID` and `en-US` without
- * silently substituting another character's voice or claiming unverified EN quality.
+ * silently substituting another character's voice, claiming unverified EN quality,
+ * or inventing `language_boost`.
  */
 export function checkBilingualVoiceConsistency(params: {
   characterSlug: MascotSlug | string;
@@ -425,17 +760,24 @@ export function checkBilingualVoiceConsistency(params: {
   hasEnglishAuditionApproved?: boolean;
 }): BilingualVoiceConsistencyCheck {
   const hasVoice = Boolean(params.voiceId);
+  const enSupported: BilingualVoiceConsistencyCheck["enSupported"] = !hasVoice
+    ? "unverified"
+    : params.hasEnglishAuditionApproved === true
+      ? "approved"
+      : "audition_required";
+
   return {
     characterSlug: params.characterSlug,
     voiceId: params.voiceId,
     idSupported: hasVoice,
-    enSupported: hasVoice ? "audition_required" : "unverified",
+    enSupported,
     sameVoiceAcrossLanguages: hasVoice,
     silentlySubstituted: false,
+    languageBoostSupported: false,
     disclosure: !hasVoice
       ? "Belum ada Voice ID yang disetujui owner. Tidak ada auto-select atau substitusi suara."
-      : params.hasEnglishAuditionApproved
-        ? `Voice ID ${params.voiceId} tetap dipertahankan konsisten untuk id-ID dan en-US sesuai audisi bilingual yang disetujui owner.`
-        : `Voice ID ${params.voiceId} adalah preset native Bahasa Indonesia Kiosapi.id; pergantian ke en-US mempertahankan Voice ID yang sama tanpa substitusi, namun pelafalan en-US tetap perlu diaudisi owner sebelum produksi final.`,
+      : enSupported === "approved"
+        ? `Voice ID ${params.voiceId} tetap dipertahankan konsisten untuk id-ID dan en-US berdasarkan audisi nyata non-mock yang disetujui owner (tanpa language_boost).`
+        : `Voice ID ${params.voiceId} adalah preset native Bahasa Indonesia Kiosapi.id; pergantian ke en-US mempertahankan Voice ID yang sama tanpa substitusi, namun pelafalan en-US tetap perlu diaudisi nyata oleh owner sebelum produksi final (language_boost tidak tersedia).`,
   };
 }

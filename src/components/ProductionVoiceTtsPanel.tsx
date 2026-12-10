@@ -17,10 +17,13 @@ import {
   XCircle,
 } from "lucide-react";
 import type { UiLanguage } from "@/lib/i18n/types";
+import type { MascotSlug } from "@/lib/mascots/official-mascots";
 import type {
   ProductionAudioAssetTakeSummary,
   ProductionRoomSnapshot,
 } from "@/lib/production/types";
+import { getCharacterBaselineSpeed } from "@/lib/voice/expressive-cues";
+import { MASCOT_VOICE_CANDIDATE_PLANS } from "@/lib/voice/presets";
 import {
   buildInitialProductionVoiceCueStates,
   estimateProductionVoiceBatch,
@@ -480,6 +483,151 @@ export function ProductionVoiceTtsPanel({
         </div>
       )}
 
+      {/* Preset Conflict Warning (Mascot↔Mascot or Retroactive Mascot↔NPC) */}
+      {(snapshot.voicePresetConflicts?.length ?? 0) > 0 && (
+        <div className="rounded-xl bg-rose-500/15 border border-rose-500/45 px-4 py-3 text-xs text-rose-200 space-y-1">
+          <p className="font-bold flex items-center gap-1.5 text-rose-100">
+            <AlertTriangle className="h-4 w-4 text-rose-300 shrink-0" />
+            {isId
+              ? "Konflik Preset Suara Terdeteksi (Maskot / NPC)"
+              : "Voice Preset Conflict Detected (Mascot / NPC)"}
+          </p>
+          <ul className="list-disc pl-5 text-[11px] space-y-0.5">
+            {snapshot.voicePresetConflicts!.map((c, idx) => (
+              <li key={`${c.kind}-${c.voiceId}-${idx}`}>{c.message}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {/* Voice Identity Bible & Immutable Version History Strip */}
+      {snapshot.characters.some((c) => c.isOfficialMascot) && (
+        <div className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-[11px] font-bold uppercase tracking-wider text-[#F59E0B]">
+              {isId
+                ? "Identitas Suara Maskot, Baseline Speed, Bilingual & Riwayat Versi"
+                : "Mascot Voice Identity, Baseline Speed, Bilingual & Version History"}
+            </p>
+            <span className="text-[10px] font-mono text-gray-400">
+              {isId
+                ? "Konflik preset: "
+                : "Preset conflicts: "}
+              <strong
+                className={
+                  (snapshot.voicePresetConflicts?.length ?? 0) === 0
+                    ? "text-emerald-300"
+                    : "text-rose-300"
+                }
+              >
+                {snapshot.voicePresetConflicts?.length ?? 0}
+              </strong>
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-[11px]">
+            {snapshot.characters
+              .filter((c) => c.isOfficialMascot)
+              .map((char) => {
+                const slug = (char.officialMascotSlug ?? char.slug) as MascotSlug;
+                const plan =
+                  slug === "neoz" || slug === "vara" || slug === "yuji"
+                    ? MASCOT_VOICE_CANDIDATE_PLANS[slug]
+                    : null;
+                const effectiveSpeed = getCharacterBaselineSpeed(
+                  slug,
+                  char.approvedSpeed ?? char.baselineSpeed ?? null
+                );
+                const history = char.voiceVersionHistory ?? [];
+                const bi = char.bilingualStatus;
+
+                return (
+                  <div
+                    key={char.slug}
+                    className="rounded-xl bg-[#17181F] border border-white/8 p-3 space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-white">
+                        {char.name}{" "}
+                        {plan && (
+                          <span className="text-[10px] font-mono text-[#F59E0B]">
+                            ({plan.personalityCanon})
+                          </span>
+                        )}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[9px] font-bold border ${
+                          char.voiceApproved && char.providerVoiceId
+                            ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+                            : "bg-amber-500/15 text-amber-300 border-amber-500/35"
+                        }`}
+                      >
+                        {char.voiceApproved && char.providerVoiceId
+                          ? `v${char.voiceVersion ?? 1} · LOCKED`
+                          : isId
+                            ? "BELUM DIKUNCI"
+                            : "UNLOCKED"}
+                      </span>
+                    </div>
+                    <p className="font-mono text-[10px] text-gray-300 truncate">
+                      {char.providerVoiceId ??
+                        (plan
+                          ? `${isId ? "Kandidat:" : "Candidates:"} ${plan.primaryAuditionCandidates.join(" / ")}`
+                          : "—")}
+                    </p>
+                    <p className="font-mono text-[10px] text-gray-400">
+                      Speed: <strong className="text-white">{effectiveSpeed.toFixed(2)}x</strong>
+                      {char.approvedSpeed ? " (approved)" : " (default)"} ·{" "}
+                      ID:{" "}
+                      <strong
+                        className={
+                          bi?.idStatus === "approved_real_audition"
+                            ? "text-emerald-300"
+                            : "text-amber-300"
+                        }
+                      >
+                        {bi?.idStatus === "approved_real_audition"
+                          ? isId
+                            ? "Teruji"
+                            : "Audited"
+                          : isId
+                            ? "Perlu Audisi"
+                            : "Pending"}
+                      </strong>{" "}
+                      · EN:{" "}
+                      <strong
+                        className={
+                          bi?.enStatus === "approved_real_audition"
+                            ? "text-emerald-300"
+                            : "text-amber-300"
+                        }
+                      >
+                        {bi?.enStatus === "approved_real_audition"
+                          ? isId
+                            ? "Teruji"
+                            : "Audited"
+                          : isId
+                            ? "Perlu Audisi"
+                            : "Pending"}
+                      </strong>
+                    </p>
+                    <p className="font-mono text-[10px] text-gray-500 truncate">
+                      {isId ? "Riwayat versi:" : "Version history:"}{" "}
+                      {history.length > 0
+                        ? history
+                            .slice(0, 3)
+                            .map((h) => `v${h.version}(${h.voiceId ?? "draft"})`)
+                            .join(" → ")
+                        : isId
+                          ? "v1 draft (belum ada lock)"
+                          : "v1 draft (unlocked)"}
+                    </p>
+                  </div>
+                );
+              })}
+          </div>
+        </div>
+      )}
+
       {/* Cost Estimate & Budget Cap Summary Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
         <div className="rounded-xl bg-[#090A0F] border border-white/10 p-3.5 space-y-1">
@@ -733,12 +881,28 @@ export function ProductionVoiceTtsPanel({
                             <p className="text-[10px] font-mono text-gray-400">
                               {cue.language.toUpperCase()} · {cue.charCount}{" "}
                               {isId ? "karakter" : "chars"} · t={cue.startOffsetSeconds}s
-                              {cue.emotion ? ` · emotion: ${cue.emotion}` : ""} ·{" "}
+                              {cue.canonicalEmotion
+                                ? ` · emotion: ${cue.canonicalEmotion}`
+                                : cue.emotion
+                                  ? ` · emotion: ${cue.emotion}`
+                                  : ""}
+                              {cue.resolvedSpeed !== undefined
+                                ? ` · speed: ${cue.resolvedSpeed.toFixed(2)}x`
+                                : ""}
+                              {cue.interruptionMode && cue.interruptionMode !== "none"
+                                ? ` · ${cue.interruptionMode}`
+                                : ""} ·{" "}
                               {isId ? "Est:" : "Est:"}{" "}
                               <strong className="text-[#FBBF24]">
                                 {formatIdr(cue.estimatedCostIdr)}
                               </strong>
                             </p>
+
+                            {cue.emotionNormalizationWarning && (
+                              <p className="text-[10px] text-amber-300/90">
+                                ⚠ {cue.emotionNormalizationWarning}
+                              </p>
+                            )}
 
                             {/* Persisted audio_assets & Append-Only Versioning Metadata */}
                             {cue.audioAssetId && cue.storagePath && (
