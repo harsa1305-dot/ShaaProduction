@@ -93,7 +93,14 @@ async function loadActiveAudioPathsForRun(
       raw.metadata && typeof raw.metadata === "object"
         ? (raw.metadata as Record<string, unknown>)
         : {};
-    if (meta.isActiveTake === false || meta.muted === true) continue;
+    if (
+      meta.isActiveTake === false ||
+      meta.muted === true ||
+      meta.isMockPreview === true ||
+      meta.provider === "mock_preview"
+    ) {
+      continue;
+    }
 
     const storagePath = typeof raw.storage_path === "string" ? raw.storage_path.trim() : "";
     if (!storagePath) continue;

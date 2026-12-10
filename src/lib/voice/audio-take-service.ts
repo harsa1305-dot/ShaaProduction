@@ -33,6 +33,7 @@ export interface AudioTakeRecord {
   dialogueLineId: string;
   characterSlug: string;
   voiceProfileId: string | null;
+  voiceProfileVersion?: number | null;
   voiceId: KiosApiIdIndonesianVoiceId;
   modelId: KiosApiIdTtsModelId;
   language: "id" | "en";
@@ -48,9 +49,18 @@ export interface AudioTakeRecord {
   durationSeconds: number;
   durationMs: number;
   sampleRateHz: number | null;
+  /** Timeline start offset in seconds & fine offset in ms (consumed directly by FFmpeg Worker). */
+  startOffsetSeconds?: number;
+  offsetMs?: number;
+  /** Linear volume multiplier in [0, 2] mapped from expressive gainDb (consumed by FFmpeg Worker). */
+  volumeGain?: number;
   isMockPreview: boolean;
   estimatedCostIdr: number;
   actualCostIdr: number;
+  /** Remaining Kiosapi.id Rupiah balance parsed from `X-Kiosapi-Balance-IDR` header (null if omitted). */
+  remainingBalanceIdr?: number | null;
+  /** True ONLY when exact billed cost came from `X-Kiosapi-Cost-IDR` response header. */
+  costHeaderVerified?: boolean;
   expressive: MappedExpressiveCueResult;
   lipSync: ExtractedAudioVisemeResult;
   createdAt: string;
@@ -174,12 +184,18 @@ export interface SynthesizeAudioTakeInput {
   dialogueLineId: string;
   characterSlug: string;
   voiceProfileId?: string | null;
+  voiceProfileVersion?: number | null;
   voiceId: string;
   modelId?: KiosApiIdTtsModelId;
   language?: "id" | "en" | SpokenLanguageCode;
   text: string;
   expressive?: ExpressiveDialogueCueConfig;
-  responseFormat?: "wav" | "mp3";
+  /** Timeline anchor in seconds for FFmpeg multi-track assembly (default: 0). */
+  startOffsetSeconds?: number;
+  /** Optional explicit fine offset in ms; defaults to expressive pause/overlap delta. */
+  offsetMs?: number;
+  /** Defaults to `"mp3"` matching Kiosapi.id MiniMax Speech 2.8 gateway output. */
+  responseFormat?: "mp3" | "wav";
   executionMode?: "mock_preview" | "live_paid";
   /** Explicit regenerate creates append-only takeVersion N+1 without overwriting prior takes. */
   regenerate?: boolean;
@@ -192,16 +208,27 @@ export interface SynthesizeAudioTakeResult {
   deduplicated: boolean;
   take: AudioTakeRecord;
   billedCostIdr: number;
+  remainingBalanceIdr: number | null;
+  costHeaderVerified: boolean;
   billingRecorded: boolean;
 }
 
+export function gainDbToLinearVolume(gainDb: number): number {
+  if (!Number.isFinite(gainDb)) return 1;
+  const linear = 10 ** (gainDb / 20);
+  const clamped = Math.max(0, Math.min(2, linear));
+  return Math.round(clamped * 1000) / 1000;
+}
+
 /**
- * Append-only, idempotent dialogue audio synthesis service (Phase 5 WS 5.4–5.8).
- * - Enforces `PAID_VOICE_GENERATION_ENABLED` hard gate before any live TTS call.
- * - Enforces `maxCapIdr` budget cap before any paid synthesis.
+ * Append-only, idempotent dialogue audio synthesis service (Phase 5 WS 5.4–5.8 + P0 Production TTS).
+ * - Enforces `PAID_VOICE_GENERATION_ENABLED` hard gate fail-closed BEFORE any store lookup or TTS call.
+ * - Enforces `maxCapIdr` budget cap BEFORE any paid synthesis.
+ * - Defaults `responseFormat` to `"mp3"` (verified Kiosapi.id MiniMax Speech 2.8 output format).
+ * - Preserves `maxAttempts: 1` on paid `POST /v1/audio/speech` to prevent retry double-billing.
  * - Reuses existing completed takes on identical idempotency hash at Rp 0.
  * - Appends immutable `takeVersion = N + 1` on explicit re-take without deleting prior takes.
- * - Probes actual binary audio duration and extracts audio-derived visemes from final WAV bytes.
+ * - Validates binary MP3/WAV audio & measures exact duration before Storage upload / DB persistence.
  */
 export async function synthesizeOrReuseAudioTake(
   input: SynthesizeAudioTakeInput,
@@ -233,10 +260,33 @@ export async function synthesizeOrReuseAudioTake(
   const modelId: KiosApiIdTtsModelId = input.modelId ?? "minimax/speech-2.8-turbo";
   const shortLang = toShortLanguageCode(input.language ?? "id");
   const spokenLang = toBcp47SpokenLanguage(shortLang);
-  const responseFormat = input.responseFormat ?? "wav";
+  const responseFormat = input.responseFormat ?? "mp3";
   const executionMode = input.executionMode ?? "mock_preview";
   const expressive = mapExpressiveCueToProviderAndMix(input.expressive ?? {});
   const speed = expressive.providerPayload.speed;
+  const startOffsetSeconds =
+    typeof input.startOffsetSeconds === "number" && Number.isFinite(input.startOffsetSeconds)
+      ? Math.max(0, Math.round(input.startOffsetSeconds * 1000) / 1000)
+      : 0;
+  const offsetMs =
+    typeof input.offsetMs === "number" && Number.isFinite(input.offsetMs)
+      ? Math.round(input.offsetMs)
+      : Math.round(
+          expressive.postProcessMix.pauseBeforeMs - expressive.postProcessMix.overlapLeadMs
+        );
+  const volumeGain = gainDbToLinearVolume(expressive.postProcessMix.gainDb);
+
+  // Step 0: Fail-closed paid safety gate BEFORE any store lookup or external provider call
+  const liveAllowed = deps.allowLivePaidOverride ?? PAID_VOICE_GENERATION_ENABLED;
+  if (executionMode === "live_paid" && !liveAllowed) {
+    throw new ProviderError({
+      provider: "kiosapi_id",
+      code: "UNSUPPORTED_CAPABILITY",
+      retryable: false,
+      message:
+        "Paid voice generation is disabled (PAID_VOICE_GENERATION_ENABLED=false). Explicit owner budget authorization is required.",
+    });
+  }
 
   const baseIdempotencyHash = computeVoiceSynthesisIdempotencyKey({
     userId: input.userId,
@@ -257,27 +307,28 @@ export async function synthesizeOrReuseAudioTake(
       baseIdempotencyHash
     );
     if (existing) {
+      // Security boundary: mock preview takes must NEVER satisfy a live_paid production request
+      if (executionMode === "live_paid" && existing.isMockPreview) {
+        throw new ProviderError({
+          provider: "kiosapi_id",
+          code: "VALIDATION_ERROR",
+          retryable: false,
+          message:
+            "Security violation: mock preview audio cannot be reused as approved live production audio.",
+        });
+      }
       return {
         deduplicated: true,
         take: existing,
         billedCostIdr: 0,
+        remainingBalanceIdr: existing.remainingBalanceIdr ?? null,
+        costHeaderVerified: Boolean(existing.costHeaderVerified),
         billingRecorded: false,
       };
     }
   }
 
-  // Step 2: Enforce hard paid safety gate & budget cap BEFORE calling any external provider
-  const liveAllowed = deps.allowLivePaidOverride ?? PAID_VOICE_GENERATION_ENABLED;
-  if (executionMode === "live_paid" && !liveAllowed) {
-    throw new ProviderError({
-      provider: "kiosapi_id",
-      code: "UNSUPPORTED_CAPABILITY",
-      retryable: false,
-      message:
-        "Paid voice generation is disabled (PAID_VOICE_GENERATION_ENABLED=false). Explicit owner budget authorization is required.",
-    });
-  }
-
+  // Step 2: Enforce hard IDR spending cap BEFORE calling Kiosapi.id
   const batchEstimate = estimateVoiceBatchWithCapIdr({
     items: [
       {
@@ -312,6 +363,8 @@ export async function synthesizeOrReuseAudioTake(
   let audioBytes: Uint8Array;
   let contentType: string;
   let actualCostIdr = 0;
+  let remainingBalanceIdr: number | null = null;
+  let costHeaderVerified = false;
   let isMockPreview = true;
 
   if (executionMode === "live_paid") {
@@ -331,11 +384,25 @@ export async function synthesizeOrReuseAudioTake(
         responseFormat,
         speed,
       },
+      // Strict single-attempt policy: NEVER retry paid POST /v1/audio/speech (prevents double billing)
       { retry: { maxAttempts: 1 } }
     );
     audioBytes = ttsRes.bytes;
-    contentType = ttsRes.contentType;
-    actualCostIdr = ttsRes.actualCostIdr ?? ttsRes.estimatedCostIdr;
+    contentType = ttsRes.contentType || (responseFormat === "wav" ? "audio/wav" : "audio/mpeg");
+
+    const hasValidActualHeader =
+      typeof ttsRes.actualCostIdr === "number" &&
+      Number.isFinite(ttsRes.actualCostIdr) &&
+      ttsRes.actualCostIdr >= 0;
+    costHeaderVerified = hasValidActualHeader;
+    actualCostIdr = hasValidActualHeader
+      ? Math.round(ttsRes.actualCostIdr! * 100) / 100
+      : ttsRes.estimatedCostIdr;
+    remainingBalanceIdr =
+      typeof ttsRes.remainingBalanceIdr === "number" &&
+      Number.isFinite(ttsRes.remainingBalanceIdr)
+        ? ttsRes.remainingBalanceIdr
+        : null;
     isMockPreview = false;
   } else {
     const mock = generateMockPreviewAudioWav({
@@ -345,15 +412,35 @@ export async function synthesizeOrReuseAudioTake(
     audioBytes = mock.bytes;
     contentType = mock.contentType;
     actualCostIdr = 0;
+    remainingBalanceIdr = null;
+    costHeaderVerified = false;
     isMockPreview = true;
   }
 
-  // Step 3: Probe actual binary duration (never guess from text length)
+  // Step 3: Probe & validate exact binary audio duration (fail-closed on corrupt live audio!)
   const probe = probeAudioDurationFromBytes(audioBytes, contentType);
+  if (
+    executionMode === "live_paid" &&
+    (!probe.probed ||
+      probe.durationMs === null ||
+      probe.durationMs <= 0 ||
+      probe.durationSeconds === null ||
+      probe.durationSeconds <= 0)
+  ) {
+    throw new ProviderError({
+      provider: "kiosapi_id",
+      code: "UPSTREAM_UNAVAILABLE",
+      retryable: false,
+      modelId,
+      message: `Kiosapi.id returned invalid or unreadable ${responseFormat.toUpperCase()} audio payload (${probe.error ?? "duration probe failed"}). Upload aborted.`,
+    });
+  }
+
   const durationMs = probe.durationMs ?? 1000;
   const durationSeconds = probe.durationSeconds ?? 1.0;
 
-  const ext = contentType.includes("wav") ? "wav" : "mp3";
+  const ext = probe.format === "wav" || contentType.includes("wav") ? "wav" : "mp3";
+  const resolvedContentType = ext === "wav" ? "audio/wav" : "audio/mpeg";
   const slugSafe = input.characterSlug.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "_");
   const cueSafe = input.dialogueLineId.trim().replace(/[^a-zA-Z0-9_-]/g, "_");
   const storagePath = `${input.userId}/projects/${input.projectId}/cues/${cueSafe}/${slugSafe}-take-v${takeVersion}-${effectiveHash.slice(0, 10)}.${ext}`;
@@ -367,7 +454,7 @@ export async function synthesizeOrReuseAudioTake(
     targetLanguage: spokenLang,
     isMockPreview,
     bytes: audioBytes,
-    contentType,
+    contentType: resolvedContentType,
   });
 
   // Step 5: Append immutable take record
@@ -380,6 +467,7 @@ export async function synthesizeOrReuseAudioTake(
       dialogueLineId: input.dialogueLineId,
       characterSlug: slugSafe,
       voiceProfileId: input.voiceProfileId ?? null,
+      voiceProfileVersion: input.voiceProfileVersion ?? null,
       voiceId: input.voiceId,
       modelId,
       language: shortLang,
@@ -391,13 +479,18 @@ export async function synthesizeOrReuseAudioTake(
       contentSha256,
       storageBucket: "audio",
       storagePath,
-      contentType,
+      contentType: resolvedContentType,
       durationSeconds,
       durationMs,
       sampleRateHz: probe.sampleRateHz,
+      startOffsetSeconds,
+      offsetMs,
+      volumeGain,
       isMockPreview,
       estimatedCostIdr: batchEstimate.netIdr,
       actualCostIdr,
+      remainingBalanceIdr,
+      costHeaderVerified,
       expressive,
       lipSync,
     },
@@ -428,6 +521,10 @@ export async function synthesizeOrReuseAudioTake(
         takeVersion,
         isMockPreview,
         language: spokenLang,
+        costHeaderVerified,
+        remainingBalanceIdr,
+        voiceId: input.voiceId,
+        voiceProfileId: input.voiceProfileId ?? null,
       },
     });
     billingRecorded = billed.inserted;
@@ -437,6 +534,8 @@ export async function synthesizeOrReuseAudioTake(
     deduplicated: false,
     take: persisted,
     billedCostIdr: actualCostIdr,
+    remainingBalanceIdr,
+    costHeaderVerified,
     billingRecorded,
   };
 }

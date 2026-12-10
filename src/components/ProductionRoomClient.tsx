@@ -32,6 +32,7 @@ import {
 import type { UiLanguage } from "@/lib/i18n/types";
 import type {
   ProductionApprovalRecord,
+  ProductionAudioAssetTakeSummary,
   ProductionJobState,
   ProductionRoomSnapshot,
   ProductionTimelineRecord,
@@ -48,6 +49,21 @@ const TimelineEditor = dynamic(
         className="studio-card rounded-2xl p-8 text-xs text-gray-400 animate-pulse"
       >
         Memuat Timeline Editor...
+      </div>
+    ),
+  }
+);
+const ProductionVoiceTtsPanel = dynamic(
+  () =>
+    import("./ProductionVoiceTtsPanel").then((mod) => mod.ProductionVoiceTtsPanel),
+  {
+    ssr: false,
+    loading: () => (
+      <div
+        aria-busy="true"
+        className="studio-card rounded-2xl p-6 text-xs text-gray-400 animate-pulse"
+      >
+        Memuat Panel Production TTS (KiosAPI.id · MiniMax Speech 2.8)...
       </div>
     ),
   }
@@ -243,6 +259,65 @@ export function ProductionRoomClient({
     } catch {
       // Clipboard blocked in non-HTTPS context
     }
+  };
+
+  const refreshProductionSnapshot = async () => {
+    const projectId = snapshot.project?.id;
+    if (!projectId) return;
+    try {
+      const res = await fetch(
+        `/api/production/snapshot?project=${encodeURIComponent(projectId)}`,
+        {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          cache: "no-store",
+        }
+      );
+      if (!res.ok) return;
+      const fresh = (await res.json()) as ProductionRoomSnapshot;
+      startTransition(() => {
+        setSnapshot(fresh);
+        setLastSyncedAt(new Date().toISOString());
+      });
+    } catch {
+      // Non-fatal manual refresh failure; keep existing state intact
+    }
+  };
+
+  const handleVoiceTakePersisted = (take: ProductionAudioAssetTakeSummary) => {
+    setSnapshot((prev) => {
+      const others = (prev.voiceAudioTakes ?? []).filter(
+        (t) => t.dialogueLineId !== take.dialogueLineId
+      );
+      const nextTakes = [...others, take];
+      const nextScenes = prev.scenes.map((scene) =>
+        scene.sceneId !== take.sceneId
+          ? scene
+          : {
+              ...scene,
+              dialogueCues: scene.dialogueCues.map((cue) =>
+                cue.id !== take.dialogueLineId
+                  ? cue
+                  : {
+                      ...cue,
+                      audioAssetId: take.id,
+                      takeVersion: take.takeVersion,
+                      actualAudioDurationSec:
+                        take.durationSeconds > 0
+                          ? take.durationSeconds
+                          : cue.actualAudioDurationSec,
+                      voiceProfileId: take.voiceProfileId ?? cue.voiceProfileId,
+                      providerVoiceId: take.voiceId ?? cue.providerVoiceId,
+                    }
+              ),
+            }
+      );
+      return {
+        ...prev,
+        scenes: nextScenes,
+        voiceAudioTakes: nextTakes,
+      };
+    });
   };
 
   const handleEnqueueFullAssembly = async () => {
@@ -1075,6 +1150,29 @@ export function ProductionRoomClient({
                   : `No voice is auto-selected. Approve locked voices in Voice Audition Studio (/review) for: ${snapshot.voiceReadiness.missingSpeakers.join(", ")}.`}
               </p>
             )}
+            <div className="pt-2 border-t border-white/8 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span className="font-mono text-gray-300">
+                {isId ? "Production TTS (KiosAPI.id · audio_assets):" : "Production TTS (KiosAPI.id · audio_assets):"}{" "}
+                <strong className="text-emerald-300">
+                  {(snapshot.voiceAudioTakes ?? []).length}/
+                  {snapshot.scenes.reduce((acc, s) => acc + s.dialogueCues.length, 0)}{" "}
+                  {isId ? "dialog selesai" : "lines completed"}
+                </strong>{" "}
+                · Paid Gate: OFF
+              </span>
+              <button
+                type="button"
+                onClick={() => startTransition(() => setActiveTab("orchestrator"))}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 px-3 py-1.5 font-semibold text-white cursor-pointer"
+              >
+                <Mic className="h-3.5 w-3.5 text-[#E11D48]" />
+                <span>
+                  {isId
+                    ? "Buka Panel Sintesis Dialog (Stage 6)"
+                    : "Open Dialogue TTS Panel (Stage 6)"}
+                </span>
+              </button>
+            </div>
           </section>
 
           {/* Scenes & Dual-Provider 4–12s Clip Breakdown + Zero-Cost .ass Subtitle Preview */}
@@ -1638,6 +1736,14 @@ export function ProductionRoomClient({
               </div>
             </section>
           )}
+
+          {/* Stage 6 — Production Dialogue TTS Pipeline (KiosAPI.id · MiniMax Speech 2.8) */}
+          <ProductionVoiceTtsPanel
+            lang={lang}
+            snapshot={snapshot}
+            onTakePersisted={handleVoiceTakePersisted}
+            onRefreshSnapshot={refreshProductionSnapshot}
+          />
 
           {/* Local Modular FFmpeg Worker Card */}
           <section className="studio-card rounded-2xl p-6 space-y-3 text-xs">

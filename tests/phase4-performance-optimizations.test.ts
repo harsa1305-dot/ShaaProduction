@@ -131,19 +131,28 @@ describe("Phase 4 Safe Performance Optimization Regressions", () => {
     expect(proxyTs).toContain("Unauthorized — studio owner session required.");
   });
 
-  it("validates optional SQL migration 000009 is strictly additive and idempotent", () => {
+  it("validates optional SQL migration 000009 is strictly additive, idempotent, and lock-safe", () => {
     const rawSql = readSrc(
       "supabase/migrations/20261206000009_phase4_performance_indexes.sql"
     );
     const executable = stripSqlComments(rawSql);
+    const lower = executable.toLowerCase();
 
-    const createIndexMatches = executable.match(/create\s+index\s+if\s+not\s+exists\s+idx_/gi) ?? [];
+    const createIndexMatches =
+      executable.match(/create\s+index\s+(?:concurrently\s+)?if\s+not\s+exists\s+idx_/gi) ?? [];
     expect(createIndexMatches.length).toBe(5);
     expect(executable).toContain("idx_projects_user_updated");
     expect(executable).toContain("idx_series_user_updated");
     expect(executable).toContain("idx_storyboards_user_project_panel");
     expect(executable).toContain("idx_approvals_user_project_created");
     expect(executable).toContain("idx_environments_user_project");
+
+    // Lock safety: preflight guard + per-index isolated short transactions with fail-fast timeouts
+    expect(lower).toContain("to_regclass");
+    expect((lower.match(/\bset\s+local\s+lock_timeout\s*=/g) ?? []).length).toBeGreaterThanOrEqual(5);
+    expect((lower.match(/\bset\s+local\s+statement_timeout\s*=/g) ?? []).length).toBeGreaterThanOrEqual(5);
+    expect((lower.match(/\bbegin\s*;/g) ?? []).length).toBeGreaterThanOrEqual(5);
+    expect((lower.match(/\bcommit\s*;/g) ?? []).length).toBeGreaterThanOrEqual(5);
 
     expect(executable).not.toMatch(/\b(drop|truncate|alter|delete|update|insert|grant|revoke)\b/i);
   });

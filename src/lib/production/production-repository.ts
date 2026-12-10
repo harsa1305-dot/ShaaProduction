@@ -1,7 +1,9 @@
+import { getOwnerSpendingControls } from "@/lib/billing";
 import { sanitizeSecrets } from "@/lib/env";
 import { OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
 import {
   normalizeGenerationResolution,
+  type KiosApiIdTtsModelId,
   type VideoGenerationResolution,
 } from "@/lib/providers/cost-calculator";
 import { ProviderError } from "@/lib/providers/errors";
@@ -39,6 +41,7 @@ import {
   type ProductionApprovalGateInput,
   type ProductionApprovalRecord,
   type ProductionAspectRatio,
+  type ProductionAudioAssetTakeSummary,
   type ProductionAudioMode,
   type ProductionClipRecord,
   type ProductionJobState,
@@ -47,6 +50,7 @@ import {
   type ProductionRunRecord,
   type ProductionRunStage,
   type ProductionTimelineRecord,
+  type ProductionVoiceBudgetControlSummary,
   type PublishingPackageRecord,
   type TimelineTrack,
   type VideoAssetRecord,
@@ -1210,10 +1214,20 @@ export async function loadProductionRoomSnapshot(
       referenceSignedUrl: ref?.referenceSignedUrl ?? null,
       voiceApproved,
       voiceProfileId: voice ? `${voice.characterSlug}:v${voice.voiceVersion}` : null,
+      voiceVersion: voice?.voiceVersion ?? null,
+      npcAssignmentId: null,
       providerVoiceId: voice?.approvedVoiceId ?? null,
       voiceModelId: voice?.modelId ?? null,
     };
   });
+
+  const ownerSpendingCtrl = getOwnerSpendingControls(verifiedOwnerId);
+  const voiceBudgetControl: ProductionVoiceBudgetControlSummary = {
+    perJobCapIdr: ownerSpendingCtrl.perJobCapIdr,
+    monthlyCapIdr: ownerSpendingCtrl.monthlyCapIdr,
+    hardStopEnabled: ownerSpendingCtrl.hardStopEnabled,
+    source: ownerSpendingCtrl.source,
+  };
 
   const baseEmpty: ProductionRoomSnapshot = {
     paidVideoGenerationEnabled: PAID_VIDEO_GENERATION_ENABLED,
@@ -1239,6 +1253,8 @@ export async function loadProductionRoomSnapshot(
     teaserVideoAsset: null,
     subtitleStoragePath: null,
     publishingPackage: null,
+    voiceAudioTakes: [],
+    voiceBudgetControl,
     voiceReadiness: {
       ready: characters.every((c) => c.voiceApproved),
       status: characters.every((c) => c.voiceApproved)
@@ -1700,61 +1716,182 @@ export async function loadProductionRoomSnapshot(
         referenceSignedUrl: null,
         voiceApproved: Boolean(binding),
         voiceProfileId: binding?.voiceProfileId ?? null,
+        voiceVersion: binding?.version ?? null,
+        npcAssignmentId: binding?.isNpc ? binding.voiceProfileId : null,
         providerVoiceId: binding?.providerVoiceId ?? null,
         voiceModelId: binding?.modelId ?? null,
       };
     }),
   ];
 
+  // Include active NPC assignments that may speak in scenes even when not yet in `seriesNonMascotRows`
+  const knownCharSlugs = new Set(combinedCharacters.map((c) => c.slug.toLowerCase()));
+  for (const binding of Object.values(voicePlan.lockedBindings)) {
+    if (!binding.isNpc) continue;
+    const slug = binding.speakerSlug.toLowerCase();
+    if (knownCharSlugs.has(slug)) continue;
+    knownCharSlugs.add(slug);
+    combinedCharacters.push({
+      slug,
+      name: binding.speakerName,
+      isOfficialMascot: false,
+      identityLocked: true,
+      visualSummary: "Recurring NPC (Voice Bible Assignment)",
+      accentHex: "#38BDF8",
+      referenceStoragePath: null,
+      referenceSignedUrl: null,
+      voiceApproved: true,
+      voiceProfileId: binding.voiceProfileId,
+      voiceVersion: binding.version,
+      npcAssignmentId: binding.voiceProfileId,
+      providerVoiceId: binding.providerVoiceId,
+      voiceModelId: binding.modelId,
+    });
+  }
+
   const { data: audioAssetRows } = await supabase
     .from("audio_assets")
     .select(
-      "id, scene_id, speaker_slug, dialogue_line_id, duration_seconds, offset_ms, volume_gain, storage_path, metadata"
+      "id, asset_type, scene_id, voice_profile_id, speaker_slug, dialogue_line_id, language, duration_seconds, offset_ms, volume_gain, storage_bucket, storage_path, metadata, created_at"
     )
     .eq("user_id", verifiedOwnerId)
     .eq("project_id", projectId)
     .order("created_at", { ascending: true })
     .limit(200);
 
-  const audioSegments = Array.isArray(audioAssetRows)
-    ? (audioAssetRows as Array<Record<string, unknown>>)
-        .filter((row) => {
-          const meta =
-            row.metadata && typeof row.metadata === "object"
-              ? (row.metadata as Record<string, unknown>)
-              : {};
-          return meta.isActiveTake !== false;
-        })
-        .map((row, idx) => {
-          const meta =
-            row.metadata && typeof row.metadata === "object"
-              ? (row.metadata as Record<string, unknown>)
-              : {};
-          const lipSync =
-            meta.lipSync && typeof meta.lipSync === "object"
-              ? (meta.lipSync as Record<string, unknown>)
-              : null;
-          const dur = toNum(row.duration_seconds, 0);
-          return {
-            id: String(row.id ?? `audio-${idx + 1}`),
-            kind: "voice" as const,
-            sceneId: typeof row.scene_id === "string" ? row.scene_id : null,
-            speakerSlug: typeof row.speaker_slug === "string" ? row.speaker_slug : null,
-            label: `${String(row.speaker_slug ?? "Voice")} · ${String(row.dialogue_line_id ?? `Cue ${idx + 1}`)}`,
-            startSec: 0,
-            expectedDurationSec: dur > 0 ? dur : 1,
-            actualAudioDurationSec: dur > 0 ? dur : null,
-            hasAudioStream: Boolean(row.storage_path),
-            offsetMs: Math.round(toNum(row.offset_ms, 0)),
-            volume: toNum(row.volume_gain, 1),
-            muted: false,
-            hasVisemeTimestamps:
-              lipSync?.status === "audio_derived_ready" &&
-              Array.isArray(lipSync.visemeTimestamps) &&
-              lipSync.visemeTimestamps.length > 0,
-          };
-        })
+  const nonMockAudioRows = Array.isArray(audioAssetRows)
+    ? (audioAssetRows as Array<Record<string, unknown>>).filter((row) => {
+        const meta =
+          row.metadata && typeof row.metadata === "object"
+            ? (row.metadata as Record<string, unknown>)
+            : {};
+        return meta.isMockPreview !== true && meta.provider !== "mock_preview";
+      })
     : [];
+
+  // Count append-only take versions per dialogue line across all real persisted voice_track rows
+  const versionCountByDialogueLine = new Map<string, number>();
+  for (const row of nonMockAudioRows) {
+    if (row.asset_type && row.asset_type !== "voice_track") continue;
+    const meta =
+      row.metadata && typeof row.metadata === "object"
+        ? (row.metadata as Record<string, unknown>)
+        : {};
+    const lineId = String(row.dialogue_line_id ?? meta.dialogueLineId ?? "").trim();
+    if (!lineId) continue;
+    versionCountByDialogueLine.set(lineId, (versionCountByDialogueLine.get(lineId) ?? 0) + 1);
+  }
+
+  const activeVoiceTakeByLine = new Map<string, ProductionAudioAssetTakeSummary>();
+  for (const row of nonMockAudioRows) {
+    if (row.asset_type && row.asset_type !== "voice_track") continue;
+    const meta =
+      row.metadata && typeof row.metadata === "object"
+        ? (row.metadata as Record<string, unknown>)
+        : {};
+    if (meta.isActiveTake === false) continue;
+    const lineId = String(row.dialogue_line_id ?? meta.dialogueLineId ?? "").trim();
+    const storagePath = typeof row.storage_path === "string" ? row.storage_path.trim() : "";
+    if (!lineId || !storagePath) continue;
+
+    const takeVersion = Math.max(1, Math.round(toNum(meta.takeVersion, 1)));
+    const modelId: KiosApiIdTtsModelId =
+      meta.modelId === "minimax/speech-2.8-hd"
+        ? "minimax/speech-2.8-hd"
+        : "minimax/speech-2.8-turbo";
+    const summary: ProductionAudioAssetTakeSummary = {
+      id: String(row.id ?? ""),
+      sceneId: typeof row.scene_id === "string" ? row.scene_id : null,
+      dialogueLineId: lineId,
+      speakerSlug: String(row.speaker_slug ?? meta.characterSlug ?? "").trim().toLowerCase(),
+      storageBucket: "audio",
+      storagePath,
+      voiceProfileId: typeof row.voice_profile_id === "string" ? row.voice_profile_id : null,
+      voiceProfileVersion:
+        meta.voiceProfileVersion !== null && meta.voiceProfileVersion !== undefined
+          ? Math.max(1, Math.round(toNum(meta.voiceProfileVersion, 1)))
+          : null,
+      voiceId: typeof meta.voiceId === "string" && meta.voiceId.trim() ? meta.voiceId.trim() : null,
+      modelId,
+      language: row.language === "en" ? "en" : "id",
+      takeVersion,
+      totalTakeVersions: Math.max(takeVersion, versionCountByDialogueLine.get(lineId) ?? 1),
+      isActiveTake: true,
+      idempotencyHash:
+        typeof meta.idempotencyHash === "string" && meta.idempotencyHash.trim()
+          ? meta.idempotencyHash.trim()
+          : null,
+      durationSeconds: Math.max(0, toNum(row.duration_seconds, 0)),
+      startOffsetSeconds: Math.max(0, toNum(meta.startOffsetSeconds, 0)),
+      offsetMs: Math.round(toNum(row.offset_ms, 0)),
+      volumeGain: toNum(row.volume_gain, 1),
+      estimatedCostIdr: Math.max(0, toNum(meta.estimatedCostIdr, 0)),
+      billedCostIdr: Math.max(0, toNum(meta.billedCostIdr, toNum(meta.estimatedCostIdr, 0))),
+      createdAt: typeof row.created_at === "string" ? row.created_at : null,
+    };
+
+    const existing = activeVoiceTakeByLine.get(lineId);
+    if (!existing || summary.takeVersion >= existing.takeVersion) {
+      activeVoiceTakeByLine.set(lineId, summary);
+    }
+  }
+
+  const voiceAudioTakes: ProductionAudioAssetTakeSummary[] = [...activeVoiceTakeByLine.values()];
+
+  // Hydrate persisted active audio_assets metadata back onto scene dialogue cues
+  const hydratedScenes: CreativeSceneInput[] = scenes.map((scene) => ({
+    ...scene,
+    dialogueCues: scene.dialogueCues.map((cue) => {
+      const take = activeVoiceTakeByLine.get(cue.id);
+      if (!take) return cue;
+      return {
+        ...cue,
+        audioAssetId: take.id,
+        takeVersion: take.takeVersion,
+        actualAudioDurationSec: take.durationSeconds > 0 ? take.durationSeconds : cue.actualAudioDurationSec,
+        voiceProfileId: take.voiceProfileId ?? cue.voiceProfileId,
+        providerVoiceId: take.voiceId ?? cue.providerVoiceId,
+      };
+    }),
+  }));
+
+  const audioSegments = nonMockAudioRows
+    .filter((row) => {
+      const meta =
+        row.metadata && typeof row.metadata === "object"
+          ? (row.metadata as Record<string, unknown>)
+          : {};
+      return meta.isActiveTake !== false;
+    })
+    .map((row, idx) => {
+      const meta =
+        row.metadata && typeof row.metadata === "object"
+          ? (row.metadata as Record<string, unknown>)
+          : {};
+      const lipSync =
+        meta.lipSync && typeof meta.lipSync === "object"
+          ? (meta.lipSync as Record<string, unknown>)
+          : null;
+      const dur = toNum(row.duration_seconds, 0);
+      return {
+        id: String(row.id ?? `audio-${idx + 1}`),
+        kind: "voice" as const,
+        sceneId: typeof row.scene_id === "string" ? row.scene_id : null,
+        speakerSlug: typeof row.speaker_slug === "string" ? row.speaker_slug : null,
+        label: `${String(row.speaker_slug ?? "Voice")} · ${String(row.dialogue_line_id ?? `Cue ${idx + 1}`)}`,
+        startSec: Math.max(0, toNum(meta.startOffsetSeconds, 0)),
+        expectedDurationSec: dur > 0 ? dur : 1,
+        actualAudioDurationSec: dur > 0 ? dur : null,
+        hasAudioStream: Boolean(row.storage_path),
+        offsetMs: Math.round(toNum(row.offset_ms, 0)),
+        volume: toNum(row.volume_gain, 1),
+        muted: false,
+        hasVisemeTimestamps:
+          lipSync?.status === "audio_derived_ready" &&
+          Array.isArray(lipSync.visemeTimestamps) &&
+          lipSync.visemeTimestamps.length > 0,
+      };
+    });
 
   const syncPlan = buildAudioSyncPlan({
     audioMode,
@@ -1803,6 +1940,7 @@ export async function loadProductionRoomSnapshot(
     stage4CharactersApproved,
     project: {
       id: projectId,
+      episodeId: typeof epRow?.id === "string" ? epRow.id : null,
       title: String(pRow.title ?? ""),
       episodeTitle: typeof epRow?.title === "string" ? epRow.title : null,
       episodeNumber:
@@ -1820,7 +1958,7 @@ export async function loadProductionRoomSnapshot(
       targetResolution,
       targetDurationSeconds,
     },
-    scenes,
+    scenes: hydratedScenes,
     characters: combinedCharacters,
     approval: latestStage5ApprovalRow
       ? mapApprovalRow(latestStage5ApprovalRow)
@@ -1833,6 +1971,8 @@ export async function loadProductionRoomSnapshot(
     teaserVideoAsset,
     subtitleStoragePath,
     publishingPackage,
+    voiceAudioTakes,
+    voiceBudgetControl,
     voiceReadiness: {
       ready: voicePlan.ready,
       status: voicePlan.status,

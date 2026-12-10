@@ -748,11 +748,12 @@ export function aggregateCostRecordRowsToBuckets(
     if (Number.isFinite(rawUsd) && rawUsd >= 0) {
       acc.validUsdRowCount += 1;
       acc.usdMicro += Math.round(rawUsd * USD_SCALE);
-    } else if (Number.isFinite(rawUsd)) {
-      acc.usdMicro += Math.round(rawUsd * USD_SCALE);
     }
 
-    acc.idrCents += toIdrCents(row.total_cost_idr);
+    const rawIdr = toFiniteNumber(row.total_cost_idr, Number.NaN);
+    if (Number.isFinite(rawIdr) && rawIdr >= 0) {
+      acc.idrCents += Math.round(rawIdr * IDR_SCALE);
+    }
 
     const rawUnits = toFiniteNumber(row.units, 0);
     acc.unitsScaled += Math.round(rawUnits * UNITS_SCALE);

@@ -27,6 +27,7 @@ export interface Mp3ProbeResult {
   frameCount: number;
   durationMs: number;
   durationSeconds: number;
+  vbrMode?: "cbr_walk" | "xing" | "vbri";
   error?: string;
 }
 
@@ -220,25 +221,57 @@ export function probeMp3AudioBytes(bytes: Uint8Array): Mp3ProbeResult {
     return { ...empty, error: "MP3 buffer too short." };
   }
 
-  // Skip ID3v2 tag if present
+  // Reject obvious JSON/HTML/text upstream error bodies disguised as audio
+  const firstNonSpace = (() => {
+    for (let i = 0; i < Math.min(32, bytes.byteLength); i += 1) {
+      const ch = bytes[i]!;
+      if (ch !== 0x20 && ch !== 0x09 && ch !== 0x0a && ch !== 0x0d) return ch;
+    }
+    return -1;
+  })();
+  if (firstNonSpace === 0x7b || firstNonSpace === 0x5b || firstNonSpace === 0x3c) {
+    return { ...empty, error: "Payload appears to be text/JSON/HTML rather than valid MP3 bytes." };
+  }
+
+  // Skip ID3v2 tag (plus optional 10-byte v2.4 footer) if present
   let offset = 0;
   if (readAscii(bytes, 0, 3) === "ID3" && bytes.byteLength >= 10) {
+    const id3Flags = bytes[5]!;
+    const hasFooter = (id3Flags & 0x10) !== 0;
     const syncSafeSize =
       ((bytes[6]! & 0x7f) << 21) |
       ((bytes[7]! & 0x7f) << 14) |
       ((bytes[8]! & 0x7f) << 7) |
       (bytes[9]! & 0x7f);
-    offset = 10 + syncSafeSize;
+    offset = 10 + syncSafeSize + (hasFooter ? 10 : 0);
   }
 
-  // Locate first valid MPEG Layer III frame sync (11 set bits)
+  // Exclude trailing 128-byte ID3v1 "TAG" block if present
+  let audioEnd = bytes.byteLength;
+  if (audioEnd - offset >= 128 && readAscii(bytes, audioEnd - 128, 3) === "TAG") {
+    audioEnd -= 128;
+  }
+
+  // Locate first valid MPEG Layer III frame sync within bounded prefix (max 4 KB after ID3v2)
   let firstFrameOffset = -1;
-  for (let i = offset; i + 4 <= bytes.byteLength; i += 1) {
+  const maxScanEnd = Math.min(audioEnd - 4, offset + 4096);
+  for (let i = offset; i <= maxScanEnd; i += 1) {
     const b0 = bytes[i]!;
     const b1 = bytes[i + 1]!;
+    const b2 = bytes[i + 2]!;
     const versionBits = (b1 >> 3) & 0x03;
     const layerBits = (b1 >> 1) & 0x03;
-    if (b0 === 0xff && (b1 & 0xe0) === 0xe0 && versionBits !== 1 && layerBits === 1) {
+    const bitrateIdx = (b2 >> 4) & 0x0f;
+    const srIdx = (b2 >> 2) & 0x03;
+    if (
+      b0 === 0xff &&
+      (b1 & 0xe0) === 0xe0 &&
+      versionBits !== 1 &&
+      layerBits === 1 &&
+      bitrateIdx !== 0 &&
+      bitrateIdx !== 15 &&
+      srIdx !== 3
+    ) {
       firstFrameOffset = i;
       break;
     }
@@ -254,7 +287,7 @@ export function probeMp3AudioBytes(bytes: Uint8Array): Mp3ProbeResult {
   let primarySampleRate = 0;
   let primaryBitrate = 0;
 
-  while (cursor + 4 <= bytes.byteLength) {
+  while (cursor + 4 <= audioEnd) {
     const b0 = bytes[cursor]!;
     const b1 = bytes[cursor + 1]!;
     const b2 = bytes[cursor + 2]!;
@@ -263,6 +296,7 @@ export function probeMp3AudioBytes(bytes: Uint8Array): Mp3ProbeResult {
 
     const versionBits = (b1 >> 3) & 0x03;
     const layerBits = (b1 >> 1) & 0x03;
+    const hasCrc = (b1 & 0x01) === 0;
     const bitrateIdx = (b2 >> 4) & 0x0f;
     const srIdx = (b2 >> 2) & 0x03;
     const padding = (b2 >> 1) & 0x01;
@@ -283,13 +317,14 @@ export function probeMp3AudioBytes(bytes: Uint8Array): Mp3ProbeResult {
     const frameLength = Math.floor(
       ((samplesPerFrame / 8) * bitrateKbps * 1000) / sampleRate + padding
     );
-    if (frameLength < 4 || cursor + frameLength > bytes.byteLength) break;
+    if (frameLength < 4 || cursor + frameLength > audioEnd) break;
 
     if (frameCount === 0) {
       primarySampleRate = sampleRate;
       primaryBitrate = bitrateKbps;
 
       // Check Xing / Info VBR header on first frame
+      const crcLen = hasCrc ? 2 : 0;
       const sideInfoLen =
         versionBits === 3
           ? channelMode === 3
@@ -298,7 +333,7 @@ export function probeMp3AudioBytes(bytes: Uint8Array): Mp3ProbeResult {
           : channelMode === 3
             ? 9
             : 17;
-      const xingOffset = cursor + 4 + sideInfoLen;
+      const xingOffset = cursor + 4 + crcLen + sideInfoLen;
       if (xingOffset + 12 <= cursor + frameLength) {
         const tag = readAscii(bytes, xingOffset, 4);
         if (tag === "Xing" || tag === "Info") {
@@ -315,9 +350,29 @@ export function probeMp3AudioBytes(bytes: Uint8Array): Mp3ProbeResult {
                 frameCount: xingFrames,
                 durationMs: Math.round(sec * 1000),
                 durationSeconds: Math.round(sec * 1000) / 1000,
+                vbrMode: "xing",
               };
             }
           }
+        }
+      }
+
+      // Check Fraunhofer VBRI VBR header at fixed offset (header + 32 bytes)
+      const vbriOffset = cursor + 4 + 32;
+      if (vbriOffset + 18 <= cursor + frameLength && readAscii(bytes, vbriOffset, 4) === "VBRI") {
+        const vbriFrames = readUint32BE(bytes, vbriOffset + 14);
+        if (vbriFrames > 0) {
+          const sec = (vbriFrames * samplesPerFrame) / sampleRate;
+          return {
+            format: "mp3",
+            valid: true,
+            sampleRateHz: sampleRate,
+            bitrateKbps,
+            frameCount: vbriFrames,
+            durationMs: Math.round(sec * 1000),
+            durationSeconds: Math.round(sec * 1000) / 1000,
+            vbrMode: "vbri",
+          };
         }
       }
     }
@@ -339,6 +394,7 @@ export function probeMp3AudioBytes(bytes: Uint8Array): Mp3ProbeResult {
     frameCount,
     durationMs: Math.round(totalDurationSec * 1000),
     durationSeconds: Math.round(totalDurationSec * 1000) / 1000,
+    vbrMode: "cbr_walk",
   };
 }
 

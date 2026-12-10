@@ -1099,7 +1099,71 @@ describe("Phase 4 Cost Ledger Exact Lifetime Accuracy (> 2,000 records)", () => 
     expect(usageSource).toContain("Parsial");
   });
 
-  it("validates optional additive SQL RPC migration 000010 is SECURITY INVOKER, RLS-scoped, and non-destructive", () => {
+  it("enforces consistent aggregation parity across whitespace provider/category and ignores anomalous negative USD/IDR amounts", () => {
+    const edgeRows: OwnerCostRecordRow[] = [
+      {
+        id: "edge-1",
+        provider: " sumopod ",
+        category: " llm_brain ",
+        record_type: "actual",
+        currency: "USD",
+        total_cost_usd: 0.125,
+        total_cost_idr: 0,
+        units: 500.4,
+        created_at: "2026-12-01T00:00:00.000Z",
+      },
+      {
+        id: "edge-2",
+        provider: "sumopod",
+        category: "llm_brain",
+        record_type: "actual",
+        currency: "USD",
+        total_cost_usd: -9.5, // anomalous negative USD row must be excluded from both sum and validUsdRowCount
+        total_cost_idr: 0,
+        units: 100,
+        created_at: "2026-12-01T00:01:00.000Z",
+      },
+      {
+        id: "edge-3",
+        provider: "kiosapi_id",
+        category: "voice_generation",
+        record_type: "actual",
+        currency: "IDR",
+        total_cost_usd: 0,
+        total_cost_idr: 4500.5,
+        units: 1,
+        created_at: "2026-12-01T00:02:00.000Z",
+      },
+      {
+        id: "edge-4",
+        provider: " kiosapi_id ",
+        category: " voice_generation ",
+        record_type: "actual",
+        currency: "IDR",
+        total_cost_usd: 0,
+        total_cost_idr: -1000, // anomalous negative IDR row must be excluded from sum
+        units: 1,
+        created_at: "2026-12-01T00:03:00.000Z",
+      },
+    ];
+
+    const buckets = aggregateCostRecordRowsToBuckets(edgeRows);
+    expect(buckets).toHaveLength(2);
+
+    const sumopodBucket = buckets.find((b) => b.provider === "sumopod");
+    expect(sumopodBucket).toBeDefined();
+    expect(sumopodBucket?.rowCount).toBe(2);
+    expect(sumopodBucket?.validUsdRowCount).toBe(1);
+    expect(sumopodBucket?.totalCostUsd).toBe(0.125);
+    expect(sumopodBucket?.totalRoundedPositiveUnits).toBe(600);
+
+    const kiosIdBucket = buckets.find((b) => b.provider === "kiosapi_id");
+    expect(kiosIdBucket).toBeDefined();
+    expect(kiosIdBucket?.rowCount).toBe(2);
+    expect(kiosIdBucket?.totalCostIdr).toBe(4500.5);
+  });
+
+  it("validates optional additive SQL RPC migration 000010 is SECURITY INVOKER, active-owner-scoped, authenticated-only, lock-safe, and non-destructive", () => {
     const rawSql = fs.readFileSync(
       path.join(
         process.cwd(),
@@ -1114,10 +1178,40 @@ describe("Phase 4 Cost Ledger Exact Lifetime Accuracy (> 2,000 records)", () => 
     expect(sql).not.toContain("security definer");
     expect(sql).toContain("set search_path = ''");
     expect(sql).toContain("auth.uid()");
-    expect(sql).toContain("revoke all on function public.get_owner_cost_ledger_summary() from public, anon");
-    expect(sql).toContain("grant execute on function public.get_owner_cost_ledger_summary() to authenticated, service_role");
+
+    // Active single-owner verification inside SECURITY INVOKER RPC
+    expect(sql).toContain("from public.users u");
+    expect(sql).toContain("u.role = 'owner'");
+    expect(sql).toContain("u.is_active = true");
+
+    // Strict least-privilege EXECUTE grants: authenticated ONLY (zero public, anon, service_role)
+    expect(sql).toContain(
+      "revoke all on function public.get_owner_cost_ledger_summary() from public, anon, authenticated, service_role"
+    );
+    expect(sql).toContain(
+      "grant execute on function public.get_owner_cost_ledger_summary() to authenticated;"
+    );
+    expect(sql).not.toMatch(/grant\s+execute[^;]*\bservice_role\b/);
+    expect(sql).not.toMatch(/grant\s+execute[^;]*\banon\b/);
+    expect(sql).toContain("has_function_privilege('anon'::name");
+    expect(sql).toContain("has_function_privilege('service_role'::name");
+    expect(sql).toContain("has_function_privilege('authenticated'::name");
+
+    // Aggregation consistency & PostgREST cache reload
+    expect(sql).toContain("btrim(c.provider)");
+    expect(sql).toContain("btrim(c.category)");
+    expect(sql).toContain("sum(c.total_cost_usd) filter (where c.total_cost_usd is not null and c.total_cost_usd >= 0)");
+    expect(sql).toContain("sum(c.total_cost_idr) filter (where c.total_cost_idr is not null and c.total_cost_idr >= 0)");
+    expect(sql).toContain("notify pgrst, 'reload schema'");
+
+    // Supporting indexes & isolated lock-safe transactions
     expect(sql).toContain("idx_cost_records_user_created_id");
     expect(sql).toContain("idx_video_provider_jobs_user_currency");
+    expect((sql.match(/\bset\s+local\s+lock_timeout\s*=/g) ?? []).length).toBeGreaterThanOrEqual(3);
+    expect((sql.match(/\bset\s+local\s+statement_timeout\s*=/g) ?? []).length).toBeGreaterThanOrEqual(3);
+    expect((sql.match(/\bbegin\s*;/g) ?? []).length).toBeGreaterThanOrEqual(3);
+    expect((sql.match(/\bcommit\s*;/g) ?? []).length).toBeGreaterThanOrEqual(3);
+
     expect(sql).not.toMatch(/\b(drop\s+table|truncate|alter\s+table|delete\s+from|update\s+public\.)\b/);
   });
 });

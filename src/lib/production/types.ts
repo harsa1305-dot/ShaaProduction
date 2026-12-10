@@ -461,8 +461,42 @@ export interface CharacterReferenceSummary {
   referenceSignedUrl: string | null;
   voiceApproved: boolean;
   voiceProfileId: string | null;
+  voiceVersion?: number | null;
+  npcAssignmentId?: string | null;
   providerVoiceId: string | null;
   voiceModelId: string | null;
+}
+
+export interface ProductionAudioAssetTakeSummary {
+  id: string;
+  sceneId: string | null;
+  dialogueLineId: string;
+  speakerSlug: string;
+  storageBucket: "audio";
+  storagePath: string;
+  voiceProfileId: string | null;
+  voiceProfileVersion: number | null;
+  voiceId: string | null;
+  modelId: KiosApiIdTtsModelId;
+  language: ProductionLanguage;
+  takeVersion: number;
+  totalTakeVersions: number;
+  isActiveTake: boolean;
+  idempotencyHash: string | null;
+  durationSeconds: number;
+  startOffsetSeconds: number;
+  offsetMs: number;
+  volumeGain: number;
+  estimatedCostIdr: number;
+  billedCostIdr: number;
+  createdAt: string | null;
+}
+
+export interface ProductionVoiceBudgetControlSummary {
+  perJobCapIdr: number;
+  monthlyCapIdr: number;
+  hardStopEnabled: boolean;
+  source: "default" | "owner_override";
 }
 
 export interface ProductionRoomSnapshot {
@@ -487,6 +521,7 @@ export interface ProductionRoomSnapshot {
   stage4CharactersApproved: boolean;
   project: {
     id: string;
+    episodeId?: string | null;
     title: string;
     episodeTitle: string | null;
     episodeNumber: number | null;
@@ -514,6 +549,10 @@ export interface ProductionRoomSnapshot {
   teaserVideoAsset: VideoAssetRecord | null;
   subtitleStoragePath: string | null;
   publishingPackage: PublishingPackageRecord | null;
+  /** Active non-mock voice takes persisted in `public.audio_assets` (private bucket `audio`, FFmpeg-compatible). */
+  voiceAudioTakes?: ProductionAudioAssetTakeSummary[];
+  /** Owner-configured IDR spending guardrail for KiosAPI.id TTS synthesis. */
+  voiceBudgetControl?: ProductionVoiceBudgetControlSummary;
   voiceReadiness: {
     ready: boolean;
     status: "ready" | "voice_approval_required";
