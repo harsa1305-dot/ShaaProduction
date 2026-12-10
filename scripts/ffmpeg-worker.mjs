@@ -6,15 +6,20 @@
  * NEVER inside Vercel Serverless Functions!
  *
  * Usage:
- *   node scripts/ffmpeg-worker.mjs --check          # Checks FFmpeg binary & Supabase config ($0.00)
+ *   node scripts/ffmpeg-worker.mjs --check          # Checks FFmpeg binary & fail-closed Supabase guard ($0.00)
  *   node scripts/ffmpeg-worker.mjs --once           # Claims & processes at most 1 queued assembly job
  *   node scripts/ffmpeg-worker.mjs --poll=10        # Polls every 10s with lease locking & heartbeat
  *   node scripts/ffmpeg-worker.mjs --mock-self-test # Runs local in-memory runtime self-test ($0.00)
  *
  * Optional flags:
+ *   --env-file=<path>    Load explicit env file ONLY (strictly disables .env.local fallback)
  *   --worker-id=<id>     Custom worker identifier
  *   --temp-dir=<path>    Base temporary directory for job workspaces
  *   --lease-sec=<sec>    Lease duration in seconds (default: 300, range: 30..1800)
+ *
+ * Fail-Closed Target Guards (enforced on --check, --once, --poll before any DB client init):
+ *   - EXPECTED_SUPABASE_PROJECT_REF   : Required explicit target project ref (prevents silent Production fallback)
+ *   - FORBIDDEN_SUPABASE_PROJECT_REF  : Comma/whitespace-separated denied project ref(s) (always wins)
  *
  * Security:
  *   - Exclusively invokes `child_process.execFile("ffmpeg", args, { shell: false })`.
@@ -166,30 +171,472 @@ export function sanitizeSecrets(input) {
   const str = typeof input === "string" ? input : String(input ?? "");
   return str
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]")
-    .replace(/\b(sk|sb_secret|sbp)_[A-Za-z0-9._-]{8,}\b/g, "$1_[REDACTED]")
+    .replace(
+      /\b(sk|sb_secret|sb_publishable|sbp|kios_live|kios_test)_[A-Za-z0-9._-]{8,}\b/g,
+      "$1_[REDACTED]"
+    )
     .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}\b/g, "[JWT_REDACTED]")
     .replace(/([?&](?:token|key|apikey|api_key|secret|signature)=)[^&\s]+/gi, "$1[REDACTED]");
+}
+
+const SUPABASE_PROJECT_REF_REGEX = /^[a-z0-9][a-z0-9-]{3,62}$/;
+const ALLOWED_SUPABASE_HOST_SUFFIXES = new Set([
+  "supabase.co",
+  "supabase.in",
+  "supabase.net",
+]);
+
+/**
+ * Masks a Supabase project reference (e.g. `abcd1234567890wxyz` -> `abcd****wxyz`).
+ * Never exposes the full ref, URL, or credentials.
+ */
+export function maskSupabaseProjectRef(rawRef) {
+  const ref = typeof rawRef === "string" ? rawRef.trim().toLowerCase() : "";
+  if (!ref) return "(none)";
+  if (ref.length <= 4) return "****";
+  if (ref.length <= 8) return `${ref.slice(0, 2)}****${ref.slice(-2)}`;
+  return `${ref.slice(0, 4)}****${ref.slice(-4)}`;
+}
+
+/**
+ * Extracts and validates the Supabase project reference from a hosted `SUPABASE_URL`.
+ * Rejects empty, non-HTTPS, or non-Supabase URLs (fail-closed).
+ */
+export function extractSupabaseProjectRef(rawUrl) {
+  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!trimmed) {
+    return {
+      ok: false,
+      code: "MISSING_SUPABASE_URL",
+      normalizedUrl: null,
+      projectRef: null,
+      maskedRef: "(none)",
+      hostSuffix: null,
+    };
+  }
+
+  const normalized = trimmed.replace(/\/rest\/v1\/?$/i, "").replace(/\/+$/, "");
+  let parsed;
+  try {
+    parsed = new URL(normalized);
+  } catch {
+    return {
+      ok: false,
+      code: "INVALID_SUPABASE_URL",
+      normalizedUrl: null,
+      projectRef: null,
+      maskedRef: "(invalid)",
+      hostSuffix: null,
+    };
+  }
+
+  if (parsed.protocol !== "https:") {
+    return {
+      ok: false,
+      code: "INVALID_SUPABASE_URL",
+      normalizedUrl: null,
+      projectRef: null,
+      maskedRef: "(invalid)",
+      hostSuffix: null,
+    };
+  }
+
+  const parts = parsed.hostname.toLowerCase().split(".");
+  const candidateRef = parts[0] ?? "";
+  const suffix = parts.slice(1).join(".");
+  if (
+    parts.length < 3 ||
+    !ALLOWED_SUPABASE_HOST_SUFFIXES.has(suffix) ||
+    !SUPABASE_PROJECT_REF_REGEX.test(candidateRef)
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_SUPABASE_URL",
+      normalizedUrl: null,
+      projectRef: null,
+      maskedRef: "(invalid)",
+      hostSuffix: null,
+    };
+  }
+
+  return {
+    ok: true,
+    code: "OK",
+    normalizedUrl: parsed.origin,
+    projectRef: candidateRef,
+    maskedRef: maskSupabaseProjectRef(candidateRef),
+    hostSuffix: `.${suffix}`,
+  };
+}
+
+function normalizeProjectRefToken(rawToken, { allowUrl = false } = {}) {
+  const trimmed = typeof rawToken === "string" ? rawToken.trim() : "";
+  if (!trimmed) return null;
+  if (allowUrl && /^https?:\/\//i.test(trimmed)) {
+    const extracted = extractSupabaseProjectRef(trimmed);
+    return extracted.ok ? extracted.projectRef : null;
+  }
+  const lower = trimmed.toLowerCase();
+  if (!SUPABASE_PROJECT_REF_REGEX.test(lower)) return null;
+  return lower;
+}
+
+/**
+ * Parses `FORBIDDEN_SUPABASE_PROJECT_REF` (single ref or comma/semicolon/whitespace list).
+ * Accepts either plain project refs or full Supabase HTTPS URLs so blocking cannot be bypassed.
+ */
+export function parseForbiddenProjectRefs(rawValue) {
+  const text = typeof rawValue === "string" ? rawValue.trim() : "";
+  if (!text) return { refs: [], invalidTokens: [] };
+
+  const seen = new Set();
+  const invalidTokens = [];
+  for (const token of text.split(/[\s,;]+/)) {
+    const cleaned = token.trim();
+    if (!cleaned) continue;
+    const normalized = normalizeProjectRefToken(cleaned, { allowUrl: true });
+    if (!normalized) {
+      invalidTokens.push(maskSupabaseProjectRef(cleaned));
+    } else {
+      seen.add(normalized);
+    }
+  }
+
+  return { refs: [...seen], invalidTokens };
+}
+
+/**
+ * Fail-closed target Supabase guard evaluated BEFORE initializing any Supabase client,
+ * queue adapter, or Storage adapter on `--check`, `--once`, and `--poll`.
+ *
+ * Guarantees:
+ *   1. Valid HTTPS hosted `SUPABASE_URL` must be present.
+ *   2. `FORBIDDEN_SUPABASE_PROJECT_REF` always wins — even if `EXPECTED_SUPABASE_PROJECT_REF`
+ *      matches the forbidden ref (prevents accidental Production access).
+ *   3. `EXPECTED_SUPABASE_PROJECT_REF` is mandatory and must exactly match the target ref
+ *      (eliminates silent fallback to `.env.local` / Production).
+ *   4. Only masked project references (`xxxx****yyyy`) are ever returned in messages/metadata.
+ */
+export function validateSupabaseTargetGuard(env = process.env) {
+  const hasSecretKey = Boolean(
+    typeof env?.SUPABASE_SECRET_KEY === "string" && env.SUPABASE_SECRET_KEY.trim().length > 0
+  );
+  const extracted = extractSupabaseProjectRef(env?.SUPABASE_URL);
+  const forbidden = parseForbiddenProjectRefs(env?.FORBIDDEN_SUPABASE_PROJECT_REF);
+
+  const rawExpected =
+    typeof env?.EXPECTED_SUPABASE_PROJECT_REF === "string"
+      ? env.EXPECTED_SUPABASE_PROJECT_REF.trim()
+      : "";
+  const normalizedExpected = rawExpected
+    ? normalizeProjectRefToken(rawExpected, { allowUrl: false })
+    : null;
+  const maskedExpectedRef = rawExpected
+    ? normalizedExpected
+      ? maskSupabaseProjectRef(normalizedExpected)
+      : "(invalid)"
+    : null;
+
+  if (!extracted.ok) {
+    return {
+      ok: false,
+      code: extracted.code,
+      normalizedUrl: null,
+      maskedActualRef: extracted.maskedRef,
+      maskedExpectedRef,
+      forbiddenConfiguredCount: forbidden.refs.length,
+      hasSecretKey,
+      message:
+        extracted.code === "MISSING_SUPABASE_URL"
+          ? "DITOLAK (fail-closed): SUPABASE_URL belum tersedia. Worker tidak akan melakukan fallback diam-diam ke Production."
+          : "DITOLAK (fail-closed): SUPABASE_URL tidak valid (harus HTTPS proyek Supabase yang valid).",
+    };
+  }
+
+  if (forbidden.invalidTokens.length > 0) {
+    return {
+      ok: false,
+      code: "INVALID_FORBIDDEN_PROJECT_REF",
+      normalizedUrl: null,
+      maskedActualRef: extracted.maskedRef,
+      maskedExpectedRef,
+      forbiddenConfiguredCount: forbidden.refs.length,
+      hasSecretKey,
+      message:
+        "DITOLAK (fail-closed): FORBIDDEN_SUPABASE_PROJECT_REF mengandung format project ref tidak valid; perbaiki sebelum menjalankan worker.",
+    };
+  }
+
+  if (forbidden.refs.includes(extracted.projectRef)) {
+    return {
+      ok: false,
+      code: "FORBIDDEN_SUPABASE_PROJECT",
+      normalizedUrl: null,
+      maskedActualRef: extracted.maskedRef,
+      maskedExpectedRef,
+      forbiddenConfiguredCount: forbidden.refs.length,
+      hasSecretKey,
+      message: `DITOLAK (fail-closed): target Supabase (${extracted.maskedRef}) termasuk dalam FORBIDDEN_SUPABASE_PROJECT_REF. Koneksi diblokir sebelum inisialisasi queue adapter.`,
+    };
+  }
+
+  if (!rawExpected) {
+    return {
+      ok: false,
+      code: "MISSING_EXPECTED_PROJECT_REF",
+      normalizedUrl: null,
+      maskedActualRef: extracted.maskedRef,
+      maskedExpectedRef: null,
+      forbiddenConfiguredCount: forbidden.refs.length,
+      hasSecretKey,
+      message: `DITOLAK (fail-closed): EXPECTED_SUPABASE_PROJECT_REF kosong atau tidak tersedia (target terdeteksi: ${extracted.maskedRef}). Tetapkan EXPECTED_SUPABASE_PROJECT_REF secara eksplisit untuk mencegah koneksi diam-diam ke Production.`,
+    };
+  }
+
+  if (!normalizedExpected) {
+    return {
+      ok: false,
+      code: "INVALID_EXPECTED_PROJECT_REF",
+      normalizedUrl: null,
+      maskedActualRef: extracted.maskedRef,
+      maskedExpectedRef: "(invalid)",
+      forbiddenConfiguredCount: forbidden.refs.length,
+      hasSecretKey,
+      message:
+        "DITOLAK (fail-closed): format EXPECTED_SUPABASE_PROJECT_REF tidak valid (gunakan project ref alfanumerik 4–63 karakter tanpa URL).",
+    };
+  }
+
+  if (forbidden.refs.includes(normalizedExpected)) {
+    return {
+      ok: false,
+      code: "FORBIDDEN_SUPABASE_PROJECT",
+      normalizedUrl: null,
+      maskedActualRef: extracted.maskedRef,
+      maskedExpectedRef,
+      forbiddenConfiguredCount: forbidden.refs.length,
+      hasSecretKey,
+      message: `DITOLAK (fail-closed): EXPECTED_SUPABASE_PROJECT_REF (${maskedExpectedRef}) tercantum dalam FORBIDDEN_SUPABASE_PROJECT_REF.`,
+    };
+  }
+
+  if (extracted.projectRef !== normalizedExpected) {
+    return {
+      ok: false,
+      code: "SUPABASE_PROJECT_REF_MISMATCH",
+      normalizedUrl: null,
+      maskedActualRef: extracted.maskedRef,
+      maskedExpectedRef,
+      forbiddenConfiguredCount: forbidden.refs.length,
+      hasSecretKey,
+      message: `DITOLAK (fail-closed): target Supabase (${extracted.maskedRef}) tidak cocok dengan EXPECTED_SUPABASE_PROJECT_REF (${maskedExpectedRef}).`,
+    };
+  }
+
+  return {
+    ok: true,
+    code: "OK",
+    normalizedUrl: extracted.normalizedUrl,
+    maskedActualRef: extracted.maskedRef,
+    maskedExpectedRef,
+    forbiddenConfiguredCount: forbidden.refs.length,
+    hasSecretKey,
+    message: `Target Supabase terverifikasi (${extracted.maskedRef} === expected ${maskedExpectedRef}).`,
+  };
+}
+
+/**
+ * Parses `.env`-formatted text into key/value pairs without mutating `process.env`.
+ */
+export function parseEnvContent(raw) {
+  const entries = {};
+  for (const line of String(raw ?? "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const withoutExport = trimmed.startsWith("export ")
+      ? trimmed.slice("export ".length).trim()
+      : trimmed;
+    const eq = withoutExport.indexOf("=");
+    if (eq <= 0) continue;
+    const key = withoutExport.slice(0, eq).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    let val = withoutExport.slice(eq + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+      (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+    ) {
+      val = val.slice(1, -1);
+    }
+    entries[key] = val;
+  }
+  return entries;
 }
 
 /**
  * Loads `.env.local` server-side values without overwriting already-exported env vars.
  */
-export function loadEnvLocal(rootDir) {
+export function loadEnvLocal(rootDir, targetEnv = process.env) {
   const envPath = path.join(rootDir, ".env.local");
-  if (!fs.existsSync(envPath)) return;
-  const raw = fs.readFileSync(envPath, "utf8");
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const eq = trimmed.indexOf("=");
-    if (eq <= 0) continue;
-    const key = trimmed.slice(0, eq).trim();
-    const val = trimmed
-      .slice(eq + 1)
-      .trim()
-      .replace(/^['"]|['"]$/g, "");
-    if (!(key in process.env)) process.env[key] = val;
+  if (!fs.existsSync(envPath)) {
+    return { loaded: false, filePath: envPath, keysLoaded: [] };
   }
+  const parsed = parseEnvContent(fs.readFileSync(envPath, "utf8"));
+  const keysLoaded = [];
+  for (const [key, val] of Object.entries(parsed)) {
+    if (!(key in targetEnv)) {
+      targetEnv[key] = val;
+      keysLoaded.push(key);
+    }
+  }
+  return { loaded: true, filePath: envPath, keysLoaded };
+}
+
+/**
+ * Detects whether Node.js itself was invoked with `--env-file` / `--env-file-if-exists`
+ * (before the script path), so `.env.local` fallback is strictly blocked in that case too.
+ */
+export function hasNodeExecEnvFileFlag(execArgv = process.execArgv) {
+  if (!Array.isArray(execArgv)) return false;
+  return execArgv.some(
+    (arg) =>
+      arg === "--env-file" ||
+      arg.startsWith("--env-file=") ||
+      arg === "--env-file-if-exists" ||
+      arg.startsWith("--env-file-if-exists=")
+  );
+}
+
+/**
+ * Loads worker environment variables with strict fail-closed isolation:
+ *   - When `envFile` is specified (via `--env-file=<path>`), ONLY that file is loaded.
+ *     `.env.local` is STRICTLY NEVER read or used as fallback — even if the file is missing
+ *     or omits keys.
+ *   - When Node itself was launched with `--env-file` (`execArgv`), `.env.local` is ALSO
+ *     strictly disabled so missing keys never silently fall back to `.env.local`.
+ *   - When neither is specified, preserves `.env.local` loading (still subject to
+ *     `validateSupabaseTargetGuard` so Production can never be targeted silently).
+ */
+export function loadWorkerEnv({
+  rootDir = process.cwd(),
+  envFile = null,
+  envFileError = null,
+  execArgv = process.execArgv,
+  targetEnv = process.env,
+} = {}) {
+  if (envFileError) {
+    return {
+      ok: false,
+      code: "INVALID_ENV_FILE",
+      source: "explicit_env_file",
+      filePath: null,
+      fallbackToEnvLocalBlocked: true,
+      keysLoaded: [],
+      message: `DITOLAK (fail-closed): ${envFileError} Worker tidak akan fallback ke .env.local.`,
+    };
+  }
+
+  if (envFile !== null) {
+    const cleaned = sanitizeExecutableOrFontPath(envFile);
+    if (!cleaned) {
+      return {
+        ok: false,
+        code: "INVALID_ENV_FILE",
+        source: "explicit_env_file",
+        filePath: null,
+        fallbackToEnvLocalBlocked: true,
+        keysLoaded: [],
+        message:
+          "DITOLAK (fail-closed): nilai --env-file tidak valid atau kosong. Worker tidak akan fallback ke .env.local.",
+      };
+    }
+
+    const resolvedPath = path.resolve(rootDir, cleaned);
+    let stat;
+    try {
+      stat = fs.statSync(resolvedPath);
+    } catch {
+      return {
+        ok: false,
+        code: "ENV_FILE_NOT_FOUND",
+        source: "explicit_env_file",
+        filePath: resolvedPath,
+        fallbackToEnvLocalBlocked: true,
+        keysLoaded: [],
+        message: `DITOLAK (fail-closed): file environment '${cleaned}' tidak ditemukan (${resolvedPath}). Worker berhenti tanpa fallback ke .env.local.`,
+      };
+    }
+
+    if (!stat.isFile()) {
+      return {
+        ok: false,
+        code: "INVALID_ENV_FILE",
+        source: "explicit_env_file",
+        filePath: resolvedPath,
+        fallbackToEnvLocalBlocked: true,
+        keysLoaded: [],
+        message: `DITOLAK (fail-closed): target --env-file bukan file reguler (${resolvedPath}). Worker berhenti tanpa fallback ke .env.local.`,
+      };
+    }
+
+    let raw;
+    try {
+      raw = fs.readFileSync(resolvedPath, "utf8");
+    } catch (err) {
+      return {
+        ok: false,
+        code: "ENV_FILE_UNREADABLE",
+        source: "explicit_env_file",
+        filePath: resolvedPath,
+        fallbackToEnvLocalBlocked: true,
+        keysLoaded: [],
+        message: `DITOLAK (fail-closed): gagal membaca --env-file (${sanitizeSecrets(err instanceof Error ? err.message : String(err))}). Worker berhenti tanpa fallback ke .env.local.`,
+      };
+    }
+
+    const parsed = parseEnvContent(raw);
+    const keysLoaded = [];
+    for (const [key, val] of Object.entries(parsed)) {
+      if (!(key in targetEnv)) {
+        targetEnv[key] = val;
+        keysLoaded.push(key);
+      }
+    }
+
+    return {
+      ok: true,
+      code: "OK",
+      source: "explicit_env_file",
+      filePath: resolvedPath,
+      fallbackToEnvLocalBlocked: true,
+      keysLoaded,
+      message: `Loaded explicit env file (${path.basename(resolvedPath)}); .env.local disabled.`,
+    };
+  }
+
+  if (hasNodeExecEnvFileFlag(execArgv)) {
+    return {
+      ok: true,
+      code: "OK",
+      source: "node_exec_env_file",
+      filePath: null,
+      fallbackToEnvLocalBlocked: true,
+      keysLoaded: [],
+      message: "Using Node --env-file environment; .env.local disabled.",
+    };
+  }
+
+  const localRes = loadEnvLocal(rootDir, targetEnv);
+  return {
+    ok: true,
+    code: "OK",
+    source: localRes.loaded ? "env_local" : "process_env",
+    filePath: localRes.loaded ? localRes.filePath : null,
+    fallbackToEnvLocalBlocked: false,
+    keysLoaded: localRes.keysLoaded,
+    message: localRes.loaded
+      ? "Loaded default .env.local (protected by fail-closed Supabase target guard)."
+      : "Using process environment only (no .env.local found).",
+  };
 }
 
 /**
@@ -206,6 +653,8 @@ export function parseCliArgs(argv, env = process.env) {
 
   const opts = {
     mode: "check",
+    envFile: null,
+    envFileError: null,
     pollSeconds:
       Number.isFinite(envPoll) && envPoll > 0
         ? Math.max(2, Math.min(300, Math.round(envPoll)))
@@ -232,7 +681,8 @@ export function parseCliArgs(argv, env = process.env) {
       : path.join(os.tmpdir(), "shaa-ffmpeg-worker"),
   };
 
-  for (const arg of argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
     if (arg === "--check") {
       opts.mode = "check";
     } else if (arg === "--once") {
@@ -246,6 +696,38 @@ export function parseCliArgs(argv, env = process.env) {
       const parsed = Number(arg.slice("--poll=".length));
       if (Number.isFinite(parsed)) {
         opts.pollSeconds = Math.max(2, Math.min(300, Math.round(parsed)));
+      }
+    } else if (arg === "--env-file") {
+      if (opts.envFile !== null || opts.envFileError) {
+        opts.envFileError = "Flag --env-file tidak boleh diberikan lebih dari satu kali.";
+        continue;
+      }
+      const nextVal = argv[i + 1];
+      if (!nextVal || nextVal.startsWith("--")) {
+        opts.envFile = "";
+        opts.envFileError = "Flag --env-file membutuhkan path file environment yang valid.";
+      } else {
+        i += 1;
+        const cleaned = sanitizeExecutableOrFontPath(nextVal);
+        if (!cleaned) {
+          opts.envFile = "";
+          opts.envFileError = "Path --env-file tidak valid atau mengandung karakter terlarang.";
+        } else {
+          opts.envFile = cleaned;
+        }
+      }
+    } else if (arg.startsWith("--env-file=")) {
+      if (opts.envFile !== null || opts.envFileError) {
+        opts.envFileError = "Flag --env-file tidak boleh diberikan lebih dari satu kali.";
+        continue;
+      }
+      const rawVal = arg.slice("--env-file=".length);
+      const cleaned = sanitizeExecutableOrFontPath(rawVal);
+      if (!cleaned) {
+        opts.envFile = "";
+        opts.envFileError = "Flag --env-file= tidak boleh kosong atau mengandung karakter terlarang.";
+      } else {
+        opts.envFile = cleaned;
       }
     } else if (arg.startsWith("--worker-id=")) {
       const val = arg.slice("--worker-id=".length).trim();
@@ -1902,78 +2384,180 @@ export async function runMockSelfTest() {
   }
 }
 
-async function main() {
-  const opts = parseCliArgs(process.argv.slice(2));
-  loadEnvLocal(process.cwd());
+/**
+ * Executes the worker startup preflight and fail-closed Supabase target guard
+ * BEFORE initializing any Supabase client, queue adapter, or Storage adapter.
+ *
+ * Extracted as an injectable helper so unit tests can verify `--check`, `--once`,
+ * and `--poll` fail-closed behavior with zero live database connections or paid API calls.
+ */
+export async function runWorkerStartup({
+  argv = process.argv.slice(2),
+  execArgv = process.execArgv,
+  cwd = process.cwd(),
+  env = process.env,
+  checkBinaryFn = (bin) => checkFfmpegBinary(bin),
+  resolveFontFn = (opts) => resolveFfmpegFontFile(opts),
+  createSupabaseClientFn,
+  createQueueAdapterFn = createSupabaseQueueAdapter,
+  createStorageAdapterFn = createSupabaseStorageAdapter,
+  createAssemblerFn = createRealFfmpegAssembler,
+  runTickFn = runWorkerTick,
+  log = console.log,
+  warn = console.warn,
+  errorLog = console.error,
+} = {}) {
+  const initialOpts = parseCliArgs(argv, env);
 
-  if (opts.mode === "mock_self_test") {
+  // Pure in-memory self-test NEVER loads `.env.local` or connects to Supabase
+  if (initialOpts.mode === "mock_self_test") {
     const result = await runMockSelfTest();
-    console.log("[SHAA FFmpeg Worker] --mock-self-test PASS");
-    console.log(JSON.stringify(result, null, 2));
-    return;
+    log("[SHAA FFmpeg Worker] --mock-self-test PASS");
+    log(JSON.stringify(result, null, 2));
+    return { exitCode: 0, mode: "mock_self_test", guard: null, envLoad: null };
   }
 
-  const ff = await checkFfmpegBinary();
-  const resolvedFont = resolveFfmpegFontFile();
-  const supabaseUrl = process.env.SUPABASE_URL;
-  const supabaseSecretKey = process.env.SUPABASE_SECRET_KEY;
-  const hasSupabase = Boolean(supabaseUrl && supabaseSecretKey);
+  // 1. Load environment strictly respecting `--env-file` (NEVER fallback to `.env.local`)
+  const envLoad = loadWorkerEnv({
+    rootDir: cwd,
+    envFile: initialOpts.envFile,
+    envFileError: initialOpts.envFileError,
+    execArgv,
+    targetEnv: env,
+  });
 
-  console.log("[SHAA FFmpeg Worker] Environment preflight:");
-  console.log(`  - Worker ID      : ${opts.workerId}`);
-  console.log(`  - Mode           : ${opts.mode}`);
-  console.log(`  - Temp Root      : ${opts.tempDir}`);
-  console.log(
+  if (!envLoad.ok) {
+    errorLog(`[SHAA FFmpeg Worker] ${envLoad.message}`);
+    return {
+      exitCode: 1,
+      mode: initialOpts.mode,
+      code: envLoad.code,
+      envLoad,
+      guard: null,
+      clientInitialized: false,
+    };
+  }
+
+  // Re-parse CLI opts after loading env file so WORKER_ID / WORKER_POLL_SECONDS / etc. apply
+  const opts = parseCliArgs(argv, env);
+  const resolvedBin = resolveFfmpegBinaryPath(undefined, env);
+  const ff = await checkBinaryFn(resolvedBin);
+  const resolvedFont = resolveFontFn({ env });
+
+  // 2. Fail-closed Supabase target guard (enforced on --check, --once, and --poll!)
+  const guard = validateSupabaseTargetGuard(env);
+  const envSourceLabel =
+    envLoad.source === "explicit_env_file"
+      ? `explicit (${path.basename(envLoad.filePath || opts.envFile || "")}; .env.local disabled)`
+      : envLoad.source === "node_exec_env_file"
+        ? "node --env-file (.env.local disabled)"
+        : envLoad.source === "env_local"
+          ? "default (.env.local)"
+          : "process.env only";
+
+  log("[SHAA FFmpeg Worker] Environment preflight:");
+  log(`  - Worker ID      : ${opts.workerId}`);
+  log(`  - Mode           : ${opts.mode}`);
+  log(`  - Env source     : ${envSourceLabel}`);
+  log(`  - Temp Root      : ${opts.tempDir}`);
+  log(
     `  - FFmpeg binary  : ${ff.available ? `READY (${ff.binaryPath} -> ${ff.version})` : `NOT INSTALLED ON PATH (${ff.binaryPath})`}`
   );
-  console.log(
+  log(
     `  - Drawtext font  : ${resolvedFont ? `READY (${resolvedFont})` : "DEFAULT FONTCONFIG (set FFMPEG_FONT_FILE if needed)"}`
   );
-  console.log(
-    `  - Supabase queue : ${hasSupabase ? "CONFIGURED (service_role server-only)" : "MISSING"}`
+  log(
+    `  - Supabase ref   : ${guard.maskedActualRef} (expected: ${guard.maskedExpectedRef ?? "(missing)"}, forbidden guards: ${guard.forbiddenConfiguredCount})`
   );
-  console.log("  - Paid API calls : DISABLED ($0.00 / Rp 0 — assembly & private Storage only)");
+  log(`  - Supabase guard : ${guard.ok ? "VERIFIED (fail-closed)" : `BLOCKED (${guard.code})`}`);
+  log(
+    `  - Supabase queue : ${guard.ok && guard.hasSecretKey ? "CONFIGURED (service_role server-only)" : guard.hasSecretKey ? "BLOCKED BY TARGET GUARD" : "MISSING SUPABASE_SECRET_KEY"}`
+  );
+  log("  - Paid API calls : DISABLED ($0.00 / Rp 0 — assembly & private Storage only)");
+
+  if (!guard.ok) {
+    errorLog(`\n[SHAA FFmpeg Worker] ${guard.message}`);
+    errorLog("Operasi dihentikan dengan exit code 1 sebelum inisialisasi queue adapter atau database.");
+    return {
+      exitCode: 1,
+      mode: opts.mode,
+      code: guard.code,
+      envLoad,
+      guard,
+      clientInitialized: false,
+    };
+  }
 
   if (opts.mode === "check") {
     if (!ff.available) {
-      console.warn(`\n[SHAA FFmpeg Worker] ${WINDOWS_INSTALL_HINT}`);
-      console.warn(
+      warn(`\n[SHAA FFmpeg Worker] ${WINDOWS_INSTALL_HINT}`);
+      warn(
         "Untuk memverifikasi runtime worker lokal tanpa FFmpeg, jalankan: npm run worker:ffmpeg:test"
       );
+    } else if (!guard.hasSecretKey) {
+      warn(
+        "\n[SHAA FFmpeg Worker] Target Supabase terverifikasi, namun SUPABASE_SECRET_KEY belum tersedia."
+      );
     } else {
-      console.log(
-        "\n[SHAA FFmpeg Worker] Siap. Gunakan `--once` atau `--poll=10` setelah migration Phase 4 diterapkan."
+      log(
+        `\n[SHAA FFmpeg Worker] Siap pada target ${guard.maskedActualRef}. Gunakan \`--once\` atau \`--poll=10\` untuk memproses antrean.`
       );
     }
-    return;
+    return {
+      exitCode: 0,
+      mode: "check",
+      code: "OK",
+      envLoad,
+      guard,
+      clientInitialized: false,
+    };
   }
 
   if (!ff.available) {
-    console.error(`\n[SHAA FFmpeg Worker] ${WINDOWS_INSTALL_HINT}`);
-    console.error("Tidak ada job yang diklaim karena binary FFmpeg belum tersedia.");
-    process.exit(1);
+    errorLog(`\n[SHAA FFmpeg Worker] ${WINDOWS_INSTALL_HINT}`);
+    errorLog("Tidak ada job yang diklaim karena binary FFmpeg belum tersedia.");
+    return {
+      exitCode: 1,
+      mode: opts.mode,
+      code: "FFMPEG_UNAVAILABLE",
+      envLoad,
+      guard,
+      clientInitialized: false,
+    };
   }
 
-  if (!hasSupabase) {
-    console.error(
-      "[SHAA FFmpeg Worker] SUPABASE_URL atau SUPABASE_SECRET_KEY belum tersedia di environment/.env.local."
+  if (!guard.hasSecretKey || !guard.normalizedUrl) {
+    errorLog(
+      "[SHAA FFmpeg Worker] SUPABASE_URL atau SUPABASE_SECRET_KEY belum tersedia pada sumber environment aktif."
     );
-    process.exit(1);
+    return {
+      exitCode: 1,
+      mode: opts.mode,
+      code: "MISSING_SUPABASE_SECRET_KEY",
+      envLoad,
+      guard,
+      clientInitialized: false,
+    };
   }
 
-  const { createClient } = await import("@supabase/supabase-js");
-  const supabase = createClient(supabaseUrl, supabaseSecretKey, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
+  const supabaseSecretKey = String(env.SUPABASE_SECRET_KEY).trim();
+  const supabase = createSupabaseClientFn
+    ? await createSupabaseClientFn(guard.normalizedUrl, supabaseSecretKey)
+    : await (async () => {
+        const { createClient } = await import("@supabase/supabase-js");
+        return createClient(guard.normalizedUrl, supabaseSecretKey, {
+          auth: { persistSession: false, autoRefreshToken: false },
+        });
+      })();
 
-  const queue = createSupabaseQueueAdapter(supabase);
-  const storage = createSupabaseStorageAdapter(supabase);
-  const assembler = createRealFfmpegAssembler();
+  const queue = createQueueAdapterFn(supabase);
+  const storage = createStorageAdapterFn(supabase);
+  const assembler = createAssemblerFn({ binaryPath: resolvedBin, fontFile: resolvedFont });
   const leaseDurationMs = opts.leaseSeconds * 1000;
   const heartbeatIntervalMs = Math.max(10_000, Math.floor(leaseDurationMs / 3));
 
   if (opts.mode === "once") {
-    const res = await runWorkerTick({
+    const res = await runTickFn({
       queue,
       storage,
       assembler,
@@ -1982,11 +2566,17 @@ async function main() {
       leaseDurationMs,
       heartbeatIntervalMs,
     });
-    console.log(
+    log(
       `[SHAA FFmpeg Worker] --once result: ${res.status}${res.jobId ? ` (job=${res.jobId})` : ""}`
     );
-    if (res.status === "failed") process.exit(1);
-    return;
+    return {
+      exitCode: res.status === "failed" ? 1 : 0,
+      mode: "once",
+      code: res.status === "failed" ? "JOB_FAILED" : "OK",
+      envLoad,
+      guard,
+      clientInitialized: true,
+    };
   }
 
   // Polling loop with graceful SIGINT / SIGTERM shutdown, fast restart lease release, and optional localhost liveness probe
@@ -2006,6 +2596,7 @@ async function main() {
         ok: true,
         status: stopping ? "stopping" : activeJobId ? "processing" : "idle",
         workerId: opts.workerId,
+        targetSupabaseRef: guard.maskedActualRef,
         activeJobId,
         lastPollAt,
         uptimeSeconds: Math.round((Date.now() - startedAtMs) / 1000),
@@ -2013,7 +2604,7 @@ async function main() {
         paidApiCalls: 0,
       }),
     });
-    console.log(
+    log(
       `[SHAA FFmpeg Worker] Local liveness endpoint listening on http://127.0.0.1:${healthServer.port}/health`
     );
   }
@@ -2021,15 +2612,15 @@ async function main() {
   const handleSignal = (sig) => {
     if (stopping) return;
     stopping = true;
-    console.log(
+    log(
       `\n[SHAA FFmpeg Worker] Received ${sig}; stopping new claims (grace=${opts.shutdownGraceSeconds}s)...`
     );
     if (wakeSleep) wakeSleep();
     if (activeJobId && activeAbortController) {
       shutdownGraceTimer = setTimeout(() => {
         if (activeJobId && activeAbortController && !activeAbortController.signal.aborted) {
-          console.warn(
-            `[SHAA FFmpeg Worker] Grace window (${opts.shutdownGraceSeconds}s) reached; releasing job=${activeJobId} immediately for next cloud instance...`
+          warn(
+            `[SHAA FFmpeg Worker] Grace window (${opts.shutdownGraceSeconds}s) reached; releasing job=${activeJobId} immediately for next worker restart...`
           );
           activeAbortController.abort();
         }
@@ -2040,8 +2631,8 @@ async function main() {
   process.on("SIGINT", () => handleSignal("SIGINT"));
   process.on("SIGTERM", () => handleSignal("SIGTERM"));
 
-  console.log(
-    `[SHAA FFmpeg Worker] Polling every ${opts.pollSeconds}s (lease=${opts.leaseSeconds}s, concurrency=1, grace=${opts.shutdownGraceSeconds}s). Press Ctrl+C to stop.`
+  log(
+    `[SHAA FFmpeg Worker] Polling target ${guard.maskedActualRef} every ${opts.pollSeconds}s (lease=${opts.leaseSeconds}s, concurrency=1, grace=${opts.shutdownGraceSeconds}s). Press Ctrl+C to stop.`
   );
 
   try {
@@ -2049,7 +2640,7 @@ async function main() {
       lastPollAt = new Date().toISOString();
       activeAbortController = new AbortController();
       try {
-        const res = await runWorkerTick({
+        const res = await runTickFn({
           queue,
           storage,
           assembler,
@@ -2063,13 +2654,13 @@ async function main() {
           },
         });
         if (res.status !== "idle") {
-          console.log(
+          log(
             `[SHAA FFmpeg Worker] job=${res.jobId} status=${res.status}${res.exportStoragePath ? ` path=${res.exportStoragePath}` : ""}`
           );
           if (!stopping) continue; // Immediately check for next queued job when busy
         }
       } catch (err) {
-        console.error(
+        errorLog(
           `[SHAA FFmpeg Worker] Poll cycle error: ${sanitizeSecrets(err instanceof Error ? err.message : String(err))}`
         );
       } finally {
@@ -2100,7 +2691,26 @@ async function main() {
     }
   }
 
-  console.log("[SHAA FFmpeg Worker] Stopped cleanly.");
+  log("[SHAA FFmpeg Worker] Stopped cleanly.");
+  return {
+    exitCode: 0,
+    mode: "poll",
+    code: "OK",
+    envLoad,
+    guard,
+    clientInitialized: true,
+  };
+}
+
+async function main() {
+  const result = await runWorkerStartup({
+    argv: process.argv.slice(2),
+    cwd: process.cwd(),
+    env: process.env,
+  });
+  if (result.exitCode !== 0) {
+    process.exit(result.exitCode);
+  }
 }
 
 function isMainModule() {

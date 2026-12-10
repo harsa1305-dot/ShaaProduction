@@ -37,11 +37,21 @@ Semua perintah menggunakan Node.js ESM bawaan (`node >= 20`, zero dependency tam
 | `npm run worker:ffmpeg:once` | `--once` | Klaim & proses maksimal 1 job `video_assembly` / `teaser_assembly` | **Ya** | `$0.00` |
 | `npm run worker:ffmpeg:poll` | `--poll=10` | Loop polling tiap 10 detik + heartbeat + graceful `SIGINT`/`SIGTERM` | **Ya** | `$0.00` |
 
-Opsi tambahan:
+Opsi tambahan & Fail-Closed Target Guard (Staging / Isolasi Lingkungan):
 
 ```powershell
-node scripts/ffmpeg-worker.mjs --poll=15 --worker-id=studio-pc-01 --lease-sec=300 --temp-dir=C:\Temp\shaa-worker
+# Preflight aman khusus Staging (tanpa pernah membaca atau fallback ke .env.local):
+node scripts/ffmpeg-worker.mjs --env-file=.env.staging.local --check
+
+# Contoh polling Staging (hanya setelah 6 gerbang verifikasi isolasi lulus):
+node scripts/ffmpeg-worker.mjs --env-file=.env.staging.local --poll=15 --worker-id=shaa-staging-01 --lease-sec=300
 ```
+
+Pengaman fail-closed yang wajib aktif pada `--check`, `--once`, dan `--poll`:
+- `--env-file=<path>`: memuat file environment eksplisit saja; **dilarang memuat atau fallback ke `.env.local`** (jika file tidak ditemukan atau tidak valid, worker langsung berhenti dengan `exit code 1`).
+- `EXPECTED_SUPABASE_PROJECT_REF`: **wajib diisi** dengan project reference Supabase target yang diizinkan (kosong atau tidak cocok → `exit code 1` sebelum inisialisasi queue adapter).
+- `FORBIDDEN_SUPABASE_PROJECT_REF`: daftar project reference yang **selalu ditolak** (misalnya project ref Supabase Production — selalu menang bahkan jika `EXPECTED_SUPABASE_PROJECT_REF` ikut mengarah ke sana).
+- Startup dan preflight hanya mencetak **masked project reference** (`xxxx****yyyy`), tidak pernah mencetak URL lengkap atau credential.
 
 ---
 
