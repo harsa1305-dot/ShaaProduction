@@ -1,8 +1,20 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
+import { visualEffectFlagsPatchSchema } from "@/lib/creative/types";
+import { isAnimeMotionMode, type AnimeMotionConfig } from "@/lib/production/anime-motion";
 import { createServerProductionOrchestrator } from "@/lib/production/production-repository";
 import { assertSafeStoragePath } from "@/lib/production/storage-service";
-import type { ProductionStorageBucket } from "@/lib/production/types";
+import type { ProductionAspectRatio, ProductionStorageBucket } from "@/lib/production/types";
+import {
+  isEntertainmentPaletteId,
+  isVisualIntensityId,
+  resolveProjectVisualProfileConfig,
+  type CompositingEffectFlags,
+  type EntertainmentPaletteId,
+  type ResolvedVisualProfileConfig,
+  type VisualIntensityId,
+  type VisualProfileId,
+} from "@/lib/production/visual-profiles";
 import { ProviderError } from "@/lib/providers/errors";
 import { checkApiRouteRateLimit, STUDIO_RATE_LIMITS } from "@/lib/security/rate-limit";
 import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
@@ -24,6 +36,31 @@ const assembleRequestSchema = z
     framingMode: z.enum(["pad", "crop_fill"]).optional(),
     includeNativeClipAudio: z.boolean().optional(),
     nativeAudioVolume: z.number().min(0).max(2).optional(),
+    visualIntensity: z
+      .enum([
+        "soft_informative",
+        "cinematic_informative",
+        "dramatic_informative",
+        "soft_storybook",
+        "classic_storybook",
+        "expressive_storybook",
+      ])
+      .optional(),
+    entertainmentPalette: z
+      .enum([
+        "warm_daylight",
+        "soft_sunset",
+        "indoor_warm",
+        "night_fantasy",
+        "gentle_emotional",
+        "comedic_bright",
+      ])
+      .nullable()
+      .optional(),
+    visualEffectFlags: visualEffectFlagsPatchSchema.optional(),
+    motionMode: z
+      .enum(["auto_smart", "animate_on_twos_12_in_24", "smooth_24fps"])
+      .optional(),
   })
   .strict();
 
@@ -57,22 +94,61 @@ function asFiniteNumber(value: unknown, fallback: number): number {
  * from `public.audio_assets` using RLS-protected authenticated queries and validates every
  * path strictly inside the owner's private `audio` bucket.
  */
-async function loadActiveAudioPathsForRun(
+async function loadAssemblyContextForRun(
   ownerId: string,
-  runId: string
-): Promise<AssemblyAudioPathPayload[]> {
+  runId: string,
+  overrides: {
+    visualIntensity?: VisualIntensityId;
+    entertainmentPalette?: EntertainmentPaletteId | null;
+    visualEffectFlags?: Partial<CompositingEffectFlags>;
+    motionMode?: AnimeMotionConfig["mode"];
+  }
+): Promise<{
+  audioPaths: AssemblyAudioPathPayload[];
+  visualProfile: ResolvedVisualProfileConfig | null;
+  motionConfig: Partial<AnimeMotionConfig> | null;
+}> {
   const supabase = await createSupabaseServerClient();
-  if (!supabase) return [];
+  if (!supabase) {
+    return {
+      audioPaths: [],
+      visualProfile: null,
+      motionConfig: overrides.motionMode ? { mode: overrides.motionMode } : null,
+    };
+  }
 
   const { data: runRow } = await supabase
     .from("production_runs")
-    .select("project_id")
+    .select("project_id, aspect_ratio")
     .eq("id", runId)
     .eq("user_id", ownerId)
     .maybeSingle();
 
   const projectId = typeof runRow?.project_id === "string" ? runRow.project_id : null;
-  if (!projectId) return [];
+  if (!projectId) {
+    return {
+      audioPaths: [],
+      visualProfile: null,
+      motionConfig: overrides.motionMode ? { mode: overrides.motionMode } : null,
+    };
+  }
+
+  let projRow: Record<string, unknown> | null = null;
+  try {
+    const projChain = supabase
+      .from("projects")
+      .select("content_type, genres, idea_prompt, aspect_ratio, packaging")
+      .eq("user_id", ownerId)
+      .eq("id", projectId) as unknown as {
+      maybeSingle?: () => PromiseLike<{ data: Record<string, unknown> | null }>;
+    };
+    if (typeof projChain?.maybeSingle === "function") {
+      const projRes = await projChain.maybeSingle();
+      projRow = projRes?.data ?? null;
+    }
+  } catch {
+    projRow = null;
+  }
 
   const { data: rows, error } = await supabase
     .from("audio_assets")
@@ -85,7 +161,67 @@ async function loadActiveAudioPathsForRun(
     .order("created_at", { ascending: true })
     .limit(200);
 
-  if (error || !Array.isArray(rows)) return [];
+  let visualProfile: ResolvedVisualProfileConfig | null = null;
+  let motionConfig: Partial<AnimeMotionConfig> | null = overrides.motionMode
+    ? { mode: overrides.motionMode }
+    : null;
+
+  if (projRow) {
+    const pPkg =
+      projRow.packaging && typeof projRow.packaging === "object"
+        ? (projRow.packaging as Record<string, unknown>)
+        : {};
+    const aspectRatio: ProductionAspectRatio =
+      runRow?.aspect_ratio === "9:16" || projRow.aspect_ratio === "9:16"
+        ? "9:16"
+        : "16:9";
+    const mergedFlags: Partial<CompositingEffectFlags> = {
+      ...(pPkg.visualEffectFlags && typeof pPkg.visualEffectFlags === "object"
+        ? (pPkg.visualEffectFlags as Partial<CompositingEffectFlags>)
+        : {}),
+      ...(overrides.visualEffectFlags ?? {}),
+    };
+    visualProfile = resolveProjectVisualProfileConfig({
+      contentType:
+        projRow.content_type === "informational" ? "informational" : "entertainment",
+      genres: Array.isArray(projRow.genres) ? projRow.genres.map(String) : [],
+      informationalCategory:
+        typeof pPkg.informationalCategory === "string"
+          ? pPkg.informationalCategory
+          : null,
+      presentationStyle:
+        typeof pPkg.presentationStyle === "string" ? pPkg.presentationStyle : null,
+      ideaPrompt: typeof projRow.idea_prompt === "string" ? projRow.idea_prompt : "",
+      overrideProfile:
+        pPkg.visualProfile === "informational_anime" ||
+        pPkg.visualProfile === "entertainment_anime"
+          ? (pPkg.visualProfile as VisualProfileId)
+          : null,
+      overrideIntensity:
+        overrides.visualIntensity ??
+        (typeof pPkg.visualIntensity === "string" &&
+        isVisualIntensityId(pPkg.visualIntensity)
+          ? pPkg.visualIntensity
+          : null),
+      overridePalette:
+        overrides.entertainmentPalette !== undefined
+          ? overrides.entertainmentPalette
+          : typeof pPkg.entertainmentPalette === "string" &&
+              isEntertainmentPaletteId(pPkg.entertainmentPalette)
+            ? pPkg.entertainmentPalette
+            : null,
+      overrideFlags: Object.keys(mergedFlags).length > 0 ? mergedFlags : null,
+      aspectRatio,
+    });
+    const resolvedMotionMode =
+      overrides.motionMode ??
+      (isAnimeMotionMode(pPkg.motionMode) ? pPkg.motionMode : "auto_smart");
+    motionConfig = { mode: resolvedMotionMode };
+  }
+
+  if (error || !Array.isArray(rows)) {
+    return { audioPaths: [], visualProfile, motionConfig };
+  }
 
   const tracks: AssemblyAudioPathPayload[] = [];
   for (const raw of rows as Array<Record<string, unknown>>) {
@@ -143,7 +279,7 @@ async function loadActiveAudioPathsForRun(
     });
   }
 
-  return tracks;
+  return { audioPaths: tracks, visualProfile, motionConfig };
 }
 
 /**
@@ -215,7 +351,13 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const audioPaths = await loadActiveAudioPathsForRun(auth.ownerId, parsed.data.runId);
+    const { audioPaths, visualProfile, motionConfig } =
+      await loadAssemblyContextForRun(auth.ownerId, parsed.data.runId, {
+        visualIntensity: parsed.data.visualIntensity,
+        entertainmentPalette: parsed.data.entertainmentPalette,
+        visualEffectFlags: parsed.data.visualEffectFlags,
+        motionMode: parsed.data.motionMode,
+      });
     const orchestrator = createServerProductionOrchestrator();
     const result = await orchestrator.prepareSubtitlesAndEnqueueAssembly(
       auth.ownerId,
@@ -225,6 +367,8 @@ export async function POST(request: NextRequest) {
         framingMode: parsed.data.framingMode,
         includeNativeClipAudio: parsed.data.includeNativeClipAudio,
         nativeAudioVolume: parsed.data.nativeAudioVolume,
+        visualProfile,
+        motionConfig,
       }
     );
 

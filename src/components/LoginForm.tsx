@@ -1,35 +1,48 @@
 "use client";
 
-import { useActionState, useTransition } from "react";
+import { useActionState, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
-import { AlertTriangle, Globe, Lock, ShieldCheck } from "lucide-react";
+import { AlertTriangle, Globe, Lock, ShieldCheck, UserPlus } from "lucide-react";
 import type { StudioDictionary } from "@/lib/i18n/dictionaries";
 import type { UiLanguage } from "@/lib/i18n/types";
 import {
+  registerInitialOwnerAction,
   setPreAuthUiLanguageAction,
   signInOwnerAction,
   type LoginActionState,
+  type RegisterOwnerActionState,
 } from "@/app/login/actions";
 
 interface LoginFormProps {
   dict: StudioDictionary;
   lang: UiLanguage;
   supabaseConfigured: boolean;
+  /** True ONLY when zero owner rows exist in PostgreSQL (`public.users`); permanently false once locked. */
+  registrationOpen?: boolean;
   nextPath?: string;
   initialError?: string;
 }
 
 const initialState: LoginActionState = { error: null };
+const initialRegisterState: RegisterOwnerActionState = { error: null };
 
 export function LoginForm({
   dict,
   lang,
   supabaseConfigured,
+  registrationOpen = false,
   nextPath,
   initialError,
 }: LoginFormProps) {
   const router = useRouter();
+  const [mode, setMode] = useState<"login" | "register">(
+    registrationOpen ? "register" : "login"
+  );
   const [state, formAction, isPending] = useActionState(signInOwnerAction, initialState);
+  const [regState, registerAction, isRegistering] = useActionState(
+    registerInitialOwnerAction,
+    initialRegisterState
+  );
   const [isLangPending, startLangTransition] = useTransition();
 
   const effectiveError =
@@ -126,6 +139,132 @@ export function LoginForm({
           </div>
         )}
 
+        {registrationOpen && (
+          <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[#090A0F] border border-white/10 p-1 text-xs">
+            <button
+              type="button"
+              onClick={() => setMode("register")}
+              className={`rounded-lg py-2 font-bold transition-colors cursor-pointer ${
+                mode === "register"
+                  ? "bg-[#E11D48] text-white"
+                  : "text-gray-400 hover:text-white"
+              }`}
+            >
+              {lang === "id" ? "Registrasi Owner Pertama" : "Initial Owner Setup"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode("login")}
+              className={`rounded-lg py-2 font-bold transition-colors cursor-pointer ${
+                mode === "login"
+                  ? "bg-[#E11D48] text-white"
+                  : "text-gray-400 hover:text-white"
+              }`}
+            >
+              {lang === "id" ? "Masuk Owner" : "Owner Sign In"}
+            </button>
+          </div>
+        )}
+
+        {registrationOpen && mode === "register" ? (
+          <form action={registerAction} className="space-y-4">
+            <div className="rounded-xl bg-[#F59E0B]/10 border border-[#F59E0B]/35 p-3.5 text-[11px] text-[#FDE68A] leading-relaxed">
+              {lang === "id"
+                ? "Belum ada akun owner terdaftar. Akun pertama yang dibuat menjadi satu-satunya Owner SHAA Productions dan registrasi langsung terkunci permanen di server."
+                : "No owner account exists yet. The first account created becomes the sole SHAA Productions Owner and registration locks permanently on the server."}
+            </div>
+
+            {regState.error && (
+              <div
+                role="alert"
+                className="rounded-xl bg-[#E11D48]/15 border border-[#E11D48]/45 p-3.5 text-xs text-rose-200 leading-relaxed"
+              >
+                {regState.message ??
+                  (regState.error === "registration_locked"
+                    ? lang === "id"
+                      ? "Registrasi sudah terkunci permanen — akun owner sudah terdaftar."
+                      : "Registration is permanently locked — an owner account already exists."
+                    : lang === "id"
+                      ? "Gagal mendaftarkan akun owner awal."
+                      : "Failed to register initial owner account.")}
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <label htmlFor="reg-email" className="block text-xs font-semibold text-gray-300">
+                {lang === "id" ? "Email Owner *" : "Owner Email *"}
+              </label>
+              <input
+                id="reg-email"
+                name="email"
+                type="email"
+                required
+                autoComplete="email"
+                placeholder="owner@shaaproductions.studio"
+                className="w-full rounded-xl bg-[#090A0F] border border-white/12 px-4 py-3 text-sm text-white placeholder:text-gray-500 focus:outline-none focus:border-[#E11D48]"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="reg-password" className="block text-xs font-semibold text-gray-300">
+                {lang === "id" ? "Password Owner (min. 10 karakter) *" : "Owner Password (min 10 chars) *"}
+              </label>
+              <input
+                id="reg-password"
+                name="password"
+                type="password"
+                required
+                minLength={10}
+                autoComplete="new-password"
+                className="w-full rounded-xl bg-[#090A0F] border border-white/12 px-4 py-3 text-sm text-white placeholder:text-gray-500 focus:outline-none focus:border-[#E11D48]"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <label htmlFor="reg-display" className="block text-xs font-semibold text-gray-300">
+                  {lang === "id" ? "Nama Tampilan" : "Display Name"}
+                </label>
+                <input
+                  id="reg-display"
+                  name="displayName"
+                  type="text"
+                  defaultValue="SHAA Studio Owner"
+                  className="w-full rounded-xl bg-[#090A0F] border border-white/12 px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-[#E11D48]"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label htmlFor="reg-alias" className="block text-xs font-semibold text-gray-300">
+                  {lang === "id" ? "Username Alias (Opsional)" : "Username Alias (Optional)"}
+                </label>
+                <input
+                  id="reg-alias"
+                  name="usernameAlias"
+                  type="text"
+                  placeholder="ShaaProduction"
+                  className="w-full rounded-xl bg-[#090A0F] border border-white/12 px-3.5 py-2.5 text-xs text-white placeholder:text-gray-500 focus:outline-none focus:border-[#E11D48]"
+                />
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={isRegistering || !supabaseConfigured}
+              className="w-full mt-2 flex items-center justify-center gap-2 rounded-xl bg-[#E11D48] hover:bg-[#F43F5E] disabled:opacity-50 disabled:cursor-not-allowed px-4 py-3 text-sm font-bold text-white shadow-lg shadow-[#E11D48]/25 transition-all cursor-pointer"
+            >
+              <UserPlus className="h-4 w-4" />
+              <span>
+                {isRegistering
+                  ? lang === "id"
+                    ? "Mendaftarkan & Mengunci..."
+                    : "Registering & Locking..."
+                  : lang === "id"
+                    ? "Buat Akun Owner Tunggal & Kunci Registrasi"
+                    : "Create Sole Owner & Lock Registration"}
+              </span>
+            </button>
+          </form>
+        ) : (
         <form action={formAction} className="space-y-4">
           {nextPath && <input type="hidden" name="next" value={nextPath} />}
 
@@ -176,6 +315,7 @@ export function LoginForm({
             <span>{isPending ? dict.login.submitting : dict.login.submit}</span>
           </button>
         </form>
+        )}
 
         <div className="pt-4 border-t border-white/8 flex items-start gap-2.5 text-[11px] text-gray-400 leading-relaxed">
           <ShieldCheck className="h-4 w-4 text-[#F59E0B] shrink-0 mt-0.5" />

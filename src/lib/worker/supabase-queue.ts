@@ -10,8 +10,14 @@ import type { ClaimedAssemblyJob, WorkerQueuePort } from "./types";
  * Prevents two worker processes from claiming or rendering the same assembly job concurrently.
  */
 export class SupabaseWorkerQueue implements WorkerQueuePort {
+  private readonly injectedAdmin?: ReturnType<typeof createSupabaseAdminClient>;
+
+  constructor(adminClient?: ReturnType<typeof createSupabaseAdminClient>) {
+    this.injectedAdmin = adminClient;
+  }
+
   private requireAdmin() {
-    const admin = createSupabaseAdminClient();
+    const admin = this.injectedAdmin ?? createSupabaseAdminClient();
     if (!admin) {
       throw new ProviderError({
         provider: "supabase",
@@ -155,45 +161,100 @@ export class SupabaseWorkerQueue implements WorkerQueuePort {
   }): Promise<{ videoAssetId: string }> {
     const admin = this.requireAdmin();
     const isTeaser = params.job.jobType === "teaser_assembly";
+    const assetType = isTeaser ? "teaser_clip" : "assembled_episode";
 
-    const { data: assetRow, error: assetErr } = await admin
-      .from("video_assets")
-      .insert({
-        user_id: params.job.userId,
-        project_id: params.job.projectId,
-        episode_id: params.job.episodeId,
-        production_job_id: params.job.id,
-        asset_type: isTeaser ? "teaser_clip" : "assembled_episode",
-        source_provider: "local_ffmpeg",
-        storage_bucket: params.asset.storageBucket,
-        storage_path: params.asset.storagePath,
-        native_resolution: params.asset.nativeResolution,
-        export_resolution: params.asset.exportResolution,
-        resolution_disclosure: params.asset.resolutionDisclosure,
-        aspect_ratio: params.asset.aspectRatio,
-        fps: params.asset.fps,
-        duration_seconds: params.asset.durationSeconds,
-        file_size_bytes: params.asset.fileSizeBytes,
-        has_native_audio: true,
-        branding_applied: params.asset.brandingApplied,
-        archived_at: params.completedAt,
-        sha256_checksum: params.asset.sha256Checksum,
-      })
+    // Lease ownership pre-check BEFORE inserting video_assets so a stale worker never writes orphan assets
+    const { data: activeLease, error: leaseCheckErr } = await admin
+      .from("production_jobs")
       .select("id")
-      .single();
+      .eq("id", params.job.id)
+      .eq("worker_id", params.job.workerId)
+      .eq("lease_token", params.job.leaseToken)
+      .eq("status", "processing")
+      .maybeSingle();
 
-    if (assetErr || !assetRow?.id) {
+    if (leaseCheckErr) {
       throw new ProviderError({
         provider: "supabase",
         code: "UNKNOWN_ERROR",
         retryable: true,
-        message: `Failed to insert assembled video asset: ${sanitizeSecrets(assetErr?.message ?? "No row")}`,
+        message: `Failed to verify active job lease before completion: ${sanitizeSecrets(leaseCheckErr.message)}`,
       });
     }
 
-    const videoAssetId = String(assetRow.id);
+    if (!activeLease?.id) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "LEASE_LOST",
+        retryable: false,
+        message: `Stale worker lease detected for job '${params.job.id}'; skipping video_assets insert and completion.`,
+      });
+    }
 
-    await admin
+    // Idempotency guard: reuse existing video_assets row for this job if retry recovered after insert
+    const { data: existingAsset, error: existingErr } = await admin
+      .from("video_assets")
+      .select("id")
+      .eq("user_id", params.job.userId)
+      .eq("production_job_id", params.job.id)
+      .eq("asset_type", assetType)
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (existingErr) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: true,
+        message: `Failed to check existing video asset for idempotency: ${sanitizeSecrets(existingErr.message)}`,
+      });
+    }
+
+    let videoAssetId: string;
+    if (existingAsset?.id) {
+      videoAssetId = String(existingAsset.id);
+    } else {
+      const { data: assetRow, error: assetErr } = await admin
+        .from("video_assets")
+        .insert({
+          user_id: params.job.userId,
+          project_id: params.job.projectId,
+          episode_id: params.job.episodeId,
+          production_job_id: params.job.id,
+          asset_type: assetType,
+          source_provider: "local_ffmpeg",
+          storage_bucket: params.asset.storageBucket,
+          storage_path: params.asset.storagePath,
+          native_resolution: params.asset.nativeResolution,
+          export_resolution: params.asset.exportResolution,
+          resolution_disclosure: params.asset.resolutionDisclosure,
+          aspect_ratio: params.asset.aspectRatio,
+          fps: params.asset.fps,
+          duration_seconds: params.asset.durationSeconds,
+          file_size_bytes: params.asset.fileSizeBytes,
+          has_native_audio: true,
+          branding_applied: params.asset.brandingApplied,
+          archived_at: params.completedAt,
+          sha256_checksum: params.asset.sha256Checksum,
+        })
+        .select("id")
+        .single();
+
+      if (assetErr || !assetRow?.id) {
+        throw new ProviderError({
+          provider: "supabase",
+          code: "UNKNOWN_ERROR",
+          retryable: true,
+          message: `Failed to insert assembled video asset: ${sanitizeSecrets(assetErr?.message ?? "No row")}`,
+        });
+      }
+
+      videoAssetId = String(assetRow.id);
+    }
+
+    // Verified CAS completion on production_jobs: MUST return updated row before mutating production_runs
+    const { data: completedJob, error: jobErr } = await admin
       .from("production_jobs")
       .update({
         status: "completed",
@@ -209,7 +270,29 @@ export class SupabaseWorkerQueue implements WorkerQueuePort {
         },
       })
       .eq("id", params.job.id)
-      .eq("lease_token", params.job.leaseToken);
+      .eq("worker_id", params.job.workerId)
+      .eq("lease_token", params.job.leaseToken)
+      .eq("status", "processing")
+      .select("id")
+      .maybeSingle();
+
+    if (jobErr) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: true,
+        message: `Failed to mark assembly job completed: ${sanitizeSecrets(jobErr.message)}`,
+      });
+    }
+
+    if (!completedJob?.id) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "LEASE_LOST",
+        retryable: false,
+        message: `Stale worker lease on job '${params.job.id}' during completion CAS update; production_runs left untouched.`,
+      });
+    }
 
     if (params.job.productionRunId) {
       const runPatch: Record<string, unknown> = isTeaser
@@ -222,11 +305,20 @@ export class SupabaseWorkerQueue implements WorkerQueuePort {
             completed_at: params.completedAt,
           };
 
-      await admin
+      const { error: runErr } = await admin
         .from("production_runs")
         .update(runPatch)
         .eq("user_id", params.job.userId)
         .eq("id", params.job.productionRunId);
+
+      if (runErr) {
+        throw new ProviderError({
+          provider: "supabase",
+          code: "UNKNOWN_ERROR",
+          retryable: true,
+          message: `Failed to update production run after assembly completion: ${sanitizeSecrets(runErr.message)}`,
+        });
+      }
     }
 
     return { videoAssetId };
@@ -240,7 +332,8 @@ export class SupabaseWorkerQueue implements WorkerQueuePort {
     errorMessage: string;
   }): Promise<void> {
     const admin = this.requireAdmin();
-    await admin
+    // Guard with lease_token + status <> 'completed' AND verify updated row so stale workers NEVER overwrite active/completed runs!
+    const { data: failedJob } = await admin
       .from("production_jobs")
       .update({
         status: params.nextStatus,
@@ -250,9 +343,19 @@ export class SupabaseWorkerQueue implements WorkerQueuePort {
         error_code: params.errorCode,
         error_message: sanitizeSecrets(params.errorMessage),
       })
-      .eq("id", params.job.id);
+      .eq("id", params.job.id)
+      .eq("lease_token", params.job.leaseToken)
+      .neq("status", "completed")
+      .select("id")
+      .maybeSingle();
 
-    if (params.job.productionRunId && params.nextStatus === "failed") {
+    // Teaser failures, stale leases, or preflight errors must NEVER overwrite an active or completed production run!
+    if (
+      failedJob?.id &&
+      params.job.productionRunId &&
+      params.nextStatus === "failed" &&
+      params.job.jobType !== "teaser_assembly"
+    ) {
       await admin
         .from("production_runs")
         .update({
@@ -262,7 +365,9 @@ export class SupabaseWorkerQueue implements WorkerQueuePort {
           error_message: sanitizeSecrets(params.errorMessage),
         })
         .eq("user_id", params.job.userId)
-        .eq("id", params.job.productionRunId);
+        .eq("id", params.job.productionRunId)
+        .neq("status", "completed")
+        .is("final_video_asset_id", null);
     }
   }
 }

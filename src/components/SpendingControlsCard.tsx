@@ -2,10 +2,8 @@
 
 import { useState } from "react";
 import { ExternalLink, ShieldAlert, ShieldCheck, Sliders, Wallet } from "lucide-react";
-import type {
-  PaymentReadinessReport,
-  SpendingControlConfig,
-} from "@/lib/billing";
+import type { PaymentReadinessReport } from "@/lib/billing/payment-readiness";
+import type { SpendingControlConfig } from "@/lib/billing/spending-controls";
 import type { UiLanguage } from "@/lib/i18n/types";
 
 interface SpendingControlsCardProps {
@@ -61,8 +59,8 @@ export function SpendingControlsCard({
         setFeedback({
           kind: "ok",
           text: isId
-            ? "Batas biaya terpisah (USD & IDR) berhasil diperbarui."
-            : "Separated USD & IDR spending guardrails updated.",
+            ? "Batas biaya terpisah (USD & IDR) tersimpan persisten di Supabase (tetap berlaku pasca cold start/redeploy)."
+            : "Separated USD & IDR spending guardrails persisted in Supabase (survives cold starts/redeploys).",
         });
       }
     } catch {
@@ -95,9 +93,36 @@ export function SpendingControlsCard({
                 : "USD (KiosAPI.com / Sumopod) and IDR (Kiosapi.id) caps are enforced separately without invented FX."}
             </p>
           </div>
-          <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-emerald-500/12 text-emerald-300 border border-emerald-500/30 shrink-0">
-            {controls.hardStopEnabled ? "HARD STOP ON" : "WARN ONLY"}
-          </span>
+          <div className="flex flex-col items-end gap-1 shrink-0">
+            <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-emerald-500/12 text-emerald-300 border border-emerald-500/30">
+              {controls.hardStopEnabled ? "HARD STOP ON" : "WARN ONLY"}
+            </span>
+            <span
+              className={`px-2 py-0.5 rounded-full text-[9px] font-mono font-semibold border ${
+                controls.persistenceStatus === "persisted"
+                  ? "bg-sky-500/12 text-sky-300 border-sky-500/30"
+                  : controls.persistenceStatus === "default"
+                    ? "bg-white/[0.06] text-gray-300 border-white/12"
+                    : "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/40"
+              }`}
+            >
+              {controls.persistenceStatus === "persisted"
+                ? isId
+                  ? "PERSISTEN · SUPABASE"
+                  : "PERSISTED · SUPABASE"
+                : controls.persistenceStatus === "default"
+                  ? isId
+                    ? "DEFAULT KETAT"
+                    : "STRICT DEFAULTS"
+                  : controls.persistenceStatus === "migration_required"
+                    ? isId
+                      ? "BUTUH MIGRASI 000011"
+                      : "MIGRATION 000011 NEEDED"
+                    : isId
+                      ? "DB TIDAK TERSEDIA (FAIL-CLOSED)"
+                      : "DB UNAVAILABLE (FAIL-CLOSED)"}
+            </span>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
@@ -201,7 +226,7 @@ export function SpendingControlsCard({
         </button>
       </form>
 
-      {/* Honest Single-Owner Provider Top-Up & IDR/QRIS Readiness */}
+      {/* Honest Single-Owner Official Provider Portals (Zero Payment Gateway / Zero Multi-User SaaS) */}
       <div className="studio-card rounded-2xl p-6 space-y-4">
         <div className="flex items-start justify-between gap-3">
           <div className="space-y-1">
@@ -209,8 +234,8 @@ export function SpendingControlsCard({
               <Wallet className="h-4 w-4 text-[#F59E0B]" />
               <h2 className="text-base font-bold text-white">
                 {isId
-                  ? "Top-Up Owner & Kesiapan QRIS (Single-Owner)"
-                  : "Owner Top-Up & QRIS Readiness (Single-Owner)"}
+                  ? "Portal Saldo Resmi Provider (Single-Owner)"
+                  : "Official Provider Balance Portals (Single-Owner)"}
               </h2>
             </div>
             <p className="text-xs text-gray-400 leading-relaxed">
@@ -218,7 +243,7 @@ export function SpendingControlsCard({
             </p>
           </div>
           <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-white/[0.06] text-gray-300 border border-white/12 shrink-0">
-            NO PUBLIC SAAS
+            SINGLE-OWNER ONLY
           </span>
         </div>
 
@@ -255,11 +280,11 @@ export function SpendingControlsCard({
             <ShieldAlert className="h-3.5 w-3.5" />
             <span>
               {isId
-                ? "Status Integrasi QRIS Otomatis: Nonaktif (Butuh Approval Owner)"
-                : "Automated QRIS Gateway: Inactive (Owner Approval Required)"}
+                ? "Batasan Arsitektur Billing (Private Studio)"
+                : "Billing Architecture Boundaries (Private Studio)"}
             </span>
           </p>
-          {paymentReadiness.qrisIntegrationReadinessChecklist.map((item) => (
+          {paymentReadiness.billingBoundaryChecks.map((item) => (
             <p key={item.key} className="text-gray-400">
               • {isId ? item.labelId : item.labelEn} —{" "}
               <span className="font-mono text-gray-200">{item.status}</span>

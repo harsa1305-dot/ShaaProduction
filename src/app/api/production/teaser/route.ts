@@ -1,8 +1,21 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
+import { visualEffectFlagsPatchSchema } from "@/lib/creative/types";
+import { isAnimeMotionMode, type AnimeMotionConfig } from "@/lib/production/anime-motion";
 import { createServerProductionOrchestrator } from "@/lib/production/production-repository";
+import {
+  isEntertainmentPaletteId,
+  isVisualIntensityId,
+  resolveProjectVisualProfileConfig,
+  type CompositingEffectFlags,
+  type EntertainmentPaletteId,
+  type ResolvedVisualProfileConfig,
+  type VisualIntensityId,
+  type VisualProfileId,
+} from "@/lib/production/visual-profiles";
 import { ProviderError } from "@/lib/providers/errors";
 import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
+import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { assertNoClientUserIdOverride } from "@/lib/voice";
 
 const SECURITY_HEADERS = {
@@ -15,8 +28,126 @@ const teaserRequestSchema = z
     runId: z.string().uuid(),
     clipOrders: z.array(z.number().int().min(1)).max(10).optional(),
     maxTeaserSeconds: z.number().int().min(6).max(35).optional(),
+    visualIntensity: z
+      .enum([
+        "soft_informative",
+        "cinematic_informative",
+        "dramatic_informative",
+        "soft_storybook",
+        "classic_storybook",
+        "expressive_storybook",
+      ])
+      .optional(),
+    entertainmentPalette: z
+      .enum([
+        "warm_daylight",
+        "soft_sunset",
+        "indoor_warm",
+        "night_fantasy",
+        "gentle_emotional",
+        "comedic_bright",
+      ])
+      .nullable()
+      .optional(),
+    visualEffectFlags: visualEffectFlagsPatchSchema.optional(),
+    motionMode: z
+      .enum(["auto_smart", "animate_on_twos_12_in_24", "smooth_24fps"])
+      .optional(),
   })
   .strict();
+
+async function loadTeaserVisualContext(
+  ownerId: string,
+  runId: string,
+  overrides: {
+    visualIntensity?: VisualIntensityId;
+    entertainmentPalette?: EntertainmentPaletteId | null;
+    visualEffectFlags?: Partial<CompositingEffectFlags>;
+    motionMode?: AnimeMotionConfig["mode"];
+  }
+): Promise<{
+  visualProfile: ResolvedVisualProfileConfig | null;
+  motionConfig: Partial<AnimeMotionConfig> | null;
+}> {
+  const supabase = await createSupabaseServerClient();
+  if (!supabase) {
+    return {
+      visualProfile: null,
+      motionConfig: overrides.motionMode ? { mode: overrides.motionMode } : null,
+    };
+  }
+  const { data: runRow } = await supabase
+    .from("production_runs")
+    .select("project_id")
+    .eq("id", runId)
+    .eq("user_id", ownerId)
+    .maybeSingle();
+  const projectId = typeof runRow?.project_id === "string" ? runRow.project_id : null;
+  if (!projectId) {
+    return {
+      visualProfile: null,
+      motionConfig: overrides.motionMode ? { mode: overrides.motionMode } : null,
+    };
+  }
+  const { data: projRow } = await supabase
+    .from("projects")
+    .select("content_type, genres, idea_prompt, packaging")
+    .eq("user_id", ownerId)
+    .eq("id", projectId)
+    .maybeSingle();
+  if (!projRow) {
+    return {
+      visualProfile: null,
+      motionConfig: overrides.motionMode ? { mode: overrides.motionMode } : null,
+    };
+  }
+  const pPkg =
+    projRow.packaging && typeof projRow.packaging === "object"
+      ? (projRow.packaging as Record<string, unknown>)
+      : {};
+  const mergedFlags: Partial<CompositingEffectFlags> = {
+    ...(pPkg.visualEffectFlags && typeof pPkg.visualEffectFlags === "object"
+      ? (pPkg.visualEffectFlags as Partial<CompositingEffectFlags>)
+      : {}),
+    ...(overrides.visualEffectFlags ?? {}),
+  };
+  const visualProfile = resolveProjectVisualProfileConfig({
+    contentType:
+      projRow.content_type === "informational" ? "informational" : "entertainment",
+    genres: Array.isArray(projRow.genres) ? projRow.genres.map(String) : [],
+    informationalCategory:
+      typeof pPkg.informationalCategory === "string"
+        ? pPkg.informationalCategory
+        : null,
+    presentationStyle:
+      typeof pPkg.presentationStyle === "string" ? pPkg.presentationStyle : null,
+    ideaPrompt: typeof projRow.idea_prompt === "string" ? projRow.idea_prompt : "",
+    overrideProfile:
+      pPkg.visualProfile === "informational_anime" ||
+      pPkg.visualProfile === "entertainment_anime"
+        ? (pPkg.visualProfile as VisualProfileId)
+        : null,
+    overrideIntensity:
+      overrides.visualIntensity ??
+      (typeof pPkg.visualIntensity === "string" &&
+      isVisualIntensityId(pPkg.visualIntensity)
+        ? pPkg.visualIntensity
+        : null),
+    overridePalette:
+      overrides.entertainmentPalette !== undefined
+        ? overrides.entertainmentPalette
+        : typeof pPkg.entertainmentPalette === "string" &&
+            isEntertainmentPaletteId(pPkg.entertainmentPalette)
+          ? pPkg.entertainmentPalette
+          : null,
+    overrideFlags: Object.keys(mergedFlags).length > 0 ? mergedFlags : null,
+    aspectRatio: "9:16",
+  });
+  const motionMode =
+    overrides.motionMode ??
+    (isAnimeMotionMode(pPkg.motionMode) ? pPkg.motionMode : "auto_smart");
+  return { visualProfile, motionConfig: { mode: motionMode } };
+}
 
 /**
  * Owner-only endpoint enqueuing a ~30-second vertical 9:16 TikTok promotional teaser
@@ -65,6 +196,16 @@ export async function POST(request: NextRequest) {
   }
 
   try {
+    const { visualProfile, motionConfig } = await loadTeaserVisualContext(
+      auth.ownerId,
+      parsed.data.runId,
+      {
+        visualIntensity: parsed.data.visualIntensity,
+        entertainmentPalette: parsed.data.entertainmentPalette,
+        visualEffectFlags: parsed.data.visualEffectFlags,
+        motionMode: parsed.data.motionMode,
+      }
+    );
     const orchestrator = createServerProductionOrchestrator();
     const result = await orchestrator.enqueueTikTokTeaserAssembly(
       auth.ownerId,
@@ -72,6 +213,8 @@ export async function POST(request: NextRequest) {
       {
         clipOrders: parsed.data.clipOrders,
         maxTeaserSeconds: parsed.data.maxTeaserSeconds,
+        visualProfile,
+        motionConfig,
       }
     );
     return NextResponse.json(

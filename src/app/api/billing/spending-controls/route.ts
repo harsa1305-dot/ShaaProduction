@@ -1,8 +1,8 @@
 import { NextResponse, type NextRequest } from "next/server";
 import {
   getOwnerPaymentReadinessReport,
-  getOwnerSpendingControls,
-  setOwnerSpendingControls,
+  loadOwnerSpendingControls,
+  saveOwnerSpendingControls,
   spendingControlInputSchema,
 } from "@/lib/billing";
 import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
@@ -17,9 +17,10 @@ export async function GET() {
   const auth = await requireVerifiedOwnerApi({ headers: SECURITY_HEADERS });
   if (!auth.ok) return auth.response;
 
+  const controls = await loadOwnerSpendingControls(auth.ownerId);
   return NextResponse.json(
     {
-      controls: getOwnerSpendingControls(auth.ownerId),
+      controls,
       paymentReadiness: getOwnerPaymentReadinessReport(),
     },
     { status: 200, headers: SECURITY_HEADERS }
@@ -63,11 +64,29 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const updated = setOwnerSpendingControls(auth.ownerId, parsed.data);
+  const result = await saveOwnerSpendingControls(auth.ownerId, parsed.data);
+  if (!result.saved || !result.controls) {
+    const status = result.code === "PREVIEW_WRITE_ISOLATED" ? 409 : 503;
+    return NextResponse.json(
+      {
+        ok: false,
+        saved: false,
+        schemaReady: result.schemaReady,
+        code: result.code,
+        error:
+          result.error ??
+          "Failed to persist spending controls to Supabase (fail-closed).",
+      },
+      { status, headers: SECURITY_HEADERS }
+    );
+  }
+
   return NextResponse.json(
     {
       ok: true,
-      controls: updated,
+      saved: true,
+      schemaReady: true,
+      controls: result.controls,
     },
     { status: 200, headers: SECURITY_HEADERS }
   );

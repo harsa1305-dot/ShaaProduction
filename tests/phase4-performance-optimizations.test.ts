@@ -66,6 +66,7 @@ describe("Phase 4 Safe Performance Optimization Regressions", () => {
 
     expect(constResolveCast({ presenterSlug: null, mainCastSlugs: ["Vara", "yuji", "vara"] })).toEqual({
       presenterSlug: null,
+      presenterSlugs: [],
       mainCastSlugs: ["vara", "yuji"],
     });
     expect(presetGetScript("neoz", "character_script").length).toBeGreaterThan(20);

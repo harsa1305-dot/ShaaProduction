@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
-import { getOwnerSpendingControls } from "@/lib/billing";
+import { loadOwnerSpendingControls } from "@/lib/billing";
 import { shouldPersistOperationalWrites } from "@/lib/env";
 import {
   KiosApiIdAdapter,
@@ -87,7 +87,7 @@ export interface ProductionVoiceSynthesizeDeps {
   }) => Promise<ResolvedApprovedProductionVoice>;
   createStore?: () => AudioTakeStore;
   createAdapter?: () => KiosApiIdAdapter;
-  getSpendingCapIdr?: (ownerId: string) => number | null;
+  getSpendingCapIdr?: (ownerId: string) => number | null | Promise<number | null>;
   recordLog?: typeof recordProviderLog;
   shouldPersistLogs?: () => boolean;
 }
@@ -224,12 +224,23 @@ export async function handleProductionVoiceSynthesize(
       requestedModelId: data.modelId ?? null,
     });
 
-    const spendingCapIdr = deps.getSpendingCapIdr
-      ? deps.getSpendingCapIdr(auth.ownerId)
-      : (() => {
-          const ctrl = getOwnerSpendingControls(auth.ownerId);
-          return ctrl.hardStopEnabled ? ctrl.perJobCapIdr : null;
-        })();
+    let spendingCapIdr: number | null;
+    if (deps.getSpendingCapIdr) {
+      spendingCapIdr = await deps.getSpendingCapIdr(auth.ownerId);
+    } else {
+      const ctrl = await loadOwnerSpendingControls(auth.ownerId);
+      if (ctrl.persistenceStatus === "unavailable") {
+        return NextResponse.json(
+          {
+            error:
+              "Unable to load authoritative owner spending controls from Supabase. Paid voice synthesis blocked fail-closed.",
+            code: "SPENDING_CONTROLS_UNAVAILABLE",
+          },
+          { status: 503, headers: SECURITY_HEADERS }
+        );
+      }
+      spendingCapIdr = ctrl.hardStopEnabled ? ctrl.perJobCapIdr : null;
+    }
     const effectiveMaxCapIdr = resolveEffectiveMaxCapIdr(data.maxCapIdr, spendingCapIdr);
 
     const store = deps.createStore ? deps.createStore() : new SupabaseAudioTakeStore();

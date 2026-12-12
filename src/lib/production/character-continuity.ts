@@ -5,7 +5,9 @@ import {
 } from "@/lib/mascots/official-mascots";
 import { ProviderError } from "@/lib/providers/errors";
 import type { UnifiedVideoJobInput, VideoProviderId } from "@/lib/video/types";
+import type { AnimeMotionMode } from "./anime-motion";
 import { compileAnimeStyleLockedVideoPrompt } from "./anime-style-bible";
+import type { ResolvedVisualProfileConfig } from "./visual-profiles";
 import type {
   CharacterReferenceSummary,
   PlannedClipSpec,
@@ -108,6 +110,8 @@ export function buildContinuityPromptDirective(params: {
   registry: CharacterReferenceSummary[];
   aspectRatio?: ProductionAspectRatio;
   hasVisualReferenceAnchor?: boolean;
+  visualProfile?: ResolvedVisualProfileConfig | null;
+  motionMode?: AnimeMotionMode | null;
 }): string {
   const bySlug = new Map(params.registry.map((c) => [c.slug.toLowerCase(), c]));
   const characterLocks: string[] = [];
@@ -135,6 +139,8 @@ export function buildContinuityPromptDirective(params: {
       params.clip.continuityMode === "last_frame_i2v"
         ? params.clip.continuityFromClipOrder
         : null,
+    visualProfile: params.visualProfile ?? null,
+    motionMode: params.motionMode ?? null,
     maxLength: 6900,
   });
 }
@@ -242,6 +248,10 @@ export interface BuildProviderAwareVideoInputParams {
   characterReferenceSignedUrls?: string[];
   /** Raw bytes of a single reference/last-frame image (converted server-side for Kiosapi.id I2V). */
   singleFallbackImageBytes?: Uint8Array | null;
+  /** Optional category-aware SHAA visual profile (Profile A Informational / Profile B Entertainment). */
+  visualProfile?: ResolvedVisualProfileConfig | null;
+  /** Optional Anime Motion Engine cadence directive (12-in-24 vs smooth 24 FPS). */
+  motionMode?: AnimeMotionMode | null;
 }
 
 /**
@@ -269,6 +279,8 @@ export function buildProviderAwareVideoInput(
     registry: params.registry,
     aspectRatio: params.aspectRatio,
     hasVisualReferenceAnchor: hasVisualAnchor,
+    visualProfile: params.visualProfile ?? null,
+    motionMode: params.motionMode ?? null,
   });
 
   const base: UnifiedVideoJobInput = {

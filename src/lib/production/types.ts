@@ -1,5 +1,13 @@
 import { z } from "zod";
+import type {
+  InformationalPresentationStyle,
+  InformationalResearchRecord,
+  ProductionWorkflowMode,
+  ShortFormTargetPlatform,
+} from "@/lib/creative/types";
 import type { MascotSlug } from "@/lib/mascots/official-mascots";
+import type { AnimeMotionMode } from "./anime-motion";
+import type { ResolvedVisualProfileConfig } from "./visual-profiles";
 import type {
   KiosApiIdTtsModelId,
   TargetExportResolution,
@@ -190,6 +198,52 @@ export interface DualCurrencyProductionEstimate {
   };
   /** Always false: primary USD and fallback IDR are alternative routing scenarios, NEVER summed. */
   scenariosSummed: false;
+  /** Explicit per-provider & per-operation itemized breakdown (video, voice, audio mixing, LLM, 30s teaser). */
+  itemizedOperations?: {
+    videoPrimary: {
+      provider: "kiosapi";
+      model: "MiniMax-H3";
+      currency: "USD";
+      estimatedCostUsd: number;
+      rateNote: string;
+    };
+    videoFallback: {
+      provider: "kiosapi_id";
+      model: "minimax/h3";
+      currency: "IDR";
+      estimatedCostIdr: number;
+      rateNote: string;
+    };
+    voiceTts: {
+      provider: "kiosapi_id";
+      model: KiosApiIdTtsModelId;
+      currency: "IDR";
+      estimatedCostIdr: number;
+      dialogueChars: number;
+      rateNote: string;
+    };
+    audioMixingAndSfx: {
+      provider: "local_ffmpeg";
+      currency: "NONE";
+      estimatedCostUsd: 0;
+      estimatedCostIdr: 0;
+      notes: string;
+    };
+    llmBrain: {
+      provider: "sumopod";
+      model: "DeepSeek V4.1 Flash";
+      currency: "USD";
+      estimatedCostUsd: number;
+    };
+    teaser30s: {
+      reuseMode: "reused_from_episode_clips";
+      extraProviderCostUsd: 0;
+      extraProviderCostIdr: 0;
+      standalone30sReferenceUsd: number;
+      standalone30sReferenceIdr: number;
+      notes: string;
+    };
+  };
   costScenariosNote: string;
   exchangeRateNote: string;
 }
@@ -435,6 +489,11 @@ export interface PublishingPackageRecord {
     aspectRatio: "9:16";
     clipOrders: number[];
     hookTitle: string;
+    hookLine?: string;
+    selectedMomentSummary?: string;
+    pacingNote?: string;
+    callToAction?: string;
+    separateOutputNotice?: string;
     caption: string;
     hashtags: string[];
   };
@@ -535,10 +594,19 @@ export interface ProductionRoomSnapshot {
     episodeTitle: string | null;
     episodeNumber: number | null;
     storySummary: string;
+    contentType?: "entertainment" | "informational";
     genres: string[];
     platform: string;
-    /** Optional presenter mascot slug (`null` = tanpa presenter / ensemble cast). */
+    workflowMode?: ProductionWorkflowMode;
+    shortFormPlatforms?: ShortFormTargetPlatform[];
+    informationalCategory?: string | null;
+    presentationStyle?: InformationalPresentationStyle | null;
+    /** Optional primary visual presenter mascot slug (`null` = tanpa presenter / ensemble cast). */
     presenterSlug: MascotSlug | null;
+    /** Multi-presenter list (0..3 unique official mascots). */
+    presenterSlugs?: MascotSlug[];
+    /** Separate owner-controlled Narrator Voice mascot slug. */
+    narratorSlug?: MascotSlug | null;
     /** Selected main cast slugs for this project (multi-character support). */
     mainCastSlugs?: string[];
     dialogueLanguage: ProductionLanguage;
@@ -546,6 +614,9 @@ export interface ProductionRoomSnapshot {
     generationResolution?: VideoGenerationResolution;
     targetResolution: TargetExportResolution;
     targetDurationSeconds: number;
+    visualProfileConfig?: ResolvedVisualProfileConfig;
+    motionMode?: AnimeMotionMode;
+    researchRecord?: InformationalResearchRecord | null;
   } | null;
   scenes: CreativeSceneInput[];
   characters: CharacterReferenceSummary[];

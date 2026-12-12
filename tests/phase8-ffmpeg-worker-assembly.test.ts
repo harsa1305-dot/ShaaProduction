@@ -340,7 +340,9 @@ describe("SHAA Productions — Cross-OS FFmpeg Worker, Multi-Track Audio Mixing 
     expect(fcSilent).toContain("afade=t=out:st=16.50:d=1.50");
     expect(fcSilent).toContain("volume=0.250");
     expect(fcSilent).toContain("amix=inputs=3:duration=longest:dropout_transition=0:normalize=0");
-    expect(fcSilent).toContain("loudnorm=I=-14:TP=-1.5:LRA=7,aresample=48000[aout]");
+    expect(fcSilent).toContain(
+      "loudnorm=I=-14:TP=-1.5:LRA=7,aresample=48000,asetpts=N/SR/TB[aout]"
+    );
     expect(silentArgs.args).toContain("-stream_loop");
 
     // Case B: Video WITH native audio mixes [0:a] + external tracks (4 total inputs)
@@ -360,7 +362,9 @@ describe("SHAA Productions — Cross-OS FFmpeg Worker, Multi-Track Audio Mixing 
     });
     expect(nativeMixMjs.usesFilterComplex).toBe(true);
     const fcNative = nativeMixMjs.args[nativeMixMjs.args.indexOf("-filter_complex") + 1] ?? "";
-    expect(fcNative).toContain("[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=0.150[anative]");
+    expect(fcNative).toContain(
+      "[0:a]aformat=sample_rates=48000:channel_layouts=stereo,asetpts=N/SR/TB,volume=0.150[anative]"
+    );
     expect(fcNative).toContain("amix=inputs=4:duration=longest:dropout_transition=0:normalize=0");
 
     // Case C: Silent video with ZERO external tracks cleanly uses `-an`
@@ -494,6 +498,21 @@ describe("SHAA Productions — Cross-OS FFmpeg Worker, Multi-Track Audio Mixing 
         queue,
         storage,
         tempRootDir: tempRoot,
+        resourcePreflightFn: async () => ({
+          ok: true,
+          isLongForm1080p: false,
+          freeMemBytes: 4 * 1024 * 1024 * 1024,
+          totalMemBytes: 8 * 1024 * 1024 * 1024,
+          freeDiskBytes: 20 * 1024 * 1024 * 1024,
+          thresholds: {
+            minFreeRamBytes: 512 * 1024 * 1024,
+            warnFreeRamBytes: 1024 * 1024 * 1024,
+            minFreeDiskBytes: 1024 * 1024 * 1024,
+            warnFreeDiskBytes: 2 * 1024 * 1024 * 1024,
+          },
+          warnings: [],
+          blockers: [],
+        }),
         assembler: {
           id: "spy_assembler",
           async checkAvailability() {

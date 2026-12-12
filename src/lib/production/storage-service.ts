@@ -1,7 +1,14 @@
 import crypto from "node:crypto";
-import { sanitizeSecrets } from "@/lib/env";
+import fsSync from "node:fs";
+import fsp from "node:fs/promises";
+import { getSupabaseAdminConfig, sanitizeSecrets } from "@/lib/env";
 import { ProviderError } from "@/lib/providers/errors";
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
+import {
+  TUS_CHUNK_SIZE_BYTES,
+  TUS_RESUMABLE_THRESHOLD_BYTES,
+  uploadFileViaTusResumable,
+} from "./tus-upload";
 import type { ProductionStorageBucket } from "./types";
 
 export const ALLOWED_PRODUCTION_BUCKETS = new Set<ProductionStorageBucket>([
@@ -91,6 +98,9 @@ export interface StorageUploadResult {
   byteLength: number;
   contentType: string;
   sha256Checksum: string;
+  uploadMode?: "buffer" | "stream_direct" | "tus_resumable";
+  tusUploadUrl?: string | null;
+  resumedFromOffset?: number;
 }
 
 export interface StorageSignedUrlResult {
@@ -113,6 +123,30 @@ export interface ProductionStoragePort {
     bytes: Uint8Array;
     contentType: string;
     upsert?: boolean;
+  }): Promise<StorageUploadResult>;
+  /**
+   * Optional zero-RAM-spike streaming file upload from local disk (used by long-form
+   * FFmpeg worker renders so 200–450 MB MP4 exports are never buffered completely in RAM).
+   */
+  uploadFromFile?(params: {
+    ownerId: string;
+    bucket: ProductionStorageBucket;
+    path: string;
+    localFilePath: string;
+    fileSizeBytes: number;
+    sha256Checksum: string;
+    contentType: string;
+    upsert?: boolean;
+    /** Optional previously created TUS session URL to resume mid-upload after disconnect. */
+    resumeUploadUrl?: string | null;
+    /** Optional chunk size override (default 6 MiB official Supabase TUS chunk size). */
+    chunkSizeBytes?: number;
+    onTusSessionCreated?: (uploadUrl: string) => Promise<void> | void;
+    onUploadProgress?: (info: {
+      uploadedBytes: number;
+      totalBytes: number;
+      tusUploadUrl?: string;
+    }) => Promise<void> | void;
   }): Promise<StorageUploadResult>;
   download(params: {
     ownerId: string;
@@ -184,6 +218,105 @@ export class SupabaseProductionStorage implements ProductionStoragePort {
       byteLength: params.bytes.byteLength,
       contentType: params.contentType,
       sha256Checksum: computeSha256Hex(params.bytes),
+    };
+  }
+
+  async uploadFromFile(params: {
+    ownerId: string;
+    bucket: ProductionStorageBucket;
+    path: string;
+    localFilePath: string;
+    fileSizeBytes: number;
+    sha256Checksum: string;
+    contentType: string;
+    upsert?: boolean;
+    resumeUploadUrl?: string | null;
+    chunkSizeBytes?: number;
+    onTusSessionCreated?: (uploadUrl: string) => Promise<void> | void;
+    onUploadProgress?: (info: {
+      uploadedBytes: number;
+      totalBytes: number;
+      tusUploadUrl?: string;
+    }) => Promise<void> | void;
+  }): Promise<StorageUploadResult> {
+    const bucket = assertAllowedStorageBucket(params.bucket);
+    const safePath = assertSafeStoragePath(params.ownerId, params.path);
+    const admin = this.requireAdmin();
+
+    const stat = await fsp.stat(/*turbopackIgnore: true*/ params.localFilePath);
+    const byteLength = stat.size;
+    const adminConfig = getSupabaseAdminConfig();
+
+    // Large exports (> 6 MiB, e.g. 358–373 MB 10-minute 1080p episodes) use 6 MiB TUS Resumable Upload!
+    if (byteLength > TUS_RESUMABLE_THRESHOLD_BYTES && adminConfig) {
+      const tusRes = await uploadFileViaTusResumable({
+        supabaseUrl: adminConfig.url,
+        apiKey: adminConfig.secretKey,
+        bucket,
+        objectPath: safePath,
+        localFilePath: params.localFilePath,
+        contentType: params.contentType,
+        upsert: params.upsert ?? true,
+        cacheControl: "3600",
+        chunkSizeBytes: params.chunkSizeBytes ?? TUS_CHUNK_SIZE_BYTES,
+        resumeUploadUrl: params.resumeUploadUrl ?? null,
+        onSessionCreated: params.onTusSessionCreated,
+        onChunkProgress: params.onUploadProgress
+          ? async (info) => {
+              await params.onUploadProgress?.({
+                uploadedBytes: info.uploadedBytes,
+                totalBytes: info.totalBytes,
+                tusUploadUrl: info.tusUploadUrl,
+              });
+            }
+          : undefined,
+      });
+
+      return {
+        bucket,
+        path: safePath,
+        byteLength: tusRes.fileSizeBytes,
+        contentType: params.contentType,
+        sha256Checksum: params.sha256Checksum,
+        uploadMode: "tus_resumable",
+        tusUploadUrl: tusRes.uploadUrl,
+        resumedFromOffset: tusRes.resumedFromOffset,
+      };
+    }
+
+    const stream = fsSync.createReadStream(/*turbopackIgnore: true*/ params.localFilePath, {
+      highWaterMark: 1024 * 1024,
+    });
+
+    try {
+      const { error } = await admin.storage.from(bucket).upload(safePath, stream, {
+        contentType: params.contentType,
+        upsert: params.upsert ?? true,
+        cacheControl: "3600",
+        duplex: "half",
+      });
+
+      if (error) {
+        throw new ProviderError({
+          provider: "supabase",
+          code: "UNKNOWN_ERROR",
+          retryable: true,
+          message: `Streaming storage upload failed (${bucket}/${safePath}): ${sanitizeSecrets(error.message)}`,
+        });
+      }
+    } finally {
+      stream.destroy();
+    }
+
+    return {
+      bucket,
+      path: safePath,
+      byteLength,
+      contentType: params.contentType,
+      sha256Checksum: params.sha256Checksum,
+      uploadMode: "stream_direct",
+      tusUploadUrl: null,
+      resumedFromOffset: 0,
     };
   }
 

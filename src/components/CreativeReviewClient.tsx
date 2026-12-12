@@ -85,16 +85,22 @@ export function CreativeReviewClient({
   const [charBusyId, setCharBusyId] = useState<string | null>(null);
   const [charFeedbackById, setCharFeedbackById] = useState<Record<string, string>>({});
 
-  // Multi-Character Cast, Optional Presenter & Decoupled Resolution Editor
+  // Multi-Character Cast, Optional Multi-Presenter & Decoupled Resolution Editor
   const initialCast = project
     ? resolveEffectiveCastSelection({
         presenterSlug: project.presenterSlug,
+        presenterSlugs: project.presenterSlugs,
         mainCastSlugs: project.mainCastSlugs,
       })
-    : { presenterSlug: null as MascotSlug | null, mainCastSlugs: ["neoz"] };
-  const [editPresenter, setEditPresenter] = useState<MascotSlug | null>(
-    initialCast.presenterSlug
+    : {
+        presenterSlug: null as MascotSlug | null,
+        presenterSlugs: [] as MascotSlug[],
+        mainCastSlugs: ["neoz"],
+      };
+  const [editPresenters, setEditPresenters] = useState<MascotSlug[]>(
+    initialCast.presenterSlugs
   );
+  const editPresenter: MascotSlug | null = editPresenters[0] ?? null;
   const [editMainCast, setEditMainCast] = useState<string[]>(initialCast.mainCastSlugs);
   const [editGenRes, setEditGenRes] = useState<VideoGenerationResolution>(
     project
@@ -148,6 +154,7 @@ export function CreativeReviewClient({
         body: JSON.stringify({
           projectId: project.id,
           presenterSlug: editPresenter,
+          presenterSlugs: editPresenters,
           mainCastSlugs: editMainCast,
           generationResolution: editGenRes,
           targetResolution: editExportRes,
@@ -158,11 +165,17 @@ export function CreativeReviewClient({
         setBanner({ tone: "err", text: data.error ?? "Failed to update project cast." });
         return;
       }
+      const presenterLabel =
+        editPresenters.length > 0
+          ? editPresenters.join(" + ")
+          : isId
+            ? "Tanpa Presenter"
+            : "None";
       setBanner({
         tone: "ok",
         text: isId
-          ? `Main Cast (${editMainCast.join(", ")}), Presenter (${editPresenter ?? "Tanpa Presenter"}), dan resolusi (${editGenRes} → ${editExportRes.toUpperCase()}) tersimpan ($0.00 / Rp 0).`
-          : `Main Cast (${editMainCast.join(", ")}), Presenter (${editPresenter ?? "None"}), and resolution (${editGenRes} → ${editExportRes.toUpperCase()}) saved ($0.00 / Rp 0).`,
+          ? `Main Cast (${editMainCast.join(", ")}), Presenter (${presenterLabel}), dan resolusi (${editGenRes} → ${editExportRes.toUpperCase()}) tersimpan ($0.00 / Rp 0).`
+          : `Main Cast (${editMainCast.join(", ")}), Presenter (${presenterLabel}), and resolution (${editGenRes} → ${editExportRes.toUpperCase()}) saved ($0.00 / Rp 0).`,
       });
       startTransition(() => {
         router.refresh();
@@ -489,12 +502,12 @@ export function CreativeReviewClient({
     () => [
       ...new Set([
         ...editMainCast,
-        ...(editPresenter ? [editPresenter] : []),
+        ...editPresenters,
         ...seriesCharacters.map((c) => c.slug.toLowerCase()),
         ...OFFICIAL_MASCOTS.map((m) => m.slug),
       ]),
     ],
-    [editMainCast, editPresenter, seriesCharacters]
+    [editMainCast, editPresenters, seriesCharacters]
   );
 
   return (
@@ -638,7 +651,11 @@ export function CreativeReviewClient({
                   {project.targetDurationSeconds}s · lang:{" "}
                   {project.dialogueLanguage.toUpperCase()} · cast:{" "}
                   {editMainCast.join(", ")} · presenter:{" "}
-                  {editPresenter ?? (isId ? "Tanpa Presenter" : "None")}
+                  {editPresenters.length > 0
+                    ? editPresenters.join(" + ")
+                    : isId
+                      ? "Tanpa Presenter"
+                      : "None"}
                 </p>
                 <div className="flex flex-wrap items-center gap-2 pt-1.5 text-[10px]">
                   <span
@@ -731,23 +748,56 @@ export function CreativeReviewClient({
                 </div>
                 <div className="space-y-1.5">
                   <span className="text-[10px] uppercase tracking-wider text-gray-400 font-semibold block">
-                    {isId ? "Presenter (Opsional)" : "Presenter (Optional)"}
+                    {isId ? "Presenter (Multi-Select 0–3)" : "Presenters (Multi-Select 0–3)"}
                   </span>
-                  <select
-                    value={editPresenter ?? ""}
-                    onChange={(e) => {
-                      const v = e.target.value;
-                      setEditPresenter(
-                        v === "neoz" || v === "vara" || v === "yuji" ? v : null
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setEditPresenters([])}
+                      className={`px-2 py-1 rounded-md text-[11px] border cursor-pointer ${
+                        editPresenters.length === 0
+                          ? "bg-[#F59E0B]/20 border-[#F59E0B] text-[#FBBF24] font-bold"
+                          : "bg-[#14161D] border-white/10 text-gray-400 hover:text-white"
+                      }`}
+                    >
+                      {isId ? "Tanpa" : "None"}
+                    </button>
+                    {OFFICIAL_MASCOTS.map((m) => {
+                      const active = editPresenters.includes(m.slug);
+                      return (
+                        <button
+                          key={`pres-${m.slug}`}
+                          type="button"
+                          onClick={() =>
+                            setEditPresenters((prev) =>
+                              prev.includes(m.slug)
+                                ? prev.filter((s) => s !== m.slug)
+                                : [...prev, m.slug]
+                            )
+                          }
+                          className={`px-2 py-1 rounded-md font-mono text-[11px] border cursor-pointer ${
+                            active
+                              ? "bg-[#E11D48] border-[#E11D48] text-white font-bold"
+                              : "bg-[#14161D] border-white/10 text-gray-400 hover:text-white"
+                          }`}
+                        >
+                          {active ? "✓ " : ""}
+                          {m.name}
+                        </button>
                       );
-                    }}
-                    className="w-full rounded-lg bg-[#14161D] border border-white/12 px-2.5 py-1.5 text-white text-[11px]"
-                  >
-                    <option value="">{isId ? "Tanpa Presenter" : "No Presenter"}</option>
-                    <option value="neoz">NEOZ</option>
-                    <option value="vara">VARA</option>
-                    <option value="yuji">YUJI</option>
-                  </select>
+                    })}
+                    <button
+                      type="button"
+                      onClick={() => setEditPresenters(["neoz", "vara", "yuji"])}
+                      className={`px-2 py-1 rounded-md text-[11px] border cursor-pointer ${
+                        editPresenters.length === 3
+                          ? "bg-emerald-500/20 border-emerald-400 text-emerald-200 font-bold"
+                          : "bg-[#14161D] border-white/10 text-gray-400 hover:text-white"
+                      }`}
+                    >
+                      Trio
+                    </button>
+                  </div>
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   <div className="space-y-1">
@@ -971,51 +1021,127 @@ export function CreativeReviewClient({
                   ))}
                 </div>
 
-                {/* Isolated Research Sources */}
-                {initialSnapshot.researchSources.length > 0 && (
+                {/* Isolated Research Record & Sources */}
+                {(initialSnapshot.researchSources.length > 0 || project.researchRecord) && (
                   <div className="rounded-xl bg-[#090A0F] border border-[#F59E0B]/25 p-4 space-y-3 text-xs">
                     <div className="flex items-center gap-2 font-bold text-[#FBBF24]">
                       <BookOpen className="h-4 w-4" />
                       <span>
                         {isId
-                          ? `Sumber Riset Terisolasi Proyek (${initialSnapshot.researchSources.length})`
-                          : `Project-Isolated Research Sources (${initialSnapshot.researchSources.length})`}
+                          ? `Catatan & Sumber Riset Terisolasi Proyek (${initialSnapshot.researchSources.length} sumber)`
+                          : `Project-Isolated Research Record & Sources (${initialSnapshot.researchSources.length} sources)`}
                       </span>
                     </div>
-                    <div className="space-y-2.5">
-                      {initialSnapshot.researchSources.map((src) => (
-                        <div
-                          key={src.id}
-                          className="rounded-lg bg-[#14161D] border border-white/8 p-3 space-y-1"
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <a
-                              href={src.sourceUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="font-bold text-white hover:text-[#FBBF24] inline-flex items-center gap-1"
-                            >
-                              <span>{src.title}</span>
-                              <ExternalLink className="h-3 w-3" />
-                            </a>
-                            <span className="text-[10px] font-mono text-emerald-300">
-                              {src.verified ? "VERIFIED" : "UNVERIFIED"}
-                              {src.publisher ? ` · ${src.publisher}` : ""}
+
+                    {project.researchRecord && (
+                      <div className="rounded-lg bg-[#14161D] border border-white/8 p-3 space-y-2 text-[11px]">
+                        {project.researchRecord.researchTopic && (
+                          <p className="text-white font-semibold">
+                            {isId ? "Topik Riset: " : "Research Topic: "}
+                            <span className="font-normal text-gray-200">
+                              {project.researchRecord.researchTopic}
                             </span>
-                          </div>
-                          {src.summary && (
-                            <p className="text-[11px] text-gray-400">{src.summary}</p>
-                          )}
-                          {src.keyFacts.length > 0 && (
-                            <ul className="list-disc pl-4 text-[11px] text-gray-300 space-y-0.5">
-                              {src.keyFacts.map((fact) => (
-                                <li key={fact}>{fact}</li>
+                          </p>
+                        )}
+                        {project.researchRecord.mainFindings.length > 0 && (
+                          <div className="space-y-1">
+                            <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+                              {isId ? "Temuan Utama" : "Main Findings"}
+                            </p>
+                            <ul className="list-disc pl-4 text-gray-300 space-y-0.5">
+                              {project.researchRecord.mainFindings.map((finding, idx) => (
+                                <li key={`finding-${idx}`}>{finding}</li>
                               ))}
                             </ul>
-                          )}
-                        </div>
-                      ))}
-                    </div>
+                          </div>
+                        )}
+                        {project.researchRecord.importantClaims.length > 0 && (
+                          <div className="space-y-1">
+                            <p className="text-[10px] font-bold uppercase tracking-wider text-sky-300">
+                              {isId
+                                ? `Klaim Didukung Sumber (${project.researchRecord.importantClaims.length})`
+                                : `Supported Claims (${project.researchRecord.importantClaims.length})`}
+                            </p>
+                            <div className="space-y-1">
+                              {project.researchRecord.importantClaims.map((cl, idx) => (
+                                <div
+                                  key={`claim-${idx}`}
+                                  className="rounded-md bg-[#090A0F] border border-white/6 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2"
+                                >
+                                  <span className="text-gray-200">{cl.claim}</span>
+                                  <span className="font-mono text-[10px] text-[#FBBF24]">
+                                    [{cl.verificationStatus.toUpperCase()}]
+                                    {cl.sourceTitle ? ` · ${cl.sourceTitle}` : ""}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                        {project.researchRecord.uncertaintyNotes && (
+                          <p className="text-amber-200/90 bg-amber-500/10 border border-amber-500/25 rounded-md px-2.5 py-1.5">
+                            <strong>
+                              {isId ? "Catatan Ketidakpastian: " : "Uncertainty Notes: "}
+                            </strong>
+                            {project.researchRecord.uncertaintyNotes}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {initialSnapshot.researchSources.length > 0 && (
+                      <div className="space-y-2.5">
+                        {initialSnapshot.researchSources.map((src) => (
+                          <div
+                            key={src.id}
+                            className="rounded-lg bg-[#14161D] border border-white/8 p-3 space-y-1"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <a
+                                href={src.sourceUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="font-bold text-white hover:text-[#FBBF24] inline-flex items-center gap-1"
+                              >
+                                <span>{src.title}</span>
+                                <ExternalLink className="h-3 w-3" />
+                              </a>
+                              <span className="text-[10px] font-mono text-emerald-300">
+                                {src.verified ? "VERIFIED" : "UNVERIFIED"}
+                                {src.publisher ? ` · ${src.publisher}` : ""}
+                              </span>
+                            </div>
+                            {(src.publishedDate || src.accessedDate || src.reliabilityNotes) && (
+                              <p className="text-[10px] font-mono text-gray-400">
+                                {[
+                                  src.publishedDate
+                                    ? `${isId ? "Terbit" : "Published"}: ${src.publishedDate}`
+                                    : "",
+                                  src.accessedDate
+                                    ? `${isId ? "Diakses" : "Accessed"}: ${src.accessedDate}`
+                                    : "",
+                                  src.reliabilityNotes
+                                    ? `${isId ? "Kredibilitas" : "Reliability"}: ${src.reliabilityNotes}`
+                                    : "",
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </p>
+                            )}
+                            {src.summary && (
+                              <p className="text-[11px] text-gray-400">{src.summary}</p>
+                            )}
+                            {src.keyFacts.length > 0 && (
+                              <ul className="list-disc pl-4 text-[11px] text-gray-300 space-y-0.5">
+                                {src.keyFacts.map((fact) => (
+                                  <li key={fact}>{fact}</li>
+                                ))}
+                              </ul>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
 

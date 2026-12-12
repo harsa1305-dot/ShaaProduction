@@ -2,8 +2,14 @@ import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import {
+  buildEpisodeMotionPlan,
+  type AnimeMotionConfig,
+} from "@/lib/production/anime-motion";
+import type { ResolvedVisualProfileConfig } from "@/lib/production/visual-profiles";
 import {
   buildFfmpegAudioNormalizeFilter,
   DEFAULT_ANIME_AUDIO_POSTPROCESS,
@@ -11,6 +17,13 @@ import {
 import { ProviderError } from "@/lib/providers/errors";
 import type { ProductionAspectRatio } from "@/lib/production/types";
 import type { TargetExportResolution } from "@/lib/providers/cost-calculator";
+import {
+  buildModularCompositingFilterGraph,
+  DEFAULT_ASSUMED_FFMPEG_FILTERS,
+  probeFfmpegAvailableFilters,
+  verifyAssembledVideoOutputWithFfprobe,
+} from "./compositing-engine";
+import { ensurePaperTextureAssetsInDir } from "./paper-textures";
 import {
   ensurePathInsideDir,
   escapePathForFfmpegFilter,
@@ -20,14 +33,299 @@ import {
 import type {
   AssemblyAudioInputFile,
   AssemblyAudioTrackKind,
+  AssemblyCompositingReport,
   AssemblyRequest,
   AssemblyResult,
   FfmpegAvailabilityResult,
+  FfmpegEncodingProfile,
   MediaAssembler,
+  RenderRamMonitorSummary,
   VideoBrandingSpec,
+  WorkerResourcePreflightResult,
 } from "./types";
 
 const execFileAsync = promisify(execFile);
+
+/** Duration threshold above which 1080p/720p exports switch from short/mid-form VBV to long-form YouTube VBV. */
+export const LONG_FORM_VBV_THRESHOLD_SECONDS = 300;
+/** Above 64 MB, streaming mode avoids loading the full assembled MP4 into Node.js V8 heap RAM. */
+export const STREAM_OUTPUT_BUFFER_THRESHOLD_BYTES = 64 * 1024 * 1024;
+/** 30-minute FFmpeg ceiling supporting 10-minute 1080p @ 24 FPS CPU renders (with 5-min heartbeat lease renewal). */
+export const DEFAULT_FFMPEG_ASSEMBLY_TIMEOUT_MS = 30 * 60 * 1000;
+/** Target byte ceiling (460 MiB) leaving 52 MiB safety margin below MAX_FILE_BYTES (512 MiB). */
+const LONG_FORM_SAFE_TARGET_BUDGET_MIB = 460;
+
+/**
+ * Computes deterministic, duration-aware H.264 VBV + AAC audio encoding parameters.
+ * Shared verbatim with `scripts/ffmpeg-worker.mjs` so TypeScript and Standalone Worker produce
+ * identical bitrates and never exceed `MAX_FILE_BYTES` (512 MiB) on 10-minute+ YouTube 1080p renders.
+ *
+ * - `720p <= 300s`: CRF 18, maxrate 5M, bufsize 10M, audio 192k (unchanged legacy baseline)
+ * - `1080p <= 300s`: CRF 18, maxrate 8M, bufsize 16M, audio 192k (verified 5-minute baseline)
+ * - `1080p > 300s` (e.g. 600s / 10 min): CRF 19, maxrate 5500k (or tighter above 11 min),
+ *   bufsize 2x maxrate, audio 160k — hard ceiling ~404.8 MiB @ 600s (< 512 MiB with >107 MiB margin).
+ */
+export function resolveFfmpegEncodingProfile(params: {
+  exportResolution: TargetExportResolution;
+  totalDurationSeconds: number;
+}): FfmpegEncodingProfile {
+  const dur = Math.max(
+    1,
+    Number.isFinite(params.totalDurationSeconds) ? Number(params.totalDurationSeconds) : 4
+  );
+  const budgetKbits = (LONG_FORM_SAFE_TARGET_BUDGET_MIB * 1024 * 1024 * 8) / 1000;
+
+  if (params.exportResolution === "720p") {
+    if (dur <= LONG_FORM_VBV_THRESHOLD_SECONDS) {
+      return {
+        tier: "standard_720p",
+        crf: "18",
+        maxBitrate: "5M",
+        bufSize: "10M",
+        maxVideoBitrateKbps: 5000,
+        audioBitrateKbps: DEFAULT_ANIME_AUDIO_POSTPROCESS.audioBitrateKbps,
+        estimatedMaxOutputBytes: Math.round(
+          (((5000 + DEFAULT_ANIME_AUDIO_POSTPROCESS.audioBitrateKbps) * 1000) / 8) * dur
+        ),
+      };
+    }
+    const audioKbps = 160;
+    const rawVideoKbps = Math.floor(budgetKbits / dur - audioKbps);
+    const videoKbps = Math.max(1800, Math.min(3500, Math.floor(rawVideoKbps / 100) * 100));
+    return {
+      tier: "longform_720p",
+      crf: "19",
+      maxBitrate: `${videoKbps}k`,
+      bufSize: `${videoKbps * 2}k`,
+      maxVideoBitrateKbps: videoKbps,
+      audioBitrateKbps: audioKbps,
+      estimatedMaxOutputBytes: Math.round((((videoKbps + audioKbps) * 1000) / 8) * dur),
+    };
+  }
+
+  if (dur <= LONG_FORM_VBV_THRESHOLD_SECONDS) {
+    return {
+      tier: "standard_1080p",
+      crf: "18",
+      maxBitrate: "8M",
+      bufSize: "16M",
+      maxVideoBitrateKbps: 8000,
+      audioBitrateKbps: DEFAULT_ANIME_AUDIO_POSTPROCESS.audioBitrateKbps,
+      estimatedMaxOutputBytes: Math.round(
+        (((8000 + DEFAULT_ANIME_AUDIO_POSTPROCESS.audioBitrateKbps) * 1000) / 8) * dur
+      ),
+    };
+  }
+
+  const audioKbps = 160;
+  const rawVideoKbps = Math.floor(budgetKbits / dur - audioKbps);
+  const videoKbps = Math.max(2500, Math.min(5500, Math.floor(rawVideoKbps / 100) * 100));
+  const isUltraLong = videoKbps < 4500;
+  return {
+    tier: isUltraLong ? "ultra_longform_1080p" : "longform_1080p",
+    crf: videoKbps < 4000 ? "20" : "19",
+    maxBitrate: `${videoKbps}k`,
+    bufSize: `${videoKbps * 2}k`,
+    maxVideoBitrateKbps: videoKbps,
+    audioBitrateKbps: audioKbps,
+    estimatedMaxOutputBytes: Math.round((((videoKbps + audioKbps) * 1000) / 8) * dur),
+  };
+}
+
+/**
+ * Computes SHA-256 hex checksum of a local media file via streaming 1 MB chunks,
+ * keeping Node.js RAM overhead constant (~2 MB) even for 400–512 MB MP4 renders.
+ */
+export async function computeFileSha256Stream(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash("sha256");
+    const stream = fsSync.createReadStream(/*turbopackIgnore: true*/ filePath, {
+      highWaterMark: 1024 * 1024,
+    });
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(hash.digest("hex")));
+  });
+}
+
+const MIB = 1024 * 1024;
+const GIB = 1024 * 1024 * 1024;
+
+/**
+ * Pre-job RAM & temporary disk safety preflight calibrated against real 5-minute & 10-minute
+ * 1080p @ 24 FPS benchmarks on local Windows worker hardware.
+ * Shared identically with `scripts/ffmpeg-worker.mjs`.
+ */
+export async function checkWorkerResourcePreflight(params: {
+  targetDir: string;
+  estimatedDurationSeconds?: number;
+  exportResolution?: TargetExportResolution;
+  freeMemBytes?: number;
+  totalMemBytes?: number;
+  freeDiskBytes?: number | null;
+}): Promise<WorkerResourcePreflightResult> {
+  const dur = Math.max(
+    1,
+    Number.isFinite(params.estimatedDurationSeconds) ? Number(params.estimatedDurationSeconds) : 60
+  );
+  const res = params.exportResolution === "720p" ? "720p" : "1080p";
+  const isLongForm1080p = res === "1080p" && dur > LONG_FORM_VBV_THRESHOLD_SECONDS;
+
+  const minFreeRamBytes = isLongForm1080p ? 768 * MIB : 512 * MIB;
+  const warnFreeRamBytes = isLongForm1080p ? 1536 * MIB : 1024 * MIB;
+  const minFreeDiskBytes = isLongForm1080p ? Math.round(2.2 * GIB) : 1 * GIB;
+  const warnFreeDiskBytes = isLongForm1080p ? Math.round(3.5 * GIB) : Math.round(2.5 * GIB);
+
+  const freeMemBytes =
+    typeof params.freeMemBytes === "number" && Number.isFinite(params.freeMemBytes)
+      ? Math.max(0, params.freeMemBytes)
+      : os.freemem();
+  const totalMemBytes =
+    typeof params.totalMemBytes === "number" && Number.isFinite(params.totalMemBytes)
+      ? Math.max(0, params.totalMemBytes)
+      : os.totalmem();
+
+  let freeDiskBytes: number | null =
+    typeof params.freeDiskBytes === "number" && Number.isFinite(params.freeDiskBytes)
+      ? Math.max(0, params.freeDiskBytes)
+      : null;
+
+  if (freeDiskBytes === null) {
+    try {
+      await fs.mkdir(/*turbopackIgnore: true*/ params.targetDir, { recursive: true });
+      const stat = await fs.statfs(/*turbopackIgnore: true*/ params.targetDir);
+      freeDiskBytes = Number(stat.bavail) * Number(stat.bsize);
+    } catch {
+      freeDiskBytes = null;
+    }
+  }
+
+  const warnings: string[] = [];
+  const blockers: string[] = [];
+
+  const freeRamMb = Math.round(freeMemBytes / MIB);
+  const freeDiskGb = freeDiskBytes !== null ? Math.round((freeDiskBytes / GIB) * 100) / 100 : null;
+
+  if (freeMemBytes < minFreeRamBytes) {
+    blockers.push(
+      `RAM bebas terlalu rendah (${freeRamMb} MB < minimum ${Math.round(minFreeRamBytes / MIB)} MB untuk render ${isLongForm1080p ? "1080p long-form" : res}). Tutup aplikasi berat lain sebelum melanjutkan.`
+    );
+  } else if (freeMemBytes < warnFreeRamBytes) {
+    warnings.push(
+      `Peringatan RAM ketat (${freeRamMb} MB bebas; disarankan >= ${Math.round(warnFreeRamBytes / MIB)} MB untuk render ${isLongForm1080p ? "1080p 10 menit" : res}). Pastikan concurrency=1 dan tutup tab browser berat.`
+    );
+  }
+
+  if (freeDiskBytes === null) {
+    warnings.push(
+      "Kapasitas disk sementara tidak dapat diverifikasi oleh statfs; pastikan tersedia minimal 3.5 GB ruang kosong pada drive TEMP."
+    );
+  } else if (freeDiskBytes < minFreeDiskBytes) {
+    blockers.push(
+      `Ruang disk TEMP terlalu rendah (${freeDiskGb} GB < minimum ${(minFreeDiskBytes / GIB).toFixed(1)} GB). Kosongkan ruang disk sebelum memulai render.`
+    );
+  } else if (freeDiskBytes < warnFreeDiskBytes) {
+    warnings.push(
+      `Peringatan disk TEMP ketat (${freeDiskGb} GB bebas; disarankan >= ${(warnFreeDiskBytes / GIB).toFixed(1)} GB untuk klip + intermediate + output 10 menit).`
+    );
+  }
+
+  return {
+    ok: blockers.length === 0,
+    isLongForm1080p,
+    freeMemBytes,
+    totalMemBytes,
+    freeDiskBytes,
+    thresholds: {
+      minFreeRamBytes,
+      warnFreeRamBytes,
+      minFreeDiskBytes,
+      warnFreeDiskBytes,
+    },
+    warnings,
+    blockers,
+  };
+}
+
+export const DEFAULT_RENDER_RAM_WARN_BYTES = 512 * MIB;
+export const DEFAULT_RENDER_RAM_CRITICAL_BYTES = 256 * MIB;
+
+/**
+ * Live in-render RAM pressure monitor running alongside FFmpeg assembly.
+ * Emits bounded non-destructive warnings when free host RAM drops below 512 MiB (warn)
+ * or 256 MiB (critical), without killing a multi-minute render or deleting assets.
+ * 100% parity with `startRenderRamMonitor` in `scripts/ffmpeg-worker.mjs`.
+ */
+export function startRenderRamMonitor(options?: {
+  intervalMs?: number;
+  warnFreeRamBytes?: number;
+  criticalFreeRamBytes?: number;
+  getFreeMemBytes?: () => number;
+  getTotalMemBytes?: () => number;
+  onWarning?: (message: string, severity: "warn" | "critical") => void;
+}): {
+  sampleNow: () => void;
+  stop: () => RenderRamMonitorSummary;
+} {
+  const intervalMs = Math.max(50, options?.intervalMs ?? 15_000);
+  const warnFreeRamBytes = options?.warnFreeRamBytes ?? DEFAULT_RENDER_RAM_WARN_BYTES;
+  const criticalFreeRamBytes = options?.criticalFreeRamBytes ?? DEFAULT_RENDER_RAM_CRITICAL_BYTES;
+  const getFreeMem = options?.getFreeMemBytes ?? (() => os.freemem());
+  const getTotalMem = options?.getTotalMemBytes ?? (() => os.totalmem());
+
+  const totalMem = Math.max(1, getTotalMem());
+  let sampleCount = 0;
+  let minFreeMemBytes = Number.POSITIVE_INFINITY;
+  let peakUsedMemBytes = 0;
+  let warningCount = 0;
+  let criticalCount = 0;
+  const warnings: string[] = [];
+
+  const sampleNow = () => {
+    const free = Math.max(0, getFreeMem());
+    const used = Math.max(0, totalMem - free);
+    sampleCount += 1;
+    if (free < minFreeMemBytes) minFreeMemBytes = free;
+    if (used > peakUsedMemBytes) peakUsedMemBytes = used;
+
+    const freeMb = Math.round(free / MIB);
+    if (free < criticalFreeRamBytes) {
+      criticalCount += 1;
+      const msg = `Peringatan KRITIS RAM saat render berlangsung (${freeMb} MB bebas < ${Math.round(criticalFreeRamBytes / MIB)} MB). Segera tutup aplikasi berat lain agar FFmpeg tidak OOM.`;
+      if (warnings.length < 10) warnings.push(msg);
+      options?.onWarning?.(msg, "critical");
+    } else if (free < warnFreeRamBytes) {
+      warningCount += 1;
+      const msg = `Peringatan RAM menipis saat render berlangsung (${freeMb} MB bebas < ${Math.round(warnFreeRamBytes / MIB)} MB). Hindari membuka aplikasi berat hingga render selesai.`;
+      if (warnings.length < 10) warnings.push(msg);
+      options?.onWarning?.(msg, "warn");
+    }
+  };
+
+  sampleNow();
+  const timer = setInterval(sampleNow, intervalMs);
+  timer.unref?.();
+
+  let stopped = false;
+  return {
+    sampleNow,
+    stop: () => {
+      if (!stopped) {
+        stopped = true;
+        clearInterval(timer);
+      }
+      return {
+        sampleCount,
+        minFreeMemBytes: Number.isFinite(minFreeMemBytes) ? minFreeMemBytes : 0,
+        peakUsedMemBytes,
+        warningCount,
+        criticalCount,
+        criticalPressureObserved: criticalCount > 0,
+        warnings: [...warnings],
+      };
+    },
+  };
+}
 
 export const FFMPEG_WINDOWS_INSTALL_HINT =
   "FFmpeg belum terpasang di PATH Windows (atau atur FFMPEG_PATH di .env.local). Pasang secara manual: `winget install Gyan.FFmpeg` (lalu buka terminal baru) dan cek dengan `ffmpeg -version`. Lihat panduan lengkap di docs/FFMPEG_WORKER_SETUP.md.";
@@ -338,6 +636,15 @@ export function buildFfmpegAssemblyArgs(params: {
   framingMode?: "pad" | "crop_fill";
   fontFile?: string | null;
   branding?: Partial<VideoBrandingSpec>;
+  /** Optional category-aware visual profile (Profile A Informational / Profile B Entertainment). */
+  visualProfile?: ResolvedVisualProfileConfig | null;
+  /** Optional global Animate-on-Twos cadence applied in the main video graph when all clips share 12-in-24. */
+  applyGlobalAnimateOnTwos?: boolean;
+  /** Verified FFmpeg filter set from installed binary (defaults to standard FFmpeg 9.1 set). */
+  availableFilters?: ReadonlySet<string>;
+  /** Optional local path to static PNG or concat-loop `.txt` for Profile B watercolor paper texture. */
+  paperTextureInputPath?: string | null;
+  paperTextureInputIsConcatLoop?: boolean;
 }): {
   args: string[];
   width: number;
@@ -345,6 +652,10 @@ export function buildFfmpegAssemblyArgs(params: {
   branding: VideoBrandingSpec;
   fontFile: string | null;
   usesFilterComplex: boolean;
+  encodingProfile: FfmpegEncodingProfile;
+  appliedEffects: string[];
+  skippedEffects: string[];
+  fallbackDisclosures: string[];
 } {
   const { width, height } = computeExportDimensions(
     params.exportResolution,
@@ -380,23 +691,28 @@ export function buildFfmpegAssemblyArgs(params: {
           `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=#090A0F`,
         ];
 
-  const videoFilters: string[] = [
+  const cadenceFilters = params.applyGlobalAnimateOnTwos
+    ? ["fps=12:round=near", `fps=${fps}`]
+    : [`fps=${fps}`];
+
+  const baseNormFilters: string[] = [
     ...framingFilters,
-    `fps=${fps}`,
+    ...cadenceFilters,
     "setsar=1",
   ];
 
+  const overlayBrandingFilters: string[] = [];
   if (params.subtitlePath) {
-    videoFilters.push(`ass='${escapePathForFfmpegFilter(params.subtitlePath)}'`);
+    overlayBrandingFilters.push(`ass='${escapePathForFfmpegFilter(params.subtitlePath)}'`);
   }
 
   // Persistent corner watermark `ShaaProduction` (keeps `drawtext=text='ShaaProduction'` prefix + cross-OS `fontfile`)
-  videoFilters.push(
+  overlayBrandingFilters.push(
     `drawtext=text='${cornerText}'${fontArg}:fontsize=${cornerFontSize}:fontcolor=white@0.48:borderw=1.5:bordercolor=0x090A0F@0.65:x=w-tw-32:y=${cornerY}`
   );
 
   // Centered `ShaaProduction` overlay during final 2–5 seconds before video ends (no separate end card!)
-  videoFilters.push(
+  overlayBrandingFilters.push(
     `drawtext=text='${centerText}'${fontArg}:fontsize=${centerFontSize}:fontcolor=white@0.92:borderw=3:bordercolor=0x090A0F@0.85:shadowx=0:shadowy=4:shadowcolor=0xE11D48@0.45:x=(w-text_w)/2:y=(h-text_h)/2:enable='between(t,${endWindowStart},${endWindowEnd})'`
   );
 
@@ -410,9 +726,16 @@ export function buildFfmpegAssemblyArgs(params: {
   );
   const hasNativeAudio = params.hasNativeClipAudio !== false;
   const includeNativeAudio = hasNativeAudio && params.includeNativeClipAudio !== false;
+  const hasVisualCompositing = Boolean(params.visualProfile?.flags.enabled);
+  const needsFilterComplex = activeAudioTracks.length > 0 || hasVisualCompositing;
+  const encodingProfile = resolveFfmpegEncodingProfile({
+    exportResolution: params.exportResolution,
+    totalDurationSeconds: totalDur,
+  });
+  const { crf, maxBitrate, bufSize, audioBitrateKbps } = encodingProfile;
 
-  // Multi-track external audio mixing (voice-over, BGM, SFX, ambient) via `-filter_complex`
-  if (activeAudioTracks.length > 0) {
+  // Modular `-filter_complex` path (supports Visual Profile A/B compositing AND/OR multi-track external audio)
+  if (needsFilterComplex) {
     const args: string[] = [
       "-y",
       "-hide_banner",
@@ -426,97 +749,174 @@ export function buildFfmpegAssemblyArgs(params: {
       params.concatListPath,
     ];
 
+    let nextInputIdx = 1;
+    const audioInputIndices: number[] = [];
     for (const track of activeAudioTracks) {
       if (track.loop) {
         args.push("-stream_loop", "-1");
       }
       args.push("-i", track.localPath);
+      audioInputIndices.push(nextInputIdx);
+      nextInputIdx += 1;
     }
 
-    const filterParts: string[] = [`[0:v]${videoFilters.join(",")}[vout]`];
-    const mixInputs: string[] = [];
-
-    if (includeNativeAudio) {
-      const nativeVol = Math.max(
-        0,
-        Math.min(2, Number.isFinite(params.nativeAudioVolume) ? Number(params.nativeAudioVolume) : 1.0)
-      );
-      filterParts.push(
-        `[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=${nativeVol.toFixed(3)}[anative]`
-      );
-      mixInputs.push("[anative]");
+    let paperTextureInputIndex: number | null = null;
+    if (
+      hasVisualCompositing &&
+      params.visualProfile?.flags.paperTexture &&
+      params.paperTextureInputPath
+    ) {
+      if (params.paperTextureInputIsConcatLoop) {
+        args.push(
+          "-stream_loop",
+          "-1",
+          "-f",
+          "concat",
+          "-safe",
+          "0",
+          "-i",
+          params.paperTextureInputPath
+        );
+      } else {
+        args.push(
+          "-loop",
+          "1",
+          "-framerate",
+          String(fps),
+          "-i",
+          params.paperTextureInputPath
+        );
+      }
+      paperTextureInputIndex = nextInputIdx;
+      nextInputIdx += 1;
     }
 
-    activeAudioTracks.forEach((track, idx) => {
-      const inputIdx = idx + 1;
-      const startSec = Math.max(
-        0,
-        (Number.isFinite(track.startOffsetSeconds) ? Number(track.startOffsetSeconds) : 0) +
-          (Number.isFinite(track.offsetMs) ? Number(track.offsetMs) / 1000 : 0)
-      );
-      const delayMs = Math.max(0, Math.round(startSec * 1000));
-      const vol = Math.max(
-        0,
-        Math.min(
-          2,
-          Number.isFinite(track.volume)
-            ? Number(track.volume)
-            : defaultVolumeForAudioTrackKind(track.kind)
-        )
-      );
-      const fadeIn = Math.max(
-        0,
-        Math.min(10, Number.isFinite(track.fadeInSeconds) ? Number(track.fadeInSeconds) : 0)
-      );
-      const fadeOut = Math.max(
-        0,
-        Math.min(10, Number.isFinite(track.fadeOutSeconds) ? Number(track.fadeOutSeconds) : 0)
-      );
+    const filterParts: string[] = [`[0:v]${baseNormFilters.join(",")}[vnorm]`];
+    let preBrandVideoLabel = "[vnorm]";
+    let appliedEffects: string[] = [];
+    let skippedEffects: string[] = [];
+    let fallbackDisclosures: string[] = [];
 
-      const chain: string[] = ["aformat=sample_rates=48000:channel_layouts=stereo"];
-      if (track.loop) {
-        chain.push(`atrim=0:${totalDur.toFixed(3)}`, "asetpts=PTS-STARTPTS");
-      }
-      chain.push(`volume=${vol.toFixed(3)}`);
-      if (fadeIn > 0) {
-        chain.push(`afade=t=in:st=0:d=${fadeIn.toFixed(2)}`);
-      }
-      if (fadeOut > 0) {
-        const trackDur =
-          typeof track.durationSeconds === "number" &&
-          Number.isFinite(track.durationSeconds) &&
-          track.durationSeconds > 0
-            ? track.durationSeconds
-            : Math.max(fadeOut, totalDur - startSec);
-        const fadeOutStart = Math.max(0, Math.round((trackDur - fadeOut) * 100) / 100);
-        chain.push(`afade=t=out:st=${fadeOutStart.toFixed(2)}:d=${fadeOut.toFixed(2)}`);
-      }
-      if (delayMs > 0) {
-        chain.push(`adelay=${delayMs}|${delayMs}`);
+    if (hasVisualCompositing && params.visualProfile) {
+      const cmp = buildModularCompositingFilterGraph({
+        inputLabel: "[vnorm]",
+        width,
+        height,
+        fps,
+        aspectRatio: params.aspectRatio,
+        totalDurationSeconds: totalDur,
+        visualProfile: params.visualProfile,
+        availableFilters: params.availableFilters ?? DEFAULT_ASSUMED_FFMPEG_FILTERS,
+        paperTextureInputIndex,
+      });
+      filterParts.push(...cmp.filterParts);
+      preBrandVideoLabel = cmp.outputLabel;
+      appliedEffects = cmp.appliedEffects;
+      skippedEffects = cmp.skippedEffects;
+      fallbackDisclosures = cmp.fallbackDisclosures;
+    }
+
+    filterParts.push(
+      `${preBrandVideoLabel}${overlayBrandingFilters.join(",")}[vout]`
+    );
+
+    let hasMappedAudio = false;
+    if (activeAudioTracks.length > 0) {
+      const mixInputs: string[] = [];
+
+      if (includeNativeAudio) {
+        const nativeVol = Math.max(
+          0,
+          Math.min(
+            2,
+            Number.isFinite(params.nativeAudioVolume) ? Number(params.nativeAudioVolume) : 1.0
+          )
+        );
+        filterParts.push(
+          `[0:a]aformat=sample_rates=48000:channel_layouts=stereo,asetpts=N/SR/TB,volume=${nativeVol.toFixed(3)}[anative]`
+        );
+        mixInputs.push("[anative]");
       }
 
-      const outLabel = `[atrak${idx}]`;
-      filterParts.push(`[${inputIdx}:a]${chain.join(",")}${outLabel}`);
-      mixInputs.push(outLabel);
-    });
+      activeAudioTracks.forEach((track, idx) => {
+        const inputIdx = audioInputIndices[idx]!;
+        const startSec = Math.max(
+          0,
+          (Number.isFinite(track.startOffsetSeconds) ? Number(track.startOffsetSeconds) : 0) +
+            (Number.isFinite(track.offsetMs) ? Number(track.offsetMs) / 1000 : 0)
+        );
+        const delayMs = Math.max(0, Math.round(startSec * 1000));
+        const vol = Math.max(
+          0,
+          Math.min(
+            2,
+            Number.isFinite(track.volume)
+              ? Number(track.volume)
+              : defaultVolumeForAudioTrackKind(track.kind)
+          )
+        );
+        const fadeIn = Math.max(
+          0,
+          Math.min(10, Number.isFinite(track.fadeInSeconds) ? Number(track.fadeInSeconds) : 0)
+        );
+        const fadeOut = Math.max(
+          0,
+          Math.min(10, Number.isFinite(track.fadeOutSeconds) ? Number(track.fadeOutSeconds) : 0)
+        );
 
-    if (mixInputs.length === 1) {
-      filterParts.push(
-        `${mixInputs[0]}apad=whole_dur=${totalDur.toFixed(3)},atrim=0:${totalDur.toFixed(3)},asetpts=PTS-STARTPTS,${audioFilter}[aout]`
-      );
+        const chain: string[] = [
+          "aformat=sample_rates=48000:channel_layouts=stereo",
+          "asetpts=N/SR/TB",
+        ];
+        if (track.loop) {
+          chain.push(`atrim=0:${totalDur.toFixed(3)}`, "asetpts=N/SR/TB");
+        }
+        chain.push(`volume=${vol.toFixed(3)}`);
+        if (fadeIn > 0) {
+          chain.push(`afade=t=in:st=0:d=${fadeIn.toFixed(2)}`);
+        }
+        if (fadeOut > 0) {
+          const trackDur =
+            typeof track.durationSeconds === "number" &&
+            Number.isFinite(track.durationSeconds) &&
+            track.durationSeconds > 0
+              ? track.durationSeconds
+              : Math.max(fadeOut, totalDur - startSec);
+          const fadeOutStart = Math.max(0, Math.round((trackDur - fadeOut) * 100) / 100);
+          chain.push(`afade=t=out:st=${fadeOutStart.toFixed(2)}:d=${fadeOut.toFixed(2)}`);
+        }
+        if (delayMs > 0) {
+          chain.push(`adelay=${delayMs}|${delayMs}`);
+        }
+
+        const outLabel = `[atrak${idx}]`;
+        filterParts.push(`[${inputIdx}:a]${chain.join(",")}${outLabel}`);
+        mixInputs.push(outLabel);
+      });
+
+      if (mixInputs.length === 1) {
+        filterParts.push(
+          `${mixInputs[0]}apad=whole_dur=${totalDur.toFixed(3)},atrim=0:${totalDur.toFixed(3)},asetpts=N/SR/TB,${audioFilter}[aout]`
+        );
+      } else {
+        filterParts.push(
+          `${mixInputs.join("")}amix=inputs=${mixInputs.length}:duration=longest:dropout_transition=0:normalize=0,apad=whole_dur=${totalDur.toFixed(3)},atrim=0:${totalDur.toFixed(3)},asetpts=N/SR/TB,${audioFilter}[aout]`
+        );
+      }
+      hasMappedAudio = true;
+    } else if (includeNativeAudio) {
+      filterParts.push(`[0:a]${audioFilter}[aout]`);
+      hasMappedAudio = true;
+    }
+
+    args.push("-filter_complex", filterParts.join(";"), "-map", "[vout]");
+    if (hasMappedAudio) {
+      args.push("-map", "[aout]");
     } else {
-      filterParts.push(
-        `${mixInputs.join("")}amix=inputs=${mixInputs.length}:duration=longest:dropout_transition=0:normalize=0,apad=whole_dur=${totalDur.toFixed(3)},atrim=0:${totalDur.toFixed(3)},asetpts=PTS-STARTPTS,${audioFilter}[aout]`
-      );
+      args.push("-an");
     }
 
     args.push(
-      "-filter_complex",
-      filterParts.join(";"),
-      "-map",
-      "[vout]",
-      "-map",
-      "[aout]",
       "-r",
       String(fps),
       "-c:v",
@@ -524,21 +924,31 @@ export function buildFfmpegAssemblyArgs(params: {
       "-preset",
       "medium",
       "-crf",
-      "18",
+      crf,
+      "-maxrate",
+      maxBitrate,
+      "-bufsize",
+      bufSize,
       "-pix_fmt",
       "yuv420p",
       "-movflags",
-      "+faststart",
-      "-c:a",
-      "aac",
-      "-b:a",
-      `${DEFAULT_ANIME_AUDIO_POSTPROCESS.audioBitrateKbps}k`,
-      "-ar",
-      String(DEFAULT_ANIME_AUDIO_POSTPROCESS.sampleRateHz),
-      "-ac",
-      "2",
-      params.outputPath
+      "+faststart"
     );
+
+    if (hasMappedAudio) {
+      args.push(
+        "-c:a",
+        "aac",
+        "-b:a",
+        `${audioBitrateKbps}k`,
+        "-ar",
+        String(DEFAULT_ANIME_AUDIO_POSTPROCESS.sampleRateHz),
+        "-ac",
+        "2"
+      );
+    }
+
+    args.push(params.outputPath);
 
     return {
       args,
@@ -547,10 +957,15 @@ export function buildFfmpegAssemblyArgs(params: {
       branding,
       fontFile: resolvedFontFile,
       usesFilterComplex: true,
+      encodingProfile,
+      appliedEffects,
+      skippedEffects,
+      fallbackDisclosures,
     };
   }
 
-  // Single-stream path (zero external audio tracks)
+  // Legacy single-stream pass-through path (zero external audio tracks & compositing off)
+  const videoFilters = [...baseNormFilters, ...overlayBrandingFilters];
   const args: string[] = [
     "-y",
     "-hide_banner",
@@ -577,7 +992,11 @@ export function buildFfmpegAssemblyArgs(params: {
       "-preset",
       "medium",
       "-crf",
-      "18",
+      crf,
+      "-maxrate",
+      maxBitrate,
+      "-bufsize",
+      bufSize,
       "-pix_fmt",
       "yuv420p",
       "-movflags",
@@ -585,7 +1004,7 @@ export function buildFfmpegAssemblyArgs(params: {
       "-c:a",
       "aac",
       "-b:a",
-      `${DEFAULT_ANIME_AUDIO_POSTPROCESS.audioBitrateKbps}k`,
+      `${audioBitrateKbps}k`,
       "-ar",
       String(DEFAULT_ANIME_AUDIO_POSTPROCESS.sampleRateHz),
       "-ac",
@@ -602,7 +1021,11 @@ export function buildFfmpegAssemblyArgs(params: {
       "-preset",
       "medium",
       "-crf",
-      "18",
+      crf,
+      "-maxrate",
+      maxBitrate,
+      "-bufsize",
+      bufSize,
       "-pix_fmt",
       "yuv420p",
       "-movflags",
@@ -618,6 +1041,10 @@ export function buildFfmpegAssemblyArgs(params: {
     branding,
     fontFile: resolvedFontFile,
     usesFilterComplex: false,
+    encodingProfile,
+    appliedEffects: [],
+    skippedEffects: [],
+    fallbackDisclosures: [],
   };
 }
 
@@ -636,7 +1063,7 @@ export class LocalFfmpegAssembler implements MediaAssembler {
     this.binaryPath = resolveFfmpegBinaryPath(options?.binaryPath);
     this.ffprobePath = resolveFfprobeBinaryPath(this.binaryPath);
     this.fontFile = options?.fontFile;
-    this.timeoutMs = options?.timeoutMs ?? 15 * 60 * 1000; // 15 min ceiling
+    this.timeoutMs = options?.timeoutMs ?? DEFAULT_FFMPEG_ASSEMBLY_TIMEOUT_MS; // 30 min ceiling for long-form 1080p renders
   }
 
   async checkAvailability(): Promise<FfmpegAvailabilityResult> {
@@ -720,9 +1147,26 @@ export class LocalFfmpegAssembler implements MediaAssembler {
     const allClipsHaveAudio = clipAudioFlags.every(Boolean);
     const concatReadyPaths: string[] = [...validatedPaths];
 
+    const clipHasAudioForConcat = [...clipAudioFlags];
+    const generatedIntermediatePaths = new Set<string>();
+    const cleanupReplacedPathIfDisposable = async (replacedPath: string) => {
+      const canDelete =
+        request.cleanupReplacedSourceClips === true || generatedIntermediatePaths.has(replacedPath);
+      if (!canDelete) return;
+      if (concatReadyPaths.includes(replacedPath)) return;
+      try {
+        const safePath = ensurePathInsideDir(request.workDir, replacedPath);
+        await fs.unlink(/*turbopackIgnore: true*/ safePath);
+        generatedIntermediatePaths.delete(replacedPath);
+      } catch {
+        // Best-effort temp cleanup; job directory is also cleaned in finally.
+      }
+    };
+
     if (anyClipHasAudio && !allClipsHaveAudio && request.includeNativeClipAudio !== false) {
       for (let i = 0; i < concatReadyPaths.length; i += 1) {
-        if (!clipAudioFlags[i]) {
+        if (!clipHasAudioForConcat[i]) {
+          const previousPath = concatReadyPaths[i]!;
           const paddedPath = ensurePathInsideDir(
             request.workDir,
             `clip-silent-padded-${String(i + 1).padStart(4, "0")}.mp4`
@@ -735,7 +1179,7 @@ export class LocalFfmpegAssembler implements MediaAssembler {
               "-loglevel",
               "error",
               "-i",
-              concatReadyPaths[i]!,
+              previousPath,
               "-f",
               "lavfi",
               "-i",
@@ -756,12 +1200,133 @@ export class LocalFfmpegAssembler implements MediaAssembler {
             }
           );
           concatReadyPaths[i] = paddedPath;
+          clipHasAudioForConcat[i] = true;
+          generatedIntermediatePaths.add(paddedPath);
+          await cleanupReplacedPathIfDisposable(previousPath);
         }
       }
     }
 
     const effectiveHasNativeClipAudio =
       request.hasNativeClipAudio !== undefined ? request.hasNativeClipAudio : anyClipHasAudio;
+
+    // Phase 3: Selective per-clip Anime Motion Cadence (Animate-on-Twos 12-in-24 vs Smooth 24 FPS)
+    const effectiveMotionConfig: Partial<AnimeMotionConfig> = request.motionConfig ?? {
+      mode: "smooth_24fps",
+      targetOutputFps: request.fps || 24,
+    };
+    const motionPlan = buildEpisodeMotionPlan(
+      sortedClips.map((c) => ({
+        clipOrder: c.clipOrder,
+        cameraDirection: c.cameraDirection,
+        promptVisual: c.promptVisual,
+        shotType: c.shotType,
+        hasSpokenDialogue: c.hasSpokenDialogue,
+        dialogueWordCount: c.dialogueWordCount,
+        durationSeconds: c.durationSeconds,
+      })),
+      { ...effectiveMotionConfig, targetOutputFps: request.fps || 24 }
+    );
+    const clipPlans =
+      request.clipMotionPlans && request.clipMotionPlans.length === sortedClips.length
+        ? request.clipMotionPlans
+        : motionPlan.clips;
+
+    const allClipsUseTwos =
+      clipPlans.length > 0 &&
+      clipPlans.every((p) => p.treatment === "character_acting_twos_12_in_24");
+    const hasMixedMotionCadence =
+      !allClipsUseTwos &&
+      clipPlans.some((p) => p.treatment === "character_acting_twos_12_in_24");
+
+    // Apply 12-in-24 held cadence selectively ONLY to slow character acting clips when mixed with
+    // fast camera pans / lip-sync close-ups (never blanket-reduces camera pans or speaking close-ups!)
+    if (hasMixedMotionCadence) {
+      const targetOutFps = Math.max(12, Math.min(60, Math.round(request.fps || 24)));
+      for (let i = 0; i < concatReadyPaths.length; i += 1) {
+        if (clipPlans[i]?.treatment === "character_acting_twos_12_in_24") {
+          const previousPath = concatReadyPaths[i]!;
+          const twosPath = ensurePathInsideDir(
+            request.workDir,
+            `clip-twos-${String(i + 1).padStart(4, "0")}.mp4`
+          );
+          await execFileAsync(
+            this.binaryPath,
+            [
+              "-y",
+              "-hide_banner",
+              "-loglevel",
+              "error",
+              "-i",
+              previousPath,
+              "-vf",
+              `fps=12:round=near,fps=${targetOutFps}`,
+              "-c:v",
+              "libx264",
+              "-preset",
+              "veryfast",
+              "-crf",
+              "18",
+              "-maxrate",
+              "8M",
+              "-bufsize",
+              "16M",
+              "-pix_fmt",
+              "yuv420p",
+              ...(clipHasAudioForConcat[i] ? ["-c:a", "copy"] : ["-an"]),
+              twosPath,
+            ],
+            {
+              shell: false,
+              timeout: 120_000,
+              windowsHide: true,
+            }
+          );
+          concatReadyPaths[i] = twosPath;
+          generatedIntermediatePaths.add(twosPath);
+          await cleanupReplacedPathIfDisposable(previousPath);
+        }
+      }
+    }
+
+    // Phase 2: Probe actual installed FFmpeg filter compatibility + prepare Profile B paper textures
+    const availableFilters = request.visualProfile?.flags.enabled
+      ? await probeFfmpegAvailableFilters(this.binaryPath)
+      : DEFAULT_ASSUMED_FFMPEG_FILTERS;
+
+    let paperTextureInputPath: string | null = null;
+    let paperTextureInputIsConcatLoop = false;
+    if (
+      request.visualProfile?.flags.enabled &&
+      request.visualProfile.flags.paperTexture &&
+      request.visualProfile.params.paperTextureOpacity > 0
+    ) {
+      const texDir = ensurePathInsideDir(request.workDir, "paper-textures");
+      const texPaths = await ensurePaperTextureAssetsInDir(texDir, {
+        width: 480,
+        height: 270,
+      });
+      if (
+        request.visualProfile.params.paperTextureCadence === "held_6fps" &&
+        texPaths.length >= 2
+      ) {
+        const loopListPath = ensurePathInsideDir(request.workDir, "paper-texture-loop.txt");
+        const loopLines = [
+          ...texPaths.flatMap((tp) => [
+            `file '${tp.replace(/\\/g, "/").replace(/'/g, "'\\''")}'`,
+            "duration 0.166667",
+          ]),
+          `file '${texPaths[texPaths.length - 1]!.replace(/\\/g, "/").replace(/'/g, "'\\''")}'`,
+        ];
+        await fs.writeFile(loopListPath, `${loopLines.join("\n")}\n`, "utf8");
+        paperTextureInputPath = loopListPath;
+        paperTextureInputIsConcatLoop = true;
+      } else {
+        const chosenIdx = request.visualProfile.params.paperTextureVariantIndex ?? 0;
+        paperTextureInputPath = texPaths[chosenIdx] ?? texPaths[0] ?? null;
+        paperTextureInputIsConcatLoop = false;
+      }
+    }
 
     const safeOutputPath = ensurePathInsideDir(request.workDir, request.outputPath);
     const concatListPath = ensurePathInsideDir(request.workDir, "concat-list.txt");
@@ -772,7 +1337,7 @@ export class LocalFfmpegAssembler implements MediaAssembler {
     await fs.writeFile(concatListPath, `${concatBody}\n`, "utf8");
 
     const totalDurationSeconds = sortedClips.reduce((acc, c) => acc + c.durationSeconds, 0);
-    const { args, width, height } = buildFfmpegAssemblyArgs({
+    const built = buildFfmpegAssemblyArgs({
       concatListPath,
       outputPath: safeOutputPath,
       subtitlePath: safeSubtitlePath,
@@ -788,10 +1353,20 @@ export class LocalFfmpegAssembler implements MediaAssembler {
       targetLufs: request.targetLufs,
       fontFile: request.fontFile !== undefined ? request.fontFile : this.fontFile,
       branding: request.branding,
+      visualProfile: request.visualProfile ?? null,
+      applyGlobalAnimateOnTwos: allClipsUseTwos,
+      availableFilters,
+      paperTextureInputPath,
+      paperTextureInputIsConcatLoop,
     });
+    const { args, width, height } = built;
 
     await request.onProgress?.(40, "running_local_ffmpeg");
 
+    const ramMonitor = startRenderRamMonitor({
+      intervalMs: 15_000,
+    });
+    let ramMonitorSummary: RenderRamMonitorSummary;
     try {
       await execFileAsync(this.binaryPath, args, {
         shell: false,
@@ -807,11 +1382,74 @@ export class LocalFfmpegAssembler implements MediaAssembler {
         message: `FFmpeg assembly failed: ${err instanceof Error ? err.message : "unknown process error"}`,
         cause: err,
       });
+    } finally {
+      ramMonitorSummary = ramMonitor.stop();
     }
 
     const outChecked = await validateLocalMediaFile(request.workDir, safeOutputPath);
-    const outputBytes = new Uint8Array(await fs.readFile(outChecked.resolvedPath));
-    const sha256Checksum = crypto.createHash("sha256").update(outputBytes).digest("hex");
+
+    // Mandatory post-render ffprobe verification (Section 11.2):
+    // NEVER treat FFmpeg exit code 0 as success without verifying actual streams, codec, dimensions, FPS & sync!
+    const expectAudioStream =
+      validatedAudioTracks.length > 0 ||
+      (effectiveHasNativeClipAudio && request.includeNativeClipAudio !== false);
+    const outputVerification = await verifyAssembledVideoOutputWithFfprobe({
+      outputPath: outChecked.resolvedPath,
+      expectedWidth: width,
+      expectedHeight: height,
+      expectedFps: Math.max(1, Math.min(60, Math.round(request.fps || 24))),
+      expectedMinDurationSeconds: Math.max(0.5, totalDurationSeconds * 0.5),
+      expectAudioStream,
+      ffprobeBinary: this.ffprobePath,
+    });
+
+    if (!outputVerification.verified) {
+      throw new ProviderError({
+        provider: "ffmpeg",
+        code: "TASK_FAILED",
+        retryable: true,
+        message: `Assembled output failed ffprobe verification: ${outputVerification.issues.join("; ")}`,
+      });
+    }
+
+    const sha256Checksum = await computeFileSha256Stream(outChecked.resolvedPath);
+    const shouldBufferInMemory =
+      request.omitOutputBytesInMemory === true
+        ? false
+        : request.omitOutputBytesInMemory === false
+          ? true
+          : outChecked.sizeBytes <= STREAM_OUTPUT_BUFFER_THRESHOLD_BYTES;
+    const outputBytes = shouldBufferInMemory
+      ? new Uint8Array(await fs.readFile(/*turbopackIgnore: true*/ outChecked.resolvedPath))
+      : new Uint8Array(0);
+    const renderDurationMs = Math.max(1, Date.now() - started);
+    const secondsPerVideoMinute =
+      Math.round(((renderDurationMs / 1000) / Math.max(1, totalDurationSeconds)) * 60 * 100) / 100;
+
+    const compositingReport: AssemblyCompositingReport = {
+      profile: request.visualProfile?.flags.enabled
+        ? request.visualProfile.profile
+        : "passthrough",
+      intensity: request.visualProfile?.flags.enabled
+        ? request.visualProfile.intensity
+        : "none",
+      entertainmentPalette: request.visualProfile?.entertainmentPalette ?? null,
+      appliedEffects: built.appliedEffects,
+      skippedEffects: built.skippedEffects,
+      fallbackDisclosures: built.fallbackDisclosures,
+      motionSummary: {
+        mode: motionPlan.config.mode,
+        twosClipCount: clipPlans.filter(
+          (p) => p.treatment === "character_acting_twos_12_in_24"
+        ).length,
+        smoothClipCount: clipPlans.filter(
+          (p) => p.treatment === "camera_smooth_24fps"
+        ).length,
+        lipSyncProtectedCount: clipPlans.filter(
+          (p) => p.treatment === "lip_sync_protected_24fps"
+        ).length,
+      },
+    };
 
     await request.onProgress?.(90, "ffmpeg_output_verified");
 
@@ -820,7 +1458,8 @@ export class LocalFfmpegAssembler implements MediaAssembler {
       realFfmpegExecuted: true,
       outputPath: outChecked.resolvedPath,
       outputBytes,
-      fileSizeBytes: outputBytes.byteLength,
+      outputBufferedInMemory: shouldBufferInMemory,
+      fileSizeBytes: outChecked.sizeBytes,
       sha256Checksum,
       nativeResolution: request.nativeResolution,
       exportResolution: request.exportResolution,
@@ -836,7 +1475,17 @@ export class LocalFfmpegAssembler implements MediaAssembler {
       totalDurationSeconds,
       brandingApplied: true,
       ffmpegArgs: args,
-      durationMs: Date.now() - started,
+      durationMs: renderDurationMs,
+      encodingProfile: built.encodingProfile,
+      compositingReport,
+      outputVerification,
+      performanceMetrics: {
+        renderDurationMs,
+        secondsPerVideoMinute,
+        outputSizeBytes: outChecked.sizeBytes,
+        inputTotalBytes: totalInputBytes,
+        ramMonitor: ramMonitorSummary,
+      },
     };
   }
 }

@@ -1,9 +1,15 @@
 import type {
+  AnimeMotionConfig,
+  ClipMotionPlanItem,
+} from "@/lib/production/anime-motion";
+import type { ResolvedVisualProfileConfig } from "@/lib/production/visual-profiles";
+import type {
   ProductionAspectRatio,
   ProductionJobState,
   ProductionStorageBucket,
 } from "@/lib/production/types";
 import type { TargetExportResolution } from "@/lib/providers/cost-calculator";
+import type { AssembledOutputVerification } from "./compositing-engine";
 
 export interface FfmpegAvailabilityResult {
   available: boolean;
@@ -60,6 +66,78 @@ export interface AssemblyClipInputFile {
   clipOrder: number;
   localPath: string;
   durationSeconds: number;
+  /** Optional scene metadata enabling per-clip selective Animate-on-Twos vs smooth 24 FPS cadence. */
+  cameraDirection?: string;
+  promptVisual?: string;
+  shotType?: string;
+  hasSpokenDialogue?: boolean;
+  dialogueWordCount?: number;
+}
+
+export interface AssemblyCompositingReport {
+  profile: ResolvedVisualProfileConfig["profile"] | "passthrough";
+  intensity: ResolvedVisualProfileConfig["intensity"] | "none";
+  entertainmentPalette: ResolvedVisualProfileConfig["entertainmentPalette"];
+  appliedEffects: string[];
+  skippedEffects: string[];
+  fallbackDisclosures: string[];
+  motionSummary: {
+    mode: AnimeMotionConfig["mode"];
+    twosClipCount: number;
+    smoothClipCount: number;
+    lipSyncProtectedCount: number;
+  };
+}
+
+export interface RenderRamMonitorSummary {
+  sampleCount: number;
+  minFreeMemBytes: number;
+  peakUsedMemBytes: number;
+  warningCount: number;
+  criticalCount: number;
+  criticalPressureObserved: boolean;
+  warnings: string[];
+}
+
+export interface AssemblyPerformanceMetrics {
+  renderDurationMs: number;
+  secondsPerVideoMinute: number;
+  outputSizeBytes: number;
+  inputTotalBytes: number;
+  ramMonitor?: RenderRamMonitorSummary;
+}
+
+export type FfmpegEncodingProfileTier =
+  | "standard_720p"
+  | "longform_720p"
+  | "standard_1080p"
+  | "longform_1080p"
+  | "ultra_longform_1080p";
+
+export interface FfmpegEncodingProfile {
+  tier: FfmpegEncodingProfileTier;
+  crf: string;
+  maxBitrate: string;
+  bufSize: string;
+  maxVideoBitrateKbps: number;
+  audioBitrateKbps: number;
+  estimatedMaxOutputBytes: number;
+}
+
+export interface WorkerResourcePreflightResult {
+  ok: boolean;
+  isLongForm1080p: boolean;
+  freeMemBytes: number;
+  totalMemBytes: number;
+  freeDiskBytes: number | null;
+  thresholds: {
+    minFreeRamBytes: number;
+    warnFreeRamBytes: number;
+    minFreeDiskBytes: number;
+    warnFreeDiskBytes: number;
+  };
+  warnings: string[];
+  blockers: string[];
 }
 
 export interface AssemblyRequest {
@@ -79,6 +157,25 @@ export interface AssemblyRequest {
   nativeAudioVolume?: number;
   hasNativeClipAudio?: boolean;
   fontFile?: string | null;
+  /** Optional category-aware visual compositing profile (Profile A Informational / Profile B Entertainment). */
+  visualProfile?: ResolvedVisualProfileConfig | null;
+  /** Optional Anime Motion Engine configuration (Animate on Twos 12-in-24 vs smooth 24 FPS). */
+  motionConfig?: Partial<AnimeMotionConfig> | null;
+  /** Optional pre-computed per-clip motion plan overrides. */
+  clipMotionPlans?: ClipMotionPlanItem[];
+  /**
+   * When true, disposable source clips inside `workDir` that are replaced by
+   * intermediate pre-passes (`clip-silent-padded-*`, `clip-twos-*`) are unlinked
+   * immediately to keep peak temporary disk usage under `MAX_WORKER_TEMP_DIR_BYTES`.
+   * Default `false` so direct caller-owned clip fixtures are never mutated.
+   */
+  cleanupReplacedSourceClips?: boolean;
+  /**
+   * When true, skips buffering the entire output MP4 into Node.js V8 memory
+   * (`outputBytes` returns an empty `Uint8Array(0)` while `fileSizeBytes`,
+   * `sha256Checksum`, and `outputPath` remain exact via streaming SHA-256).
+   */
+  omitOutputBytesInMemory?: boolean;
   branding: VideoBrandingSpec;
   onProgress?: (percent: number, stageLabel: string) => Promise<void> | void;
 }
@@ -88,6 +185,8 @@ export interface AssemblyResult {
   realFfmpegExecuted: boolean;
   outputPath: string;
   outputBytes: Uint8Array;
+  /** False when large output stayed on disk (streaming mode) instead of buffering in RAM. */
+  outputBufferedInMemory?: boolean;
   fileSizeBytes: number;
   sha256Checksum: string;
   nativeResolution: "768P" | "2K";
@@ -101,6 +200,10 @@ export interface AssemblyResult {
   brandingApplied: boolean;
   ffmpegArgs: string[];
   durationMs: number;
+  encodingProfile?: FfmpegEncodingProfile;
+  compositingReport?: AssemblyCompositingReport;
+  outputVerification?: AssembledOutputVerification;
+  performanceMetrics?: AssemblyPerformanceMetrics;
 }
 
 /**
@@ -134,6 +237,11 @@ export interface ClaimedAssemblyJob {
       bucket: ProductionStorageBucket;
       path: string;
       durationSeconds: number;
+      cameraDirection?: string;
+      promptVisual?: string;
+      shotType?: string;
+      hasSpokenDialogue?: boolean;
+      dialogueWordCount?: number;
     }>;
     audioPaths?: AssemblyAudioPathPayload[];
     subtitleBucket?: ProductionStorageBucket | null;
@@ -147,6 +255,8 @@ export interface ClaimedAssemblyJob {
     clipCrossfadeSeconds?: number;
     includeNativeClipAudio?: boolean;
     nativeAudioVolume?: number;
+    visualProfile?: ResolvedVisualProfileConfig | null;
+    motionConfig?: Partial<AnimeMotionConfig> | null;
     branding?: Partial<VideoBrandingSpec>;
   };
 }

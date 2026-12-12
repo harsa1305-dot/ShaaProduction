@@ -4,7 +4,7 @@ import { SpendingControlsCard } from "@/components/SpendingControlsCard";
 import { VideoProviderRouterCard } from "@/components/VideoProviderRouterCard";
 import {
   getOwnerPaymentReadinessReport,
-  getOwnerSpendingControls,
+  loadOwnerSpendingControls,
   loadProviderBalanceMonitorSnapshot,
 } from "@/lib/billing";
 import { getServerI18n } from "@/lib/i18n/server";
@@ -38,15 +38,20 @@ function formatRowScope(
 
 export default async function UsageAndCostPage() {
   const owner = await requireOwnerSession();
-  const [settings, ledgerSummary, videoRouterSnapshot, balanceSnapshot] =
-    await Promise.all([
-      getOwnerStudioSettings(owner.id),
-      loadOwnerCostLedgerSummary(owner.id),
-      loadVideoProviderDashboardSnapshot(owner.id),
-      loadProviderBalanceMonitorSnapshot(owner.id),
-    ]);
+  const [
+    settings,
+    ledgerSummary,
+    videoRouterSnapshot,
+    balanceSnapshot,
+    spendingControls,
+  ] = await Promise.all([
+    getOwnerStudioSettings(owner.id),
+    loadOwnerCostLedgerSummary(owner.id),
+    loadVideoProviderDashboardSnapshot(owner.id),
+    loadProviderBalanceMonitorSnapshot(owner.id),
+    loadOwnerSpendingControls(owner.id),
+  ]);
   const costs = summarizeUsdActualCostsByCategory(ledgerSummary);
-  const spendingControls = getOwnerSpendingControls(owner.id);
   const paymentReadiness = getOwnerPaymentReadinessReport();
   const isPartial = costs.isTruncated || !costs.isComplete;
   const { lang, t } = await getServerI18n(settings.uiLanguage);
@@ -141,7 +146,7 @@ export default async function UsageAndCostPage() {
       {/* Provider Balance & Budget Monitor (Live Kiosapi.id IDR + Manual USD Snapshots) */}
       <ProviderBalanceMonitorLazy lang={lang} initialSnapshot={balanceSnapshot} />
 
-      {/* Spending Controls & Honest Single-Owner Top-Up / QRIS Readiness */}
+      {/* Spending Controls & Single-Owner Official Provider Portals */}
       <SpendingControlsCard
         lang={lang}
         initialControls={spendingControls}

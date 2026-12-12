@@ -6,10 +6,8 @@ import {
   DEFAULT_SPENDING_CONTROLS,
   evaluateSpendingGuardrail,
   getOwnerPaymentReadinessReport,
-  getOwnerSpendingControls,
+  normalizeSpendingControlUpdate,
   ProviderBalanceMonitorService,
-  resetSpendingControlsCache,
-  setOwnerSpendingControls,
   spendingControlInputSchema,
 } from "@/lib/billing";
 import { shouldPersistOperationalWrites } from "@/lib/env";
@@ -101,7 +99,6 @@ function buildPcm16MonoWav(durationSec: number, sampleRate = 16000): Uint8Array 
 describe("Phase 7 — Security Hardening, Env Isolation, Spending Controls & Ops Readiness", () => {
   beforeEach(() => {
     resetRateLimitStore();
-    resetSpendingControlsCache();
   });
 
   it("configures global HTTP security headers in next.config.ts", async () => {
@@ -201,11 +198,10 @@ describe("Phase 7 — Security Hardening, Env Isolation, Spending Controls & Ops
   });
 
   it("enforces separated USD & IDR spending guardrails (allow, warn, block) and honest single-owner QRIS readiness", () => {
-    const def = getOwnerSpendingControls(OWNER_ID);
-    expect(def.perJobCapUsd).toBe(DEFAULT_SPENDING_CONTROLS.perJobCapUsd);
-    expect(def.hardStopEnabled).toBe(true);
+    expect(DEFAULT_SPENDING_CONTROLS.perJobCapUsd).toBe(10);
+    expect(DEFAULT_SPENDING_CONTROLS.hardStopEnabled).toBe(true);
 
-    const custom = setOwnerSpendingControls(OWNER_ID, {
+    const custom = normalizeSpendingControlUpdate({
       perJobCapUsd: 5,
       monthlyCapUsd: 20,
       perJobCapIdr: 100_000,
@@ -266,12 +262,12 @@ describe("Phase 7 — Security Hardening, Env Isolation, Spending Controls & Ops
       }).success
     ).toBe(false);
 
-    // Honest single-owner top-up & QRIS readiness
+    // Honest single-owner provider billing boundary (NO multi-user SaaS, NO payment gateway)
     const readiness = getOwnerPaymentReadinessReport();
     expect(readiness.architectureModel).toBe("private_single_owner_studio");
     expect(readiness.multiUserSaasCheckoutEnabled).toBe(false);
     expect(readiness.automatedPaymentGatewayActive).toBe(false);
-    expect(readiness.fakeQrisGenerated).toBe(false);
+    expect(readiness.billingBoundaryChecks.length).toBeGreaterThanOrEqual(3);
     expect(readiness.providerTopUpChannels.map((c) => c.providerId)).toEqual([
       "kiosapi_id",
       "kiosapi",

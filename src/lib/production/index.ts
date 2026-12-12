@@ -1,4 +1,6 @@
 export * from "./types";
+export * from "./visual-profiles";
+export * from "./anime-motion";
 export * from "./anime-style-bible";
 export * from "./reference-assets";
 export * from "./pilot-planner";
@@ -9,6 +11,7 @@ export * from "./voice-integration";
 export * from "./subtitle-generator";
 export * from "./audio-sync";
 export * from "./storage-service";
+export * from "./tus-upload";
 export * from "./timeline-service";
 export * from "./publishing-package";
 export * from "./orchestrator";

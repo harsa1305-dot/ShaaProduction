@@ -248,6 +248,8 @@ export function enforceProjectCastDiscipline(
   story: StructuredStoryOutput,
   castPolicy: {
     presenterSlug: MascotSlug | null;
+    presenterSlugs?: MascotSlug[] | null;
+    narratorSlug?: MascotSlug | null;
     mainCastSlugs?: string[] | null;
   }
 ): {
@@ -257,12 +259,21 @@ export function enforceProjectCastDiscipline(
   const safeMainCast = Array.isArray(castPolicy.mainCastSlugs)
     ? castPolicy.mainCastSlugs
     : [];
+  const activePresenters: MascotSlug[] = Array.isArray(castPolicy.presenterSlugs)
+    ? [
+        ...new Set(
+          castPolicy.presenterSlugs.filter(
+            (s): s is MascotSlug => s === "neoz" || s === "vara" || s === "yuji"
+          )
+        ),
+      ]
+    : castPolicy.presenterSlug
+      ? [castPolicy.presenterSlug]
+      : [];
+  const presenterSet = new Set<string>(activePresenters);
   const selectedMain = [
     ...new Set(
-      [
-        ...(castPolicy.presenterSlug ? [castPolicy.presenterSlug] : []),
-        ...safeMainCast,
-      ]
+      [...activePresenters, ...safeMainCast]
         .map((s) => s.trim().toLowerCase())
         .filter(Boolean)
     ),
@@ -275,8 +286,12 @@ export function enforceProjectCastDiscipline(
     .filter((s) => s.length > 0 && !officialMascots.has(s));
 
   const allowedSet = new Set([...selectedMain, ...allowedNewNpcSlugs]);
+  const allowedSpeakerSet = new Set([
+    ...allowedSet,
+    ...(castPolicy.narratorSlug ? [castPolicy.narratorSlug.toLowerCase()] : []),
+  ]);
   const primaryFallback =
-    castPolicy.presenterSlug ?? selectedMain[0] ?? allowedNewNpcSlugs[0] ?? "neoz";
+    activePresenters[0] ?? selectedMain[0] ?? allowedNewNpcSlugs[0] ?? "neoz";
 
   const correctedDisallowed = new Set<string>();
 
@@ -313,12 +328,11 @@ export function enforceProjectCastDiscipline(
       if (!assignmentSlugs.has(slug)) {
         finalAssignments.push({
           characterSlug: slug,
-          role:
-            castPolicy.presenterSlug && slug === castPolicy.presenterSlug
-              ? "presenter"
-              : finalAssignments.length === 0
-                ? "lead"
-                : "supporting",
+          role: presenterSet.has(slug)
+            ? "presenter"
+            : finalAssignments.length === 0
+              ? "lead"
+              : "supporting",
           actingNotes: scene.actingDirection.expression,
           interactionNotes:
             finalSlugs.length > 1
@@ -330,7 +344,7 @@ export function enforceProjectCastDiscipline(
 
     const finalDialogue = scene.dialogueLines.map((line) => {
       const slug = line.speakerSlug.trim().toLowerCase();
-      if (allowedSet.has(slug)) {
+      if (allowedSpeakerSet.has(slug)) {
         return { ...line, speakerSlug: slug };
       }
       correctedDisallowed.add(slug);

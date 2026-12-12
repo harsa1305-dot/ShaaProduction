@@ -6,10 +6,23 @@ import {
   type MascotSlug,
 } from "@/lib/mascots/official-mascots";
 import {
+  isAnimeMotionMode,
+  type AnimeMotionMode,
+} from "@/lib/production/anime-motion";
+import {
   estimatePhase4ProductionCosts,
   planEpisodeClips,
 } from "@/lib/production/clip-planner";
 import type { CreativeSceneInput } from "@/lib/production/types";
+import {
+  isEntertainmentPaletteId,
+  isVisualIntensityId,
+  resolveProjectVisualProfileConfig,
+  type CompositingEffectFlags,
+  type EntertainmentPaletteId,
+  type VisualIntensityId,
+  type VisualProfileId,
+} from "@/lib/production/visual-profiles";
 import {
   normalizeGenerationResolution,
   type VideoGenerationResolution,
@@ -24,11 +37,15 @@ import type { DeepSeekCompletionResult } from "@/lib/providers/sumopod-deepseek"
 import type { MediaProviderStatus, VideoProviderId } from "@/lib/video/types";
 import { loadMascotVoiceBibleSummary } from "@/lib/voice/voice-repository";
 import {
+  normalizePresenterSlugs,
   resolveEffectiveCastSelection,
   type CharacterBibleRecord,
   type CreateProjectInput,
   type CreativeReviewSnapshot,
   type EnvironmentRecord,
+  type InformationalPresentationStyle,
+  type InformationalResearchRecord,
+  type ProductionWorkflowMode,
   type ProjectCastMemberRecord,
   type ProjectSummaryRecord,
   type ResearchSourceRecord,
@@ -37,6 +54,7 @@ import {
   type ScriptRecord,
   type SelectableCharacterCardData,
   type SeriesSummaryRecord,
+  type ShortFormTargetPlatform,
   type StageApprovalSummary,
   type StructuredStoryOutput,
   type UpdateProjectCastInput,
@@ -147,14 +165,27 @@ function mapProjectRow(
     r.generation_resolution ?? pkg.generationResolution,
     exportRes
   );
-  const noPresenter = pkg.presenterMode === "none" || pkg.presenterSlug === null;
-  const rawPresenter = noPresenter ? null : asOptionalMascot(r.presenter_slug);
+  const noPresenter =
+    pkg.presenterMode === "none" ||
+    (Array.isArray(pkg.presenterSlugs) && pkg.presenterSlugs.length === 0) ||
+    (pkg.presenterSlug === null && !Array.isArray(pkg.presenterSlugs));
+  const presenterSlugs: MascotSlug[] = noPresenter
+    ? []
+    : normalizePresenterSlugs({
+        presenterSlug: asOptionalMascot(r.presenter_slug),
+        presenterSlugs: Array.isArray(pkg.presenterSlugs)
+          ? (pkg.presenterSlugs as string[])
+          : undefined,
+      });
+  const rawPresenter: MascotSlug | null = presenterSlugs[0] ?? null;
   const rawMainCast =
     Array.isArray(r.main_cast_slugs) && r.main_cast_slugs.length > 0
       ? r.main_cast_slugs.map((v) => String(v).trim().toLowerCase()).filter(Boolean)
       : Array.isArray(pkg.mainCastSlugs) && pkg.mainCastSlugs.length > 0
         ? pkg.mainCastSlugs.map((v) => String(v).trim().toLowerCase()).filter(Boolean)
-        : [rawPresenter ?? "neoz"];
+        : presenterSlugs.length > 0
+          ? [...presenterSlugs]
+          : ["neoz"];
   const mainCastSlugs = [...new Set(rawMainCast)];
   const lockedCharacterSlugs = Array.isArray(pkg.lockedCharacterSlugs)
     ? [
@@ -165,6 +196,81 @@ function mapProjectRow(
         ),
       ]
     : [];
+
+  const platform: ProjectSummaryRecord["platform"] =
+    r.platform === "tiktok" ||
+    r.platform === "short" ||
+    r.platform === "youtube_teaser"
+      ? r.platform
+      : "youtube";
+  const workflowMode: ProductionWorkflowMode =
+    pkg.workflowMode === "post_youtube" || pkg.workflowMode === "post_short"
+      ? pkg.workflowMode
+      : platform === "youtube"
+        ? "post_youtube"
+        : "post_short";
+  const shortFormPlatforms: ShortFormTargetPlatform[] | undefined = Array.isArray(
+    pkg.shortFormPlatforms
+  )
+    ? pkg.shortFormPlatforms.filter(
+        (p): p is ShortFormTargetPlatform =>
+          p === "tiktok" || p === "youtube_shorts"
+      )
+    : workflowMode === "post_short"
+      ? platform === "tiktok"
+        ? ["tiktok"]
+        : ["youtube_shorts"]
+      : undefined;
+  const informationalCategory =
+    typeof pkg.informationalCategory === "string" && pkg.informationalCategory.trim()
+      ? pkg.informationalCategory.trim()
+      : null;
+  const presentationStyle: InformationalPresentationStyle | null =
+    pkg.presentationStyle === "documentary" ||
+    pkg.presentationStyle === "explainer" ||
+    pkg.presentationStyle === "storytelling" ||
+    pkg.presentationStyle === "investigative" ||
+    pkg.presentationStyle === "timeline" ||
+    pkg.presentationStyle === "case_study"
+      ? pkg.presentationStyle
+      : null;
+  const narratorSlug: MascotSlug | null =
+    pkg.narratorSlug === null
+      ? null
+      : asOptionalMascot(pkg.narratorSlug);
+  const visualProfile: VisualProfileId | undefined =
+    pkg.visualProfile === "informational_anime" ||
+    pkg.visualProfile === "entertainment_anime"
+      ? pkg.visualProfile
+      : undefined;
+  const visualIntensity: VisualIntensityId | undefined =
+    typeof pkg.visualIntensity === "string" && isVisualIntensityId(pkg.visualIntensity)
+      ? pkg.visualIntensity
+      : undefined;
+  const entertainmentPalette: EntertainmentPaletteId | null | undefined =
+    pkg.entertainmentPalette === null
+      ? null
+      : typeof pkg.entertainmentPalette === "string" &&
+          isEntertainmentPaletteId(pkg.entertainmentPalette)
+        ? pkg.entertainmentPalette
+        : undefined;
+  const visualEffectFlags =
+    pkg.visualEffectFlags && typeof pkg.visualEffectFlags === "object" && !Array.isArray(pkg.visualEffectFlags)
+      ? (pkg.visualEffectFlags as Partial<CompositingEffectFlags>)
+      : undefined;
+  const motionMode: AnimeMotionMode | undefined = isAnimeMotionMode(pkg.motionMode)
+    ? pkg.motionMode
+    : undefined;
+  const researchRecord: InformationalResearchRecord | null =
+    pkg.researchRecord && typeof pkg.researchRecord === "object" && !Array.isArray(pkg.researchRecord)
+      ? (pkg.researchRecord as InformationalResearchRecord)
+      : null;
+  const sourceMetadataByUrl =
+    pkg.sourceMetadataByUrl &&
+    typeof pkg.sourceMetadataByUrl === "object" &&
+    !Array.isArray(pkg.sourceMetadataByUrl)
+      ? (pkg.sourceMetadataByUrl as ProjectSummaryRecord["sourceMetadataByUrl"])
+      : undefined;
 
   return {
     id,
@@ -177,13 +283,14 @@ function mapProjectRow(
     ideaPrompt: String(r.idea_prompt ?? ""),
     contentType: r.content_type === "informational" ? "informational" : "entertainment",
     genres: Array.isArray(r.genres) ? r.genres.map(String) : [],
-    platform:
-      r.platform === "tiktok" ||
-      r.platform === "short" ||
-      r.platform === "youtube_teaser"
-        ? r.platform
-        : "youtube",
+    platform,
+    workflowMode,
+    shortFormPlatforms,
+    informationalCategory,
+    presentationStyle,
     presenterSlug: rawPresenter,
+    presenterSlugs,
+    narratorSlug,
     mainCastSlugs,
     lockedCharacterSlugs,
     dialogueLanguage: r.dialogue_language === "en" ? "en" : "id",
@@ -192,6 +299,13 @@ function mapProjectRow(
     targetResolution: exportRes,
     targetDurationSeconds: Math.max(4, Math.round(toNum(r.target_duration_seconds, 24))),
     endingType: r.ending_type === "open" ? "open" : "complete",
+    visualProfile,
+    visualIntensity,
+    entertainmentPalette,
+    visualEffectFlags,
+    motionMode,
+    researchRecord,
+    ...(sourceMetadataByUrl ? { sourceMetadataByUrl } : {}),
     stage: String(r.stage ?? "create"),
     createdAt: typeof r.created_at === "string" ? r.created_at : nowIso,
     updatedAt: typeof r.updated_at === "string" ? r.updated_at : nowIso,
@@ -264,8 +378,9 @@ export class SupabaseCreativeStore implements CreativeStore {
   ): Promise<{ project: ProjectSummaryRecord; seriesId: string; episodeId: string }> {
     const admin = this.requireAdmin();
 
-    const { presenterSlug, mainCastSlugs } = resolveEffectiveCastSelection({
+    const { presenterSlug, presenterSlugs, mainCastSlugs } = resolveEffectiveCastSelection({
       presenterSlug: input.presenterSlug,
+      presenterSlugs: input.presenterSlugs,
       mainCastSlugs: input.mainCastSlugs,
     });
     const generationResolution: VideoGenerationResolution = normalizeGenerationResolution(
@@ -277,7 +392,11 @@ export class SupabaseCreativeStore implements CreativeStore {
           ...new Set(
             input.lockedCharacterSlugs
               .map((s) => s.trim().toLowerCase())
-              .filter((s) => mainCastSlugs.includes(s) || s === presenterSlug)
+              .filter(
+                (s) =>
+                  mainCastSlugs.includes(s) ||
+                  presenterSlugs.includes(s as MascotSlug)
+              )
           ),
         ]
       : [];
@@ -378,13 +497,64 @@ export class SupabaseCreativeStore implements CreativeStore {
       seriesTitle = String(insertedSeries.title);
     }
 
-    // 2. Create project row (with JSONB bridge for pre-000008 databases)
+    // 2. Create project row (with JSONB bridge for pre-000008 databases + zero-migration visual/workflow metadata)
+    const resolvedWorkflowMode: ProductionWorkflowMode =
+      input.workflowMode ?? (input.platform === "youtube" ? "post_youtube" : "post_short");
+    const resolvedShortPlatforms: ShortFormTargetPlatform[] | undefined =
+      resolvedWorkflowMode === "post_short"
+        ? input.shortFormPlatforms && input.shortFormPlatforms.length > 0
+          ? [...new Set(input.shortFormPlatforms)]
+          : input.platform === "tiktok"
+            ? ["tiktok"]
+            : ["youtube_shorts"]
+        : undefined;
+    const resolvedVisual = resolveProjectVisualProfileConfig({
+      contentType: input.contentType,
+      genres: input.genres,
+      informationalCategory: input.informationalCategory ?? null,
+      presentationStyle: input.presentationStyle ?? null,
+      ideaPrompt: input.ideaPrompt,
+      overrideProfile: input.visualProfile ?? null,
+      overrideIntensity: input.visualIntensity ?? null,
+      overridePalette: input.entertainmentPalette ?? null,
+      overrideFlags: input.visualEffectFlags ?? null,
+      aspectRatio: input.aspectRatio,
+    });
+    const sourceMetadataByUrl: Record<
+      string,
+      { publishedDate?: string; accessedDate?: string; reliabilityNotes?: string }
+    > = {};
+    for (const src of input.informationalSources ?? []) {
+      if (src.publishedDate || src.accessedDate || src.reliabilityNotes) {
+        sourceMetadataByUrl[src.sourceUrl.toLowerCase()] = {
+          ...(src.publishedDate ? { publishedDate: src.publishedDate } : {}),
+          ...(src.accessedDate ? { accessedDate: src.accessedDate } : {}),
+          ...(src.reliabilityNotes ? { reliabilityNotes: src.reliabilityNotes } : {}),
+        };
+      }
+    }
+
     const initialPackaging = {
       generationResolution,
-      presenterMode: presenterSlug === null ? "none" : "mascot",
+      presenterMode: presenterSlugs.length === 0 ? "none" : "mascot",
       presenterSlug,
+      presenterSlugs,
+      narratorSlug: input.narratorSlug ?? null,
       mainCastSlugs,
       lockedCharacterSlugs: initialLockedSlugs,
+      workflowMode: resolvedWorkflowMode,
+      ...(resolvedShortPlatforms ? { shortFormPlatforms: resolvedShortPlatforms } : {}),
+      ...(input.informationalCategory ? { informationalCategory: input.informationalCategory } : {}),
+      ...(input.presentationStyle ? { presentationStyle: input.presentationStyle } : {}),
+      visualProfile: resolvedVisual.profile,
+      visualIntensity: resolvedVisual.intensity,
+      entertainmentPalette: resolvedVisual.entertainmentPalette,
+      visualEffectFlags: resolvedVisual.flags,
+      motionMode: input.motionMode ?? "auto_smart",
+      ...(input.researchRecord ? { researchRecord: input.researchRecord } : {}),
+      ...(Object.keys(sourceMetadataByUrl).length > 0
+        ? { sourceMetadataByUrl }
+        : {}),
     };
 
     const baseProjectInsert = {
@@ -881,11 +1051,15 @@ export class SupabaseCreativeStore implements CreativeStore {
     }
 
     // 6. Update project stage & episode synopsis while PRESERVING packaging resolution & cast metadata!
-    const { presenterSlug: preservedPresenter, mainCastSlugs: preservedCast } =
-      resolveEffectiveCastSelection({
-        presenterSlug: project.presenterSlug,
-        mainCastSlugs: project.mainCastSlugs,
-      });
+    const {
+      presenterSlug: preservedPresenter,
+      presenterSlugs: preservedPresenters,
+      mainCastSlugs: preservedCast,
+    } = resolveEffectiveCastSelection({
+      presenterSlug: project.presenterSlug,
+      presenterSlugs: project.presenterSlugs,
+      mainCastSlugs: project.mainCastSlugs,
+    });
     const preservedGenRes = normalizeGenerationResolution(
       project.generationResolution,
       project.targetResolution
@@ -897,10 +1071,40 @@ export class SupabaseCreativeStore implements CreativeStore {
           stage: "approval_1",
           packaging: {
             generationResolution: preservedGenRes,
-            presenterMode: preservedPresenter === null ? "none" : "mascot",
+            presenterMode: preservedPresenters.length === 0 ? "none" : "mascot",
             presenterSlug: preservedPresenter,
+            presenterSlugs: preservedPresenters,
+            narratorSlug: project.narratorSlug ?? null,
             mainCastSlugs: preservedCast,
             lockedCharacterSlugs: project.lockedCharacterSlugs ?? [],
+            workflowMode:
+              project.workflowMode ??
+              (project.platform === "youtube" ? "post_youtube" : "post_short"),
+            ...(project.shortFormPlatforms
+              ? { shortFormPlatforms: project.shortFormPlatforms }
+              : {}),
+            ...(project.informationalCategory
+              ? { informationalCategory: project.informationalCategory }
+              : {}),
+            ...(project.presentationStyle
+              ? { presentationStyle: project.presentationStyle }
+              : {}),
+            ...(project.visualProfile ? { visualProfile: project.visualProfile } : {}),
+            ...(project.visualIntensity
+              ? { visualIntensity: project.visualIntensity }
+              : {}),
+            ...(project.entertainmentPalette !== undefined
+              ? { entertainmentPalette: project.entertainmentPalette }
+              : {}),
+            ...(project.visualEffectFlags
+              ? { visualEffectFlags: project.visualEffectFlags }
+              : {}),
+            ...(project.motionMode ? { motionMode: project.motionMode } : {}),
+            ...(project.researchRecord ? { researchRecord: project.researchRecord } : {}),
+            ...(project.sourceMetadataByUrl &&
+            Object.keys(project.sourceMetadataByUrl).length > 0
+              ? { sourceMetadataByUrl: project.sourceMetadataByUrl }
+              : {}),
             lastScriptVersion: nextVersion,
             lastGenerationSource: generationSource,
             synopsis: story.synopsis,
@@ -1281,8 +1485,9 @@ export class SupabaseCreativeStore implements CreativeStore {
     }
 
     const pkg = asPackaging(existing.packaging);
-    const { presenterSlug, mainCastSlugs } = resolveEffectiveCastSelection({
+    const { presenterSlug, presenterSlugs, mainCastSlugs } = resolveEffectiveCastSelection({
       presenterSlug: input.presenterSlug,
+      presenterSlugs: input.presenterSlugs,
       mainCastSlugs: input.mainCastSlugs,
     });
     const nextExport =
@@ -1298,7 +1503,8 @@ export class SupabaseCreativeStore implements CreativeStore {
       ? pkg.lockedCharacterSlugs.map((s) => String(s).trim().toLowerCase())
       : [];
     const retainedLocks = existingLocks.filter(
-      (s) => mainCastSlugs.includes(s) || s === presenterSlug
+      (s) =>
+        mainCastSlugs.includes(s) || presenterSlugs.includes(s as MascotSlug)
     );
 
     const legacyFallbackPresenter: MascotSlug =
@@ -1311,8 +1517,9 @@ export class SupabaseCreativeStore implements CreativeStore {
     const nextPackaging = {
       ...pkg,
       generationResolution: nextGen,
-      presenterMode: presenterSlug === null ? "none" : "mascot",
+      presenterMode: presenterSlugs.length === 0 ? "none" : "mascot",
       presenterSlug,
+      presenterSlugs,
       mainCastSlugs,
       lockedCharacterSlugs: [...new Set(retainedLocks)],
     };
@@ -1821,16 +2028,30 @@ export async function loadCreativeReviewSnapshot(
 
   const researchSources: ResearchSourceRecord[] =
     !researchRes.error && Array.isArray(researchRes.data)
-      ? researchRes.data.map((r) => ({
-          id: String(r.id),
-          projectId: selectedProject.id,
-          title: String(r.title ?? ""),
-          sourceUrl: String(r.source_url ?? ""),
-          publisher: String(r.publisher ?? ""),
-          summary: String(r.summary ?? ""),
-          keyFacts: Array.isArray(r.key_facts) ? r.key_facts.map(String) : [],
-          verified: Boolean(r.verified),
-        }))
+      ? researchRes.data.map((r) => {
+          const sourceUrl = String(r.source_url ?? "");
+          const extraMeta =
+            selectedProject.sourceMetadataByUrl?.[sourceUrl.toLowerCase()];
+          return {
+            id: String(r.id),
+            projectId: selectedProject.id,
+            title: String(r.title ?? ""),
+            sourceUrl,
+            publisher: String(r.publisher ?? ""),
+            ...(extraMeta?.publishedDate
+              ? { publishedDate: extraMeta.publishedDate }
+              : {}),
+            ...(extraMeta?.accessedDate
+              ? { accessedDate: extraMeta.accessedDate }
+              : {}),
+            ...(extraMeta?.reliabilityNotes
+              ? { reliabilityNotes: extraMeta.reliabilityNotes }
+              : {}),
+            summary: String(r.summary ?? ""),
+            keyFacts: Array.isArray(r.key_facts) ? r.key_facts.map(String) : [],
+            verified: Boolean(r.verified),
+          };
+        })
       : [];
 
   const environments: EnvironmentRecord[] =
@@ -2016,11 +2237,15 @@ export async function loadCreativeReviewSnapshot(
     (a) => a.approvalType === "stage4_character_design"
   );
 
-  const { presenterSlug: activePresenter, mainCastSlugs: activeMainCast } =
-    resolveEffectiveCastSelection({
-      presenterSlug: selectedProject.presenterSlug,
-      mainCastSlugs: selectedProject.mainCastSlugs,
-    });
+  const {
+    presenterSlug: activePresenter,
+    presenterSlugs: activePresenters,
+    mainCastSlugs: activeMainCast,
+  } = resolveEffectiveCastSelection({
+    presenterSlug: selectedProject.presenterSlug,
+    presenterSlugs: selectedProject.presenterSlugs,
+    mainCastSlugs: selectedProject.mainCastSlugs,
+  });
   const projectLockedSet = new Set(
     (selectedProject.lockedCharacterSlugs ?? []).map((s) => s.toLowerCase())
   );
@@ -2031,7 +2256,7 @@ export async function loadCreativeReviewSnapshot(
     const card = selectableBySlug.get(m.slug);
     const dbChar = dbCharBySlug.get(m.slug);
     const selectedInMainCast = activeMainCast.includes(m.slug);
-    const isPresenter = activePresenter === m.slug;
+    const isPresenter = activePresenters.includes(m.slug);
     const projectIdentityLocked = projectLockedSet.has(m.slug);
     return {
       slug: m.slug,

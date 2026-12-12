@@ -164,6 +164,26 @@ export function buildPublishingPackage(params: {
     ...new Set(["#ShaaProduction", "#TikTokAnime", "#AnimeTeaser", ...genreTags.slice(0, 3)]),
   ];
 
+  const selectedTeaserClips = ordered.filter((c) => teaserClipOrders.includes(c.clipOrder));
+  const selectedMomentSummary =
+    selectedTeaserClips.length > 0
+      ? selectedTeaserClips
+          .map((c) => `#${c.clipOrder} ${c.sceneTitle} (${c.durationSeconds}s)`)
+          .join(" → ")
+      : cleanTitle;
+  const teaserHookLine = isId
+    ? `Cuplikan 30 detik "${cleanTitle}" — saksikan versi penuh di YouTube ShaaProduction.`
+    : `30s highlight from "${cleanTitle}" — watch the full episode on ShaaProduction YouTube.`;
+  const teaserPacingNote = isId
+    ? `Teaser vertikal 9:16 berdurasi ${teaserSeconds}s (${teaserClipOrders.length} klip terpilih) dengan pacing cepat, hook 3 detik pertama, dan subtitle aman di zona tengah-bawah.`
+    : `Vertical 9:16 promotional teaser (${teaserSeconds}s across ${teaserClipOrders.length} selected clip(s)) with crisp hook pacing and bottom-safe subtitles.`;
+  const teaserCallToAction = isId
+    ? "Tonton episode lengkapnya di YouTube ShaaProduction."
+    : "Watch the full episode on ShaaProduction YouTube.";
+  const separateOutputNotice = isId
+    ? "Output promosi terpisah (9:16 ~30 detik) — bukan potongan acak dan tidak mengubah render penuh YouTube 16:9."
+    : "Separate promotional output (9:16 ~30s) — intentionally selected hook clips, never altering the full-length 16:9 YouTube master.";
+
   return {
     productionRunId: params.productionRunId,
     projectId: params.projectId,
@@ -189,7 +209,12 @@ export function buildPublishingPackage(params: {
       aspectRatio: "9:16",
       clipOrders: teaserClipOrders,
       hookTitle: teaserTitle,
-      caption: `${teaserTitle} — ${summaryText.slice(0, 100)} ${teaserHashtags.join(" ")}`.trim(),
+      hookLine: teaserHookLine,
+      selectedMomentSummary,
+      pacingNote: teaserPacingNote,
+      callToAction: teaserCallToAction,
+      separateOutputNotice,
+      caption: `${teaserTitle} — ${summaryText.slice(0, 100)} ${teaserCallToAction} ${teaserHashtags.join(" ")}`.trim(),
       hashtags: teaserHashtags,
     },
     shortFormBundle: {

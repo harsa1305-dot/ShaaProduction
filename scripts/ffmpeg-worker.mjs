@@ -39,16 +39,274 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import {
+  buildModularCompositingFilterGraph,
+  classifyClipMotionCadence,
+  DEFAULT_ASSUMED_FFMPEG_FILTERS,
+  ensurePaperTextureAssetsInDir,
+  probeFfmpegAvailableFilters,
+  verifyAssembledVideoOutputWithFfprobe,
+} from "./lib/anime-compositing.mjs";
+import {
+  TUS_CHUNK_SIZE_BYTES,
+  TUS_RESUMABLE_THRESHOLD_BYTES,
+  uploadFileViaTusResumable,
+} from "./lib/tus-upload.mjs";
 
 const execFileAsync = promisify(execFile);
 
 export const MAX_FILE_BYTES = 512 * 1024 * 1024; // 512 MB per media file
 export const MAX_TEMP_DIR_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB per job temp workspace
 export const MAX_SUBTITLE_BYTES = 16 * 1024 * 1024; // 16 MB per .ass file
+export const LONG_FORM_VBV_THRESHOLD_SECONDS = 300; // > 5 min switches to long-form YouTube VBV
+export const STREAM_OUTPUT_BUFFER_THRESHOLD_BYTES = 64 * 1024 * 1024; // 64 MB RAM-buffer ceiling
 export const DEFAULT_LEASE_SECONDS = 300;
 export const DEFAULT_POLL_SECONDS = 10;
 export const DEFAULT_SHUTDOWN_GRACE_SECONDS = 25;
-export const DEFAULT_FFMPEG_TIMEOUT_MS = 15 * 60 * 1000;
+export const DEFAULT_FFMPEG_TIMEOUT_MS = 30 * 60 * 1000; // 30 min ceiling for 10-min 1080p renders
+const LONG_FORM_SAFE_TARGET_BUDGET_MIB = 460; // Leaves 52 MiB margin under 512 MiB MAX_FILE_BYTES
+
+/**
+ * Duration-aware H.264 VBV + AAC audio profile — 100% parity with
+ * `resolveFfmpegEncodingProfile` in `src/lib/worker/ffmpeg-assembler.ts`.
+ */
+export function resolveFfmpegEncodingProfile({ exportResolution = "1080p", totalDurationSeconds = 4 } = {}) {
+  const dur = Math.max(1, Number.isFinite(Number(totalDurationSeconds)) ? Number(totalDurationSeconds) : 4);
+  const budgetKbits = (LONG_FORM_SAFE_TARGET_BUDGET_MIB * 1024 * 1024 * 8) / 1000;
+
+  if (exportResolution === "720p") {
+    if (dur <= LONG_FORM_VBV_THRESHOLD_SECONDS) {
+      return {
+        tier: "standard_720p",
+        crf: "18",
+        maxBitrate: "5M",
+        bufSize: "10M",
+        maxVideoBitrateKbps: 5000,
+        audioBitrateKbps: 192,
+        estimatedMaxOutputBytes: Math.round((((5000 + 192) * 1000) / 8) * dur),
+      };
+    }
+    const audioKbps = 160;
+    const rawVideoKbps = Math.floor(budgetKbits / dur - audioKbps);
+    const videoKbps = Math.max(1800, Math.min(3500, Math.floor(rawVideoKbps / 100) * 100));
+    return {
+      tier: "longform_720p",
+      crf: "19",
+      maxBitrate: `${videoKbps}k`,
+      bufSize: `${videoKbps * 2}k`,
+      maxVideoBitrateKbps: videoKbps,
+      audioBitrateKbps: audioKbps,
+      estimatedMaxOutputBytes: Math.round((((videoKbps + audioKbps) * 1000) / 8) * dur),
+    };
+  }
+
+  if (dur <= LONG_FORM_VBV_THRESHOLD_SECONDS) {
+    return {
+      tier: "standard_1080p",
+      crf: "18",
+      maxBitrate: "8M",
+      bufSize: "16M",
+      maxVideoBitrateKbps: 8000,
+      audioBitrateKbps: 192,
+      estimatedMaxOutputBytes: Math.round((((8000 + 192) * 1000) / 8) * dur),
+    };
+  }
+
+  const audioKbps = 160;
+  const rawVideoKbps = Math.floor(budgetKbits / dur - audioKbps);
+  const videoKbps = Math.max(2500, Math.min(5500, Math.floor(rawVideoKbps / 100) * 100));
+  const isUltraLong = videoKbps < 4500;
+  return {
+    tier: isUltraLong ? "ultra_longform_1080p" : "longform_1080p",
+    crf: videoKbps < 4000 ? "20" : "19",
+    maxBitrate: `${videoKbps}k`,
+    bufSize: `${videoKbps * 2}k`,
+    maxVideoBitrateKbps: videoKbps,
+    audioBitrateKbps: audioKbps,
+    estimatedMaxOutputBytes: Math.round((((videoKbps + audioKbps) * 1000) / 8) * dur),
+  };
+}
+
+/**
+ * Computes SHA-256 hex digest using 1 MB streaming chunks (constant ~2 MB RAM even for 500 MB MP4).
+ */
+export async function computeFileSha256Stream(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash("sha256");
+    const stream = fs.createReadStream(filePath, { highWaterMark: 1024 * 1024 });
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(hash.digest("hex")));
+  });
+}
+
+const MIB = 1024 * 1024;
+const GIB = 1024 * 1024 * 1024;
+
+/**
+ * Pre-job RAM & temporary disk safety preflight calibrated against real 5-min & 10-min
+ * 1080p @ 24 FPS benchmarks. 100% parity with `checkWorkerResourcePreflight` in TypeScript.
+ */
+export async function checkWorkerResourcePreflight({
+  targetDir,
+  estimatedDurationSeconds = 60,
+  exportResolution = "1080p",
+  freeMemBytes,
+  totalMemBytes,
+  freeDiskBytes,
+} = {}) {
+  const dur = Math.max(
+    1,
+    Number.isFinite(Number(estimatedDurationSeconds)) ? Number(estimatedDurationSeconds) : 60
+  );
+  const res = exportResolution === "720p" ? "720p" : "1080p";
+  const isLongForm1080p = res === "1080p" && dur > LONG_FORM_VBV_THRESHOLD_SECONDS;
+
+  const minFreeRamBytes = isLongForm1080p ? 768 * MIB : 512 * MIB;
+  const warnFreeRamBytes = isLongForm1080p ? 1536 * MIB : 1024 * MIB;
+  const minFreeDiskBytes = isLongForm1080p ? Math.round(2.2 * GIB) : 1 * GIB;
+  const warnFreeDiskBytes = isLongForm1080p ? Math.round(3.5 * GIB) : Math.round(2.5 * GIB);
+
+  const actualFreeMem =
+    typeof freeMemBytes === "number" && Number.isFinite(freeMemBytes)
+      ? Math.max(0, freeMemBytes)
+      : os.freemem();
+  const actualTotalMem =
+    typeof totalMemBytes === "number" && Number.isFinite(totalMemBytes)
+      ? Math.max(0, totalMemBytes)
+      : os.totalmem();
+
+  let actualFreeDisk =
+    typeof freeDiskBytes === "number" && Number.isFinite(freeDiskBytes)
+      ? Math.max(0, freeDiskBytes)
+      : null;
+
+  if (actualFreeDisk === null && targetDir) {
+    try {
+      await fsp.mkdir(targetDir, { recursive: true });
+      const stat = await fsp.statfs(targetDir);
+      actualFreeDisk = Number(stat.bavail) * Number(stat.bsize);
+    } catch {
+      actualFreeDisk = null;
+    }
+  }
+
+  const warnings = [];
+  const blockers = [];
+  const freeRamMb = Math.round(actualFreeMem / MIB);
+  const freeDiskGb =
+    actualFreeDisk !== null ? Math.round((actualFreeDisk / GIB) * 100) / 100 : null;
+
+  if (actualFreeMem < minFreeRamBytes) {
+    blockers.push(
+      `RAM bebas terlalu rendah (${freeRamMb} MB < minimum ${Math.round(minFreeRamBytes / MIB)} MB untuk render ${isLongForm1080p ? "1080p long-form" : res}). Tutup aplikasi berat lain sebelum melanjutkan.`
+    );
+  } else if (actualFreeMem < warnFreeRamBytes) {
+    warnings.push(
+      `Peringatan RAM ketat (${freeRamMb} MB bebas; disarankan >= ${Math.round(warnFreeRamBytes / MIB)} MB untuk render ${isLongForm1080p ? "1080p 10 menit" : res}). Pastikan concurrency=1 dan tutup tab browser berat.`
+    );
+  }
+
+  if (actualFreeDisk === null) {
+    warnings.push(
+      "Kapasitas disk sementara tidak dapat diverifikasi oleh statfs; pastikan tersedia minimal 3.5 GB ruang kosong pada drive TEMP."
+    );
+  } else if (actualFreeDisk < minFreeDiskBytes) {
+    blockers.push(
+      `Ruang disk TEMP terlalu rendah (${freeDiskGb} GB < minimum ${(minFreeDiskBytes / GIB).toFixed(1)} GB). Kosongkan ruang disk sebelum memulai render.`
+    );
+  } else if (actualFreeDisk < warnFreeDiskBytes) {
+    warnings.push(
+      `Peringatan disk TEMP ketat (${freeDiskGb} GB bebas; disarankan >= ${(warnFreeDiskBytes / GIB).toFixed(1)} GB untuk klip + intermediate + output 10 menit).`
+    );
+  }
+
+  return {
+    ok: blockers.length === 0,
+    isLongForm1080p,
+    freeMemBytes: actualFreeMem,
+    totalMemBytes: actualTotalMem,
+    freeDiskBytes: actualFreeDisk,
+    thresholds: {
+      minFreeRamBytes,
+      warnFreeRamBytes,
+      minFreeDiskBytes,
+      warnFreeDiskBytes,
+    },
+    warnings,
+    blockers,
+  };
+}
+
+export const DEFAULT_RENDER_RAM_WARN_BYTES = 512 * MIB;
+export const DEFAULT_RENDER_RAM_CRITICAL_BYTES = 256 * MIB;
+
+/**
+ * Live in-render RAM pressure monitor running alongside FFmpeg assembly.
+ * 100% parity with `startRenderRamMonitor` in `src/lib/worker/ffmpeg-assembler.ts`.
+ */
+export function startRenderRamMonitor({
+  intervalMs = 15_000,
+  warnFreeRamBytes = DEFAULT_RENDER_RAM_WARN_BYTES,
+  criticalFreeRamBytes = DEFAULT_RENDER_RAM_CRITICAL_BYTES,
+  getFreeMemBytes = () => os.freemem(),
+  getTotalMemBytes = () => os.totalmem(),
+  onWarning,
+} = {}) {
+  const safeIntervalMs = Math.max(50, intervalMs);
+  const totalMem = Math.max(1, getTotalMemBytes());
+  let sampleCount = 0;
+  let minFreeMemBytes = Number.POSITIVE_INFINITY;
+  let peakUsedMemBytes = 0;
+  let warningCount = 0;
+  let criticalCount = 0;
+  const warnings = [];
+
+  const sampleNow = () => {
+    const free = Math.max(0, getFreeMemBytes());
+    const used = Math.max(0, totalMem - free);
+    sampleCount += 1;
+    if (free < minFreeMemBytes) minFreeMemBytes = free;
+    if (used > peakUsedMemBytes) peakUsedMemBytes = used;
+
+    const freeMb = Math.round(free / MIB);
+    if (free < criticalFreeRamBytes) {
+      criticalCount += 1;
+      const msg = `Peringatan KRITIS RAM saat render berlangsung (${freeMb} MB bebas < ${Math.round(criticalFreeRamBytes / MIB)} MB). Segera tutup aplikasi berat lain agar FFmpeg tidak OOM.`;
+      if (warnings.length < 10) warnings.push(msg);
+      onWarning?.(msg, "critical");
+    } else if (free < warnFreeRamBytes) {
+      warningCount += 1;
+      const msg = `Peringatan RAM menipis saat render berlangsung (${freeMb} MB bebas < ${Math.round(warnFreeRamBytes / MIB)} MB). Hindari membuka aplikasi berat hingga render selesai.`;
+      if (warnings.length < 10) warnings.push(msg);
+      onWarning?.(msg, "warn");
+    }
+  };
+
+  sampleNow();
+  const timer = setInterval(sampleNow, safeIntervalMs);
+  timer.unref?.();
+
+  let stopped = false;
+  return {
+    sampleNow,
+    stop() {
+      if (!stopped) {
+        stopped = true;
+        clearInterval(timer);
+      }
+      return {
+        sampleCount,
+        minFreeMemBytes: Number.isFinite(minFreeMemBytes) ? minFreeMemBytes : 0,
+        peakUsedMemBytes,
+        warningCount,
+        criticalCount,
+        criticalPressureObserved: criticalCount > 0,
+        warnings: [...warnings],
+      };
+    },
+  };
+}
 export const WINDOWS_INSTALL_HINT =
   "FFmpeg belum terpasang di PATH Windows (atau atur FFMPEG_PATH di .env.local). Pasang secara manual: `winget install Gyan.FFmpeg` (lalu buka terminal baru) dan cek dengan `ffmpeg -version`. Panduan: docs/FFMPEG_WORKER_SETUP.md.";
 
@@ -941,6 +1199,11 @@ export function buildFfmpegArgs({
   endingWindowSeconds = 3.5,
   cornerPosition = "top_right",
   fontFile = undefined,
+  visualProfile = null,
+  applyGlobalAnimateOnTwos = false,
+  availableFilters = DEFAULT_ASSUMED_FFMPEG_FILTERS,
+  paperTextureInputPath = null,
+  paperTextureInputIsConcatLoop = false,
 }) {
   const { width, height } = computeExportDimensions(exportResolution, aspectRatio);
   const safeFps = Math.max(1, Math.min(60, Math.round(fps || 24)));
@@ -960,43 +1223,55 @@ export function buildFfmpegArgs({
     ? `:fontfile='${escapePathForFfmpegFilter(resolvedFontFile)}'`
     : "";
 
-  const videoFilters =
+  const framingFilters =
     framingMode === "crop_fill"
       ? [
           `scale=${width}:${height}:flags=lanczos:force_original_aspect_ratio=increase`,
           `crop=${width}:${height}:(iw-${width})/2:(ih-${height})/2`,
-          `fps=${safeFps}`,
-          "setsar=1",
         ]
       : [
           `scale=${width}:${height}:flags=lanczos:force_original_aspect_ratio=decrease`,
           `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=#090A0F`,
-          `fps=${safeFps}`,
-          "setsar=1",
         ];
 
+  const cadenceFilters = applyGlobalAnimateOnTwos
+    ? ["fps=12:round=near", `fps=${safeFps}`]
+    : [`fps=${safeFps}`];
+
+  const baseNormFilters = [...framingFilters, ...cadenceFilters, "setsar=1"];
+
+  const overlayBrandingFilters = [];
   if (subtitlePath) {
-    videoFilters.push(`ass='${escapePathForFfmpegFilter(subtitlePath)}'`);
+    overlayBrandingFilters.push(`ass='${escapePathForFfmpegFilter(subtitlePath)}'`);
   }
 
   // Persistent corner watermark `ShaaProduction`
-  videoFilters.push(
+  overlayBrandingFilters.push(
     `drawtext=text='${brandText}'${fontArg}:fontsize=${cornerFontSize}:fontcolor=white@0.48:borderw=1.5:bordercolor=0x090A0F@0.65:x=w-tw-32:y=${cornerY}`
   );
 
   // Centered `ShaaProduction` overlay during final 2–5s before video ends (NO separate end card!)
-  videoFilters.push(
+  overlayBrandingFilters.push(
     `drawtext=text='${brandText}'${fontArg}:fontsize=${centerFontSize}:fontcolor=white@0.92:borderw=3:bordercolor=0x090A0F@0.85:shadowx=0:shadowy=4:shadowcolor=0xE11D48@0.45:x=(w-text_w)/2:y=(h-text_h)/2:enable='between(t,${endWindowStart},${endWindowEnd})'`
   );
 
-  const audioFilter = `loudnorm=I=${Number(targetLufs) || -14}:TP=-1.5:LRA=7,aresample=48000`;
+  const audioFilter = `loudnorm=I=${Number(targetLufs) || -14}:TP=-1.5:LRA=7,aresample=48000,asetpts=N/SR/TB`;
 
   const activeAudioTracks = (Array.isArray(audioTracks) ? audioTracks : []).filter(
     (t) => Boolean(t && !t.muted && typeof t.localPath === "string" && t.localPath.trim().length > 0)
   );
   const useNativeAudio = hasNativeClipAudio !== false && includeNativeClipAudio !== false;
+  const hasVisualCompositing = Boolean(visualProfile?.flags?.enabled);
+  const needsFilterComplex = activeAudioTracks.length > 0 || hasVisualCompositing;
+  // Duration-aware constrained VBV ceiling (aligned with YouTube/TikTok 1080p24 SDR) keeps both
+  // 5-minute and 10-minute+ renders strictly below MAX_FILE_BYTES (512 MB) with 100% TS parity.
+  const encodingProfile = resolveFfmpegEncodingProfile({
+    exportResolution,
+    totalDurationSeconds: totalDur,
+  });
+  const { crf, maxBitrate, bufSize, audioBitrateKbps } = encodingProfile;
 
-  if (activeAudioTracks.length > 0) {
+  if (needsFilterComplex) {
     const args = [
       "-y",
       "-hide_banner",
@@ -1010,98 +1285,146 @@ export function buildFfmpegArgs({
       concatListPath,
     ];
 
+    let nextInputIdx = 1;
+    const audioInputIndices = [];
     for (const track of activeAudioTracks) {
       if (track.loop) {
         args.push("-stream_loop", "-1");
       }
       args.push("-i", track.localPath);
+      audioInputIndices.push(nextInputIdx);
+      nextInputIdx += 1;
     }
 
-    const filterParts = [`[0:v]${videoFilters.join(",")}[vout]`];
-    const mixInputs = [];
-
-    if (useNativeAudio) {
-      const nativeVol = Math.max(
-        0,
-        Math.min(2, Number.isFinite(Number(nativeAudioVolume)) ? Number(nativeAudioVolume) : 1.0)
-      );
-      filterParts.push(
-        `[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=${nativeVol.toFixed(3)}[anative]`
-      );
-      mixInputs.push("[anative]");
+    let paperTextureInputIndex = null;
+    if (hasVisualCompositing && visualProfile?.flags?.paperTexture && paperTextureInputPath) {
+      if (paperTextureInputIsConcatLoop) {
+        args.push("-stream_loop", "-1", "-f", "concat", "-safe", "0", "-i", paperTextureInputPath);
+      } else {
+        args.push("-loop", "1", "-framerate", String(safeFps), "-i", paperTextureInputPath);
+      }
+      paperTextureInputIndex = nextInputIdx;
+      nextInputIdx += 1;
     }
 
-    activeAudioTracks.forEach((track, idx) => {
-      const inputIdx = idx + 1;
-      const startSec = Math.max(
-        0,
-        (Number.isFinite(Number(track.startOffsetSeconds)) ? Number(track.startOffsetSeconds) : 0) +
-          (Number.isFinite(Number(track.offsetMs)) ? Number(track.offsetMs) / 1000 : 0)
-      );
-      const delayMs = Math.max(0, Math.round(startSec * 1000));
-      const vol = Math.max(
-        0,
-        Math.min(
-          2,
-          track.volume !== undefined && Number.isFinite(Number(track.volume))
-            ? Number(track.volume)
-            : defaultVolumeForAudioTrackKind(track.kind)
-        )
-      );
-      const fadeIn = Math.max(
-        0,
-        Math.min(10, Number.isFinite(Number(track.fadeInSeconds)) ? Number(track.fadeInSeconds) : 0)
-      );
-      const fadeOut = Math.max(
-        0,
-        Math.min(10, Number.isFinite(Number(track.fadeOutSeconds)) ? Number(track.fadeOutSeconds) : 0)
-      );
+    const filterParts = [`[0:v]${baseNormFilters.join(",")}[vnorm]`];
+    let preBrandVideoLabel = "[vnorm]";
+    let appliedEffects = [];
+    let skippedEffects = [];
+    let fallbackDisclosures = [];
 
-      const chain = ["aformat=sample_rates=48000:channel_layouts=stereo"];
-      if (track.loop) {
-        chain.push(`atrim=0:${totalDur.toFixed(3)}`, "asetpts=PTS-STARTPTS");
-      }
-      chain.push(`volume=${vol.toFixed(3)}`);
-      if (fadeIn > 0) {
-        chain.push(`afade=t=in:st=0:d=${fadeIn.toFixed(2)}`);
-      }
-      if (fadeOut > 0) {
-        const trackDur =
-          track.durationSeconds !== null &&
-          track.durationSeconds !== undefined &&
-          Number.isFinite(Number(track.durationSeconds)) &&
-          Number(track.durationSeconds) > 0
-            ? Number(track.durationSeconds)
-            : Math.max(fadeOut, totalDur - startSec);
-        const fadeOutStart = Math.max(0, Math.round((trackDur - fadeOut) * 100) / 100);
-        chain.push(`afade=t=out:st=${fadeOutStart.toFixed(2)}:d=${fadeOut.toFixed(2)}`);
-      }
-      if (delayMs > 0) {
-        chain.push(`adelay=${delayMs}|${delayMs}`);
-      }
-
-      const outLabel = `[atrak${idx}]`;
-      filterParts.push(`[${inputIdx}:a]${chain.join(",")}${outLabel}`);
-      mixInputs.push(outLabel);
-    });
-
-    if (mixInputs.length === 1) {
-      filterParts.push(
-        `${mixInputs[0]}apad=whole_dur=${totalDur.toFixed(3)},atrim=0:${totalDur.toFixed(3)},asetpts=PTS-STARTPTS,${audioFilter}[aout]`
-      );
-    } else {
-      filterParts.push(
-        `${mixInputs.join("")}amix=inputs=${mixInputs.length}:duration=longest:dropout_transition=0:normalize=0,apad=whole_dur=${totalDur.toFixed(3)},atrim=0:${totalDur.toFixed(3)},asetpts=PTS-STARTPTS,${audioFilter}[aout]`
-      );
+    if (hasVisualCompositing) {
+      const cmp = buildModularCompositingFilterGraph({
+        inputLabel: "[vnorm]",
+        width,
+        height,
+        fps: safeFps,
+        aspectRatio,
+        visualProfile,
+        availableFilters,
+        paperTextureInputIndex,
+      });
+      filterParts.push(...cmp.filterParts);
+      preBrandVideoLabel = cmp.outputLabel;
+      appliedEffects = cmp.appliedEffects;
+      skippedEffects = cmp.skippedEffects;
+      fallbackDisclosures = cmp.fallbackDisclosures;
     }
+
+    filterParts.push(`${preBrandVideoLabel}${overlayBrandingFilters.join(",")}[vout]`);
+
+    let hasMappedAudio = false;
+    if (activeAudioTracks.length > 0) {
+      const mixInputs = [];
+
+      if (useNativeAudio) {
+        const nativeVol = Math.max(
+          0,
+          Math.min(2, Number.isFinite(Number(nativeAudioVolume)) ? Number(nativeAudioVolume) : 1.0)
+        );
+        filterParts.push(
+          `[0:a]aformat=sample_rates=48000:channel_layouts=stereo,asetpts=N/SR/TB,volume=${nativeVol.toFixed(3)}[anative]`
+        );
+        mixInputs.push("[anative]");
+      }
+
+      activeAudioTracks.forEach((track, idx) => {
+        const inputIdx = audioInputIndices[idx];
+        const startSec = Math.max(
+          0,
+          (Number.isFinite(Number(track.startOffsetSeconds)) ? Number(track.startOffsetSeconds) : 0) +
+            (Number.isFinite(Number(track.offsetMs)) ? Number(track.offsetMs) / 1000 : 0)
+        );
+        const delayMs = Math.max(0, Math.round(startSec * 1000));
+        const vol = Math.max(
+          0,
+          Math.min(
+            2,
+            track.volume !== undefined && Number.isFinite(Number(track.volume))
+              ? Number(track.volume)
+              : defaultVolumeForAudioTrackKind(track.kind)
+          )
+        );
+        const fadeIn = Math.max(
+          0,
+          Math.min(10, Number.isFinite(Number(track.fadeInSeconds)) ? Number(track.fadeInSeconds) : 0)
+        );
+        const fadeOut = Math.max(
+          0,
+          Math.min(10, Number.isFinite(Number(track.fadeOutSeconds)) ? Number(track.fadeOutSeconds) : 0)
+        );
+
+        const chain = [
+          "aformat=sample_rates=48000:channel_layouts=stereo",
+          "asetpts=N/SR/TB",
+        ];
+        if (track.loop) {
+          chain.push(`atrim=0:${totalDur.toFixed(3)}`, "asetpts=N/SR/TB");
+        }
+        chain.push(`volume=${vol.toFixed(3)}`);
+        if (fadeIn > 0) {
+          chain.push(`afade=t=in:st=0:d=${fadeIn.toFixed(2)}`);
+        }
+        if (fadeOut > 0) {
+          const trackDur =
+            track.durationSeconds !== null &&
+            track.durationSeconds !== undefined &&
+            Number.isFinite(Number(track.durationSeconds)) &&
+            Number(track.durationSeconds) > 0
+              ? Number(track.durationSeconds)
+              : Math.max(fadeOut, totalDur - startSec);
+          const fadeOutStart = Math.max(0, Math.round((trackDur - fadeOut) * 100) / 100);
+          chain.push(`afade=t=out:st=${fadeOutStart.toFixed(2)}:d=${fadeOut.toFixed(2)}`);
+        }
+        if (delayMs > 0) {
+          chain.push(`adelay=${delayMs}|${delayMs}`);
+        }
+
+        const outLabel = `[atrak${idx}]`;
+        filterParts.push(`[${inputIdx}:a]${chain.join(",")}${outLabel}`);
+        mixInputs.push(outLabel);
+      });
+
+      if (mixInputs.length === 1) {
+        filterParts.push(
+          `${mixInputs[0]}apad=whole_dur=${totalDur.toFixed(3)},atrim=0:${totalDur.toFixed(3)},asetpts=N/SR/TB,${audioFilter}[aout]`
+        );
+      } else {
+        filterParts.push(
+          `${mixInputs.join("")}amix=inputs=${mixInputs.length}:duration=longest:dropout_transition=0:normalize=0,apad=whole_dur=${totalDur.toFixed(3)},atrim=0:${totalDur.toFixed(3)},asetpts=N/SR/TB,${audioFilter}[aout]`
+        );
+      }
+      hasMappedAudio = true;
+    } else if (useNativeAudio) {
+      filterParts.push(`[0:a]${audioFilter}[aout]`);
+      hasMappedAudio = true;
+    }
+
+    args.push("-filter_complex", filterParts.join(";"), "-map", "[vout]");
+    if (hasMappedAudio) args.push("-map", "[aout]");
+    else args.push("-an");
 
     args.push(
-      "-filter_complex",
-      filterParts.join(";"),
-      "-map",
-      "[vout]",
-      "-map",
-      "[aout]",
       "-r",
       String(safeFps),
       "-c:v",
@@ -1109,21 +1432,22 @@ export function buildFfmpegArgs({
       "-preset",
       "medium",
       "-crf",
-      "18",
+      crf,
+      "-maxrate",
+      maxBitrate,
+      "-bufsize",
+      bufSize,
       "-pix_fmt",
       "yuv420p",
       "-movflags",
-      "+faststart",
-      "-c:a",
-      "aac",
-      "-b:a",
-      "192k",
-      "-ar",
-      "48000",
-      "-ac",
-      "2",
-      outputPath
+      "+faststart"
     );
+
+    if (hasMappedAudio) {
+      args.push("-c:a", "aac", "-b:a", `${audioBitrateKbps}k`, "-ar", "48000", "-ac", "2");
+    }
+
+    args.push(outputPath);
 
     return {
       args,
@@ -1133,9 +1457,14 @@ export function buildFfmpegArgs({
       separateEndCard: false,
       fontFile: resolvedFontFile,
       usesFilterComplex: true,
+      encodingProfile,
+      appliedEffects,
+      skippedEffects,
+      fallbackDisclosures,
     };
   }
 
+  const videoFilters = [...baseNormFilters, ...overlayBrandingFilters];
   const args = [
     "-y",
     "-hide_banner",
@@ -1162,7 +1491,11 @@ export function buildFfmpegArgs({
       "-preset",
       "medium",
       "-crf",
-      "18",
+      crf,
+      "-maxrate",
+      maxBitrate,
+      "-bufsize",
+      bufSize,
       "-pix_fmt",
       "yuv420p",
       "-movflags",
@@ -1170,7 +1503,7 @@ export function buildFfmpegArgs({
       "-c:a",
       "aac",
       "-b:a",
-      "192k",
+      `${audioBitrateKbps}k`,
       "-ar",
       "48000",
       "-ac",
@@ -1187,7 +1520,11 @@ export function buildFfmpegArgs({
       "-preset",
       "medium",
       "-crf",
-      "18",
+      crf,
+      "-maxrate",
+      maxBitrate,
+      "-bufsize",
+      bufSize,
       "-pix_fmt",
       "yuv420p",
       "-movflags",
@@ -1204,6 +1541,10 @@ export function buildFfmpegArgs({
     separateEndCard: false,
     fontFile: resolvedFontFile,
     usesFilterComplex: false,
+    encodingProfile,
+    appliedEffects: [],
+    skippedEffects: [],
+    fallbackDisclosures: [],
   };
 }
 
@@ -1334,40 +1675,100 @@ export function createSupabaseQueueAdapter(supabaseClient) {
 
     async completeAssemblyJob({ job, asset, completedAt }) {
       const isTeaser = job.jobType === "teaser_assembly";
-      const { data: assetRow, error: assetErr } = await supabaseClient
-        .from("video_assets")
-        .insert({
-          user_id: job.userId,
-          project_id: job.projectId,
-          episode_id: job.episodeId,
-          production_job_id: job.id,
-          asset_type: isTeaser ? "teaser_clip" : "assembled_episode",
-          source_provider: "local_ffmpeg",
-          storage_bucket: asset.storageBucket,
-          storage_path: asset.storagePath,
-          native_resolution: asset.nativeResolution,
-          export_resolution: asset.exportResolution,
-          resolution_disclosure: asset.resolutionDisclosure,
-          aspect_ratio: asset.aspectRatio,
-          fps: asset.fps,
-          duration_seconds: asset.durationSeconds,
-          file_size_bytes: asset.fileSizeBytes,
-          has_native_audio: true,
-          branding_applied: asset.brandingApplied,
-          archived_at: completedAt,
-          sha256_checksum: asset.sha256Checksum,
-        })
-        .select("id")
-        .single();
+      const assetType = isTeaser ? "teaser_clip" : "assembled_episode";
 
-      if (assetErr || !assetRow?.id) {
-        throw new Error(
-          `Failed to insert video_assets row: ${sanitizeSecrets(assetErr?.message ?? "No row")}`
+      // Lease ownership pre-check BEFORE inserting video_assets so a stale worker never writes orphan assets
+      const { data: activeLease, error: leaseCheckErr } = await supabaseClient
+        .from("production_jobs")
+        .select("id")
+        .eq("id", job.id)
+        .eq("worker_id", job.workerId)
+        .eq("lease_token", job.leaseToken)
+        .eq("status", "processing")
+        .maybeSingle();
+
+      if (leaseCheckErr) {
+        const err = new Error(
+          `Failed to verify active job lease before completion: ${sanitizeSecrets(leaseCheckErr.message)}`
         );
+        err.code = "DB_TRANSIENT_ERROR";
+        err.retryable = true;
+        throw err;
       }
 
-      const videoAssetId = String(assetRow.id);
-      const { error: jobErr } = await supabaseClient
+      if (!activeLease?.id) {
+        const err = new Error(
+          `Stale worker lease detected for job '${job.id}'; skipping video_assets insert and completion.`
+        );
+        err.code = "LEASE_LOST";
+        err.retryable = false;
+        throw err;
+      }
+
+      // Idempotency guard: reuse existing video_assets row for this job if retry recovered post-insert
+      const { data: existingAsset, error: existingErr } = await supabaseClient
+        .from("video_assets")
+        .select("id")
+        .eq("user_id", job.userId)
+        .eq("production_job_id", job.id)
+        .eq("asset_type", assetType)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (existingErr) {
+        const err = new Error(
+          `Failed to check existing video_assets row for idempotency: ${sanitizeSecrets(existingErr.message)}`
+        );
+        err.code = "DB_TRANSIENT_ERROR";
+        err.retryable = true;
+        throw err;
+      }
+
+      let videoAssetId;
+      if (existingAsset?.id) {
+        videoAssetId = String(existingAsset.id);
+      } else {
+        const { data: assetRow, error: assetErr } = await supabaseClient
+          .from("video_assets")
+          .insert({
+            user_id: job.userId,
+            project_id: job.projectId,
+            episode_id: job.episodeId,
+            production_job_id: job.id,
+            asset_type: assetType,
+            source_provider: "local_ffmpeg",
+            storage_bucket: asset.storageBucket,
+            storage_path: asset.storagePath,
+            native_resolution: asset.nativeResolution,
+            export_resolution: asset.exportResolution,
+            resolution_disclosure: asset.resolutionDisclosure,
+            aspect_ratio: asset.aspectRatio,
+            fps: asset.fps,
+            duration_seconds: asset.durationSeconds,
+            file_size_bytes: asset.fileSizeBytes,
+            has_native_audio: true,
+            branding_applied: asset.brandingApplied,
+            archived_at: completedAt,
+            sha256_checksum: asset.sha256Checksum,
+          })
+          .select("id")
+          .single();
+
+        if (assetErr || !assetRow?.id) {
+          const err = new Error(
+            `Failed to insert video_assets row: ${sanitizeSecrets(assetErr?.message ?? "No row")}`
+          );
+          err.code = "DB_TRANSIENT_ERROR";
+          err.retryable = true;
+          throw err;
+        }
+
+        videoAssetId = String(assetRow.id);
+      }
+
+      // Verified CAS completion on production_jobs: MUST return updated row before mutating production_runs
+      const { data: completedJob, error: jobErr } = await supabaseClient
         .from("production_jobs")
         .update({
           status: "completed",
@@ -1384,10 +1785,26 @@ export function createSupabaseQueueAdapter(supabaseClient) {
           },
         })
         .eq("id", job.id)
-        .eq("lease_token", job.leaseToken);
+        .eq("worker_id", job.workerId)
+        .eq("lease_token", job.leaseToken)
+        .eq("status", "processing")
+        .select("id")
+        .maybeSingle();
 
       if (jobErr) {
-        throw new Error(`Failed to mark job completed: ${sanitizeSecrets(jobErr.message)}`);
+        const err = new Error(`Failed to mark job completed: ${sanitizeSecrets(jobErr.message)}`);
+        err.code = "DB_TRANSIENT_ERROR";
+        err.retryable = true;
+        throw err;
+      }
+
+      if (!completedJob?.id) {
+        const err = new Error(
+          `Stale worker lease on job '${job.id}' during completion CAS update; production_runs left untouched.`
+        );
+        err.code = "LEASE_LOST";
+        err.retryable = false;
+        throw err;
       }
 
       if (job.productionRunId) {
@@ -1401,18 +1818,28 @@ export function createSupabaseQueueAdapter(supabaseClient) {
               completed_at: completedAt,
             };
 
-        await supabaseClient
+        const { error: runErr } = await supabaseClient
           .from("production_runs")
           .update(runPatch)
           .eq("user_id", job.userId)
           .eq("id", job.productionRunId);
+
+        if (runErr) {
+          const err = new Error(
+            `Failed to update production_runs after completion: ${sanitizeSecrets(runErr.message)}`
+          );
+          err.code = "DB_TRANSIENT_ERROR";
+          err.retryable = true;
+          throw err;
+        }
       }
 
       return { videoAssetId };
     },
 
     async failAssemblyJob({ job, nextStatus, nextRetryAt, errorCode, errorMessage }) {
-      await supabaseClient
+      // Guard with lease_token + status <> 'completed' AND verify updated row so stale workers NEVER corrupt active/completed runs
+      const { data: failedJob } = await supabaseClient
         .from("production_jobs")
         .update({
           status: nextStatus,
@@ -1422,9 +1849,19 @@ export function createSupabaseQueueAdapter(supabaseClient) {
           error_code: errorCode,
           error_message: sanitizeSecrets(errorMessage),
         })
-        .eq("id", job.id);
+        .eq("id", job.id)
+        .eq("lease_token", job.leaseToken)
+        .neq("status", "completed")
+        .select("id")
+        .maybeSingle();
 
-      if (job.productionRunId && nextStatus === "failed") {
+      // Teaser failures, stale leases, or preflight errors must NEVER corrupt an active or completed production run
+      if (
+        failedJob?.id &&
+        job.productionRunId &&
+        nextStatus === "failed" &&
+        job.jobType !== "teaser_assembly"
+      ) {
         await supabaseClient
           .from("production_runs")
           .update({
@@ -1434,7 +1871,9 @@ export function createSupabaseQueueAdapter(supabaseClient) {
             error_message: sanitizeSecrets(errorMessage),
           })
           .eq("user_id", job.userId)
-          .eq("id", job.productionRunId);
+          .eq("id", job.productionRunId)
+          .neq("status", "completed")
+          .is("final_video_asset_id", null);
       }
     },
   };
@@ -1443,7 +1882,13 @@ export function createSupabaseQueueAdapter(supabaseClient) {
 /**
  * Private Supabase Storage adapter (`clips`, `subtitles`, `exports`).
  */
-export function createSupabaseStorageAdapter(supabaseClient) {
+export function createSupabaseStorageAdapter(supabaseClient, tusOptions = {}) {
+  const supabaseUrl = tusOptions.supabaseUrl || null;
+  const supabaseSecretKey = tusOptions.supabaseSecretKey || null;
+  const tusThresholdBytes = tusOptions.tusThresholdBytes ?? TUS_RESUMABLE_THRESHOLD_BYTES;
+  const defaultChunkSizeBytes = tusOptions.chunkSizeBytes ?? TUS_CHUNK_SIZE_BYTES;
+  const fetchImpl = tusOptions.fetchImpl ?? fetch;
+
   return {
     async download({ ownerId, bucket, storagePath }) {
       const safePath = validateStorageObjectPath(ownerId, storagePath);
@@ -1471,7 +1916,100 @@ export function createSupabaseStorageAdapter(supabaseClient) {
           `Storage upload failed (${bucket}/${safePath}): ${sanitizeSecrets(error.message)}`
         );
       }
-      return { bucket, storagePath: safePath, byteLength: bytes.byteLength };
+      return { bucket, storagePath: safePath, byteLength: bytes.byteLength, uploadMode: "buffer" };
+    },
+
+    async uploadFromFile({
+      ownerId,
+      bucket,
+      storagePath,
+      localFilePath,
+      fileSizeBytes,
+      contentType,
+      resumeUploadUrl = null,
+      chunkSizeBytes,
+      abortSignal,
+      onTusSessionCreated,
+      onUploadProgress,
+    }) {
+      const safePath = validateStorageObjectPath(ownerId, storagePath);
+      const stat = await fsp.stat(localFilePath);
+      if (stat.size > MAX_FILE_BYTES) {
+        throw new Error(`Export file exceeds 512 MB cap (${stat.size} bytes).`);
+      }
+
+      // Large exports (> 6 MiB) automatically use official 6 MiB TUS Resumable Upload when endpoint credentials are provided
+      if (stat.size > tusThresholdBytes && supabaseUrl && supabaseSecretKey) {
+        const tusRes = await uploadFileViaTusResumable({
+          supabaseUrl,
+          apiKey: supabaseSecretKey,
+          bucket,
+          objectPath: safePath,
+          localFilePath,
+          contentType,
+          upsert: true,
+          cacheControl: "3600",
+          chunkSizeBytes: chunkSizeBytes ?? defaultChunkSizeBytes,
+          resumeUploadUrl,
+          abortSignal,
+          fetchImpl,
+          onSessionCreated: onTusSessionCreated,
+          onChunkProgress: onUploadProgress
+            ? async (info) => {
+                await onUploadProgress({
+                  uploadedBytes: info.uploadedBytes,
+                  totalBytes: info.totalBytes,
+                  tusUploadUrl: info.tusUploadUrl,
+                });
+              }
+            : undefined,
+        });
+        return {
+          bucket,
+          storagePath: safePath,
+          byteLength: fileSizeBytes ?? tusRes.fileSizeBytes,
+          uploadMode: "tus_resumable",
+          tusUploadUrl: tusRes.uploadUrl,
+          resumedFromOffset: tusRes.resumedFromOffset,
+        };
+      }
+
+      const stream = fs.createReadStream(localFilePath, { highWaterMark: 1024 * 1024 });
+      try {
+        const { error } = await supabaseClient.storage.from(bucket).upload(safePath, stream, {
+          contentType,
+          upsert: true,
+          duplex: "half",
+        });
+        if (error) {
+          throw new Error(
+            `Streaming storage upload failed (${bucket}/${safePath}): ${sanitizeSecrets(error.message)}`
+          );
+        }
+      } finally {
+        stream.destroy();
+      }
+      return {
+        bucket,
+        storagePath: safePath,
+        byteLength: fileSizeBytes ?? stat.size,
+        uploadMode: "stream_direct",
+        tusUploadUrl: null,
+        resumedFromOffset: 0,
+      };
+    },
+
+    async exists({ ownerId, bucket, storagePath }) {
+      const safePath = validateStorageObjectPath(ownerId, storagePath);
+      const lastSlash = safePath.lastIndexOf("/");
+      const folder = lastSlash >= 0 ? safePath.slice(0, lastSlash) : "";
+      const fileName = lastSlash >= 0 ? safePath.slice(lastSlash + 1) : safePath;
+      const { data, error } = await supabaseClient.storage.from(bucket).list(folder, {
+        limit: 5,
+        search: fileName,
+      });
+      if (error || !Array.isArray(data)) return false;
+      return data.some((entry) => entry?.name === fileName);
     },
   };
 }
@@ -1506,8 +2044,13 @@ export function createRealFfmpegAssembler(options = {}) {
       fontFile,
       endingWindowSeconds,
       cornerPosition,
+      visualProfile = null,
+      motionConfig = null,
+      cleanupReplacedSourceClips = false,
+      streamOutputOnly = false,
       abortSignal,
     }) {
+      const renderStarted = Date.now();
       const sorted = [...clips].sort((a, b) => a.clipOrder - b.clipOrder);
       let totalInputBytes = 0;
       const verifiedPaths = [];
@@ -1556,10 +2099,27 @@ export function createRealFfmpegAssembler(options = {}) {
       const anyClipHasAudio = clipAudioFlags.some(Boolean);
       const allClipsHaveAudio = clipAudioFlags.every(Boolean);
       const concatReadyPaths = [...verifiedPaths];
+      const clipHasAudioForConcat = [...clipAudioFlags];
+      const generatedIntermediatePaths = new Set();
+
+      const cleanupReplacedPathIfDisposable = async (replacedPath) => {
+        const canDelete =
+          cleanupReplacedSourceClips === true || generatedIntermediatePaths.has(replacedPath);
+        if (!canDelete) return;
+        if (concatReadyPaths.includes(replacedPath)) return;
+        try {
+          const safePath = ensureSafeChildPath(workDir, replacedPath);
+          await fsp.unlink(safePath);
+          generatedIntermediatePaths.delete(replacedPath);
+        } catch {
+          // Best-effort temp cleanup; workDir is removed in finally.
+        }
+      };
 
       if (anyClipHasAudio && !allClipsHaveAudio && includeNativeClipAudio !== false) {
         for (let i = 0; i < concatReadyPaths.length; i += 1) {
-          if (!clipAudioFlags[i]) {
+          if (!clipHasAudioForConcat[i]) {
+            const previousPath = concatReadyPaths[i];
             const paddedPath = ensureSafeChildPath(
               workDir,
               `clip-silent-padded-${String(i + 1).padStart(4, "0")}.mp4`
@@ -1572,7 +2132,7 @@ export function createRealFfmpegAssembler(options = {}) {
                 "-loglevel",
                 "error",
                 "-i",
-                concatReadyPaths[i],
+                previousPath,
                 "-f",
                 "lavfi",
                 "-i",
@@ -1589,12 +2149,102 @@ export function createRealFfmpegAssembler(options = {}) {
               { shell: false, timeout: 60_000, windowsHide: true }
             );
             concatReadyPaths[i] = paddedPath;
+            clipHasAudioForConcat[i] = true;
+            generatedIntermediatePaths.add(paddedPath);
+            await cleanupReplacedPathIfDisposable(previousPath);
           }
         }
       }
 
       const effectiveHasNativeClipAudio =
         hasNativeClipAudio !== undefined ? hasNativeClipAudio : anyClipHasAudio;
+
+      // Selective per-clip Anime Motion Cadence (12-in-24 Animate-on-Twos vs smooth 24 FPS)
+      const clipPlans = sorted.map((c) =>
+        classifyClipMotionCadence(c, { ...(motionConfig || {}), targetOutputFps: fps || 24 })
+      );
+      const allClipsUseTwos =
+        clipPlans.length > 0 &&
+        clipPlans.every((p) => p.treatment === "character_acting_twos_12_in_24");
+      const hasMixedMotionCadence =
+        !allClipsUseTwos &&
+        clipPlans.some((p) => p.treatment === "character_acting_twos_12_in_24");
+
+      if (hasMixedMotionCadence) {
+        const targetOutFps = Math.max(12, Math.min(60, Math.round(fps || 24)));
+        for (let i = 0; i < concatReadyPaths.length; i += 1) {
+          if (clipPlans[i]?.treatment === "character_acting_twos_12_in_24") {
+            const previousPath = concatReadyPaths[i];
+            const twosPath = ensureSafeChildPath(
+              workDir,
+              `clip-twos-${String(i + 1).padStart(4, "0")}.mp4`
+            );
+            await execFileAsync(
+              binaryPath,
+              [
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                previousPath,
+                "-vf",
+                `fps=12:round=near,fps=${targetOutFps}`,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "18",
+                "-maxrate",
+                "8M",
+                "-bufsize",
+                "16M",
+                "-pix_fmt",
+                "yuv420p",
+                ...(clipHasAudioForConcat[i] ? ["-c:a", "copy"] : ["-an"]),
+                twosPath,
+              ],
+              { shell: false, timeout: 120_000, windowsHide: true }
+            );
+            concatReadyPaths[i] = twosPath;
+            generatedIntermediatePaths.add(twosPath);
+            await cleanupReplacedPathIfDisposable(previousPath);
+          }
+        }
+      }
+
+      const availableFilters = visualProfile?.flags?.enabled
+        ? await probeFfmpegAvailableFilters(binaryPath)
+        : DEFAULT_ASSUMED_FFMPEG_FILTERS;
+
+      let paperTextureInputPath = null;
+      let paperTextureInputIsConcatLoop = false;
+      if (
+        visualProfile?.flags?.enabled &&
+        visualProfile?.flags?.paperTexture &&
+        Number(visualProfile?.params?.paperTextureOpacity) > 0
+      ) {
+        const texDir = ensureSafeChildPath(workDir, "paper-textures");
+        const texPaths = await ensurePaperTextureAssetsInDir(texDir, { width: 480, height: 270 });
+        if (visualProfile.params.paperTextureCadence === "held_6fps" && texPaths.length >= 2) {
+          const loopListPath = ensureSafeChildPath(workDir, "paper-texture-loop.txt");
+          const loopLines = [
+            ...texPaths.flatMap((tp) => [
+              `file '${tp.replace(/\\/g, "/").replace(/'/g, "'\\''")}'`,
+              "duration 0.166667",
+            ]),
+            `file '${texPaths[texPaths.length - 1].replace(/\\/g, "/").replace(/'/g, "'\\''")}'`,
+          ];
+          await fsp.writeFile(loopListPath, `${loopLines.join("\n")}\n`, "utf8");
+          paperTextureInputPath = loopListPath;
+          paperTextureInputIsConcatLoop = true;
+        } else {
+          const idx = Number(visualProfile.params.paperTextureVariantIndex) || 0;
+          paperTextureInputPath = texPaths[idx] ?? texPaths[0] ?? null;
+          paperTextureInputIsConcatLoop = false;
+        }
+      }
 
       const concatListPath = ensureSafeChildPath(workDir, "concat-list.txt");
       const concatBody = concatReadyPaths
@@ -1608,7 +2258,7 @@ export function createRealFfmpegAssembler(options = {}) {
         0
       );
 
-      const { args, width, height, fps: safeFps } = buildFfmpegArgs({
+      const built = buildFfmpegArgs({
         concatListPath,
         outputPath,
         subtitlePath: safeSubPath,
@@ -1625,8 +2275,23 @@ export function createRealFfmpegAssembler(options = {}) {
         endingWindowSeconds,
         cornerPosition,
         fontFile: fontFile !== undefined ? fontFile : defaultFontFile,
+        visualProfile,
+        applyGlobalAnimateOnTwos: allClipsUseTwos,
+        availableFilters,
+        paperTextureInputPath,
+        paperTextureInputIsConcatLoop,
       });
+      const { args, width, height, fps: safeFps } = built;
 
+      const ramMonitor = startRenderRamMonitor({
+        intervalMs: 15_000,
+        onWarning: (msg, severity) => {
+          console.warn(
+            `[SHAA FFmpeg Worker] [RAM MONITOR ${severity.toUpperCase()}] ${msg}`
+          );
+        },
+      });
+      let ramMonitorSummary;
       try {
         await execFileAsync(binaryPath, args, {
           shell: false,
@@ -1651,17 +2316,73 @@ export function createRealFfmpegAssembler(options = {}) {
         wrapped.code = "FFMPEG_FAILED";
         wrapped.retryable = true;
         throw wrapped;
+      } finally {
+        ramMonitorSummary = ramMonitor.stop();
       }
 
       const outChecked = await validateLocalFile(workDir, outputPath, MAX_FILE_BYTES);
-      const outputBytes = new Uint8Array(await fsp.readFile(outChecked.resolvedPath));
-      const sha256Checksum = crypto.createHash("sha256").update(outputBytes).digest("hex");
+      const expectAudioStream =
+        verifiedAudioTracks.length > 0 ||
+        (effectiveHasNativeClipAudio && includeNativeClipAudio !== false);
+      const outputVerification = await verifyAssembledVideoOutputWithFfprobe({
+        outputPath: outChecked.resolvedPath,
+        expectedWidth: width,
+        expectedHeight: height,
+        expectedFps: safeFps,
+        expectedMinDurationSeconds: Math.max(0.5, totalDurationSeconds * 0.5),
+        expectAudioStream,
+        ffprobeBinary: ffprobePath,
+      });
+      if (!outputVerification.verified) {
+        const err = new Error(
+          `Output verification failed via ffprobe: ${outputVerification.issues.join("; ")}`
+        );
+        err.code = "OUTPUT_VERIFICATION_FAILED";
+        err.retryable = true;
+        throw err;
+      }
+
+      const sha256Checksum = await computeFileSha256Stream(outChecked.resolvedPath);
+      const shouldBufferInMemory =
+        !streamOutputOnly && outChecked.sizeBytes <= STREAM_OUTPUT_BUFFER_THRESHOLD_BYTES;
+      const outputBytes = shouldBufferInMemory
+        ? new Uint8Array(await fsp.readFile(outChecked.resolvedPath))
+        : null;
+      const renderDurationMs = Math.max(1, Date.now() - renderStarted);
+      const secondsPerVideoMinute =
+        Math.round(((renderDurationMs / 1000) / Math.max(1, totalDurationSeconds)) * 60 * 100) /
+        100;
+
+      const compositingReport = {
+        profile: visualProfile?.flags?.enabled ? visualProfile.profile : "passthrough",
+        intensity: visualProfile?.flags?.enabled ? visualProfile.intensity : "none",
+        entertainmentPalette: visualProfile?.flags?.enabled
+          ? (visualProfile.entertainmentPalette ?? null)
+          : null,
+        appliedEffects: built.appliedEffects,
+        skippedEffects: built.skippedEffects,
+        fallbackDisclosures: built.fallbackDisclosures,
+        motionSummary: {
+          mode: motionConfig?.mode ?? "auto_smart",
+          twosClipCount: clipPlans.filter(
+            (p) => p.treatment === "character_acting_twos_12_in_24"
+          ).length,
+          smoothClipCount: clipPlans.filter(
+            (p) => p.treatment === "camera_smooth_24fps"
+          ).length,
+          lipSyncProtectedCount: clipPlans.filter(
+            (p) => p.treatment === "lip_sync_protected_24fps"
+          ).length,
+        },
+      };
 
       return {
         engine: "local_ffmpeg",
         realFfmpegExecuted: true,
+        outputPath: outChecked.resolvedPath,
         outputBytes,
-        fileSizeBytes: outputBytes.byteLength,
+        outputBufferedInMemory: shouldBufferInMemory,
+        fileSizeBytes: outChecked.sizeBytes,
         sha256Checksum,
         width,
         height,
@@ -1674,6 +2395,20 @@ export function createRealFfmpegAssembler(options = {}) {
           safeFps
         ),
         ffmpegArgs: args,
+        encodingProfile: built.encodingProfile,
+        appliedEffects: built.appliedEffects,
+        skippedEffects: built.skippedEffects,
+        fallbackDisclosures: built.fallbackDisclosures,
+        compositingReport,
+        outputVerification,
+        renderDurationMs,
+        performanceMetrics: {
+          renderDurationMs,
+          secondsPerVideoMinute,
+          outputSizeBytes: outChecked.sizeBytes,
+          inputTotalBytes: totalInputBytes,
+          ramMonitor: ramMonitorSummary,
+        },
       };
     },
   };
@@ -1690,9 +2425,12 @@ export async function runWorkerTick({
   assembler,
   workerId,
   tempRootDir,
+  preservedExportsDir,
   leaseDurationMs = DEFAULT_LEASE_SECONDS * 1000,
   nowFn = () => new Date(),
   heartbeatIntervalMs = 0,
+  resourcePreflightFn = checkWorkerResourcePreflight,
+  warn = console.warn,
   abortSignal,
   onJobLifecycle,
 }) {
@@ -1710,15 +2448,27 @@ export async function runWorkerTick({
   onJobLifecycle?.("claimed", job.id);
 
   await fsp.mkdir(tempRootDir, { recursive: true });
+  const resolvedPreservedDir = path.resolve(
+    preservedExportsDir ?? path.join(tempRootDir, "preserved-exports")
+  );
   const safeJobToken = `${job.id}-${crypto.randomBytes(4).toString("hex")}`.replace(
     /[^A-Za-z0-9._-]/g,
     "_"
   );
+  const safeJobPrefix = String(job.id).replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64) || "job";
   const workDir = ensureSafeChildPath(tempRootDir, safeJobToken);
   await fsp.mkdir(workDir, { recursive: true });
 
   let currentProgress = 10;
   let heartbeatTimer = null;
+  let preservedLocalOutputPath = null;
+  let preservedMetaPath = null;
+  let preservedTusUploadUrl = null;
+  let preservedTusOffset = 0;
+  let reusedPreservedRender = false;
+  let reusedCompletedUpload = false;
+  let preservedUploadResult = null;
+  let resourceWarnings = [];
 
   const pushProgress = async (pct) => {
     currentProgress = pct;
@@ -1734,7 +2484,7 @@ export async function runWorkerTick({
     if (!ok) {
       const err = new Error(`Lost worker lease on job '${job.id}'.`);
       err.code = "LEASE_LOST";
-      err.retryable = true;
+      err.retryable = false;
       throw err;
     }
   };
@@ -1770,112 +2520,6 @@ export async function runWorkerTick({
       throw err;
     }
 
-    await pushProgress(15);
-
-    let downloadedTotalBytes = 0;
-    const localClips = [];
-    for (let i = 0; i < clipEntries.length; i += 1) {
-      const c = clipEntries[i];
-      const clipOrder = Math.max(1, Number(c.clipOrder ?? i + 1));
-      const rawPath = typeof c.path === "string" && c.path.length > 0 ? c.path : c.storagePath;
-      const storagePath = validateStorageObjectPath(job.userId, String(rawPath ?? ""));
-      const bucket =
-        typeof c.bucket === "string" && c.bucket.length > 0
-          ? c.bucket
-          : typeof c.storageBucket === "string" && c.storageBucket.length > 0
-            ? c.storageBucket
-            : "clips";
-      const bytes = await storage.download({ ownerId: job.userId, bucket, storagePath });
-      downloadedTotalBytes += bytes.byteLength;
-      if (downloadedTotalBytes > MAX_TEMP_DIR_BYTES) {
-        const err = new Error("Downloaded clips exceed 2 GB worker workspace cap.");
-        err.code = "VALIDATION_ERROR";
-        err.retryable = false;
-        throw err;
-      }
-      const localName = `clip-${String(clipOrder).padStart(4, "0")}.mp4`;
-      const localPath = ensureSafeChildPath(workDir, localName);
-      await fsp.writeFile(localPath, bytes);
-      localClips.push({
-        clipOrder,
-        durationSeconds: Number(c.durationSeconds ?? 6),
-        localPath,
-      });
-    }
-
-    let subtitleLocalPath = null;
-    const rawSubtitlePath = payload.subtitlePath ?? payload.subtitleStoragePath ?? null;
-    if (rawSubtitlePath) {
-      const safeSubStorage = validateStorageObjectPath(
-        job.userId,
-        String(rawSubtitlePath)
-      );
-      const subtitleBucket =
-        typeof payload.subtitleBucket === "string" && payload.subtitleBucket.length > 0
-          ? payload.subtitleBucket
-          : "subtitles";
-      const subBytes = await storage.download({
-        ownerId: job.userId,
-        bucket: subtitleBucket,
-        storagePath: safeSubStorage,
-      });
-      if (subBytes.byteLength > MAX_SUBTITLE_BYTES) {
-        const err = new Error("Subtitle .ass exceeds 16 MB limit.");
-        err.code = "VALIDATION_ERROR";
-        err.retryable = false;
-        throw err;
-      }
-      subtitleLocalPath = ensureSafeChildPath(workDir, "subtitles.ass");
-      await fsp.writeFile(subtitleLocalPath, subBytes);
-    }
-
-    const localAudioTracks = [];
-    const rawAudioEntries = Array.isArray(payload.audioPaths) ? payload.audioPaths : [];
-    for (let i = 0; i < rawAudioEntries.length; i += 1) {
-      const a = rawAudioEntries[i];
-      if (!a || a.muted) continue;
-      const rawAudioPath =
-        typeof a.path === "string" && a.path.length > 0 ? a.path : a.storagePath;
-      const safeAudioStorage = validateStorageObjectPath(job.userId, String(rawAudioPath ?? ""));
-      const audioBucket =
-        typeof a.bucket === "string" && a.bucket.length > 0
-          ? a.bucket
-          : typeof a.storageBucket === "string" && a.storageBucket.length > 0
-            ? a.storageBucket
-            : "audio";
-      const audioBytes = await storage.download({
-        ownerId: job.userId,
-        bucket: audioBucket,
-        storagePath: safeAudioStorage,
-      });
-      downloadedTotalBytes += audioBytes.byteLength;
-      if (downloadedTotalBytes > MAX_TEMP_DIR_BYTES) {
-        const err = new Error("Downloaded clips and audio exceed 2 GB worker workspace cap.");
-        err.code = "VALIDATION_ERROR";
-        err.retryable = false;
-        throw err;
-      }
-      const ext = resolveSafeAudioExtension(safeAudioStorage);
-      const localAudioName = `audio-${String(i + 1).padStart(4, "0")}${ext}`;
-      const localAudioPath = ensureSafeChildPath(workDir, localAudioName);
-      await fsp.writeFile(localAudioPath, audioBytes);
-      localAudioTracks.push({
-        id: a.id,
-        kind: a.kind || "voice",
-        localPath: localAudioPath,
-        startOffsetSeconds: a.startOffsetSeconds,
-        offsetMs: a.offsetMs,
-        durationSeconds: a.durationSeconds,
-        volume: a.volume,
-        fadeInSeconds: a.fadeInSeconds,
-        fadeOutSeconds: a.fadeOutSeconds,
-        loop: Boolean(a.loop),
-        muted: false,
-      });
-    }
-
-    await pushProgress(40);
-
     const exportResolution = payload.exportResolution === "720p" ? "720p" : "1080p";
     const nativeResolution =
       payload.nativeResolution === "2K"
@@ -1894,27 +2538,10 @@ export async function runWorkerTick({
       payload.nativeAudioVolume !== undefined ? Number(payload.nativeAudioVolume) : 1.0;
     const outputFileName =
       job.jobType === "teaser_assembly" ? "teaser-30s.mp4" : "episode-final.mp4";
-
-    const assembled = await assembler.assemble({
-      workDir,
-      clips: localClips,
-      audioTracks: localAudioTracks,
-      subtitleLocalPath,
-      outputFileName,
-      nativeResolution,
-      exportResolution,
-      aspectRatio,
-      framingMode,
-      fps,
-      targetLufs,
-      includeNativeClipAudio,
-      nativeAudioVolume,
-      endingWindowSeconds: payload.branding?.endingWindowSeconds ?? 3.5,
-      cornerPosition: payload.branding?.cornerPosition ?? "top_right",
-      abortSignal,
-    });
-
-    await pushProgress(80);
+    const estimatedDurationSeconds = clipEntries.reduce(
+      (acc, c) => acc + Math.max(1, Number(c.durationSeconds ?? 6)),
+      0
+    );
 
     const defaultExportPath = `${job.userId}/${job.projectId}/${job.productionRunId || job.id}/${outputFileName}`;
     const exportStoragePath = validateStorageObjectPath(
@@ -1924,40 +2551,434 @@ export async function runWorkerTick({
         : defaultExportPath
     );
 
-    await storage.upload({
-      ownerId: job.userId,
-      bucket: "exports",
-      storagePath: exportStoragePath,
-      bytes: assembled.outputBytes,
-      contentType: "video/mp4",
-    });
+    const candidatePreservedPath = ensureSafeChildPath(
+      resolvedPreservedDir,
+      `${safeJobPrefix}-${outputFileName}`
+    );
+    const candidatePreservedMetaPath = ensureSafeChildPath(
+      resolvedPreservedDir,
+      `${safeJobPrefix}-${outputFileName}.meta.json`
+    );
 
-    const completedAt = nowFn().toISOString();
-    const { videoAssetId } = await queue.completeAssemblyJob({
-      job,
-      asset: {
-        storageBucket: "exports",
-        storagePath: exportStoragePath,
-        fileSizeBytes: assembled.fileSizeBytes,
-        sha256Checksum: assembled.sha256Checksum,
+    // 0. Check for an already-verified preserved local render from a prior upload OR DB completion failure
+    let assembled = null;
+    try {
+      const metaRaw = await fsp.readFile(candidatePreservedMetaPath, "utf8");
+      const meta = JSON.parse(metaRaw);
+      if (meta?.jobId === job.id && meta?.sha256Checksum && meta?.fileSizeBytes) {
+        const st = await fsp.stat(candidatePreservedPath);
+        if (st.isFile() && st.size === meta.fileSizeBytes) {
+          const actualSha = await computeFileSha256Stream(candidatePreservedPath);
+          if (actualSha === meta.sha256Checksum) {
+            reusedPreservedRender = true;
+            preservedLocalOutputPath = candidatePreservedPath;
+            preservedMetaPath = candidatePreservedMetaPath;
+            preservedTusUploadUrl =
+              typeof meta.tusUploadUrl === "string" && meta.tusUploadUrl.length > 0
+                ? meta.tusUploadUrl
+                : null;
+            preservedTusOffset = Number(meta.tusLastConfirmedOffset ?? 0) || 0;
+            if (
+              meta.uploadCompleted === true &&
+              typeof meta.uploadedStoragePath === "string" &&
+              meta.uploadedStoragePath === exportStoragePath
+            ) {
+              let remoteStillExists = true;
+              if (typeof storage.exists === "function") {
+                try {
+                  remoteStillExists = await storage.exists({
+                    ownerId: job.userId,
+                    bucket: "exports",
+                    storagePath: exportStoragePath,
+                  });
+                } catch {
+                  // Fall back safely to re-uploading the preserved local render if exists check transiently fails
+                  remoteStillExists = false;
+                }
+              }
+              if (remoteStillExists) {
+                reusedCompletedUpload = true;
+                preservedUploadResult = {
+                  bucket: "exports",
+                  storagePath: exportStoragePath,
+                  byteLength: Number(meta.uploadedByteLength ?? st.size) || st.size,
+                  uploadMode: meta.uploadMode ?? "tus_resumable",
+                  tusUploadUrl: preservedTusUploadUrl,
+                  resumedFromOffset: 0,
+                };
+              }
+            }
+            assembled = {
+              engine: meta.engine ?? "local_ffmpeg",
+              realFfmpegExecuted: Boolean(meta.realFfmpegExecuted),
+              outputPath: candidatePreservedPath,
+              outputBytes: null,
+              outputBufferedInMemory: false,
+              fileSizeBytes: st.size,
+              sha256Checksum: actualSha,
+              width: meta.width ?? 1920,
+              height: meta.height ?? 1080,
+              fps: meta.fps ?? fps,
+              totalDurationSeconds: meta.totalDurationSeconds ?? estimatedDurationSeconds,
+              brandingApplied: meta.brandingApplied ?? true,
+              resolutionDisclosure:
+                meta.resolutionDisclosure ??
+                buildHonestResolutionDisclosure(nativeResolution, exportResolution, fps),
+              ffmpegArgs: Array.isArray(meta.ffmpegArgs) ? meta.ffmpegArgs : [],
+            };
+          }
+        }
+      }
+    } catch {
+      // No preserved render present; run normal preflight + assembly.
+    }
+
+    const supportsStreamingUpload = typeof storage.uploadFromFile === "function";
+
+    if (!assembled) {
+      // 0b. Pre-job RAM & temporary disk safety preflight BEFORE downloading clips or invoking FFmpeg
+      const preflight = await resourcePreflightFn({
+        targetDir: tempRootDir,
+        estimatedDurationSeconds,
+        exportResolution,
+      });
+      resourceWarnings = [...preflight.warnings];
+      for (const w of preflight.warnings) {
+        warn?.(`[SHAA FFmpeg Worker] [WARN] ${w}`);
+      }
+      if (!preflight.ok) {
+        const err = new Error(
+          `Preflight sumber daya lokal gagal sebelum render dimulai: ${preflight.blockers.join(" ")}`
+        );
+        err.code = "INSUFFICIENT_RESOURCES";
+        err.retryable = true;
+        throw err;
+      }
+
+      await pushProgress(15);
+
+      let downloadedTotalBytes = 0;
+      const localClips = [];
+      for (let i = 0; i < clipEntries.length; i += 1) {
+        const c = clipEntries[i];
+        const clipOrder = Math.max(1, Number(c.clipOrder ?? i + 1));
+        const rawPath = typeof c.path === "string" && c.path.length > 0 ? c.path : c.storagePath;
+        const storagePath = validateStorageObjectPath(job.userId, String(rawPath ?? ""));
+        const bucket =
+          typeof c.bucket === "string" && c.bucket.length > 0
+            ? c.bucket
+            : typeof c.storageBucket === "string" && c.storageBucket.length > 0
+              ? c.storageBucket
+              : "clips";
+        const bytes = await storage.download({ ownerId: job.userId, bucket, storagePath });
+        downloadedTotalBytes += bytes.byteLength;
+        if (downloadedTotalBytes > MAX_TEMP_DIR_BYTES) {
+          const err = new Error("Downloaded clips exceed 2 GB worker workspace cap.");
+          err.code = "VALIDATION_ERROR";
+          err.retryable = false;
+          throw err;
+        }
+        const localName = `clip-${String(clipOrder).padStart(4, "0")}.mp4`;
+        const localPath = ensureSafeChildPath(workDir, localName);
+        await fsp.writeFile(localPath, bytes);
+        localClips.push({
+          clipOrder,
+          durationSeconds: Number(c.durationSeconds ?? 6),
+          localPath,
+          cameraDirection: typeof c.cameraDirection === "string" ? c.cameraDirection : undefined,
+          promptVisual: typeof c.promptVisual === "string" ? c.promptVisual : undefined,
+          shotType: typeof c.shotType === "string" ? c.shotType : undefined,
+          hasSpokenDialogue: Boolean(c.hasSpokenDialogue),
+          dialogueWordCount: Number(c.dialogueWordCount ?? 0),
+        });
+      }
+
+      let subtitleLocalPath = null;
+      const rawSubtitlePath = payload.subtitlePath ?? payload.subtitleStoragePath ?? null;
+      if (rawSubtitlePath) {
+        const safeSubStorage = validateStorageObjectPath(
+          job.userId,
+          String(rawSubtitlePath)
+        );
+        const subtitleBucket =
+          typeof payload.subtitleBucket === "string" && payload.subtitleBucket.length > 0
+            ? payload.subtitleBucket
+            : "subtitles";
+        const subBytes = await storage.download({
+          ownerId: job.userId,
+          bucket: subtitleBucket,
+          storagePath: safeSubStorage,
+        });
+        if (subBytes.byteLength > MAX_SUBTITLE_BYTES) {
+          const err = new Error("Subtitle .ass exceeds 16 MB limit.");
+          err.code = "VALIDATION_ERROR";
+          err.retryable = false;
+          throw err;
+        }
+        subtitleLocalPath = ensureSafeChildPath(workDir, "subtitles.ass");
+        await fsp.writeFile(subtitleLocalPath, subBytes);
+      }
+
+      const localAudioTracks = [];
+      const rawAudioEntries = Array.isArray(payload.audioPaths) ? payload.audioPaths : [];
+      for (let i = 0; i < rawAudioEntries.length; i += 1) {
+        const a = rawAudioEntries[i];
+        if (!a || a.muted) continue;
+        const rawAudioPath =
+          typeof a.path === "string" && a.path.length > 0 ? a.path : a.storagePath;
+        const safeAudioStorage = validateStorageObjectPath(job.userId, String(rawAudioPath ?? ""));
+        const audioBucket =
+          typeof a.bucket === "string" && a.bucket.length > 0
+            ? a.bucket
+            : typeof a.storageBucket === "string" && a.storageBucket.length > 0
+              ? a.storageBucket
+              : "audio";
+        const audioBytes = await storage.download({
+          ownerId: job.userId,
+          bucket: audioBucket,
+          storagePath: safeAudioStorage,
+        });
+        downloadedTotalBytes += audioBytes.byteLength;
+        if (downloadedTotalBytes > MAX_TEMP_DIR_BYTES) {
+          const err = new Error("Downloaded clips and audio exceed 2 GB worker workspace cap.");
+          err.code = "VALIDATION_ERROR";
+          err.retryable = false;
+          throw err;
+        }
+        const ext = resolveSafeAudioExtension(safeAudioStorage);
+        const localAudioName = `audio-${String(i + 1).padStart(4, "0")}${ext}`;
+        const localAudioPath = ensureSafeChildPath(workDir, localAudioName);
+        await fsp.writeFile(localAudioPath, audioBytes);
+        localAudioTracks.push({
+          id: a.id,
+          kind: a.kind || "voice",
+          localPath: localAudioPath,
+          startOffsetSeconds: a.startOffsetSeconds,
+          offsetMs: a.offsetMs,
+          durationSeconds: a.durationSeconds,
+          volume: a.volume,
+          fadeInSeconds: a.fadeInSeconds,
+          fadeOutSeconds: a.fadeOutSeconds,
+          loop: Boolean(a.loop),
+          muted: false,
+        });
+      }
+
+      await pushProgress(40);
+
+      assembled = await assembler.assemble({
+        workDir,
+        clips: localClips,
+        audioTracks: localAudioTracks,
+        subtitleLocalPath,
+        outputFileName,
         nativeResolution,
         exportResolution,
-        resolutionDisclosure: assembled.resolutionDisclosure,
         aspectRatio,
-        fps: assembled.fps,
-        durationSeconds: assembled.totalDurationSeconds,
-        brandingApplied: assembled.brandingApplied,
-        engine: assembled.engine,
-        realFfmpegExecuted: assembled.realFfmpegExecuted,
-      },
-      completedAt,
-    });
+        framingMode,
+        fps,
+        targetLufs,
+        includeNativeClipAudio,
+        nativeAudioVolume,
+        endingWindowSeconds: payload.branding?.endingWindowSeconds ?? 3.5,
+        cornerPosition: payload.branding?.cornerPosition ?? "top_right",
+        visualProfile: payload.visualProfile ?? null,
+        motionConfig: payload.motionConfig ?? null,
+        cleanupReplacedSourceClips: true,
+        streamOutputOnly: supportsStreamingUpload,
+        abortSignal,
+      });
+    }
+
+    await pushProgress(80);
+
+    let activeTusUploadUrl = preservedTusUploadUrl;
+    let activeTusOffset = preservedTusOffset;
+    const persistPreservedLocalRender = async ({
+      uploadCompleted,
+      uploadedStoragePath,
+      uploadedByteLength,
+      uploadMode,
+    }) => {
+      try {
+        await fsp.mkdir(resolvedPreservedDir, { recursive: true });
+        if (!reusedPreservedRender) {
+          const sourcePath = assembled.outputPath
+            ? assembled.outputPath
+            : ensureSafeChildPath(workDir, outputFileName);
+          if (fs.existsSync(sourcePath)) {
+            try {
+              await fsp.rename(sourcePath, candidatePreservedPath);
+            } catch {
+              await fsp.copyFile(sourcePath, candidatePreservedPath);
+            }
+          } else if (assembled.outputBytes) {
+            await fsp.writeFile(candidatePreservedPath, assembled.outputBytes);
+          }
+        }
+        if (fs.existsSync(candidatePreservedPath)) {
+          await fsp.writeFile(
+            candidatePreservedMetaPath,
+            JSON.stringify(
+              {
+                jobId: job.id,
+                exportStoragePath,
+                sha256Checksum: assembled.sha256Checksum,
+                fileSizeBytes: assembled.fileSizeBytes,
+                tusUploadUrl: activeTusUploadUrl,
+                tusLastConfirmedOffset: activeTusOffset,
+                uploadCompleted: Boolean(uploadCompleted),
+                uploadedStoragePath: uploadedStoragePath ?? null,
+                uploadedByteLength: Number(uploadedByteLength ?? 0) || 0,
+                uploadMode: uploadMode ?? null,
+                nativeResolution,
+                exportResolution,
+                resolutionDisclosure: assembled.resolutionDisclosure,
+                width: assembled.width,
+                height: assembled.height,
+                aspectRatio,
+                fps: assembled.fps,
+                totalDurationSeconds: assembled.totalDurationSeconds,
+                brandingApplied: assembled.brandingApplied,
+                engine: assembled.engine,
+                realFfmpegExecuted: assembled.realFfmpegExecuted,
+                preservedAt: nowFn().toISOString(),
+              },
+              null,
+              2
+            ),
+            "utf8"
+          );
+          preservedLocalOutputPath = candidatePreservedPath;
+          preservedMetaPath = candidatePreservedMetaPath;
+        }
+      } catch {
+        // Best-effort preservation; caller rethrows original error.
+      }
+    };
+
+    let uploadResult = null;
+    if (reusedCompletedUpload && preservedUploadResult) {
+      uploadResult = preservedUploadResult;
+    } else {
+      try {
+        if (supportsStreamingUpload && assembled.outputPath) {
+          uploadResult = await storage.uploadFromFile({
+            ownerId: job.userId,
+            bucket: "exports",
+            storagePath: exportStoragePath,
+            localFilePath: assembled.outputPath,
+            fileSizeBytes: assembled.fileSizeBytes,
+            contentType: "video/mp4",
+            resumeUploadUrl: activeTusUploadUrl,
+            abortSignal,
+            onTusSessionCreated: (url) => {
+              activeTusUploadUrl = url;
+            },
+            onUploadProgress: async (info) => {
+              activeTusOffset = info.uploadedBytes;
+              if (info.tusUploadUrl) activeTusUploadUrl = info.tusUploadUrl;
+              const pct =
+                info.totalBytes > 0
+                  ? 80 + Math.min(18, Math.floor((info.uploadedBytes / info.totalBytes) * 18))
+                  : 85;
+              await pushProgress(pct);
+            },
+          });
+        } else {
+          const uploadBytes =
+            assembled.outputBytes ?? new Uint8Array(await fsp.readFile(assembled.outputPath));
+          uploadResult = await storage.upload({
+            ownerId: job.userId,
+            bucket: "exports",
+            storagePath: exportStoragePath,
+            bytes: uploadBytes,
+            contentType: "video/mp4",
+          });
+        }
+      } catch (uploadErr) {
+        if (uploadErr && typeof uploadErr === "object") {
+          if ("tusUploadUrl" in uploadErr && typeof uploadErr.tusUploadUrl === "string") {
+            activeTusUploadUrl = uploadErr.tusUploadUrl;
+          }
+          if (
+            "lastConfirmedOffset" in uploadErr &&
+            typeof uploadErr.lastConfirmedOffset === "number"
+          ) {
+            activeTusOffset = uploadErr.lastConfirmedOffset;
+          }
+        }
+        // CRITICAL: Preserve verified local render + active TUS resume URL BEFORE finally cleans up workDir!
+        await persistPreservedLocalRender({
+          uploadCompleted: false,
+          uploadedStoragePath: null,
+          uploadedByteLength: 0,
+          uploadMode: null,
+        });
+        throw uploadErr;
+      }
+    }
+
+    const completedAt = nowFn().toISOString();
+    let videoAssetId;
+    try {
+      const completed = await queue.completeAssemblyJob({
+        job,
+        asset: {
+          storageBucket: "exports",
+          storagePath: exportStoragePath,
+          fileSizeBytes: assembled.fileSizeBytes,
+          sha256Checksum: assembled.sha256Checksum,
+          nativeResolution,
+          exportResolution,
+          resolutionDisclosure: assembled.resolutionDisclosure,
+          aspectRatio,
+          fps: assembled.fps,
+          durationSeconds: assembled.totalDurationSeconds,
+          brandingApplied: assembled.brandingApplied,
+          engine: assembled.engine,
+          realFfmpegExecuted: assembled.realFfmpegExecuted,
+        },
+        completedAt,
+      });
+      videoAssetId = completed.videoAssetId;
+    } catch (completeErr) {
+      const isLeaseLost = Boolean(
+        completeErr &&
+          typeof completeErr === "object" &&
+          "code" in completeErr &&
+          completeErr.code === "LEASE_LOST"
+      );
+      if (!isLeaseLost) {
+        await persistPreservedLocalRender({
+          uploadCompleted: true,
+          uploadedStoragePath: exportStoragePath,
+          uploadedByteLength: uploadResult?.byteLength ?? assembled.fileSizeBytes,
+          uploadMode: uploadResult?.uploadMode ?? "tus_resumable",
+        });
+      }
+      throw completeErr;
+    }
+
+    // Clean preserved local copy ONLY after both Storage upload and DB completion succeeded
+    if (preservedLocalOutputPath) {
+      await fsp.unlink(preservedLocalOutputPath).catch(() => {});
+    }
+    if (preservedMetaPath) {
+      await fsp.unlink(preservedMetaPath).catch(() => {});
+    }
 
     return {
       status: "completed",
       jobId: job.id,
       videoAssetId,
       exportStoragePath,
+      uploadMode: uploadResult?.uploadMode ?? "stream_direct",
+      resumedFromOffset: uploadResult?.resumedFromOffset ?? 0,
+      preservedLocalOutputPath: null,
+      reusedPreservedRender,
+      reusedCompletedUpload,
+      resourceWarnings,
       sha256Checksum: assembled.sha256Checksum,
       fileSizeBytes: assembled.fileSizeBytes,
       engine: assembled.engine,
@@ -1972,7 +2993,7 @@ export async function runWorkerTick({
       abortSignal?.aborted ||
         (err &&
           typeof err === "object" &&
-          ("immediateRecovery" in err && err.immediateRecovery === true ||
+          (("immediateRecovery" in err && err.immediateRecovery === true) ||
             ("code" in err && err.code === "WORKER_RESTARTED")))
     );
     const errorCode = isShutdownRecovery
@@ -1985,7 +3006,10 @@ export async function runWorkerTick({
       : err && typeof err === "object" && "retryable" in err
         ? Boolean(err.retryable)
         : true;
-    const errorMessage = sanitizeSecrets(err instanceof Error ? err.message : String(err));
+    const baseErrorMessage = sanitizeSecrets(err instanceof Error ? err.message : String(err));
+    const errorMessage = preservedLocalOutputPath
+      ? `${baseErrorMessage} [Local render preserved safely at: ${preservedLocalOutputPath}]`
+      : baseErrorMessage;
 
     const shouldRetry = isShutdownRecovery || (retryable && job.attemptCount < job.maxAttempts);
     const nextStatus = shouldRetry ? "retrying" : "failed";
@@ -1995,19 +3019,26 @@ export async function runWorkerTick({
         : new Date(nowFn().getTime() + computeRetryBackoffMs(job.attemptCount)).toISOString()
       : null;
 
-    await queue.failAssemblyJob({
-      job,
-      nextStatus,
-      nextRetryAt,
-      errorCode,
-      errorMessage,
-    });
+    // Never attempt to mark a job failed when its lease was already lost to another worker or completed
+    if (errorCode !== "LEASE_LOST") {
+      await queue.failAssemblyJob({
+        job,
+        nextStatus,
+        nextRetryAt,
+        errorCode,
+        errorMessage,
+      });
+    }
 
     return {
       status: nextStatus,
       jobId: job.id,
       errorCode,
       errorMessage,
+      preservedLocalOutputPath,
+      reusedPreservedRender,
+      reusedCompletedUpload,
+      resourceWarnings,
       attemptCount: job.attemptCount,
       nextRetryAt,
       workDir,
@@ -2259,6 +3290,28 @@ export async function runMockSelfTest() {
     }
     checks.push("duplicate_claim_prevented");
 
+    // 3b. Verify resource preflight guard deterministically (blocks critically low RAM/disk)
+    const lowResCheck = await checkWorkerResourcePreflight({
+      targetDir: tempRootDir,
+      estimatedDurationSeconds: 600,
+      exportResolution: "1080p",
+      freeMemBytes: 256 * MIB,
+      totalMemBytes: 8 * GIB,
+      freeDiskBytes: 512 * MIB,
+    });
+    if (lowResCheck.ok || lowResCheck.blockers.length < 2) {
+      throw new Error("Resource preflight guard check failed.");
+    }
+    const selfTestPreflight = () =>
+      checkWorkerResourcePreflight({
+        targetDir: tempRootDir,
+        estimatedDurationSeconds: 16,
+        exportResolution: "1080p",
+        freeMemBytes: 2 * GIB,
+        totalMemBytes: 8 * GIB,
+        freeDiskBytes: 20 * GIB,
+      });
+
     // 4. Test stale-lease recovery & full worker tick after lease expires
     const afterExpiry = new Date(now0.getTime() + 120_000);
     const tickRes = await runWorkerTick({
@@ -2269,6 +3322,7 @@ export async function runMockSelfTest() {
       tempRootDir,
       leaseDurationMs: 60_000,
       nowFn: () => afterExpiry,
+      resourcePreflightFn: selfTestPreflight,
     });
     if (
       tickRes.status !== "completed" ||
@@ -2346,6 +3400,7 @@ export async function runMockSelfTest() {
       workerId: "worker-c",
       tempRootDir,
       nowFn: () => afterExpiry,
+      resourcePreflightFn: selfTestPreflight,
     });
     if (
       fail1.status !== "retrying" ||
@@ -2364,6 +3419,7 @@ export async function runMockSelfTest() {
       workerId: "worker-c",
       tempRootDir,
       nowFn: () => afterBackoff,
+      resourcePreflightFn: selfTestPreflight,
     });
     if (fail2.status !== "failed" || fail2.nextRetryAt !== null || fs.existsSync(fail2.workDir)) {
       throw new Error(`Terminal failure check failed: ${JSON.stringify(fail2)}`);
@@ -2455,11 +3511,27 @@ export async function runWorkerStartup({
           ? "default (.env.local)"
           : "process.env only";
 
+  const startupResources = await checkWorkerResourcePreflight({
+    targetDir: opts.tempDir,
+    estimatedDurationSeconds: 600,
+    exportResolution: "1080p",
+  });
+  const startupFreeRamGb = Math.round((startupResources.freeMemBytes / GIB) * 100) / 100;
+  const startupTotalRamGb = Math.round((startupResources.totalMemBytes / GIB) * 100) / 100;
+  const startupFreeDiskGb =
+    startupResources.freeDiskBytes !== null
+      ? Math.round((startupResources.freeDiskBytes / GIB) * 100) / 100
+      : null;
+
   log("[SHAA FFmpeg Worker] Environment preflight:");
   log(`  - Worker ID      : ${opts.workerId}`);
   log(`  - Mode           : ${opts.mode}`);
+  log(`  - Concurrency    : 1 (hard-locked for 10-minute 1080p RAM/CPU safety)`);
   log(`  - Env source     : ${envSourceLabel}`);
   log(`  - Temp Root      : ${opts.tempDir}`);
+  log(
+    `  - Host Resources : RAM free ${startupFreeRamGb} / ${startupTotalRamGb} GB | TEMP disk free ${startupFreeDiskGb !== null ? `${startupFreeDiskGb} GB` : "unknown"}`
+  );
   log(
     `  - FFmpeg binary  : ${ff.available ? `READY (${ff.binaryPath} -> ${ff.version})` : `NOT INSTALLED ON PATH (${ff.binaryPath})`}`
   );
@@ -2474,6 +3546,9 @@ export async function runWorkerStartup({
     `  - Supabase queue : ${guard.ok && guard.hasSecretKey ? "CONFIGURED (service_role server-only)" : guard.hasSecretKey ? "BLOCKED BY TARGET GUARD" : "MISSING SUPABASE_SECRET_KEY"}`
   );
   log("  - Paid API calls : DISABLED ($0.00 / Rp 0 — assembly & private Storage only)");
+  for (const w of [...startupResources.warnings, ...startupResources.blockers]) {
+    warn(`  - [RESOURCE WARN] ${w}`);
+  }
 
   if (!guard.ok) {
     errorLog(`\n[SHAA FFmpeg Worker] ${guard.message}`);
@@ -2551,7 +3626,10 @@ export async function runWorkerStartup({
       })();
 
   const queue = createQueueAdapterFn(supabase);
-  const storage = createStorageAdapterFn(supabase);
+  const storage = createStorageAdapterFn(supabase, {
+    supabaseUrl: guard.normalizedUrl,
+    supabaseSecretKey,
+  });
   const assembler = createAssemblerFn({ binaryPath: resolvedBin, fontFile: resolvedFont });
   const leaseDurationMs = opts.leaseSeconds * 1000;
   const heartbeatIntervalMs = Math.max(10_000, Math.floor(leaseDurationMs / 3));

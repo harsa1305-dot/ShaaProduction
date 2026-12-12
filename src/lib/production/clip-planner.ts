@@ -413,6 +413,25 @@ export function estimatePhase4ProductionCosts(params: {
 
   const subtotalWhenPrimaryActiveIdr = roundIdr(voiceTtsIdr);
   const subtotalWhenFallbackActiveIdr = roundIdr(videoFallbackIdr + voiceTtsIdr);
+  const teaserChunks = splitDurationIntoDualProviderClips(30, 10);
+  const teaserStandaloneRefUsd = roundUsd(
+    teaserChunks.reduce(
+      (sum, dur) => sum + calculateMiniMaxClipCostUsd(dur, nativeResolution),
+      0
+    )
+  );
+  const teaserStandaloneRefIdr = roundIdr(
+    teaserChunks.reduce(
+      (sum, dur) =>
+        sum +
+        calculateKiosApiIdVideoCostIdr({
+          durationSeconds: dur,
+          option: resPlan.kiosApiIdOption,
+          discountPct: params.kiosApiIdDiscountPct,
+        }).netIdr,
+      0
+    )
+  );
 
   return {
     exportResolution: params.exportResolution,
@@ -450,6 +469,51 @@ export function estimatePhase4ProductionCosts(params: {
       currency: "IDR",
     },
     scenariosSummed: false,
+    itemizedOperations: {
+      videoPrimary: {
+        provider: "kiosapi",
+        model: "MiniMax-H3",
+        currency: "USD",
+        estimatedCostUsd: videoPrimaryUsd,
+        rateNote: `${totalDurationSeconds}s @ $${CENTRALIZED_VIDEO_PRICING.kiosapi.perSecond[nativeResolution].toFixed(3)}/s (${nativeResolution})`,
+      },
+      videoFallback: {
+        provider: "kiosapi_id",
+        model: "minimax/h3",
+        currency: "IDR",
+        estimatedCostIdr: videoFallbackIdr,
+        rateNote: `${totalDurationSeconds}s @ Rp ${CENTRALIZED_VIDEO_PRICING.kiosapi_id.perSecond[nativeResolution].toLocaleString("id-ID")}/s (${resPlan.kiosApiIdOption})`,
+      },
+      voiceTts: {
+        provider: "kiosapi_id",
+        model: ttsModelId,
+        currency: "IDR",
+        estimatedCostIdr: voiceTtsIdr,
+        dialogueChars: totalDialogueChars,
+        rateNote: `${totalDialogueChars} chars @ Rp ${KIOSAPI_ID_TTS_IDR_PER_1K_CHARS[ttsModelId].toLocaleString("id-ID")}/1k chars`,
+      },
+      audioMixingAndSfx: {
+        provider: "local_ffmpeg",
+        currency: "NONE",
+        estimatedCostUsd: 0,
+        estimatedCostIdr: 0,
+        notes: "Voice + BGM + SFX mixing, ducking, -14 LUFS loudnorm, subtitle .ass, dan compositing berjalan lokal di FFmpeg Worker ($0.00 / Rp 0).",
+      },
+      llmBrain: {
+        provider: "sumopod",
+        model: "DeepSeek V4.1 Flash",
+        currency: "USD",
+        estimatedCostUsd: processingLlmUsd,
+      },
+      teaser30s: {
+        reuseMode: "reused_from_episode_clips",
+        extraProviderCostUsd: 0,
+        extraProviderCostIdr: 0,
+        standalone30sReferenceUsd: teaserStandaloneRefUsd,
+        standalone30sReferenceIdr: teaserStandaloneRefIdr,
+        notes: `Teaser TikTok 30s 9:16 merangkai ulang klip episode yang sudah dirender via FFmpeg lokal ($0.00 / Rp 0 biaya provider tambahan). Referensi jika membuat klip baru 30s terpisah: $${teaserStandaloneRefUsd.toFixed(4)} USD (Primary) atau Rp ${teaserStandaloneRefIdr.toLocaleString("id-ID")} (Fallback).`,
+      },
+    },
     costScenariosNote: COST_SCENARIOS_SEPARATION_NOTE_ID,
     exchangeRateNote:
       "USD (KiosAPI.com / Sumopod) and IDR (Kiosapi.id) are strictly separated alternative routing scenarios with ZERO invented exchange rate conversion.",

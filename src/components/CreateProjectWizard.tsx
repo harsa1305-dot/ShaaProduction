@@ -16,7 +16,16 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
-import { AVAILABLE_GENRES } from "@/lib/creative/constants";
+import {
+  AVAILABLE_GENRES,
+  ENTERTAINMENT_GENRES,
+  INFORMATIONAL_CATEGORIES,
+  INFORMATIONAL_PRESENTATION_STYLES,
+  RECOMMENDED_DEFAULT_DURATIONS,
+  type InformationalPresentationStyle,
+  type ProductionWorkflowMode,
+  type ShortFormTargetPlatform,
+} from "@/lib/creative/constants";
 import type {
   ProjectSummaryRecord,
   SelectableCharacterCardData,
@@ -24,6 +33,17 @@ import type {
 } from "@/lib/creative/types";
 import type { UiLanguage } from "@/lib/i18n/types";
 import { OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
+import type { AnimeMotionMode } from "@/lib/production/anime-motion";
+import {
+  ENTERTAINMENT_INTENSITY_IDS,
+  ENTERTAINMENT_PALETTES,
+  INFORMATIONAL_INTENSITY_IDS,
+  VISUAL_PROFILE_PRESETS,
+  resolveProjectVisualProfileConfig,
+  type CompositingEffectFlags,
+  type EntertainmentPaletteId,
+  type VisualIntensityId,
+} from "@/lib/production/visual-profiles";
 import {
   calculateAlternativeVideoScenarioCosts,
   type VideoGenerationResolution,
@@ -45,8 +65,18 @@ interface SourceDraft {
   title: string;
   sourceUrl: string;
   publisher: string;
+  publishedDate: string;
+  accessedDate: string;
+  reliabilityNotes: string;
   summary: string;
   keyFactsText: string;
+}
+
+interface ClaimDraft {
+  id: string;
+  claim: string;
+  sourceTitle: string;
+  verificationStatus: "verified" | "interpretation" | "uncertain";
 }
 
 const DURATION_PRESETS = [18, 24, 30, 60, 180, 300, 600] as const;
@@ -107,6 +137,15 @@ export function CreateProjectWizard({
   const [contentType, setContentType] = useState<"entertainment" | "informational">(
     "entertainment"
   );
+  const [workflowMode, setWorkflowMode] =
+    useState<ProductionWorkflowMode>("post_youtube");
+  const [shortFormPlatforms, setShortFormPlatforms] = useState<ShortFormTargetPlatform[]>([
+    "tiktok",
+    "youtube_shorts",
+  ]);
+  const [informationalCategory, setInformationalCategory] = useState<string>("Science");
+  const [presentationStyle, setPresentationStyle] =
+    useState<InformationalPresentationStyle>("explainer");
   const [title, setTitle] = useState("");
   const [ideaPrompt, setIdeaPrompt] = useState("");
   const [genres, setGenres] = useState<string[]>(["Action", "Fantasy"]);
@@ -121,8 +160,11 @@ export function CreateProjectWizard({
   const [targetEpisodes, setTargetEpisodes] = useState(1);
   const [episodeNumber, setEpisodeNumber] = useState(1);
   const [episodeTitle, setEpisodeTitle] = useState("");
-  /** Optional presenter (`null` = tanpa presenter / pure ensemble cast). */
-  const [presenterSlug, setPresenterSlug] = useState<MascotSlug | null>("neoz");
+  /** Optional visual presenter(s) (`[]` = tanpa presenter, 1..3 = solo, pair, or full trio). */
+  const [presenterSlugs, setPresenterSlugs] = useState<MascotSlug[]>(["neoz"]);
+  const presenterSlug: MascotSlug | null = presenterSlugs[0] ?? null;
+  /** Separate owner-controlled Narrator Voice (`null` = follow cast, or explicit Neoz/Vara/Yuji). */
+  const [narratorSlug, setNarratorSlug] = useState<MascotSlug | null>(null);
   /** Multi-character Main Cast selection (1..12 characters). */
   const [mainCastSlugs, setMainCastSlugs] = useState<string[]>(["neoz"]);
   /** Independent per-character identity locks (unselected characters are NEVER auto-locked). */
@@ -137,7 +179,133 @@ export function CreateProjectWizard({
   const [targetResolution, setTargetResolution] = useState<"1080p" | "720p">("1080p");
   const [targetDurationSeconds, setTargetDurationSeconds] = useState(30);
   const [endingType, setEndingType] = useState<"complete" | "open">("complete");
+  /** Category-aware Visual Profile & Compositing overrides (null = AI auto recommendation). */
+  const [overrideIntensity, setOverrideIntensity] = useState<VisualIntensityId | null>(
+    null
+  );
+  const [overridePalette, setOverridePalette] = useState<EntertainmentPaletteId | null>(
+    null
+  );
+  const [overrideFlags, setOverrideFlags] = useState<Partial<CompositingEffectFlags>>({});
+  const [motionMode, setMotionMode] = useState<AnimeMotionMode>("auto_smart");
+  /** Structured Informational Research Record (facts vs uncertainty). */
+  const [researchTopic, setResearchTopic] = useState("");
+  const [mainFindingsText, setMainFindingsText] = useState("");
+  const [importantClaims, setImportantClaims] = useState<ClaimDraft[]>([]);
+  const [uncertaintyNotes, setUncertaintyNotes] = useState("");
   const [sources, setSources] = useState<SourceDraft[]>([]);
+
+  const resolvedVisual = useMemo(
+    () =>
+      resolveProjectVisualProfileConfig({
+        contentType,
+        genres,
+        informationalCategory: contentType === "informational" ? informationalCategory : null,
+        presentationStyle: contentType === "informational" ? presentationStyle : null,
+        ideaPrompt,
+        overrideIntensity,
+        overridePalette,
+        overrideFlags: Object.keys(overrideFlags).length > 0 ? overrideFlags : null,
+        aspectRatio,
+      }),
+    [
+      aspectRatio,
+      contentType,
+      genres,
+      ideaPrompt,
+      informationalCategory,
+      overrideFlags,
+      overrideIntensity,
+      overridePalette,
+      presentationStyle,
+    ]
+  );
+
+  const handleContentTypeChange = (nextType: "entertainment" | "informational") => {
+    setContentType(nextType);
+    setOverrideIntensity(null);
+    setOverridePalette(null);
+    setOverrideFlags({});
+    if (nextType === "informational") {
+      setGenres([informationalCategory]);
+    } else {
+      setGenres(["Fantasy", "Adventure"]);
+    }
+  };
+
+  const handleWorkflowModeChange = (nextMode: ProductionWorkflowMode) => {
+    setWorkflowMode(nextMode);
+    if (nextMode === "post_youtube") {
+      setPlatform("youtube");
+      setAspectRatio("16:9");
+    } else {
+      const includesTikTok = shortFormPlatforms.includes("tiktok");
+      setPlatform(includesTikTok ? "tiktok" : "short");
+      setAspectRatio("9:16");
+      setTargetDurationSeconds((prev) => (prev > 60 ? 30 : prev));
+      if (includesTikTok) {
+        setTargetEpisodes((prev) => Math.min(5, Math.max(1, prev)));
+        setEpisodeNumber((prev) => Math.min(5, Math.max(1, prev)));
+      }
+    }
+  };
+
+  const toggleShortPlatform = (target: ShortFormTargetPlatform) => {
+    setShortFormPlatforms((prev) => {
+      const next = prev.includes(target)
+        ? prev.length > 1
+          ? prev.filter((p) => p !== target)
+          : prev
+        : [...prev, target];
+      const hasTikTok = next.includes("tiktok");
+      setPlatform(hasTikTok ? "tiktok" : "short");
+      if (hasTikTok) {
+        setTargetEpisodes((ep) => Math.min(5, Math.max(1, ep)));
+        setEpisodeNumber((ep) => Math.min(5, Math.max(1, ep)));
+      }
+      return next;
+    });
+  };
+
+  const toggleVisualFlag = (key: keyof CompositingEffectFlags) => {
+    setOverrideFlags((prev) => ({
+      ...prev,
+      [key]: !(prev[key] ?? resolvedVisual.flags[key]),
+    }));
+  };
+
+  const togglePresenter = (slug: MascotSlug) => {
+    setPresenterSlugs((prev) =>
+      prev.includes(slug) ? prev.filter((s) => s !== slug) : [...prev, slug]
+    );
+  };
+
+  const addClaimRow = () => {
+    if (importantClaims.length >= 20) return;
+    setImportantClaims((prev) => [
+      ...prev,
+      {
+        id: `claim-${Date.now()}-${prev.length}`,
+        claim: "",
+        sourceTitle: sources[0]?.title ?? "",
+        verificationStatus: "verified",
+      },
+    ]);
+  };
+
+  const updateClaimRow = (
+    id: string,
+    field: keyof Omit<ClaimDraft, "id">,
+    value: string
+  ) => {
+    setImportantClaims((prev) =>
+      prev.map((row) => (row.id === id ? { ...row, [field]: value } : row))
+    );
+  };
+
+  const removeClaimRow = (id: string) => {
+    setImportantClaims((prev) => prev.filter((row) => row.id !== id));
+  };
 
   const toggleMainCast = (slug: string) => {
     const norm = slug.trim().toLowerCase();
@@ -193,13 +361,19 @@ export function CreateProjectWizard({
   ) => {
     setPlatform(next);
     if (next === "tiktok") {
+      setWorkflowMode("post_short");
+      setShortFormPlatforms((prev) =>
+        prev.includes("tiktok") ? prev : ["tiktok", ...prev]
+      );
       setTargetEpisodes((prev) => Math.min(5, Math.max(1, prev)));
       setEpisodeNumber((prev) => Math.min(5, Math.max(1, prev)));
       setAspectRatio("9:16");
     } else if (next === "short" || next === "youtube_teaser") {
+      setWorkflowMode("post_short");
       setAspectRatio("9:16");
       setTargetDurationSeconds((prev) => (prev > 60 ? 30 : prev));
     } else {
+      setWorkflowMode("post_youtube");
       setAspectRatio("16:9");
     }
   };
@@ -213,6 +387,9 @@ export function CreateProjectWizard({
         title: "",
         sourceUrl: "",
         publisher: "",
+        publishedDate: "",
+        accessedDate: new Date().toISOString().slice(0, 10),
+        reliabilityNotes: "",
         summary: "",
         keyFactsText: "",
       },
@@ -286,6 +463,9 @@ export function CreateProjectWizard({
               title: s.title.trim(),
               sourceUrl: s.sourceUrl.trim(),
               publisher: s.publisher.trim(),
+              publishedDate: s.publishedDate.trim(),
+              accessedDate: s.accessedDate.trim(),
+              reliabilityNotes: s.reliabilityNotes.trim(),
               summary: s.summary.trim(),
               keyFacts: s.keyFactsText
                 .split(/\r?\n/)
@@ -296,6 +476,29 @@ export function CreateProjectWizard({
             }))
         : [];
 
+    const mainFindings = mainFindingsText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length >= 2)
+      .slice(0, 15);
+    const cleanedClaims = importantClaims
+      .map((c) => ({
+        claim: c.claim.trim(),
+        sourceTitle: c.sourceTitle.trim(),
+        verificationStatus: c.verificationStatus,
+      }))
+      .filter((c) => c.claim.length >= 2)
+      .slice(0, 20);
+    const hasResearchRecord =
+      contentType === "informational" &&
+      (researchTopic.trim().length > 0 ||
+        mainFindings.length > 0 ||
+        cleanedClaims.length > 0 ||
+        uncertaintyNotes.trim().length > 0);
+    const targetsTikTok =
+      platform === "tiktok" ||
+      (workflowMode === "post_short" && shortFormPlatforms.includes("tiktok"));
+
     setSubmitting(true);
     try {
       const payload = {
@@ -304,20 +507,29 @@ export function CreateProjectWizard({
         contentType,
         genres,
         platform,
+        workflowMode,
+        ...(workflowMode === "post_short" ? { shortFormPlatforms } : {}),
+        ...(contentType === "informational"
+          ? {
+              informationalCategory,
+              presentationStyle,
+            }
+          : {}),
         existingSeriesId:
           seriesMode === "existing" && existingSeriesId ? existingSeriesId : null,
         seriesTitle:
           seriesMode === "new" && seriesTitle.trim().length >= 2
             ? seriesTitle.trim()
             : undefined,
-        targetEpisodes:
-          platform === "tiktok"
-            ? Math.min(5, Math.max(1, targetEpisodes))
-            : Math.max(1, targetEpisodes),
+        targetEpisodes: targetsTikTok
+          ? Math.min(5, Math.max(1, targetEpisodes))
+          : Math.max(1, targetEpisodes),
         episodeNumber: Math.max(1, episodeNumber),
         episodeTitle:
           episodeTitle.trim().length >= 2 ? episodeTitle.trim() : undefined,
         presenterSlug,
+        presenterSlugs,
+        narratorSlug,
         mainCastSlugs,
         lockedCharacterSlugs,
         dialogueLanguage,
@@ -326,6 +538,21 @@ export function CreateProjectWizard({
         targetResolution,
         targetDurationSeconds: safeDuration,
         endingType,
+        visualProfile: resolvedVisual.profile,
+        visualIntensity: resolvedVisual.intensity,
+        entertainmentPalette: resolvedVisual.entertainmentPalette,
+        visualEffectFlags: resolvedVisual.flags,
+        motionMode,
+        ...(hasResearchRecord
+          ? {
+              researchRecord: {
+                researchTopic: researchTopic.trim(),
+                mainFindings,
+                importantClaims: cleanedClaims,
+                uncertaintyNotes: uncertaintyNotes.trim(),
+              },
+            }
+          : {}),
         informationalSources: cleanedSources,
       };
 
@@ -444,17 +671,21 @@ export function CreateProjectWizard({
                   [
                     {
                       id: "entertainment",
-                      title: isId ? "Entertainment Anime" : "Entertainment Anime",
+                      title: isId
+                        ? "Entertainment Anime (Profile B · Storybook)"
+                        : "Entertainment Anime (Profile B · Storybook)",
                       desc: isId
-                        ? "Serial fiksi, aksi, komedi, misteri, drama, fantasi, atau sci-fi."
-                        : "Fiction series, action, comedy, mystery, drama, fantasy, or sci-fi.",
+                        ? "Serial fiksi atau cerita lepas: Fantasi, Komedi, Misteri, Petualangan, Slice of Life, Drama, Aksi, Supranatural."
+                        : "Standalone or episodic fiction: Fantasy, Comedy, Mystery, Adventure, Slice of Life, Drama, Action, Supernatural.",
                     },
                     {
                       id: "informational",
-                      title: isId ? "Informational / Edukasi" : "Informational / Educational",
+                      title: isId
+                        ? "Informational / Edukasi (Profile A · Tajam)"
+                        : "Informational / Educational (Profile A · Sharp)",
                       desc: isId
-                        ? "Sains, sejarah, teknologi, psikologi dengan sumber riset terisolasi per proyek."
-                        : "Science, history, technology, or psychology with project-isolated verified sources.",
+                        ? "Sejarah, Sains, Teknologi, Biografi, Geografi, Ekonomi, Psikologi, Edukasi dengan catatan riset terisolasi."
+                        : "History, Science, Technology, Biography, Geography, Economics, Psychology, Education with isolated research records.",
                     },
                   ] as const
                 ).map((item) => {
@@ -463,7 +694,7 @@ export function CreateProjectWizard({
                     <button
                       key={item.id}
                       type="button"
-                      onClick={() => setContentType(item.id)}
+                      onClick={() => handleContentTypeChange(item.id)}
                       className={`text-left rounded-xl p-4 border transition-colors cursor-pointer ${
                         active
                           ? "bg-[#E11D48]/15 border-[#E11D48] text-white"
@@ -478,6 +709,58 @@ export function CreateProjectWizard({
                   );
                 })}
               </div>
+
+              {contentType === "informational" && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs rounded-xl bg-[#090A0F] border border-white/10 p-3.5">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="informational-category"
+                      className="font-semibold text-gray-200 block"
+                    >
+                      {isId ? "Kategori Informasi *" : "Informational Category *"}
+                    </label>
+                    <select
+                      id="informational-category"
+                      value={informationalCategory}
+                      onChange={(e) => {
+                        setInformationalCategory(e.target.value);
+                        setGenres([e.target.value]);
+                      }}
+                      className="w-full rounded-lg bg-[#14161D] border border-white/12 px-3 py-2 text-white"
+                    >
+                      {INFORMATIONAL_CATEGORIES.map((cat) => (
+                        <option key={cat} value={cat}>
+                          {cat}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="presentation-style"
+                      className="font-semibold text-gray-200 block"
+                    >
+                      {isId ? "Gaya Penyajian *" : "Presentation Style *"}
+                    </label>
+                    <select
+                      id="presentation-style"
+                      value={presentationStyle}
+                      onChange={(e) =>
+                        setPresentationStyle(
+                          e.target.value as InformationalPresentationStyle
+                        )
+                      }
+                      className="w-full rounded-lg bg-[#14161D] border border-white/12 px-3 py-2 text-white"
+                    >
+                      {INFORMATIONAL_PRESENTATION_STYLES.map((st) => (
+                        <option key={st.id} value={st.id}>
+                          {st.label[lang]}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )}
 
               <div className="space-y-1.5">
                 <label
@@ -537,12 +820,21 @@ export function CreateProjectWizard({
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-semibold text-gray-200">
-                    {isId ? "Genre (Pilih 1–4) *" : "Genres (Select 1–4) *"}
+                    {contentType === "entertainment"
+                      ? isId
+                        ? "Genre Entertainment (Pilih 1–4) *"
+                        : "Entertainment Genres (Select 1–4) *"
+                      : isId
+                        ? "Tag Topik Tambahan (Pilih 1–4) *"
+                        : "Topic Tags (Select 1–4) *"}
                   </span>
                   <span className="font-mono text-[#FBBF24]">{genres.length}/4</span>
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  {AVAILABLE_GENRES.map((genre) => {
+                  {(contentType === "entertainment"
+                    ? ENTERTAINMENT_GENRES
+                    : AVAILABLE_GENRES
+                  ).map((genre) => {
                     const selected = genres.includes(genre);
                     return (
                       <button
@@ -587,9 +879,135 @@ export function CreateProjectWizard({
                 </div>
                 <p className="text-xs text-gray-400">
                   {isId
-                    ? "Opsional di Stage 1 (dapat ditambahkan lagi saat Stage 2). Semua fakta hanya terikat pada proyek ini agar tidak mencemari proyek lain."
-                    : "Optional in Stage 1 (can also be added in Stage 2). All sources remain strictly isolated to this project."}
+                    ? "Pisahkan fakta terverifikasi dari interpretasi & ketidakpastian. AI dilarang mengarang statistik, tanggal, kutipan, atau sumber palsu."
+                    : "Separate verified facts from interpretation and uncertainty. AI is strictly forbidden from fabricating stats, dates, quotes, or citations."}
                 </p>
+
+                {/* Structured Research Record (Addendum #4) */}
+                <div className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-2.5 text-xs">
+                  <p className="font-bold text-white">
+                    {isId
+                      ? "Catatan Riset Terstruktur (Research Record)"
+                      : "Structured Research Record"}
+                  </p>
+                  <input
+                    type="text"
+                    maxLength={240}
+                    value={researchTopic}
+                    onChange={(e) => setResearchTopic(e.target.value)}
+                    placeholder={
+                      isId
+                        ? "Ruang lingkup topik riset (opsional, mis. Sejarah jalur rempah Nusantara abad 16)"
+                        : "Research scope/topic (optional)"
+                    }
+                    className="w-full rounded-lg bg-[#14161D] border border-white/10 px-3 py-2 text-white placeholder:text-gray-500"
+                  />
+                  <textarea
+                    rows={2}
+                    value={mainFindingsText}
+                    onChange={(e) => setMainFindingsText(e.target.value)}
+                    placeholder={
+                      isId
+                        ? "Temuan utama terverifikasi (satu poin per baris)..."
+                        : "Verified main findings (one point per line)..."
+                    }
+                    className="w-full rounded-lg bg-[#14161D] border border-white/10 px-3 py-2 text-white placeholder:text-gray-500"
+                  />
+                  <textarea
+                    rows={2}
+                    value={uncertaintyNotes}
+                    onChange={(e) => setUncertaintyNotes(e.target.value)}
+                    placeholder={
+                      isId
+                        ? "Catatan ketidakpastian / perdebatan / batasan data (agar narasi tetap jujur)..."
+                        : "Uncertainty, open debates, or data limitation notes..."
+                    }
+                    className="w-full rounded-lg bg-[#14161D] border border-white/10 px-3 py-2 text-white placeholder:text-gray-500"
+                  />
+                  {/* Supported Claims (claim + sourceTitle + verificationStatus) */}
+                  <div className="pt-2 border-t border-white/8 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-gray-200">
+                        {isId
+                          ? `Klaim Didukung Sumber (${importantClaims.length})`
+                          : `Source-Backed Claims (${importantClaims.length})`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={addClaimRow}
+                        disabled={importantClaims.length >= 20}
+                        className="inline-flex items-center gap-1 rounded-md bg-white/[0.08] hover:bg-white/[0.14] px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer"
+                      >
+                        <Plus className="h-3 w-3" />
+                        <span>{isId ? "Tambah Klaim" : "Add Claim"}</span>
+                      </button>
+                    </div>
+                    {importantClaims.map((cl) => (
+                      <div
+                        key={cl.id}
+                        className="rounded-lg bg-[#14161D] border border-white/8 p-2.5 space-y-2"
+                      >
+                        <input
+                          type="text"
+                          maxLength={400}
+                          value={cl.claim}
+                          onChange={(e) => updateClaimRow(cl.id, "claim", e.target.value)}
+                          placeholder={
+                            isId
+                              ? "Klaim penting yang didukung sumber..."
+                              : "Important claim backed by a source..."
+                          }
+                          className="w-full rounded-md bg-[#090A0F] border border-white/10 px-2.5 py-1.5 text-white placeholder:text-gray-500"
+                        />
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <input
+                            type="text"
+                            maxLength={200}
+                            value={cl.sourceTitle}
+                            onChange={(e) =>
+                              updateClaimRow(cl.id, "sourceTitle", e.target.value)
+                            }
+                            placeholder={
+                              isId ? "Judul sumber pendukung" : "Supporting source title"
+                            }
+                            className="sm:col-span-2 rounded-md bg-[#090A0F] border border-white/10 px-2.5 py-1.5 text-white placeholder:text-gray-500"
+                          />
+                          <div className="flex items-center gap-1.5">
+                            <select
+                              value={cl.verificationStatus}
+                              onChange={(e) =>
+                                updateClaimRow(
+                                  cl.id,
+                                  "verificationStatus",
+                                  e.target.value as ClaimDraft["verificationStatus"]
+                                )
+                              }
+                              className="flex-1 rounded-md bg-[#090A0F] border border-white/10 px-2 py-1.5 text-white text-[11px]"
+                            >
+                              <option value="verified">
+                                {isId ? "Terverifikasi" : "Verified"}
+                              </option>
+                              <option value="interpretation">
+                                {isId ? "Interpretasi" : "Interpretation"}
+                              </option>
+                              <option value="uncertain">
+                                {isId ? "Belum Pasti" : "Uncertain"}
+                              </option>
+                            </select>
+                            <button
+                              type="button"
+                              onClick={() => removeClaimRow(cl.id)}
+                              className="p-1.5 rounded-md text-rose-300 hover:bg-rose-500/15 cursor-pointer"
+                              aria-label={isId ? "Hapus klaim" : "Remove claim"}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
 
                 {sources.length === 0 ? (
                   <p className="rounded-xl bg-[#090A0F] border border-white/8 px-4 py-3 text-xs text-gray-500">
@@ -639,13 +1057,46 @@ export function CreateProjectWizard({
                             className="rounded-lg bg-[#14161D] border border-white/10 px-3 py-2 text-white placeholder:text-gray-500"
                           />
                         </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                          <input
+                            type="text"
+                            value={src.publisher}
+                            onChange={(e) =>
+                              updateSourceRow(src.id, "publisher", e.target.value)
+                            }
+                            placeholder={isId ? "Penerbit / institusi" : "Publisher / institution"}
+                            className="rounded-lg bg-[#14161D] border border-white/10 px-3 py-2 text-white placeholder:text-gray-500"
+                          />
+                          <input
+                            type="text"
+                            value={src.publishedDate}
+                            onChange={(e) =>
+                              updateSourceRow(src.id, "publishedDate", e.target.value)
+                            }
+                            placeholder={isId ? "Tgl terbit (YYYY-MM-DD)" : "Published date"}
+                            className="rounded-lg bg-[#14161D] border border-white/10 px-3 py-2 text-white placeholder:text-gray-500"
+                          />
+                          <input
+                            type="text"
+                            value={src.accessedDate}
+                            onChange={(e) =>
+                              updateSourceRow(src.id, "accessedDate", e.target.value)
+                            }
+                            placeholder={isId ? "Tgl akses (YYYY-MM-DD)" : "Accessed date"}
+                            className="rounded-lg bg-[#14161D] border border-white/10 px-3 py-2 text-white placeholder:text-gray-500"
+                          />
+                        </div>
                         <input
                           type="text"
-                          value={src.publisher}
+                          value={src.reliabilityNotes}
                           onChange={(e) =>
-                            updateSourceRow(src.id, "publisher", e.target.value)
+                            updateSourceRow(src.id, "reliabilityNotes", e.target.value)
                           }
-                          placeholder={isId ? "Penerbit / institusi" : "Publisher / institution"}
+                          placeholder={
+                            isId
+                              ? "Catatan kredibilitas sumber (jurnal peer-reviewed, arsip resmi, dll.)"
+                              : "Reliability notes (peer-reviewed journal, official archive, etc.)"
+                          }
                           className="w-full rounded-lg bg-[#14161D] border border-white/10 px-3 py-2 text-white placeholder:text-gray-500"
                         />
                         <textarea
@@ -677,11 +1128,95 @@ export function CreateProjectWizard({
               </section>
             )}
 
-            {/* Platform, Series & Episode */}
+            {/* Platform, Workflow Mode, Series & Episode */}
             <section className="studio-card rounded-2xl p-6 space-y-5">
               <h2 className="text-base font-bold text-white">
-                {isId ? "2. Platform, Serial & Episode" : "2. Platform, Series & Episode"}
+                {isId
+                  ? "2. Mode Produksi (Post YouTube / Post Short), Serial & Episode"
+                  : "2. Production Mode (Post YouTube / Post Short), Series & Episode"}
               </h2>
+
+              {/* Two Primary Owner Workflow Modes (Addendum #2) */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <button
+                  type="button"
+                  onClick={() => handleWorkflowModeChange("post_youtube")}
+                  className={`rounded-xl p-4 border text-left transition-colors cursor-pointer ${
+                    workflowMode === "post_youtube"
+                      ? "bg-[#E11D48]/15 border-[#E11D48] text-white"
+                      : "bg-[#090A0F] border-white/10 text-gray-300 hover:border-white/25"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-extrabold text-sm">Option A · Post YouTube</span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                      16:9 + Teaser 30s
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-gray-400 mt-1.5 leading-relaxed">
+                    {isId
+                      ? `Video penuh YouTube 16:9 (rekomendasi ${
+                          contentType === "informational"
+                            ? `${RECOMMENDED_DEFAULT_DURATIONS.informationalYoutubeSeconds / 60} menit`
+                            : `${RECOMMENDED_DEFAULT_DURATIONS.entertainmentYoutubeSeconds / 60} menit`
+                        }) + rencana otomatis teaser promosi TikTok 9:16 ~30 detik terpisah.`
+                      : `Full-length 16:9 YouTube episode + automatic separate ~30s 9:16 TikTok promotional teaser.`}
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleWorkflowModeChange("post_short")}
+                  className={`rounded-xl p-4 border text-left transition-colors cursor-pointer ${
+                    workflowMode === "post_short"
+                      ? "bg-[#E11D48]/15 border-[#E11D48] text-white"
+                      : "bg-[#090A0F] border-white/10 text-gray-300 hover:border-white/25"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-extrabold text-sm">Option B · Post Short</span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-[#F59E0B]/15 text-[#FBBF24] border border-[#F59E0B]/30">
+                      9:16 · TikTok &amp; Shorts
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-gray-400 mt-1.5 leading-relaxed">
+                    {isId
+                      ? "Format vertikal 9:16 untuk TikTok &/atau YouTube Shorts (cerita lepas atau serial maks 5 episode TikTok)."
+                      : "Vertical 9:16 format for TikTok and/or YouTube Shorts (standalone or up to 5-episode TikTok series)."}
+                  </p>
+                </button>
+              </div>
+
+              {workflowMode === "post_short" && (
+                <div className="flex flex-wrap items-center gap-2 rounded-xl bg-[#090A0F] border border-white/10 p-3 text-xs">
+                  <span className="font-semibold text-gray-300">
+                    {isId ? "Target Platform Short:" : "Short Target Platforms:"}
+                  </span>
+                  {(
+                    [
+                      { id: "tiktok", label: "TikTok (9:16 · max 5 ep)" },
+                      { id: "youtube_shorts", label: "YouTube Shorts (9:16)" },
+                    ] as const
+                  ).map((sp) => {
+                    const checked = shortFormPlatforms.includes(sp.id);
+                    return (
+                      <button
+                        key={sp.id}
+                        type="button"
+                        onClick={() => toggleShortPlatform(sp.id)}
+                        className={`px-3 py-1 rounded-lg border font-semibold cursor-pointer ${
+                          checked
+                            ? "bg-[#E11D48]/20 border-[#E11D48] text-white"
+                            : "bg-[#14161D] border-white/10 text-gray-400"
+                        }`}
+                      >
+                        {checked ? "✓ " : ""}
+                        {sp.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
                 {(
@@ -886,7 +1421,7 @@ export function CreateProjectWizard({
                 {mascotCards.map((card) => {
                   const selected = mainCastSlugs.includes(card.slug);
                   const projectLocked = lockedCharacterSlugs.includes(card.slug);
-                  const isPres = presenterSlug === card.slug;
+                  const isPres = presenterSlugs.includes(card.slug as MascotSlug);
                   return (
                     <div
                       key={card.slug}
@@ -1055,37 +1590,294 @@ export function CreateProjectWizard({
                 )}
               </div>
 
-              {/* Separate Optional Presenter Selector (1 mascot OR null = Tanpa Presenter) */}
+              {/* Separate Optional Multi-Presenter Selector (0, 1, 2, or all 3 mascots) */}
               <div className="space-y-2 text-xs pt-2 border-t border-white/8">
-                <span className="font-semibold text-gray-200 block">
-                  {isId
-                    ? "Presenter Episode (Opsional — terpisah dari Main Cast)"
-                    : "Episode Presenter (Optional — decoupled from Main Cast)"}
-                </span>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-gray-200">
+                    {isId
+                      ? "Visual Presenter di Layar (Multi-Select: 0, 1, 2, atau 3 Maskot sekaligus)"
+                      : "On-Screen Visual Presenters (Multi-Select: 0, 1, 2, or all 3 Mascots)"}
+                  </span>
+                  <span className="text-[10px] font-mono text-[#FBBF24]">
+                    {presenterSlugs.length === 0
+                      ? isId
+                        ? "Aktif: Tanpa Presenter"
+                        : "Active: No Presenter"
+                      : `Aktif (${presenterSlugs.length}): ${presenterSlugs.join(" + ")}`}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
                   <button
                     type="button"
-                    onClick={() => setPresenterSlug(null)}
+                    onClick={() => setPresenterSlugs([])}
                     className={`rounded-lg py-2 px-3 text-[11px] font-semibold border cursor-pointer ${
-                      presenterSlug === null
+                      presenterSlugs.length === 0
                         ? "bg-[#F59E0B]/20 border-[#F59E0B] text-[#FBBF24]"
                         : "bg-[#090A0F] border-white/10 text-gray-300 hover:border-white/25"
                     }`}
                   >
                     {isId ? "Tanpa Presenter" : "No Presenter"}
                   </button>
+                  {OFFICIAL_MASCOTS.map((m) => {
+                    const active = presenterSlugs.includes(m.slug);
+                    return (
+                      <button
+                        key={m.slug}
+                        type="button"
+                        onClick={() => togglePresenter(m.slug)}
+                        className={`rounded-lg py-2 px-3 text-[11px] font-semibold border cursor-pointer ${
+                          active
+                            ? "bg-[#E11D48] border-[#E11D48] text-white"
+                            : "bg-[#090A0F] border-white/10 text-gray-300 hover:border-white/25"
+                        }`}
+                      >
+                        {active ? "✓ " : ""}
+                        {m.name}
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={() => setPresenterSlugs(["neoz", "vara", "yuji"])}
+                    className={`rounded-lg py-2 px-3 text-[11px] font-semibold border cursor-pointer ${
+                      presenterSlugs.length === 3
+                        ? "bg-emerald-500/20 border-emerald-400 text-emerald-200"
+                        : "bg-[#090A0F] border-white/10 text-gray-300 hover:border-white/25"
+                    }`}
+                  >
+                    {isId ? "Trio (Semua 3)" : "All 3 (Trio)"}
+                  </button>
+                </div>
+              </div>
+
+              {/* Separate Owner-Controlled Narrator Voice Selector (Addendum #3) */}
+              <div className="space-y-2 text-xs pt-2 border-t border-white/8">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-gray-200">
+                    {isId
+                      ? "Suara Narator (Kendali Penuh Owner — Terpisah dari Presenter Visual)"
+                      : "Narrator Voice (Owner-Controlled — Separate from Visual Presenter)"}
+                  </span>
+                  <span className="text-[10px] font-mono text-emerald-300">
+                    {isId
+                      ? "AI tidak akan mengganti pilihan owner secara diam-diam"
+                      : "AI never silently overrides owner choice"}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setNarratorSlug(null)}
+                    className={`rounded-lg py-2 px-3 text-[11px] font-semibold border cursor-pointer ${
+                      narratorSlug === null
+                        ? "bg-white/[0.12] border-white/30 text-white"
+                        : "bg-[#090A0F] border-white/10 text-gray-300 hover:border-white/25"
+                    }`}
+                  >
+                    {isId ? "Ikuti Cast" : "Follow Cast"}
+                  </button>
                   {OFFICIAL_MASCOTS.map((m) => (
                     <button
-                      key={m.slug}
+                      key={`narrator-${m.slug}`}
                       type="button"
-                      onClick={() => setPresenterSlug(m.slug)}
+                      onClick={() => setNarratorSlug(m.slug)}
                       className={`rounded-lg py-2 px-3 text-[11px] font-semibold border cursor-pointer ${
-                        presenterSlug === m.slug
-                          ? "bg-[#E11D48] border-[#E11D48] text-white"
+                        narratorSlug === m.slug
+                          ? "bg-[#F59E0B] border-[#F59E0B] text-[#090A0F]"
                           : "bg-[#090A0F] border-white/10 text-gray-300 hover:border-white/25"
                       }`}
                     >
-                      {m.name}
+                      {isId ? `Narator: ${m.name}` : `Narrator: ${m.name}`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </section>
+
+            {/* 3B. Category-Aware Anime Visual Profile, Compositing & Motion Engine (Phase 1–3) */}
+            <section className="studio-card rounded-2xl p-6 space-y-4 text-xs border border-sky-500/25">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-bold text-white">
+                    {isId
+                      ? "3B. Profil Visual Anime, Compositing FFmpeg & Motion Engine"
+                      : "3B. Anime Visual Profile, FFmpeg Compositing & Motion Engine"}
+                  </h2>
+                  <p className="text-[11px] text-gray-400 mt-0.5">
+                    {resolvedVisual.recommendationReason}
+                  </p>
+                </div>
+                {resolvedVisual.ownerOverridden && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOverrideIntensity(null);
+                      setOverridePalette(null);
+                      setOverrideFlags({});
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[11px] font-semibold text-[#FBBF24] cursor-pointer"
+                  >
+                    {isId ? "Reset ke Rekomendasi" : "Reset to Recommended"}
+                  </button>
+                )}
+              </div>
+
+              {/* Intensity Levels (Profile A or Profile B, manual override allowed) */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                {(resolvedVisual.profile === "informational_anime"
+                  ? INFORMATIONAL_INTENSITY_IDS
+                  : ENTERTAINMENT_INTENSITY_IDS
+                ).map((id) => {
+                  const spec = VISUAL_PROFILE_PRESETS[id];
+                  const active = resolvedVisual.intensity === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => {
+                        setOverrideIntensity(id);
+                        setOverrideFlags({});
+                      }}
+                      className={`rounded-xl p-3 border text-left transition-colors cursor-pointer ${
+                        active
+                          ? "bg-[#E11D48]/15 border-[#E11D48] text-white"
+                          : "bg-[#090A0F] border-white/10 text-gray-300 hover:border-white/25"
+                      }`}
+                    >
+                      <span className="font-bold block text-[11px]">{spec.label[lang]}</span>
+                      <span className="text-[10px] text-gray-400 block mt-1 leading-snug">
+                        {spec.summary[lang]}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Profile B Warm Scene Palette selector */}
+              {resolvedVisual.profile === "entertainment_anime" && (
+                <div className="space-y-1.5">
+                  <span className="font-semibold text-gray-200 block">
+                    {isId
+                      ? "Palet Warna Storybook (Profile B — 6 Opsi Hangat)"
+                      : "Storybook Warm Palette (Profile B — 6 Warm Options)"}
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(Object.keys(ENTERTAINMENT_PALETTES) as EntertainmentPaletteId[]).map(
+                      (palId) => {
+                        const pal = ENTERTAINMENT_PALETTES[palId];
+                        const active = resolvedVisual.entertainmentPalette === palId;
+                        return (
+                          <button
+                            key={palId}
+                            type="button"
+                            onClick={() => setOverridePalette(palId)}
+                            className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                              active
+                                ? "bg-[#F59E0B]/20 border-[#F59E0B] text-[#FBBF24]"
+                                : "bg-[#090A0F] border-white/10 text-gray-300 hover:text-white"
+                            }`}
+                          >
+                            {pal.label[lang]}
+                          </button>
+                        );
+                      }
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Independent Compositing Effect Flags */}
+              <div className="space-y-1.5">
+                <span className="font-semibold text-gray-200 block">
+                  {isId
+                    ? "Kontrol Efek Compositing Independen (FFmpeg Lokal $0.00)"
+                    : "Independent Compositing Controls (Local FFmpeg $0.00)"}
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      { key: "enabled", label: "Compositing Master" },
+                      { key: "colorGrading", label: "Color Grading" },
+                      ...(resolvedVisual.profile === "informational_anime"
+                        ? ([
+                            { key: "edgeEnhancement", label: "Sobel Lineart" },
+                            { key: "bloomRimLight", label: "Bloom Rim-Light" },
+                            { key: "vignette", label: "Vignette" },
+                            { key: "filmGrain", label: "Fine Grain" },
+                          ] as const)
+                        : ([
+                            { key: "paperTexture", label: "Paper Texture" },
+                            { key: "softDiffusion", label: "Orton Diffusion" },
+                            { key: "liftedBlacks", label: "Lifted Blacks" },
+                            { key: "coloredLineart", label: "Warm Lineart" },
+                          ] as const)),
+                    ] as Array<{ key: keyof CompositingEffectFlags; label: string }>
+                  ).map((item) => {
+                    const isOn = resolvedVisual.flags[item.key];
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        onClick={() => toggleVisualFlag(item.key)}
+                        className={`px-2.5 py-1 rounded-lg border font-mono text-[10px] font-semibold cursor-pointer ${
+                          isOn
+                            ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-200"
+                            : "bg-[#090A0F] border-white/10 text-gray-500"
+                        }`}
+                      >
+                        {isOn ? "ON · " : "OFF · "}
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Anime Motion Engine Selector (Phase 3) */}
+              <div className="space-y-1.5 pt-2 border-t border-white/8">
+                <span className="font-semibold text-gray-200 block">
+                  {isId
+                    ? "Anime Motion Engine (Output Tetap 24 FPS)"
+                    : "Anime Motion Engine (24 FPS Container)"}
+                </span>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {(
+                    [
+                      {
+                        id: "auto_smart",
+                        label: "Auto Smart 12-in-24",
+                        hint: isId
+                          ? "Akting karakter 12 FPS, pan kamera & lip-sync tetap 24 FPS"
+                          : "12 FPS character acting, 24 FPS pans & lip-sync",
+                      },
+                      {
+                        id: "animate_on_twos_12_in_24",
+                        label: "Animate on Twos",
+                        hint: isId
+                          ? "Gaya pose-to-pose anime klasik 12-in-24"
+                          : "Classic 12-in-24 anime pose-to-pose timing",
+                      },
+                      {
+                        id: "smooth_24fps",
+                        label: "Smooth 24 FPS",
+                        hint: isId
+                          ? "24 FPS penuh tanpa frame-hold"
+                          : "Continuous 24 FPS across all clips",
+                      },
+                    ] as const
+                  ).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setMotionMode(m.id)}
+                      className={`rounded-lg p-2.5 border text-left cursor-pointer ${
+                        motionMode === m.id
+                          ? "bg-sky-500/15 border-sky-400 text-white"
+                          : "bg-[#090A0F] border-white/10 text-gray-300"
+                      }`}
+                    >
+                      <span className="font-bold block text-[11px]">{m.label}</span>
+                      <span className="text-[10px] text-gray-400 block mt-0.5">{m.hint}</span>
                     </button>
                   ))}
                 </div>

@@ -12,6 +12,10 @@ import {
 } from "@/lib/mascots/official-mascots";
 import { enforceProjectCastDiscipline } from "@/lib/production/cinematography-pacing";
 import { splitDurationIntoDualProviderClips } from "@/lib/production/clip-planner";
+import {
+  buildVisualProfilePromptDirective,
+  resolveProjectVisualProfileConfig,
+} from "@/lib/production/visual-profiles";
 import { normalizeGenerationResolution } from "@/lib/providers/cost-calculator";
 import { ProviderError } from "@/lib/providers/errors";
 import {
@@ -193,17 +197,44 @@ export function buildCreativeStoryMessages(params: {
     params.project.targetDurationSeconds,
     params.project.targetDurationSeconds <= 60 ? 6 : 8
   );
-  const { presenterSlug, mainCastSlugs } = resolveEffectiveCastSelection({
+  const { presenterSlug, presenterSlugs, mainCastSlugs } = resolveEffectiveCastSelection({
     presenterSlug: params.project.presenterSlug,
+    presenterSlugs: params.project.presenterSlugs,
     mainCastSlugs: params.project.mainCastSlugs,
   });
+  const presenters = presenterSlugs.map((slug) => getOfficialMascot(slug));
   const presenter = presenterSlug ? getOfficialMascot(presenterSlug) : null;
+  const narrator =
+    params.project.narratorSlug && isMascotSlug(params.project.narratorSlug)
+      ? getOfficialMascot(params.project.narratorSlug)
+      : null;
+  const resolvedVisualProfile = resolveProjectVisualProfileConfig({
+    contentType: params.project.contentType,
+    genres: params.project.genres,
+    informationalCategory: params.project.informationalCategory ?? null,
+    presentationStyle: params.project.presentationStyle ?? null,
+    ideaPrompt: params.project.ideaPrompt,
+    overrideProfile: params.project.visualProfile ?? null,
+    overrideIntensity: params.project.visualIntensity ?? null,
+    overridePalette: params.project.entertainmentPalette ?? null,
+    overrideFlags: params.project.visualEffectFlags ?? null,
+    aspectRatio: params.project.aspectRatio,
+  });
+  const visualProfileDirective = buildVisualProfilePromptDirective(resolvedVisualProfile);
+  const effectiveWorkflowMode =
+    params.project.workflowMode ??
+    (params.project.platform === "youtube" ? "post_youtube" : "post_short");
+  const effectiveMotionMode = params.project.motionMode ?? "auto_smart";
   const effectiveGenRes = normalizeGenerationResolution(
     params.project.generationResolution,
     params.project.targetResolution
   );
   const allAllowedSlugs = [
-    ...new Set([...(presenterSlug ? [presenterSlug] : []), ...mainCastSlugs]),
+    ...new Set([
+      ...presenterSlugs,
+      ...(narrator ? [narrator.slug] : []),
+      ...mainCastSlugs,
+    ]),
   ];
   const customBySlug = new Map(
     (params.customCharacterProfiles ?? []).map((c) => [c.slug.trim().toLowerCase(), c])
@@ -211,10 +242,11 @@ export function buildCreativeStoryMessages(params: {
   const castProfilesBlock = allAllowedSlugs
     .map((slug) => {
       if (isMascotSlug(slug)) {
+        const isPres = presenterSlugs.includes(slug);
         const roleTag =
-          presenterSlug === slug && mainCastSlugs.includes(slug)
+          isPres && mainCastSlugs.includes(slug)
             ? "Presenter + Main Cast (Official Locked Mascot)"
-            : presenterSlug === slug
+            : isPres
               ? "Presenter Host (Official Locked Mascot)"
               : "Main Cast (Official Locked Mascot)";
         return buildIdentityBiblePromptBlock(
@@ -246,20 +278,32 @@ export function buildCreativeStoryMessages(params: {
     previousEpisodeSummaries: params.previousEpisodeSummaries ?? [],
   });
 
+  const presenterLabelList = presenters.map((p) => `${p.name} (${p.slug})`).join(", ");
   const taskDirective = [
-    "Generate a complete, production-ready anime episode Creative Package as STRICT JSON matching the requested schema.",
+    "Generate a complete, production-ready 2D Japanese TV anime episode Creative Package as STRICT JSON matching the requested schema.",
+    "VISUAL QUALITY LOCK (2D TV ANIME ONLY): Every scene promptVisual and storyboard MUST direct authentic 2D Japanese TV anime cel-shaded animation ONLY — strictly NO 3D CGI, NO photorealistic live-action rendering, NO hybrid 2D/3D anime, and NO static slideshow or Ken-Burns stills.",
     `Each scene durationSeconds MUST be an integer between 4 and 12 (recommended breakdown: [${targetClips.join(", ")}] seconds totaling ${params.project.targetDurationSeconds}s).`,
     "NEVER put neoz, vara, or yuji inside newCharacters — reference them strictly by slug ('neoz', 'vara', 'yuji') using their official canonical designs without altering hair, outfit, eyes, or personality.",
-    `CAST DISCIPLINE: Use ONLY the selected Main Cast${presenter ? " and Presenter" : ""} (${allAllowedSlugs.join(", ")}) for official mascots — NEVER inject unselected official mascots into scenes or dialogue.`,
+    `CAST DISCIPLINE: Use ONLY the selected Main Cast${presenters.length > 0 ? " and Presenter(s)" : ""} (${allAllowedSlugs.join(", ")}) for official mascots — NEVER inject unselected official mascots into scenes or dialogue.`,
     allAllowedSlugs.length > 1
       ? "MULTI-CHARACTER DIRECTION: Write authentic back-and-forth character interactions, contrasting reactions, and selective per-scene character assignments (1 to N characters per scene as the drama requires — do NOT dump every character passively into every scene). Populate `characterAssignments` per scene with `characterSlug`, `role`, `actingNotes`, and `interactionNotes`."
       : "SOLO CHARACTER DIRECTION: Focus deeply on expressive solo acting, visual storytelling, camera dynamics, and populate `characterAssignments` accurately.",
-    presenter
-      ? `PRESENTER MODE: ${presenter.name} (${presenter.slug}) acts as the designated Presenter/Host framing the episode cleanly.`
-      : "NO-PRESENTER MODE: There is NO host/presenter framing — tell the story directly through natural in-world narrative and Main Cast interactions.",
+    presenters.length > 1
+      ? `VISUAL MULTI-PRESENTER MODE (${presenters.length} CO-HOSTS): ${presenterLabelList} co-host on screen together with natural banter and balanced presentation.`
+      : presenter
+        ? `VISUAL PRESENTER MODE: ${presenter.name} (${presenter.slug}) acts as the designated on-screen Presenter/Host framing the episode cleanly.`
+        : "NO-PRESENTER MODE: There is NO on-screen host/presenter framing — tell the story directly through natural in-world narrative and Main Cast interactions.",
+    narrator
+      ? `OWNER-SELECTED NARRATOR VOICE (STRICT OWNER CONTROL — SEPARATE FROM VISUAL PRESENTER): ${narrator.name} (${narrator.slug}) is the owner-selected Narrator Voice. NEVER silently switch or override the narrator voice and NEVER invent unauthorized recurring host/narrator personas.`
+      : "NARRATOR VOICE POLICY: Use ONLY the selected cast/presenter voices (Neoz, Vara, or Yuji where selected). NEVER invent unauthorized recurring narrator personas or override owner voice choices.",
+    `CATEGORY-AWARE VISUAL DIRECTION: ${visualProfileDirective}`,
+    effectiveWorkflowMode === "post_youtube"
+      ? "WORKFLOW MODE (POST YOUTUBE 16:9 + 30s TIKTOK TEASER): Structure the full-length narrative cleanly for YouTube without filler padding, and ensure the opening or pivotal beat includes a sharp, self-contained ~30-second vertical promotional teaser hook."
+      : `WORKFLOW MODE (POST SHORT 9:16 — ${(params.project.shortFormPlatforms ?? [params.project.platform === "tiktok" ? "tiktok" : "youtube_shorts"]).join(" + ")}): Open with an immediate visual & verbal hook in the first 3 seconds, use concise punchy dialogue, and keep vertical 9:16 framing readable without filler.`,
+    `ANIME MOTION CADENCE (${effectiveMotionMode}): Write cameraDirection cleanly distinguishing deliberate character acting shots (suited for 12-in-24 Animate-on-Twos) from smooth 24 FPS camera pans, tracking moves, and close-up dialogue lip-sync beats.`,
     params.project.contentType === "informational"
-      ? "INFORMATIONAL MODE: Base factual claims ONLY on verified sources provided by the owner. NEVER fabricate URLs or unverified citations."
-      : "ENTERTAINMENT MODE: Craft compelling hook, conflict, plot twist, emotional climax, and satisfying ending.",
+      ? `INFORMATIONAL RESEARCH INTEGRITY (${params.project.informationalCategory ?? params.project.genres[0] ?? "General"} · style: ${params.project.presentationStyle ?? "explainer"}): Identify topic scope clearly, separate verified facts from interpretation and uncertainty, cross-check important claims across supplied sources, associate claims explicitly with supplied sources, and NEVER fabricate statistics, quotes, dates, names, URLs, or unverified citations. Use an appropriate restrained tone without forcing battle/action drama onto light educational topics.`
+      : "ENTERTAINMENT MODE: Craft compelling hook, authentic conflict, plot twist, emotional climax, and satisfying ending (standalone or episodic continuity without filler padding; respect TikTok <= 5 episode cap).",
     `ALL dialogue lines MUST be written strictly in ${params.project.dialogueLanguage === "id" ? "natural Indonesian (Bahasa Indonesia)" : "natural English"}.`,
     `VOICE & EXPRESSIVE DIALOGUE DIRECTION (KiosAPI.id MiniMax Speech 2.8 compatible): For EVERY dialogueLines item, set \`emotion\` strictly to one of the 17 canonical emotions [${CANONICAL_DIALOGUE_EMOTIONS.join(", ")}], set \`pauseBeforeMs\` (integer 0..5000) and \`pauseAfterMs\` (integer 0..5000) for conversational breath timing, and set \`interruptionMode\` to "none", "tight_turn" (quick banter reply), or "overlap_interrupt" (energetic cutoff/interruption such as Yuji cutting in). Shape natural TTS cadence using clean natural dialogue punctuation (commas, ellipses "...", em-dashes "—", exclamation/question marks) — NEVER write SSML tags or unsupported pitch/intonation markup.`,
     "PERSONALITY & ACTING CONTINUITY (OWNER-APPROVED FINAL): Keep every selected character's personality, speaking cadence, and physical acting tendencies unmistakably distinct and consistent across every scene, episode, genre, and language. Never flatten dialogue into interchangeable lines. Keep all official mascot bonds strictly platonic friendship/teamwork — NEVER add romance, couple framing, flirting, romantic jealousy, love confessions, or romantic subtext, and NEVER invent unapproved trauma, fears, or backstory.",
@@ -281,20 +325,44 @@ export function buildCreativeStoryMessages(params: {
     ? `\nOwner Targeted Revision Feedback (MUST address in this new version):\n${params.revisionFeedback.trim()}`
     : "";
 
+  const researchRecordText =
+    params.project.contentType === "informational" && params.project.researchRecord
+      ? `\nStructured Informational Research Record (separate verified facts from interpretation & uncertainty):\n${JSON.stringify(
+          params.project.researchRecord,
+          null,
+          2
+        )}`
+      : "";
+
   const userPrompt = [
     continuity,
     `Project Title: ${params.project.title}`,
     `Episode: ${params.project.episodeNumber ?? 1}${params.project.episodeTitle ? ` — ${params.project.episodeTitle}` : ""}`,
-    `Content Type: ${params.project.contentType} | Platform: ${params.project.platform}`,
+    `Content Type: ${params.project.contentType} | Workflow Mode: ${effectiveWorkflowMode} | Platform: ${params.project.platform}${
+      params.project.informationalCategory
+        ? ` | Category: ${params.project.informationalCategory}`
+        : ""
+    }${
+      params.project.presentationStyle
+        ? ` | Presentation Style: ${params.project.presentationStyle}`
+        : ""
+    }`,
+    `Visual Profile: ${resolvedVisualProfile.profile} (${resolvedVisualProfile.intensity}${
+      resolvedVisualProfile.entertainmentPalette
+        ? `, palette=${resolvedVisualProfile.entertainmentPalette}`
+        : ""
+    }) | Motion Mode: ${effectiveMotionMode}`,
     `Aspect Ratio: ${params.project.aspectRatio} | Generation Resolution: ${effectiveGenRes} | Final Export Resolution: ${params.project.targetResolution} @ 24 FPS`,
     `Target Duration: ${params.project.targetDurationSeconds}s (${targetClips.length} scenes recommended: ${targetClips.join("+")}s)`,
-    `Optional Presenter: ${presenter ? `${presenter.name} (${presenter.slug})` : "None (Tanpa Presenter — Pure Narrative)"}`,
+    `Optional Visual Presenter(s): ${presenters.length > 0 ? presenterLabelList : "None (Tanpa Presenter — Pure Narrative)"}`,
+    `Owner-Selected Narrator Voice: ${narrator ? `${narrator.name} (${narrator.slug})` : "Follow Selected Cast (No Separate Narrator)"}`,
     `Selected Main Cast (${mainCastSlugs.length}): ${mainCastSlugs.join(", ")}`,
     `Character Profiles (Canonical Visual & Personality Specs — DO NOT ALTER OFFICIAL MASCOTS):\n${castProfilesBlock}`,
     dynamicsNotes.length > 0
       ? `Character Relationship & Interaction Dynamics:\n${dynamicsNotes.map((d) => `- ${d}`).join("\n")}`
       : "",
     `Owner Idea Prompt:\n${params.project.ideaPrompt}`,
+    researchRecordText,
     sourcesText,
     revisionText,
     "",
@@ -333,15 +401,32 @@ export function buildZeroCostDraftStoryTemplate(params: {
     project.targetDurationSeconds,
     project.targetDurationSeconds <= 36 ? 6 : 10
   );
-  const { presenterSlug, mainCastSlugs } = resolveEffectiveCastSelection({
+  const { presenterSlug, presenterSlugs, mainCastSlugs } = resolveEffectiveCastSelection({
     presenterSlug: project.presenterSlug,
+    presenterSlugs: project.presenterSlugs,
     mainCastSlugs: project.mainCastSlugs,
   });
-  const presenter = presenterSlug ? getOfficialMascot(presenterSlug) : null;
-  const activeCastOrder = [...mainCastSlugs];
+  const presenters = presenterSlugs.map((slug) => getOfficialMascot(slug));
+  const activeCastOrder = [...new Set([...presenterSlugs, ...mainCastSlugs])];
   const primaryLeadSlug = activeCastOrder[0] ?? presenterSlug ?? "neoz";
   const primaryLeadName = getCharacterDisplayName(primaryLeadSlug);
   const allCastNames = activeCastOrder.map(getCharacterDisplayName);
+  const presenterNamesId =
+    presenters.length === 1
+      ? presenters[0]!.name
+      : presenters.length === 2
+        ? `${presenters[0]!.name} dan ${presenters[1]!.name}`
+        : presenters.length === 3
+          ? `${presenters[0]!.name}, ${presenters[1]!.name}, dan ${presenters[2]!.name}`
+          : "";
+  const presenterNamesEn =
+    presenters.length === 1
+      ? presenters[0]!.name
+      : presenters.length === 2
+        ? `${presenters[0]!.name} and ${presenters[1]!.name}`
+        : presenters.length === 3
+          ? `${presenters[0]!.name}, ${presenters[1]!.name}, and ${presenters[2]!.name}`
+          : "";
   const envName =
     project.contentType === "informational"
       ? "SHAA Dark Observatory Studio"
@@ -358,15 +443,12 @@ export function buildZeroCostDraftStoryTemplate(params: {
 
     // Selectively assign 1..N characters per scene (never dumping unselected mascots!)
     let sceneSlugs: string[];
-    if (activeCastOrder.length === 1) {
-      sceneSlugs =
-        isFirst && presenterSlug && presenterSlug !== primaryLeadSlug
-          ? [presenterSlug, primaryLeadSlug]
-          : [primaryLeadSlug];
+    if (isFirst && presenterSlugs.length > 0) {
+      sceneSlugs = [...new Set([...presenterSlugs, ...(activeCastOrder.length === 1 ? [primaryLeadSlug] : [])])];
+    } else if (activeCastOrder.length === 1) {
+      sceneSlugs = [primaryLeadSlug];
     } else if (isFirst) {
-      sceneSlugs = presenterSlug
-        ? [...new Set([presenterSlug, primaryLeadSlug])]
-        : [primaryLeadSlug];
+      sceneSlugs = [primaryLeadSlug];
     } else if (isClimax || isLast) {
       sceneSlugs = [...activeCastOrder];
     } else {
@@ -514,7 +596,7 @@ export function buildZeroCostDraftStoryTemplate(params: {
         return {
           characterSlug: slug,
           role:
-            presenterSlug === slug && isFirst
+            presenterSlugs.includes(slug as MascotSlug) && isFirst
               ? "presenter"
               : sIdx === 0
                 ? "lead"
@@ -537,9 +619,9 @@ export function buildZeroCostDraftStoryTemplate(params: {
       title: sceneTitle,
       durationSeconds: dur,
       environmentName: envName,
-      promptVisual: `24 FPS cinematic anime frame for '${project.title}' (${beatRole}). ${castSceneLabel} ${
+      promptVisual: `2D Japanese TV anime cel-shaded 24 FPS animation (NO 3D CGI, NO photorealistic, NO hybrid 2D/3D, NO slideshow) for '${project.title}' (${beatRole}). ${castSceneLabel} ${
         sceneSlugs.length > 1 ? "interact dynamically" : "acts expressively"
-      } in ${envName}. Prompt basis: ${project.ideaPrompt.slice(0, 260)}.${revisionNote}`,
+      } in ${envName}. Prompt basis: ${project.ideaPrompt.slice(0, 240)}.${revisionNote}`,
       cameraDirection: isFirst
         ? "Slow cinematic establishing push-in, shallow depth of field"
         : sceneSlugs.length > 1
@@ -625,13 +707,14 @@ export function buildZeroCostDraftStoryTemplate(params: {
   const raw: StructuredStoryOutput = {
     title: project.episodeTitle?.trim() || project.title,
     synopsis: `${project.ideaPrompt.trim()}${revisionNote}`.slice(0, 1180),
-    hook: presenter
-      ? isId
-        ? `Pembukaan langsung oleh presenter ${presenter.name} memperkenalkan premis '${project.title}'.`
-        : `Immediate cold open hosted by ${presenter.name} introducing '${project.title}'.`
-      : isId
-        ? `Pembukaan naratif langsung (tanpa presenter) bersama ${primaryLeadName} dalam premis '${project.title}'.`
-        : `Direct narrative cold open (no presenter) with ${primaryLeadName} in '${project.title}'.`,
+    hook:
+      presenters.length > 0
+        ? isId
+          ? `Pembukaan langsung oleh presenter ${presenterNamesId} memperkenalkan premis '${project.title}'.`
+          : `Immediate cold open hosted by ${presenterNamesEn} introducing '${project.title}'.`
+        : isId
+          ? `Pembukaan naratif langsung (tanpa presenter) bersama ${primaryLeadName} dalam premis '${project.title}'.`
+          : `Direct narrative cold open (no presenter) with ${primaryLeadName} in '${project.title}'.`,
     storyOutline: `${project.ideaPrompt.trim()} (${chunks.length} scenes, ${project.targetDurationSeconds}s total, cast: ${allCastNames.join(", ")}, genres: ${project.genres.join(", ")}).${revisionNote}`,
     conflict: isId
       ? `Tantangan utama dari premis '${project.title}' menguji ${ensembleText}.`
@@ -720,9 +803,13 @@ export async function generateStructuredStoryBundle(params: {
       fallbackSlug
     );
     const enforcedDraft =
-      safeMainCast.length > 0 || params.project.presenterSlug
+      safeMainCast.length > 0 ||
+      params.project.presenterSlug ||
+      (params.project.presenterSlugs && params.project.presenterSlugs.length > 0)
         ? enforceProjectCastDiscipline(normalizedDraft, {
             presenterSlug: params.project.presenterSlug,
+            presenterSlugs: params.project.presenterSlugs ?? null,
+            narratorSlug: params.project.narratorSlug ?? null,
             mainCastSlugs: safeMainCast,
           })
         : { story: normalizedDraft, correctedDisallowedSlugs: [] };
@@ -799,9 +886,13 @@ export async function generateStructuredStoryBundle(params: {
     fallbackSlug
   );
   const enforced =
-    safeMainCastLive.length > 0 || params.project.presenterSlug
+    safeMainCastLive.length > 0 ||
+    params.project.presenterSlug ||
+    (params.project.presenterSlugs && params.project.presenterSlugs.length > 0)
       ? enforceProjectCastDiscipline(normalized, {
           presenterSlug: params.project.presenterSlug,
+          presenterSlugs: params.project.presenterSlugs ?? null,
+          narratorSlug: params.project.narratorSlug ?? null,
           mainCastSlugs: safeMainCastLive,
         })
       : { story: normalized, correctedDisallowedSlugs: [] };

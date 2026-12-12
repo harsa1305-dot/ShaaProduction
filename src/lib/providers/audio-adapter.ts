@@ -154,7 +154,7 @@ export class NativeOnlyAudioAdapter implements DedicatedAudioProvider {
 export function buildFfmpegAudioNormalizeFilter(
   profile: FfmpegAudioPostProcessProfile = DEFAULT_ANIME_AUDIO_POSTPROCESS
 ): string {
-  return `loudnorm=I=${profile.targetIntegratedLufs}:TP=${profile.targetTruePeakDb}:LRA=${profile.loudnessRangeLu},aresample=${profile.sampleRateHz}`;
+  return `loudnorm=I=${profile.targetIntegratedLufs}:TP=${profile.targetTruePeakDb}:LRA=${profile.loudnessRangeLu},aresample=${profile.sampleRateHz},asetpts=N/SR/TB`;
 }
 
 export interface UnifiedVoiceEngineCapabilityStatus {

@@ -1,20 +1,97 @@
 import { z } from "zod";
 import type { MascotSlug } from "@/lib/mascots/official-mascots";
+import type { AnimeMotionMode } from "@/lib/production/anime-motion";
 import type { DualCurrencyProductionEstimate } from "@/lib/production/types";
+import type {
+  CompositingEffectFlags,
+  EntertainmentPaletteId,
+  VisualIntensityId,
+  VisualProfileId,
+} from "@/lib/production/visual-profiles";
 import type { VideoGenerationResolution } from "@/lib/providers/cost-calculator";
 import type { MediaProviderStatus, VideoProviderId } from "@/lib/video/types";
-import { AVAILABLE_GENRES, resolveEffectiveCastSelection } from "./constants";
+import {
+  AVAILABLE_GENRES,
+  ENTERTAINMENT_GENRES,
+  INFORMATIONAL_CATEGORIES,
+  INFORMATIONAL_PRESENTATION_STYLES,
+  RECOMMENDED_DEFAULT_DURATIONS,
+  normalizePresenterSlugs,
+  resolveEffectiveCastSelection,
+  type InformationalPresentationStyle,
+  type ProductionWorkflowMode,
+  type ShortFormTargetPlatform,
+} from "./constants";
 
-export { AVAILABLE_GENRES, resolveEffectiveCastSelection };
+export {
+  AVAILABLE_GENRES,
+  ENTERTAINMENT_GENRES,
+  INFORMATIONAL_CATEGORIES,
+  INFORMATIONAL_PRESENTATION_STYLES,
+  RECOMMENDED_DEFAULT_DURATIONS,
+  normalizePresenterSlugs,
+  resolveEffectiveCastSelection,
+};
+export type {
+  InformationalPresentationStyle,
+  ProductionWorkflowMode,
+  ShortFormTargetPlatform,
+};
 
 export const informationalSourceInputSchema = z
   .object({
     title: z.string().trim().min(2).max(200),
     sourceUrl: z.string().trim().url().max(600),
     publisher: z.string().trim().max(120).optional().default(""),
+    publishedDate: z.string().trim().max(40).optional().default(""),
+    accessedDate: z.string().trim().max(40).optional().default(""),
+    reliabilityNotes: z.string().trim().max(400).optional().default(""),
     summary: z.string().trim().max(1000).optional().default(""),
     keyFacts: z.array(z.string().trim().min(2).max(400)).max(12).optional().default([]),
     verified: z.boolean().optional().default(true),
+  })
+  .strict();
+
+export const informationalResearchRecordSchema = z
+  .object({
+    researchTopic: z.string().trim().max(240).optional().default(""),
+    mainFindings: z.array(z.string().trim().min(2).max(400)).max(15).optional().default([]),
+    importantClaims: z
+      .array(
+        z
+          .object({
+            claim: z.string().trim().min(2).max(400),
+            sourceTitle: z.string().trim().max(200).optional().default(""),
+            verificationStatus: z
+              .enum(["verified", "interpretation", "uncertain"])
+              .optional()
+              .default("verified"),
+          })
+          .strict()
+      )
+      .max(20)
+      .optional()
+      .default([]),
+    uncertaintyNotes: z.string().trim().max(1000).optional().default(""),
+  })
+  .strict();
+
+export type InformationalResearchRecord = z.infer<
+  typeof informationalResearchRecordSchema
+>;
+
+export const visualEffectFlagsPatchSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    colorGrading: z.boolean().optional(),
+    edgeEnhancement: z.boolean().optional(),
+    bloomRimLight: z.boolean().optional(),
+    vignette: z.boolean().optional(),
+    filmGrain: z.boolean().optional(),
+    paperTexture: z.boolean().optional(),
+    softDiffusion: z.boolean().optional(),
+    liftedBlacks: z.boolean().optional(),
+    coloredLineart: z.boolean().optional(),
   })
   .strict();
 
@@ -50,13 +127,48 @@ export const createProjectInputSchema = z
       .min(1, "Pilih minimal 1 genre")
       .max(4, "Maksimal 4 genre"),
     platform: z.enum(["youtube", "tiktok", "short", "youtube_teaser"]),
+    /** Explicit primary workflow mode (Addendum #2): `post_youtube` or `post_short`. */
+    workflowMode: z.enum(["post_youtube", "post_short"]).optional(),
+    /** Target short-form platforms when `workflowMode === "post_short"` (TikTok &/or YouTube Shorts). */
+    shortFormPlatforms: z
+      .array(z.enum(["tiktok", "youtube_shorts"]))
+      .min(1)
+      .max(2)
+      .optional(),
+    /** Optional dedicated informational category (History, Science, Technology, etc.). */
+    informationalCategory: z.string().trim().min(2).max(80).nullable().optional(),
+    /** Optional informational presentation style (Documentary, Explainer, Investigative, etc.). */
+    presentationStyle: z
+      .enum([
+        "documentary",
+        "explainer",
+        "storytelling",
+        "investigative",
+        "timeline",
+        "case_study",
+      ])
+      .nullable()
+      .optional(),
     existingSeriesId: z.string().uuid().nullable().optional(),
     seriesTitle: z.string().trim().min(2).max(140).optional(),
     targetEpisodes: z.number().int().min(1).max(100).default(1),
     episodeNumber: z.number().int().min(1).max(100).default(1),
     episodeTitle: z.string().trim().min(2).max(140).optional(),
-    /** Optional presenter mascot (`null` = tanpa presenter / pure ensemble cast). */
+    /** Optional primary visual presenter mascot (`null` = tanpa presenter / pure ensemble cast). */
     presenterSlug: z.enum(["neoz", "vara", "yuji"]).nullable().default("neoz"),
+    /**
+     * Multi-presenter selection (0..3 unique official mascots):
+     * supports none, Neoz/Vara/Yuji solo, any 2-mascot combination, or all 3 simultaneously.
+     */
+    presenterSlugs: z
+      .array(z.enum(["neoz", "vara", "yuji"]))
+      .max(3, "Maksimal 3 presenter maskot resmi (Neoz, Vara, Yuji)")
+      .optional(),
+    /**
+     * Separate owner-controlled Narrator Voice mascot (`neoz` | `vara` | `yuji`, or `null` = none/follow cast).
+     * Strictly decoupled from visual presenter; AI may recommend only and NEVER silently overrides owner choice.
+     */
+    narratorSlug: z.enum(["neoz", "vara", "yuji"]).nullable().optional(),
     /** Multi-character Main Cast selection (official mascots &/or custom slugs). */
     mainCastSlugs: z
       .array(
@@ -83,6 +195,36 @@ export const createProjectInputSchema = z
     targetResolution: z.enum(["720p", "1080p"]).default("1080p"),
     targetDurationSeconds: z.number().int().min(12).max(900).default(24),
     endingType: z.enum(["complete", "open"]).default("complete"),
+    /** Optional category-aware visual profile & intensity overrides (Phase 1). */
+    visualProfile: z.enum(["informational_anime", "entertainment_anime"]).optional(),
+    visualIntensity: z
+      .enum([
+        "soft_informative",
+        "cinematic_informative",
+        "dramatic_informative",
+        "soft_storybook",
+        "classic_storybook",
+        "expressive_storybook",
+      ])
+      .optional(),
+    entertainmentPalette: z
+      .enum([
+        "warm_daylight",
+        "soft_sunset",
+        "indoor_warm",
+        "night_fantasy",
+        "gentle_emotional",
+        "comedic_bright",
+      ])
+      .nullable()
+      .optional(),
+    visualEffectFlags: visualEffectFlagsPatchSchema.optional(),
+    /** Optional Anime Motion Engine cadence mode (Phase 3). */
+    motionMode: z
+      .enum(["auto_smart", "animate_on_twos_12_in_24", "smooth_24fps"])
+      .optional(),
+    /** Optional structured informational research record (Addendum #4). */
+    researchRecord: informationalResearchRecordSchema.nullable().optional(),
     informationalSources: z
       .array(informationalSourceInputSchema)
       .max(15)
@@ -91,7 +233,11 @@ export const createProjectInputSchema = z
   })
   .strict()
   .superRefine((val, ctx) => {
-    if (val.platform === "tiktok" && val.targetEpisodes > 5) {
+    const targetsTikTok =
+      val.platform === "tiktok" ||
+      (val.workflowMode === "post_short" &&
+        Boolean(val.shortFormPlatforms?.includes("tiktok")));
+    if (targetsTikTok && val.targetEpisodes > 5) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ["targetEpisodes"],
@@ -105,7 +251,10 @@ export const createProjectInputSchema = z
         message: "Nomor episode tidak boleh melebihi target total episode serial.",
       });
     }
-    if (val.presenterSlug === null && (!val.mainCastSlugs || val.mainCastSlugs.length === 0)) {
+    const hasAnyPresenter = Array.isArray(val.presenterSlugs)
+      ? val.presenterSlugs.length > 0
+      : val.presenterSlug !== null;
+    if (!hasAnyPresenter && (!val.mainCastSlugs || val.mainCastSlugs.length === 0)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ["mainCastSlugs"],
@@ -298,6 +447,8 @@ export const updateProjectCastSchema = z
   .object({
     projectId: z.string().uuid(),
     presenterSlug: z.enum(["neoz", "vara", "yuji"]).nullable(),
+    /** Optional multi-presenter array (0..3 official mascots: solo, pair, or trio). */
+    presenterSlugs: z.array(z.enum(["neoz", "vara", "yuji"])).max(3).optional(),
     mainCastSlugs: z
       .array(
         z
@@ -387,8 +538,24 @@ export interface ProjectSummaryRecord {
   contentType: "entertainment" | "informational";
   genres: string[];
   platform: "youtube" | "tiktok" | "short" | "youtube_teaser";
-  /** Optional presenter mascot (`null` = tanpa presenter). */
+  /** Primary workflow mode (`post_youtube` or `post_short`). */
+  workflowMode?: ProductionWorkflowMode;
+  /** Short-form target platforms when `workflowMode === "post_short"`. */
+  shortFormPlatforms?: ShortFormTargetPlatform[];
+  /** Informational category & presentation style (when `contentType === "informational"`). */
+  informationalCategory?: string | null;
+  presentationStyle?: InformationalPresentationStyle | null;
+  /** Optional primary visual presenter mascot (`null` = tanpa presenter). */
   presenterSlug: MascotSlug | null;
+  /** Full multi-presenter selection (0..3 official mascots: solo, 2-mascot combo, or all 3). */
+  presenterSlugs?: MascotSlug[];
+  /** Owner-selected Narrator Voice mascot, strictly separate from visual presenter. */
+  narratorSlug?: MascotSlug | null;
+  /** Preserved source metadata (publishedDate, accessedDate, reliabilityNotes) keyed by lowercase URL. */
+  sourceMetadataByUrl?: Record<
+    string,
+    { publishedDate?: string; accessedDate?: string; reliabilityNotes?: string }
+  >;
   /** Selected Main Cast character slugs (backward-compatible with legacy single presenter). */
   mainCastSlugs?: string[];
   /** Independently locked character slugs for this project (unselected stay unlocked). */
@@ -400,6 +567,13 @@ export interface ProjectSummaryRecord {
   targetResolution: "720p" | "1080p";
   targetDurationSeconds: number;
   endingType: "complete" | "open";
+  /** Category-aware Anime Visual Profile & Compositing settings persisted in `packaging` JSONB. */
+  visualProfile?: VisualProfileId;
+  visualIntensity?: VisualIntensityId;
+  entertainmentPalette?: EntertainmentPaletteId | null;
+  visualEffectFlags?: Partial<CompositingEffectFlags>;
+  motionMode?: AnimeMotionMode;
+  researchRecord?: InformationalResearchRecord | null;
   stage: string;
   createdAt: string;
   updatedAt: string;
@@ -428,6 +602,9 @@ export interface ResearchSourceRecord {
   title: string;
   sourceUrl: string;
   publisher: string;
+  publishedDate?: string;
+  accessedDate?: string;
+  reliabilityNotes?: string;
   summary: string;
   keyFacts: string[];
   verified: boolean;

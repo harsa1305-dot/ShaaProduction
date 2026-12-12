@@ -24,6 +24,8 @@ import {
 } from "./subtitle-generator";
 import { buildDefaultProductionTimeline } from "./timeline-service";
 import { buildPublishingPackage } from "./publishing-package";
+import type { AnimeMotionConfig, AnimeMotionMode } from "./anime-motion";
+import type { ResolvedVisualProfileConfig } from "./visual-profiles";
 import type { AssemblyAudioPathPayload } from "@/lib/worker/types";
 import {
   PHASE4_DEFAULT_FPS,
@@ -603,6 +605,8 @@ export class ProductionOrchestrator {
     options: {
       characterRegistry: CharacterReferenceSummary[];
       onlyFailed?: boolean;
+      visualProfile?: ResolvedVisualProfileConfig | null;
+      motionMode?: AnimeMotionMode | null;
       maxBudgetUsd?: number;
       maxBudgetIdr?: number;
       maxClipAttempts?: number;
@@ -917,6 +921,8 @@ export class ProductionOrchestrator {
         lastFrameSignedUrl: refMedia.lastFrameSignedUrl ?? null,
         characterReferenceSignedUrls: refMedia.characterReferenceSignedUrls ?? [],
         singleFallbackImageBytes: refMedia.singleFallbackImageBytes ?? null,
+        visualProfile: options.visualProfile ?? null,
+        motionMode: options.motionMode ?? null,
       });
 
       try {
@@ -1259,6 +1265,8 @@ export class ProductionOrchestrator {
       framingMode?: "pad" | "crop_fill";
       includeNativeClipAudio?: boolean;
       nativeAudioVolume?: number;
+      visualProfile?: ResolvedVisualProfileConfig | null;
+      motionConfig?: Partial<AnimeMotionConfig> | null;
     }
   ): Promise<{
     run: ProductionRunRecord;
@@ -1365,12 +1373,23 @@ export class ProductionOrchestrator {
         title: run.title,
         clipPaths: clips
           .sort((a, b) => a.clipOrder - b.clipOrder)
-          .map((c) => ({
-            clipOrder: c.clipOrder,
-            bucket: c.storageBucket,
-            path: c.storagePath!,
-            durationSeconds: c.durationSeconds,
-          })),
+          .map((c) => {
+            const dialogueWordCount = (c.dialogueCues ?? []).reduce(
+              (sum, cue) =>
+                sum + (cue.text ? cue.text.trim().split(/\s+/).filter(Boolean).length : 0),
+              0
+            );
+            return {
+              clipOrder: c.clipOrder,
+              bucket: c.storageBucket,
+              path: c.storagePath!,
+              durationSeconds: c.durationSeconds,
+              cameraDirection: c.cameraDirection,
+              promptVisual: c.promptVisual,
+              hasSpokenDialogue: dialogueWordCount > 0,
+              dialogueWordCount,
+            };
+          }),
         audioPaths: validAudioPaths,
         subtitleBucket: "subtitles",
         subtitlePath: uploadedSub.path,
@@ -1381,6 +1400,8 @@ export class ProductionOrchestrator {
         fps: run.fps,
         includeNativeClipAudio: options?.includeNativeClipAudio ?? true,
         nativeAudioVolume: options?.nativeAudioVolume ?? defaultNativeVol,
+        ...(options?.visualProfile ? { visualProfile: options.visualProfile } : {}),
+        ...(options?.motionConfig ? { motionConfig: options.motionConfig } : {}),
         branding: {
           cornerWatermarkText: "ShaaProduction",
           endingCenterText: "ShaaProduction",
@@ -1390,12 +1411,19 @@ export class ProductionOrchestrator {
       },
     });
 
-    const updatedRun = await this.store.updateRun(ownerId, run.id, {
-      subtitleId: subRow.id,
-      stage: "assembling",
-      status: "processing",
-      progress: 85,
-    });
+    // Never downgrade an already-completed episode run or overwrite its completed final_video_asset_id
+    const alreadyCompleted =
+      (run.status === "completed" && Boolean(run.finalVideoAssetId)) ||
+      (!assemblyJobRes.created && assemblyJobRes.job.status === "completed");
+
+    const updatedRun = alreadyCompleted
+      ? run
+      : await this.store.updateRun(ownerId, run.id, {
+          subtitleId: subRow.id,
+          stage: "assembling",
+          status: "processing",
+          progress: 85,
+        });
 
     return {
       run: updatedRun,
@@ -1422,6 +1450,8 @@ export class ProductionOrchestrator {
       clipOrders?: number[];
       maxTeaserSeconds?: number;
       genres?: string[];
+      visualProfile?: ResolvedVisualProfileConfig | null;
+      motionConfig?: Partial<AnimeMotionConfig> | null;
     }
   ): Promise<{
     run: ProductionRunRecord;
@@ -1547,12 +1577,23 @@ export class ProductionOrchestrator {
         projectId: run.projectId,
         episodeId: run.episodeId,
         title: pkg.tiktokTeaser30s.hookTitle,
-        clipPaths: selectedClips.map((c) => ({
-          clipOrder: c.clipOrder,
-          bucket: c.storageBucket,
-          path: c.storagePath!,
-          durationSeconds: c.durationSeconds,
-        })),
+        clipPaths: selectedClips.map((c) => {
+          const dialogueWordCount = (c.dialogueCues ?? []).reduce(
+            (sum, cue) =>
+              sum + (cue.text ? cue.text.trim().split(/\s+/).filter(Boolean).length : 0),
+            0
+          );
+          return {
+            clipOrder: c.clipOrder,
+            bucket: c.storageBucket,
+            path: c.storagePath!,
+            durationSeconds: c.durationSeconds,
+            cameraDirection: c.cameraDirection,
+            promptVisual: c.promptVisual,
+            hasSpokenDialogue: dialogueWordCount > 0,
+            dialogueWordCount,
+          };
+        }),
         subtitleBucket: "subtitles",
         subtitlePath: uploadedSub.path,
         exportResolution: run.exportResolution,
@@ -1560,6 +1601,8 @@ export class ProductionOrchestrator {
         aspectRatio: "9:16",
         framingMode: run.aspectRatio === "16:9" ? "crop_fill" : "pad",
         fps: run.fps,
+        ...(options?.visualProfile ? { visualProfile: options.visualProfile } : {}),
+        ...(options?.motionConfig ? { motionConfig: options.motionConfig } : {}),
         branding: {
           cornerWatermarkText: "ShaaProduction",
           endingCenterText: "ShaaProduction",

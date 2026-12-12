@@ -1,6 +1,23 @@
-import { getOwnerSpendingControls } from "@/lib/billing";
+import { loadOwnerSpendingControls } from "@/lib/billing";
+import {
+  normalizePresenterSlugs,
+  type InformationalPresentationStyle,
+  type InformationalResearchRecord,
+  type ProductionWorkflowMode,
+  type ShortFormTargetPlatform,
+} from "@/lib/creative/types";
 import { sanitizeSecrets } from "@/lib/env";
 import { OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
+import { isAnimeMotionMode, type AnimeMotionMode } from "./anime-motion";
+import {
+  isEntertainmentPaletteId,
+  isVisualIntensityId,
+  resolveProjectVisualProfileConfig,
+  type CompositingEffectFlags,
+  type EntertainmentPaletteId,
+  type VisualIntensityId,
+  type VisualProfileId,
+} from "./visual-profiles";
 import {
   normalizeGenerationResolution,
   type KiosApiIdTtsModelId,
@@ -1121,12 +1138,14 @@ export async function loadProductionRoomSnapshot(
     ffmpegInfo,
     mascotsWithRefs,
     voiceSnap,
+    ownerSpendingCtrl,
     primaryQueries,
     prefetchedProjectQueries,
   ] = await Promise.all([
     checkFfmpegAvailability(),
     getOfficialMascotsWithReferences(verifiedOwnerId),
     loadVoiceBindingsForProduction(verifiedOwnerId),
+    loadOwnerSpendingControls(verifiedOwnerId),
     supabase
       ? Promise.all([
           supabase
@@ -1225,7 +1244,6 @@ export async function loadProductionRoomSnapshot(
     };
   });
 
-  const ownerSpendingCtrl = getOwnerSpendingControls(verifiedOwnerId);
   const voiceBudgetControl: ProductionVoiceBudgetControlSummary = {
     perJobCapIdr: ownerSpendingCtrl.perJobCapIdr,
     monthlyCapIdr: ownerSpendingCtrl.monthlyCapIdr,
@@ -1358,14 +1376,25 @@ export async function loadProductionRoomSnapshot(
     pRow.packaging && typeof pRow.packaging === "object"
       ? (pRow.packaging as Record<string, unknown>)
       : {};
-  const noPresenterFlag = pPkg.presenterMode === "none" || pPkg.presenterSlug === null;
+  const noPresenterFlag =
+    pPkg.presenterMode === "none" ||
+    (Array.isArray(pPkg.presenterSlugs) && pPkg.presenterSlugs.length === 0) ||
+    (pPkg.presenterSlug === null && !Array.isArray(pPkg.presenterSlugs));
   const rawPresenter =
     pRow.presenter_slug === "neoz" ||
     pRow.presenter_slug === "vara" ||
     pRow.presenter_slug === "yuji"
       ? pRow.presenter_slug
       : null;
-  const presenterSlug: MascotSlug | null = noPresenterFlag ? null : rawPresenter;
+  const presenterSlugs: MascotSlug[] = noPresenterFlag
+    ? []
+    : normalizePresenterSlugs({
+        presenterSlug: rawPresenter,
+        presenterSlugs: Array.isArray(pPkg.presenterSlugs)
+          ? (pPkg.presenterSlugs as string[])
+          : undefined,
+      });
+  const presenterSlug: MascotSlug | null = presenterSlugs[0] ?? null;
   const rawMainCast = Array.isArray(pRow.main_cast_slugs) && pRow.main_cast_slugs.length > 0
     ? pRow.main_cast_slugs.map((v) => String(v).trim().toLowerCase()).filter(Boolean)
     : Array.isArray(pPkg.mainCastSlugs) && pPkg.mainCastSlugs.length > 0
@@ -1933,6 +1962,75 @@ export async function loadProductionRoomSnapshot(
       : String(pRow.idea_prompt ?? "");
 
   const genres = Array.isArray(pRow.genres) ? pRow.genres.map(String) : [];
+  const contentType: "entertainment" | "informational" =
+    pRow.content_type === "informational" ? "informational" : "entertainment";
+  const workflowMode: ProductionWorkflowMode =
+    pPkg.workflowMode === "post_youtube" || pPkg.workflowMode === "post_short"
+      ? pPkg.workflowMode
+      : String(pRow.platform ?? "youtube") === "youtube"
+        ? "post_youtube"
+        : "post_short";
+  const shortFormPlatforms: ShortFormTargetPlatform[] | undefined = Array.isArray(
+    pPkg.shortFormPlatforms
+  )
+    ? pPkg.shortFormPlatforms.filter(
+        (p): p is ShortFormTargetPlatform =>
+          p === "tiktok" || p === "youtube_shorts"
+      )
+    : undefined;
+  const informationalCategory =
+    typeof pPkg.informationalCategory === "string" && pPkg.informationalCategory.trim()
+      ? pPkg.informationalCategory.trim()
+      : null;
+  const presentationStyle: InformationalPresentationStyle | null =
+    pPkg.presentationStyle === "documentary" ||
+    pPkg.presentationStyle === "explainer" ||
+    pPkg.presentationStyle === "storytelling" ||
+    pPkg.presentationStyle === "investigative" ||
+    pPkg.presentationStyle === "timeline" ||
+    pPkg.presentationStyle === "case_study"
+      ? pPkg.presentationStyle
+      : null;
+  const narratorSlug: MascotSlug | null =
+    pPkg.narratorSlug === "neoz" ||
+    pPkg.narratorSlug === "vara" ||
+    pPkg.narratorSlug === "yuji"
+      ? pPkg.narratorSlug
+      : null;
+  const visualProfileConfig = resolveProjectVisualProfileConfig({
+    contentType,
+    genres,
+    informationalCategory,
+    presentationStyle,
+    ideaPrompt: String(pRow.idea_prompt ?? ""),
+    overrideProfile:
+      pPkg.visualProfile === "informational_anime" ||
+      pPkg.visualProfile === "entertainment_anime"
+        ? (pPkg.visualProfile as VisualProfileId)
+        : null,
+    overrideIntensity:
+      typeof pPkg.visualIntensity === "string" && isVisualIntensityId(pPkg.visualIntensity)
+        ? (pPkg.visualIntensity as VisualIntensityId)
+        : null,
+    overridePalette:
+      typeof pPkg.entertainmentPalette === "string" &&
+      isEntertainmentPaletteId(pPkg.entertainmentPalette)
+        ? (pPkg.entertainmentPalette as EntertainmentPaletteId)
+        : null,
+    overrideFlags:
+      pPkg.visualEffectFlags && typeof pPkg.visualEffectFlags === "object"
+        ? (pPkg.visualEffectFlags as Partial<CompositingEffectFlags>)
+        : null,
+    aspectRatio,
+  });
+  const motionMode: AnimeMotionMode = isAnimeMotionMode(pPkg.motionMode)
+    ? pPkg.motionMode
+    : "auto_smart";
+  const researchRecord: InformationalResearchRecord | null =
+    pPkg.researchRecord && typeof pPkg.researchRecord === "object" && !Array.isArray(pPkg.researchRecord)
+      ? (pPkg.researchRecord as InformationalResearchRecord)
+      : null;
+
   const publishingPackage =
     clips.length > 0 || plannedForEstimate.length > 0
       ? buildPublishingPackage({
@@ -1976,15 +2074,25 @@ export async function loadProductionRoomSnapshot(
           ? Math.round(toNum(epRow.episode_number, 1))
           : null,
       storySummary,
+      contentType,
       genres,
       platform: String(pRow.platform ?? "youtube"),
+      workflowMode,
+      shortFormPlatforms,
+      informationalCategory,
+      presentationStyle,
       presenterSlug,
+      presenterSlugs,
+      narratorSlug,
       mainCastSlugs,
       dialogueLanguage,
       aspectRatio,
       generationResolution: effectiveGenerationResolution,
       targetResolution,
       targetDurationSeconds,
+      visualProfileConfig,
+      motionMode,
+      researchRecord,
     },
     scenes: hydratedScenes,
     characters: combinedCharacters,

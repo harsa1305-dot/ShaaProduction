@@ -30,6 +30,7 @@ import {
   XCircle,
 } from "lucide-react";
 import type { UiLanguage } from "@/lib/i18n/types";
+import type { AnimeMotionMode } from "@/lib/production/anime-motion";
 import type {
   ProductionApprovalRecord,
   ProductionAudioAssetTakeSummary,
@@ -37,6 +38,15 @@ import type {
   ProductionRoomSnapshot,
   ProductionTimelineRecord,
 } from "@/lib/production/types";
+import {
+  ENTERTAINMENT_INTENSITY_IDS,
+  ENTERTAINMENT_PALETTES,
+  INFORMATIONAL_INTENSITY_IDS,
+  VISUAL_PROFILE_PRESETS,
+  type CompositingEffectFlags,
+  type EntertainmentPaletteId,
+  type VisualIntensityId,
+} from "@/lib/production/visual-profiles";
 import { resolveVideoResolutionPlan } from "@/lib/providers/cost-calculator";
 import { resolveVideoProviderLabels } from "@/lib/video/provider-labels";
 const TimelineEditor = dynamic(
@@ -183,6 +193,29 @@ export function ProductionRoomClient({
   const [loadingTeaserUrl, setLoadingTeaserUrl] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
 
+  // Category-aware Anime Compositing & Motion Engine overrides before queuing local FFmpeg render
+  const initialVisual = initialSnapshot.project?.visualProfileConfig ?? null;
+  const [renderIntensity, setRenderIntensity] = useState<VisualIntensityId>(
+    initialVisual?.intensity ??
+      (initialSnapshot.project?.contentType === "informational"
+        ? "cinematic_informative"
+        : "classic_storybook")
+  );
+  const [renderPalette, setRenderPalette] = useState<EntertainmentPaletteId | null>(
+    initialVisual?.entertainmentPalette ?? null
+  );
+  const [renderFlagsOverride, setRenderFlagsOverride] = useState<
+    Partial<CompositingEffectFlags>
+  >(initialVisual?.flags ?? {});
+  const [renderMotionMode, setRenderMotionMode] = useState<AnimeMotionMode>(
+    initialSnapshot.project?.motionMode ?? "auto_smart"
+  );
+  const activeRenderPreset = VISUAL_PROFILE_PRESETS[renderIntensity];
+  const effectiveRenderFlags: CompositingEffectFlags = {
+    ...activeRenderPreset.defaultFlags,
+    ...renderFlagsOverride,
+  };
+
   const shouldAutoPollCloudWorker = Boolean(
     snapshot.project?.id &&
       snapshot.activeRun &&
@@ -328,7 +361,16 @@ export function ProductionRoomClient({
       const res = await fetch("/api/production/assemble", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({ runId: snapshot.activeRun.id }),
+        body: JSON.stringify({
+          runId: snapshot.activeRun.id,
+          visualIntensity: renderIntensity,
+          entertainmentPalette:
+            activeRenderPreset.profile === "entertainment_anime"
+              ? renderPalette
+              : null,
+          visualEffectFlags: effectiveRenderFlags,
+          motionMode: renderMotionMode,
+        }),
       });
       const data = (await res.json()) as {
         ok?: boolean;
@@ -385,7 +427,16 @@ export function ProductionRoomClient({
       const res = await fetch("/api/production/teaser", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ runId: snapshot.activeRun.id }),
+        body: JSON.stringify({
+          runId: snapshot.activeRun.id,
+          visualIntensity: renderIntensity,
+          entertainmentPalette:
+            activeRenderPreset.profile === "entertainment_anime"
+              ? renderPalette
+              : null,
+          visualEffectFlags: effectiveRenderFlags,
+          motionMode: renderMotionMode,
+        }),
       });
       const data = (await res.json()) as {
         ok?: boolean;
@@ -999,8 +1050,11 @@ export function ProductionRoomClient({
                     <strong className="text-white">{effCast.join(", ")}</strong> ·
                     Presenter:{" "}
                     <strong className="text-[#FBBF24]">
-                      {snapshot.project.presenterSlug ??
-                        (isId ? "Tanpa Presenter" : "None")}
+                      {snapshot.project.presenterSlugs &&
+                      snapshot.project.presenterSlugs.length > 0
+                        ? snapshot.project.presenterSlugs.join(" + ")
+                        : snapshot.project.presenterSlug ??
+                          (isId ? "Tanpa Presenter" : "None")}
                     </strong>
                   </span>
                   <span
@@ -1354,6 +1408,19 @@ export function ProductionRoomClient({
                           Processing (LLM):{" "}
                           {formatUsd(snapshot.estimate?.usd.processingLlmUsd ?? 0)}
                         </p>
+                        <p>
+                          Audio Mixing / BGM / SFX (FFmpeg Lokal): $0.0000
+                        </p>
+                        {snapshot.estimate?.itemizedOperations?.teaser30s && (
+                          <p>
+                            Teaser 30s (9:16 Reuse): $0.0000 (ref baru 30s:{" "}
+                            {formatUsd(
+                              snapshot.estimate.itemizedOperations.teaser30s
+                                .standalone30sReferenceUsd
+                            )}
+                            )
+                          </p>
+                        )}
                         <p>Local FFmpeg Worker: $0.0000</p>
                       </div>
                     </div>
@@ -1387,6 +1454,19 @@ export function ProductionRoomClient({
                           ).toLocaleString("id-ID")}
                           /s)
                         </p>
+                        <p>
+                          Audio Mixing / BGM / SFX (FFmpeg Lokal): Rp 0
+                        </p>
+                        {snapshot.estimate?.itemizedOperations?.teaser30s && (
+                          <p>
+                            Teaser 30s (9:16 Reuse): Rp 0 (ref baru 30s:{" "}
+                            {formatIdr(
+                              snapshot.estimate.itemizedOperations.teaser30s
+                                .standalone30sReferenceIdr
+                            )}
+                            )
+                          </p>
+                        )}
                         <p>Local FFmpeg Worker: Rp 0</p>
                       </div>
                     </div>
@@ -1744,6 +1824,143 @@ export function ProductionRoomClient({
             onTakePersisted={handleVoiceTakePersisted}
             onRefreshSnapshot={refreshProductionSnapshot}
           />
+
+          {/* Stage 6 — Anime Compositing Profile & Motion Engine Controls (Phase 1–3) */}
+          {snapshot.project && (
+            <section className="studio-card rounded-2xl p-6 space-y-4 text-xs border border-sky-500/25">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-bold text-white text-sm">
+                  <Sparkles className="h-4 w-4 text-sky-400" />
+                  <span>
+                    {isId
+                      ? "Profil Compositing Anime & Motion Engine (FFmpeg Lokal $0.00)"
+                      : "Anime Compositing Profile & Motion Engine (Local FFmpeg $0.00)"}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
+                  <span className="px-2 py-0.5 rounded-full bg-white/[0.06] border border-white/12 text-sky-300">
+                    {activeRenderPreset.profile} · {renderIntensity}
+                  </span>
+                  {snapshot.project.narratorSlug && (
+                    <span className="px-2 py-0.5 rounded-full bg-[#F59E0B]/15 border border-[#F59E0B]/35 text-[#FBBF24]">
+                      Narrator: {snapshot.project.narratorSlug}
+                    </span>
+                  )}
+                  <span className="px-2 py-0.5 rounded-full bg-white/[0.06] border border-white/12 text-gray-300">
+                    Motion: {renderMotionMode}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {(activeRenderPreset.profile === "informational_anime"
+                  ? INFORMATIONAL_INTENSITY_IDS
+                  : ENTERTAINMENT_INTENSITY_IDS
+                ).map((id) => {
+                  const spec = VISUAL_PROFILE_PRESETS[id];
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => {
+                        setRenderIntensity(id);
+                        setRenderFlagsOverride(spec.defaultFlags);
+                      }}
+                      className={`rounded-lg p-2.5 border text-left cursor-pointer ${
+                        renderIntensity === id
+                          ? "bg-[#E11D48]/15 border-[#E11D48] text-white"
+                          : "bg-[#090A0F] border-white/10 text-gray-300"
+                      }`}
+                    >
+                      <span className="font-bold block text-[11px]">{spec.label[lang]}</span>
+                      <span className="text-[10px] text-gray-400 block mt-0.5 line-clamp-2">
+                        {spec.summary[lang]}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {activeRenderPreset.profile === "entertainment_anime" && (
+                <div className="flex flex-wrap gap-1.5">
+                  {(Object.keys(ENTERTAINMENT_PALETTES) as EntertainmentPaletteId[]).map(
+                    (palId) => (
+                      <button
+                        key={palId}
+                        type="button"
+                        onClick={() => setRenderPalette(palId)}
+                        className={`px-2.5 py-1 rounded-lg border text-[10px] font-semibold cursor-pointer ${
+                          renderPalette === palId
+                            ? "bg-[#F59E0B]/20 border-[#F59E0B] text-[#FBBF24]"
+                            : "bg-[#090A0F] border-white/10 text-gray-400"
+                        }`}
+                      >
+                        {ENTERTAINMENT_PALETTES[palId].label[lang]}
+                      </button>
+                    )
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { key: "enabled", label: "Compositing" },
+                    { key: "colorGrading", label: "Color Grade" },
+                    ...(activeRenderPreset.profile === "informational_anime"
+                      ? ([
+                          { key: "edgeEnhancement", label: "Sobel Edge" },
+                          { key: "bloomRimLight", label: "Bloom Rim" },
+                          { key: "vignette", label: "Vignette" },
+                          { key: "filmGrain", label: "Fine Grain" },
+                        ] as const)
+                      : ([
+                          { key: "paperTexture", label: "Paper Texture" },
+                          { key: "softDiffusion", label: "Orton Glow" },
+                          { key: "liftedBlacks", label: "Lifted Blacks" },
+                          { key: "coloredLineart", label: "Warm Lineart" },
+                        ] as const)),
+                  ] as Array<{ key: keyof CompositingEffectFlags; label: string }>
+                ).map((item) => {
+                  const on = effectiveRenderFlags[item.key];
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() =>
+                        setRenderFlagsOverride((prev) => ({
+                          ...effectiveRenderFlags,
+                          ...prev,
+                          [item.key]: !on,
+                        }))
+                      }
+                      className={`px-2 py-1 rounded-md border font-mono text-[10px] cursor-pointer ${
+                        on
+                          ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-200"
+                          : "bg-[#090A0F] border-white/10 text-gray-500"
+                      }`}
+                    >
+                      {on ? "ON " : "OFF "}
+                      {item.label}
+                    </button>
+                  );
+                })}
+
+                <select
+                  aria-label="Anime Motion Mode"
+                  value={renderMotionMode}
+                  onChange={(e) =>
+                    setRenderMotionMode(e.target.value as AnimeMotionMode)
+                  }
+                  className="ml-auto rounded-lg bg-[#090A0F] border border-white/12 px-2.5 py-1 text-[11px] text-white font-mono"
+                >
+                  <option value="auto_smart">Auto Smart (12-in-24 + 24p Pans)</option>
+                  <option value="animate_on_twos_12_in_24">Animate on Twos (12-in-24)</option>
+                  <option value="smooth_24fps">Smooth 24 FPS</option>
+                </select>
+              </div>
+            </section>
+          )}
 
           {/* Local Modular FFmpeg Worker Card */}
           <section className="studio-card rounded-2xl p-6 space-y-3 text-xs">
@@ -2137,6 +2354,16 @@ export function ProductionRoomClient({
                     <p className="text-gray-300">
                       {snapshot.publishingPackage.tiktokTeaser30s.hookTitle}
                     </p>
+                    {snapshot.publishingPackage.tiktokTeaser30s.hookLine && (
+                      <p className="text-[11px] text-gray-400">
+                        {snapshot.publishingPackage.tiktokTeaser30s.hookLine}
+                      </p>
+                    )}
+                    {snapshot.publishingPackage.tiktokTeaser30s.separateOutputNotice && (
+                      <p className="text-[10px] text-emerald-300">
+                        {snapshot.publishingPackage.tiktokTeaser30s.separateOutputNotice}
+                      </p>
+                    )}
                     <p className="font-mono text-[11px] text-[#FBBF24]">
                       Clips:{" "}
                       {snapshot.publishingPackage.tiktokTeaser30s.clipOrders

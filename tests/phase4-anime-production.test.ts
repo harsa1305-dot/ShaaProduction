@@ -1553,6 +1553,22 @@ describe("Phase 4 — Orchestrator Integration, Fallback Archival, Resume/Idempo
     // 13. Run modular worker with MockFixtureAssembler, verify lease lock, export upload, & temp cleanup
     const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "shaa-p4-test-"));
     try {
+      const deterministicPreflight = async () => ({
+        ok: true,
+        isLongForm1080p: false,
+        freeMemBytes: 4 * 1024 * 1024 * 1024,
+        totalMemBytes: 8 * 1024 * 1024 * 1024,
+        freeDiskBytes: 20 * 1024 * 1024 * 1024,
+        thresholds: {
+          minFreeRamBytes: 512 * 1024 * 1024,
+          warnFreeRamBytes: 1024 * 1024 * 1024,
+          minFreeDiskBytes: 1024 * 1024 * 1024,
+          warnFreeDiskBytes: 2 * 1024 * 1024 * 1024,
+        },
+        warnings: [],
+        blockers: [],
+      });
+
       const worker = new ProductionWorkerRunner({
         workerId: "test-worker-1",
         queue: prodStore,
@@ -1560,6 +1576,7 @@ describe("Phase 4 — Orchestrator Integration, Fallback Archival, Resume/Idempo
         assembler: new MockFixtureAssembler(),
         tempRootDir: tempRoot,
         maxConcurrentJobs: 1,
+        resourcePreflightFn: deterministicPreflight,
       });
 
       const tick = await worker.processNextJob();
@@ -1585,6 +1602,7 @@ describe("Phase 4 — Orchestrator Integration, Fallback Archival, Resume/Idempo
         storage,
         assembler: new MockFixtureAssembler(),
         tempRootDir: tempRoot,
+        resourcePreflightFn: deterministicPreflight,
       });
       const tick2 = await worker2.processNextJob();
       expect(tick2.processed).toBe(false);

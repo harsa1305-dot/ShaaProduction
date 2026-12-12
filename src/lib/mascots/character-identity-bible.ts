@@ -375,11 +375,28 @@ const VARA_VOICE_ACTIVE_ASSET: PrivateReferenceAssetDescriptor = {
     "It was a beautiful morning. I went to the market to buy some fresh fruit and bread. The person behind the counter smiled and asked how my day was going. I told them I was planning a trip to the mountains soon. It's important to take a break and enjoy the fresh air sometimes.",
 };
 
+const YUJI_VOICE_SUPERSEDED_ASSET: PrivateReferenceAssetDescriptor = {
+  version: "v1-voice-superseded-2026-12-07",
+  role: "voice_reference",
+  status: "superseded_inactive",
+  intakeFilename: "voice_yuji - encouraging, clear and steady.mp3",
+  mimeType: "audio/mpeg",
+  byteSize: 0,
+  storagePolicy: "private_owner_only",
+  publicExposureAllowed: false,
+  gitCommitAllowed: false,
+  externalProviderUploadAllowed: false,
+  licenseReviewStatus: "pending_owner_confirmation",
+  watermarkNotes:
+    "SUPERSEDED by owner latest Yuji voice reference ('voice_yuji- animation character, friendly.mp3'). Do NOT use as active Yuji reference.",
+  supersededByFilename: "voice_yuji- animation character, friendly.mp3",
+};
+
 const YUJI_VOICE_CANDIDATE_ASSET: PrivateReferenceAssetDescriptor = {
-  version: "v2-voice-2026-12-07",
+  version: "v2-voice-latest-2026-12-07",
   role: "voice_reference",
   status: "active_candidate_pending_review",
-  intakeFilename: "uploaded_media_0_1796686682997.mp3",
+  intakeFilename: "voice_yuji- animation character, friendly.mp3",
   mimeType: "audio/mpeg",
   byteSize: 156953,
   storagePolicy: "private_owner_only",
@@ -387,7 +404,8 @@ const YUJI_VOICE_CANDIDATE_ASSET: PrivateReferenceAssetDescriptor = {
   gitCommitAllowed: false,
   externalProviderUploadAllowed: false,
   licenseReviewStatus: "pending_owner_confirmation",
-  watermarkNotes: "Owner-supplied MP3 voice reference sample; retain privately as non-public reference only.",
+  watermarkNotes:
+    "Latest owner-approved Yuji reference sample ('voice_yuji- animation character, friendly.mp3'; intake alias uploaded_media_0_1796686682997.mp3), replacing 'voice_yuji - encouraging, clear and steady.mp3'. Retain privately only.",
   spokenLanguageObserved: "English (American conversational impression)",
   approximateDurationNote: "~8 seconds (subjective listening)",
   transcriptExcerpt:
@@ -566,7 +584,7 @@ export const CHARACTER_REFERENCE_REVIEWS: Record<
     proposedCanonicalUpdateSummary:
       "Hold v1 canon (#F59E0B) untouched until owner supplies a clean unwatermarked v2 silver-hair Yuji sheet, confirms license, and confirms whether the calm face with energetic personality contrast is intentional.",
     activeVoiceAsset: YUJI_VOICE_CANDIDATE_ASSET,
-    supersededVoiceAssets: [],
+    supersededVoiceAssets: [YUJI_VOICE_SUPERSEDED_ASSET],
     voiceAnalysis: {
       measurementDisclaimer: SUBJECTIVE_DISCLAIMER,
       observedGenderAndAgeImpression: "Late-teen / young-adult male impression",

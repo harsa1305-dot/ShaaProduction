@@ -2,7 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import {
   evaluateSpendingGuardrail,
-  getOwnerSpendingControls,
+  loadOwnerSpendingControls,
 } from "@/lib/billing";
 import {
   createServerProductionOrchestrator,
@@ -127,10 +127,22 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  // Server-side spending guardrail pre-check before any paid dispatch (zero effect on $0.00 plan_only)
+  // Server-side persistent spending guardrail pre-check before any paid dispatch (zero effect on $0.00 plan_only)
   if (mode !== "plan_only") {
-    const controls = getOwnerSpendingControls(auth.ownerId);
-    const snapshotForBudget = await loadProductionRoomSnapshot(auth.ownerId, projectId);
+    const [controls, snapshotForBudget] = await Promise.all([
+      loadOwnerSpendingControls(auth.ownerId),
+      loadProductionRoomSnapshot(auth.ownerId, projectId),
+    ]);
+    if (controls.persistenceStatus === "unavailable") {
+      return NextResponse.json(
+        {
+          error:
+            "Unable to load authoritative owner spending controls from Supabase. Paid dispatch blocked fail-closed.",
+          code: "SPENDING_CONTROLS_UNAVAILABLE",
+        },
+        { status: 503, headers: SECURITY_HEADERS }
+      );
+    }
     const activeProvider = snapshotForBudget.activeVideoProvider;
     const isIdrActive = activeProvider === "kiosapi_id";
     const projectedCost = isIdrActive
@@ -219,6 +231,8 @@ export async function POST(request: NextRequest) {
     const result = await orchestrator.dispatchClips(auth.ownerId, productionRunId, {
       characterRegistry: snapshot.characters,
       onlyFailed: mode === "retry_failed",
+      visualProfile: snapshot.project.visualProfileConfig ?? null,
+      motionMode: snapshot.project.motionMode ?? null,
     });
 
     return NextResponse.json(result, { status: 200, headers: SECURITY_HEADERS });

@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import {
   getOwnerPaymentReadinessReport,
-  getOwnerSpendingControls,
+  loadOwnerSpendingControls,
 } from "@/lib/billing";
 import {
   getStudioConfigStatus,
@@ -32,7 +32,7 @@ export async function GET() {
   if (!auth.ok) return auth.response;
 
   const envStatus = getStudioConfigStatus();
-  const spendingControls = getOwnerSpendingControls(auth.ownerId);
+  const spendingControls = await loadOwnerSpendingControls(auth.ownerId);
   const paymentReadiness = getOwnerPaymentReadinessReport();
 
   const queueHealth = {

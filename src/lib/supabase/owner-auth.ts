@@ -231,3 +231,270 @@ export async function requireVerifiedOwnerApi(options?: {
     ownerEmail: userData.user.email ?? "",
   };
 }
+
+export interface OwnerRegistrationStatus {
+  registrationOpen: boolean;
+  ownerExists: boolean;
+  reason:
+    | "open_no_owner"
+    | "locked_owner_exists"
+    | "supabase_unconfigured"
+    | "database_error";
+}
+
+/**
+ * Checks whether first-time single-owner registration is open (Addendum #1).
+ *
+ * Security Guarantees:
+ *   - Fails CLOSED (`registrationOpen: false`) whenever Supabase admin is unconfigured,
+ *     any DB query fails, OR at least one row already exists in `public.users` (or Auth).
+ *   - Persists strictly across page refreshes, server restarts, and deployments because
+ *     state lives in PostgreSQL (`public.users` + `idx_users_single_owner`).
+ *   - NEVER resets or modifies an existing owner account.
+ */
+export async function checkOwnerRegistrationStatus(deps?: {
+  adminClient?: ReturnType<typeof createSupabaseAdminClient>;
+}): Promise<OwnerRegistrationStatus> {
+  const admin =
+    deps?.adminClient !== undefined ? deps.adminClient : createSupabaseAdminClient();
+  if (!admin) {
+    return {
+      registrationOpen: false,
+      ownerExists: false,
+      reason: "supabase_unconfigured",
+    };
+  }
+
+  const { data: userRows, error: userErr } = await admin
+    .from("users")
+    .select("id")
+    .limit(1);
+
+  if (userErr) {
+    return {
+      registrationOpen: false,
+      ownerExists: false,
+      reason: "database_error",
+    };
+  }
+
+  if (Array.isArray(userRows) && userRows.length > 0) {
+    return {
+      registrationOpen: false,
+      ownerExists: true,
+      reason: "locked_owner_exists",
+    };
+  }
+
+  // Secondary check against Supabase Auth users if listUsers is available
+  if (typeof admin.auth?.admin?.listUsers === "function") {
+    try {
+      const { data: authList, error: authErr } = await admin.auth.admin.listUsers({
+        page: 1,
+        perPage: 1,
+      });
+      if (authErr) {
+        return {
+          registrationOpen: false,
+          ownerExists: false,
+          reason: "database_error",
+        };
+      }
+      if (Array.isArray(authList?.users) && authList.users.length > 0) {
+        return {
+          registrationOpen: false,
+          ownerExists: true,
+          reason: "locked_owner_exists",
+        };
+      }
+    } catch {
+      return {
+        registrationOpen: false,
+        ownerExists: false,
+        reason: "database_error",
+      };
+    }
+  }
+
+  return {
+    registrationOpen: true,
+    ownerExists: false,
+    reason: "open_no_owner",
+  };
+}
+
+export type RegisterInitialOwnerResult =
+  | {
+      ok: true;
+      ownerId: string;
+      email: string;
+      displayName: string;
+      usernameAlias: string | null;
+      registrationLockedAfterCreate: true;
+    }
+  | {
+      ok: false;
+      status: 400 | 403 | 503;
+      code:
+        | "VALIDATION_ERROR"
+        | "OWNER_REGISTRATION_LOCKED"
+        | "SUPABASE_UNCONFIGURED"
+        | "DATABASE_ERROR";
+      message: string;
+    };
+
+/**
+ * Creates the SOLE initial studio owner account ONLY while zero owners exist.
+ *
+ * Concurrency & Race-Condition Protection (Addendum #1):
+ *   1. Re-checks `checkOwnerRegistrationStatus()` strictly on the server (never trusts client).
+ *   2. Inserts the owner into `public.users` guarded by PostgreSQL unique partial index
+ *      `idx_users_single_owner` (`WHERE role = 'owner'`).
+ *   3. If two simultaneous registration requests race, PostgreSQL rejects the loser with
+ *      `23505` (unique_violation), and this function immediately deletes the orphaned Auth
+ *      user via `admin.auth.admin.deleteUser()` and returns HTTP 403 `OWNER_REGISTRATION_LOCKED`.
+ */
+export async function registerInitialOwnerAccount(
+  input: {
+    email: string;
+    password: string;
+    displayName?: string;
+    usernameAlias?: string;
+  },
+  deps?: {
+    adminClient?: ReturnType<typeof createSupabaseAdminClient>;
+  }
+): Promise<RegisterInitialOwnerResult> {
+  const email = (input.email ?? "").trim().toLowerCase();
+  const password = input.password ?? "";
+  const displayName = (input.displayName ?? "").trim() || "SHAA Studio Owner";
+  const rawAlias = (input.usernameAlias ?? "").trim();
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return {
+      ok: false,
+      status: 400,
+      code: "VALIDATION_ERROR",
+      message: "Email owner tidak valid.",
+    };
+  }
+  if (password.length < 10) {
+    return {
+      ok: false,
+      status: 400,
+      code: "VALIDATION_ERROR",
+      message: "Password owner minimal 10 karakter.",
+    };
+  }
+  if (rawAlias && !OWNER_USERNAME_REGEX.test(rawAlias)) {
+    return {
+      ok: false,
+      status: 400,
+      code: "VALIDATION_ERROR",
+      message: "Username alias hanya boleh huruf, angka, titik, underscore, atau tanda hubung (3–64 karakter).",
+    };
+  }
+
+  const admin =
+    deps?.adminClient !== undefined ? deps.adminClient : createSupabaseAdminClient();
+  if (!admin) {
+    return {
+      ok: false,
+      status: 503,
+      code: "SUPABASE_UNCONFIGURED",
+      message: "Konfigurasi Supabase server belum lengkap.",
+    };
+  }
+
+  // Server-side registration lock check (fail-closed)
+  const regStatus = await checkOwnerRegistrationStatus({ adminClient: admin });
+  if (!regStatus.registrationOpen) {
+    if (regStatus.reason === "locked_owner_exists") {
+      return {
+        ok: false,
+        status: 403,
+        code: "OWNER_REGISTRATION_LOCKED",
+        message:
+          "Registrasi owner terkunci permanen: SHAA Productions hanya mengizinkan satu akun owner dan akun owner sudah terdaftar.",
+      };
+    }
+    return {
+      ok: false,
+      status: 503,
+      code: regStatus.reason === "supabase_unconfigured" ? "SUPABASE_UNCONFIGURED" : "DATABASE_ERROR",
+      message: "Status registrasi owner tidak dapat diverifikasi (fail-closed).",
+    };
+  }
+
+  const { data: createdAuth, error: createAuthErr } =
+    await admin.auth.admin.createUser({
+      email,
+      password,
+      email_confirm: true,
+      user_metadata: {
+        display_name: displayName,
+        role: "owner",
+      },
+    });
+
+  if (createAuthErr || !createdAuth?.user?.id) {
+    return {
+      ok: false,
+      status: 403,
+      code: "OWNER_REGISTRATION_LOCKED",
+      message: "Gagal membuat akun owner awal pada Supabase Auth.",
+    };
+  }
+
+  const newOwnerId = String(createdAuth.user.id);
+
+  // Atomic insert guarded by PostgreSQL unique partial index `idx_users_single_owner`
+  const { error: insertOwnerErr } = await admin.from("users").insert({
+    id: newOwnerId,
+    email,
+    display_name: displayName,
+    role: "owner",
+    is_active: true,
+  });
+
+  if (insertOwnerErr) {
+    // Clean up orphaned Auth account immediately if concurrent race lost on `23505` or any DB error
+    if (typeof admin.auth?.admin?.deleteUser === "function") {
+      await admin.auth.admin.deleteUser(newOwnerId).catch(() => {});
+    }
+    const isRaceConflict =
+      insertOwnerErr.code === "23505" ||
+      /duplicate key|unique|single_owner/i.test(insertOwnerErr.message ?? "");
+    return {
+      ok: false,
+      status: isRaceConflict ? 403 : 503,
+      code: isRaceConflict ? "OWNER_REGISTRATION_LOCKED" : "DATABASE_ERROR",
+      message: isRaceConflict
+        ? "Registrasi ditolak: akun owner pertama baru saja terdaftar oleh permintaan lain (single-owner lock aktif)."
+        : "Gagal menyimpan profil owner ke database (akun Auth dibatalkan).",
+    };
+  }
+
+  let savedAlias: string | null = null;
+  if (rawAlias) {
+    const { error: aliasErr } = await admin.from("owner_login_aliases").insert({
+      auth_user_id: newOwnerId,
+      username: rawAlias,
+      username_normalized: rawAlias.toLowerCase(),
+      is_single_owner: true,
+      is_active: true,
+    });
+    if (!aliasErr) {
+      savedAlias = rawAlias;
+    }
+  }
+
+  return {
+    ok: true,
+    ownerId: newOwnerId,
+    email,
+    displayName,
+    usernameAlias: savedAlias,
+    registrationLockedAfterCreate: true,
+  };
+}

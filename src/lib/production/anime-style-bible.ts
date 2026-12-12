@@ -1,4 +1,9 @@
+import type { AnimeMotionMode } from "./anime-motion";
 import type { ProductionAspectRatio } from "./types";
+import {
+  buildVisualProfilePromptDirective,
+  type ResolvedVisualProfileConfig,
+} from "./visual-profiles";
 
 /**
  * Versioned 2D Japanese TV Anime Style Lock Bible (Real Production Readiness — Section 5).
@@ -52,6 +57,7 @@ export const ANIME_STYLE_BIBLE: Readonly<AnimeStyleBibleSpec> = Object.freeze({
   negativeConstraints: [
     "NO photorealistic humans or live-action video look.",
     "NO generic 3D CGI, Unreal Engine, Blender plastic skin, or game-render aesthetics.",
+    "NO hybrid 2D/3D anime, semi-realistic CG shading, or glossy 3D-rendered character models.",
     "NO static illustration with only camera zoom/pan (Ken Burns slideshow).",
     "NO character morphing, face drift, hair/eye/outfit recoloring, extra limbs/fingers, or shifting proportions.",
     "NO unmotivated chaotic camera shake, random VFX explosions, popup overlays, stickers, or unrelated on-screen text.",
@@ -74,6 +80,10 @@ export interface CompileAnimePromptInput {
   hasVisualReferenceAnchor: boolean;
   continuityFromClipOrder?: number | null;
   spokenDialogueCueSummary?: string | null;
+  /** Optional category-aware SHAA visual profile (Profile A Informational / Profile B Entertainment). */
+  visualProfile?: ResolvedVisualProfileConfig | null;
+  /** Optional Anime Motion Engine cadence directive (Animate on Twos 12-in-24 vs smooth 24 FPS). */
+  motionMode?: AnimeMotionMode | null;
   maxLength?: number;
 }
 
@@ -100,6 +110,18 @@ export function compileAnimeStyleLockedVideoPrompt(
     `Scene Action: ${input.sceneActionPrompt.trim()}`,
     refDirective,
   ];
+
+  if (input.visualProfile) {
+    sections.push(buildVisualProfilePromptDirective(input.visualProfile));
+  }
+
+  if (input.motionMode) {
+    const motionDirective =
+      input.motionMode === "smooth_24fps"
+        ? "Motion Cadence: Smooth continuous 24 FPS Japanese TV anime cinematography."
+        : "Motion Cadence: Authentic Japanese TV anime pose-to-pose character acting suited for 12-in-24 Animate-on-Twos timing, keeping rapid camera pans and close-up mouth lip-sync smooth at 24 FPS.";
+    sections.push(motionDirective);
+  }
 
   if (input.characterLockLines.length > 0) {
     sections.push(

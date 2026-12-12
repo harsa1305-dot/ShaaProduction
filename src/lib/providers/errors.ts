@@ -16,6 +16,8 @@ export type ProviderErrorCode =
   | "EXPIRED_ASSET"
   | "UPSTREAM_UNAVAILABLE"
   | "TIMEOUT"
+  | "INSUFFICIENT_RESOURCES"
+  | "LEASE_LOST"
   | "TASK_NOT_READY"
   | "TASK_FAILED"
   | "NETWORK_ERROR"

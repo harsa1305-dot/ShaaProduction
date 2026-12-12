@@ -1,8 +1,15 @@
 import { z } from "zod";
+import { sanitizeSecrets, shouldPersistOperationalWrites } from "@/lib/env";
 import { roundIdr, roundUsd } from "@/lib/providers/cost-calculator";
 
 export type SpendingCurrency = "USD" | "IDR";
 export type SpendingDecision = "allow" | "warn" | "block";
+
+export type SpendingControlsPersistenceStatus =
+  | "persisted"
+  | "default"
+  | "migration_required"
+  | "unavailable";
 
 export interface SpendingControlConfig {
   /** Maximum permitted single-job cost in USD (KiosAPI.com / Sumopod). */
@@ -20,6 +27,8 @@ export interface SpendingControlConfig {
   /** ISO timestamp of last owner update (null when using safe defaults). */
   updatedAt: string | null;
   source: "default" | "owner_override";
+  /** Honest storage provenance — NEVER claims in-memory state is persisted. */
+  persistenceStatus: SpendingControlsPersistenceStatus;
 }
 
 export const DEFAULT_SPENDING_CONTROLS: Readonly<SpendingControlConfig> = Object.freeze({
@@ -31,7 +40,11 @@ export const DEFAULT_SPENDING_CONTROLS: Readonly<SpendingControlConfig> = Object
   hardStopEnabled: true,
   updatedAt: null,
   source: "default",
+  persistenceStatus: "default",
 });
+
+export const SPENDING_CONTROLS_MIGRATION_FILE =
+  "supabase/migrations/20261206000011_owner_spending_controls.sql" as const;
 
 export const spendingControlInputSchema = z
   .object({
@@ -181,20 +194,16 @@ export function evaluateSpendingGuardrail(params: {
   };
 }
 
-// Per-owner runtime store (zero SQL migrations required; resets safely to strict defaults on cold start)
-const ownerControlsCache = new Map<string, SpendingControlConfig>();
-
-export function getOwnerSpendingControls(ownerId: string): SpendingControlConfig {
-  return ownerControlsCache.get(ownerId) ?? { ...DEFAULT_SPENDING_CONTROLS };
-}
-
-export function setOwnerSpendingControls(
-  ownerId: string,
+/**
+ * Validates and normalizes an owner spending-control update into a canonical
+ * `SpendingControlConfig` record ready for persistent storage.
+ */
+export function normalizeSpendingControlUpdate(
   input: SpendingControlUpdateInput,
   nowIso = new Date().toISOString()
 ): SpendingControlConfig {
   const validated = spendingControlInputSchema.parse(input);
-  const next: SpendingControlConfig = {
+  return {
     perJobCapUsd: roundUsd(validated.perJobCapUsd),
     monthlyCapUsd: roundUsd(validated.monthlyCapUsd),
     perJobCapIdr: roundIdr(validated.perJobCapIdr),
@@ -203,11 +212,269 @@ export function setOwnerSpendingControls(
     hardStopEnabled: validated.hardStopEnabled,
     updatedAt: nowIso,
     source: "owner_override",
+    persistenceStatus: "persisted",
   };
-  ownerControlsCache.set(ownerId, next);
-  return next;
 }
 
-export function resetSpendingControlsCache(): void {
-  ownerControlsCache.clear();
+export interface UserSettingsSpendingRow {
+  spending_per_job_cap_usd?: number | string | null;
+  spending_monthly_cap_usd?: number | string | null;
+  spending_per_job_cap_idr?: number | string | null;
+  spending_monthly_cap_idr?: number | string | null;
+  spending_warning_threshold_pct?: number | string | null;
+  spending_hard_stop_enabled?: boolean | null;
+  spending_controls_updated_at?: string | null;
+}
+
+function asNullableFiniteNum(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const n = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Parses `public.user_settings` spending-control columns strictly.
+ * - All-NULL row -> returns `{ kind: "default" }` (never customized yet).
+ * - Complete & schema-valid row -> returns `{ kind: "persisted", config }`.
+ * - Partial or malformed row -> returns `{ kind: "invalid" }` so callers fail CLOSED!
+ */
+export function parseUserSettingsSpendingRow(
+  row: UserSettingsSpendingRow | null | undefined
+):
+  | { kind: "default" }
+  | { kind: "persisted"; config: SpendingControlConfig }
+  | { kind: "invalid"; reason: string } {
+  if (!row) return { kind: "default" };
+
+  const perJobUsd = asNullableFiniteNum(row.spending_per_job_cap_usd);
+  const monthlyUsd = asNullableFiniteNum(row.spending_monthly_cap_usd);
+  const perJobIdr = asNullableFiniteNum(row.spending_per_job_cap_idr);
+  const monthlyIdr = asNullableFiniteNum(row.spending_monthly_cap_idr);
+  const warningPct = asNullableFiniteNum(row.spending_warning_threshold_pct);
+  const hardStop =
+    typeof row.spending_hard_stop_enabled === "boolean"
+      ? row.spending_hard_stop_enabled
+      : null;
+  const updatedAt =
+    typeof row.spending_controls_updated_at === "string" &&
+    row.spending_controls_updated_at.trim().length > 0
+      ? row.spending_controls_updated_at.trim()
+      : null;
+
+  const allNull =
+    perJobUsd === null &&
+    monthlyUsd === null &&
+    perJobIdr === null &&
+    monthlyIdr === null &&
+    warningPct === null &&
+    hardStop === null &&
+    updatedAt === null;
+
+  if (allNull) {
+    return { kind: "default" };
+  }
+
+  const parsed = spendingControlInputSchema.safeParse({
+    perJobCapUsd: perJobUsd,
+    monthlyCapUsd: monthlyUsd,
+    perJobCapIdr: perJobIdr,
+    monthlyCapIdr: monthlyIdr,
+    warningThresholdPct: warningPct !== null ? Math.round(warningPct) : null,
+    hardStopEnabled: hardStop,
+  });
+
+  if (!parsed.success) {
+    return {
+      kind: "invalid",
+      reason: parsed.error.issues.map((i) => i.message).join("; "),
+    };
+  }
+
+  return {
+    kind: "persisted",
+    config: {
+      perJobCapUsd: roundUsd(parsed.data.perJobCapUsd),
+      monthlyCapUsd: roundUsd(parsed.data.monthlyCapUsd),
+      perJobCapIdr: roundIdr(parsed.data.perJobCapIdr),
+      monthlyCapIdr: roundIdr(parsed.data.monthlyCapIdr),
+      warningThresholdPct: parsed.data.warningThresholdPct,
+      hardStopEnabled: parsed.data.hardStopEnabled,
+      updatedAt: updatedAt ?? new Date().toISOString(),
+      source: "owner_override",
+      persistenceStatus: "persisted",
+    },
+  };
+}
+
+/**
+ * Decoupled persistent storage port for owner spending controls.
+ * Backed by `public.user_settings` in production (ZERO in-memory Map source of truth!).
+ */
+export interface SpendingControlsStore {
+  loadForOwner(ownerId: string): Promise<{
+    schemaReady: boolean;
+    available: boolean;
+    row: UserSettingsSpendingRow | null;
+    errorMessage?: string | null;
+  }>;
+  saveForOwner(
+    ownerId: string,
+    config: SpendingControlConfig
+  ): Promise<{
+    persisted: boolean;
+    schemaReady: boolean;
+    row: UserSettingsSpendingRow | null;
+    errorMessage?: string | null;
+  }>;
+}
+
+export interface SaveSpendingControlsResult {
+  saved: boolean;
+  code:
+    | "OK"
+    | "PREVIEW_WRITE_ISOLATED"
+    | "MIGRATION_PENDING"
+    | "PERSISTENCE_UNAVAILABLE";
+  schemaReady: boolean;
+  controls: SpendingControlConfig | null;
+  error?: string;
+}
+
+/**
+ * Persistent, fail-closed Spending Controls Service.
+ * - NEVER relies on an in-memory Map as source of truth.
+ * - Always reads directly from the persistent store so cold starts, restarts,
+ *   and redeployments honor owner-configured USD/IDR limits.
+ * - Fails closed on missing schema migration, Preview shared-DB write isolation,
+ *   or database outage.
+ */
+export class SpendingControlsService {
+  private readonly store: SpendingControlsStore;
+  private readonly envSource: Record<string, string | undefined>;
+  private readonly now: () => Date;
+
+  constructor(options: {
+    store: SpendingControlsStore;
+    envSource?: Record<string, string | undefined>;
+    now?: () => Date;
+  }) {
+    this.store = options.store;
+    this.envSource = options.envSource ?? process.env;
+    this.now = options.now ?? (() => new Date());
+  }
+
+  async load(ownerId: string): Promise<SpendingControlConfig> {
+    try {
+      const res = await this.store.loadForOwner(ownerId);
+      if (!res.schemaReady) {
+        return {
+          ...DEFAULT_SPENDING_CONTROLS,
+          persistenceStatus: "migration_required",
+        };
+      }
+      if (!res.available) {
+        return {
+          ...DEFAULT_SPENDING_CONTROLS,
+          persistenceStatus: "unavailable",
+        };
+      }
+
+      const parsed = parseUserSettingsSpendingRow(res.row);
+      if (parsed.kind === "persisted") {
+        return parsed.config;
+      }
+      if (parsed.kind === "default") {
+        return {
+          ...DEFAULT_SPENDING_CONTROLS,
+          persistenceStatus: "default",
+        };
+      }
+
+      // Corrupt/partial persisted row -> fail closed to strict hard-stop defaults
+      return {
+        ...DEFAULT_SPENDING_CONTROLS,
+        persistenceStatus: "unavailable",
+      };
+    } catch {
+      return {
+        ...DEFAULT_SPENDING_CONTROLS,
+        persistenceStatus: "unavailable",
+      };
+    }
+  }
+
+  async save(
+    ownerId: string,
+    input: SpendingControlUpdateInput
+  ): Promise<SaveSpendingControlsResult> {
+    const normalized = normalizeSpendingControlUpdate(input, this.now().toISOString());
+
+    // Fail-closed Preview isolation: prevent Vercel Preview from mutating
+    // shared Production `public.user_settings` spending caps.
+    if (!shouldPersistOperationalWrites(this.envSource)) {
+      return {
+        saved: false,
+        code: "PREVIEW_WRITE_ISOLATED",
+        schemaReady: true,
+        controls: null,
+        error:
+          "Penyimpanan spending controls dinonaktifkan pada lingkungan Preview/non-otoritatif agar tidak mengubah batas belanja Production di database bersama (fail-closed).",
+      };
+    }
+
+    try {
+      const res = await this.store.saveForOwner(ownerId, normalized);
+      if (!res.schemaReady) {
+        return {
+          saved: false,
+          code: "MIGRATION_PENDING",
+          schemaReady: false,
+          controls: null,
+          error: `Kolom persistensi spending controls pada public.user_settings belum tersedia. Tinjau dan jalankan migrasi ${SPENDING_CONTROLS_MIGRATION_FILE} di Supabase terlebih dahulu (tidak disimpan ke memori sementara).`,
+        };
+      }
+      if (!res.persisted) {
+        return {
+          saved: false,
+          code: "PERSISTENCE_UNAVAILABLE",
+          schemaReady: true,
+          controls: null,
+          error: res.errorMessage
+            ? sanitizeSecrets(res.errorMessage)
+            : "Gagal menyimpan spending controls secara persisten ke Supabase (fail-closed).",
+        };
+      }
+
+      const parsed = parseUserSettingsSpendingRow(res.row);
+      if (parsed.kind !== "persisted") {
+        return {
+          saved: false,
+          code: "PERSISTENCE_UNAVAILABLE",
+          schemaReady: true,
+          controls: null,
+          error:
+            "Gagal memverifikasi hasil penyimpanan spending controls dari Supabase (fail-closed).",
+        };
+      }
+
+      return {
+        saved: true,
+        code: "OK",
+        schemaReady: true,
+        controls: parsed.config,
+      };
+    } catch (err) {
+      return {
+        saved: false,
+        code: "PERSISTENCE_UNAVAILABLE",
+        schemaReady: true,
+        controls: null,
+        error: sanitizeSecrets(
+          err instanceof Error
+            ? err.message
+            : "Gagal menyimpan spending controls ke Supabase."
+        ),
+      };
+    }
+  }
 }
