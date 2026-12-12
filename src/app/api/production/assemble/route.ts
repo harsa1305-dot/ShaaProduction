@@ -1,13 +1,19 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
-import { visualEffectFlagsPatchSchema } from "@/lib/creative/types";
+import {
+  entertainmentPaletteInputSchema,
+  resolveInformationalSelectionFromRecord,
+  visualEffectFlagsPatchSchema,
+  visualIntensityInputSchema,
+  type InformationalContentSelection,
+} from "@/lib/creative/types";
 import { isAnimeMotionMode, type AnimeMotionConfig } from "@/lib/production/anime-motion";
 import { createServerProductionOrchestrator } from "@/lib/production/production-repository";
 import { assertSafeStoragePath } from "@/lib/production/storage-service";
 import type { ProductionAspectRatio, ProductionStorageBucket } from "@/lib/production/types";
 import {
-  isEntertainmentPaletteId,
-  isVisualIntensityId,
+  normalizeEntertainmentPaletteId,
+  normalizeVisualIntensityId,
   resolveProjectVisualProfileConfig,
   type CompositingEffectFlags,
   type EntertainmentPaletteId,
@@ -36,27 +42,8 @@ const assembleRequestSchema = z
     framingMode: z.enum(["pad", "crop_fill"]).optional(),
     includeNativeClipAudio: z.boolean().optional(),
     nativeAudioVolume: z.number().min(0).max(2).optional(),
-    visualIntensity: z
-      .enum([
-        "soft_informative",
-        "cinematic_informative",
-        "dramatic_informative",
-        "soft_storybook",
-        "classic_storybook",
-        "expressive_storybook",
-      ])
-      .optional(),
-    entertainmentPalette: z
-      .enum([
-        "warm_daylight",
-        "soft_sunset",
-        "indoor_warm",
-        "night_fantasy",
-        "gentle_emotional",
-        "comedic_bright",
-      ])
-      .nullable()
-      .optional(),
+    visualIntensity: visualIntensityInputSchema.optional(),
+    entertainmentPalette: entertainmentPaletteInputSchema.nullable().optional(),
     visualEffectFlags: visualEffectFlagsPatchSchema.optional(),
     motionMode: z
       .enum(["auto_smart", "animate_on_twos_12_in_24", "smooth_24fps"])
@@ -107,6 +94,7 @@ async function loadAssemblyContextForRun(
   audioPaths: AssemblyAudioPathPayload[];
   visualProfile: ResolvedVisualProfileConfig | null;
   motionConfig: Partial<AnimeMotionConfig> | null;
+  informationalSelection: InformationalContentSelection | null;
 }> {
   const supabase = await createSupabaseServerClient();
   if (!supabase) {
@@ -114,6 +102,7 @@ async function loadAssemblyContextForRun(
       audioPaths: [],
       visualProfile: null,
       motionConfig: overrides.motionMode ? { mode: overrides.motionMode } : null,
+      informationalSelection: null,
     };
   }
 
@@ -130,6 +119,7 @@ async function loadAssemblyContextForRun(
       audioPaths: [],
       visualProfile: null,
       motionConfig: overrides.motionMode ? { mode: overrides.motionMode } : null,
+      informationalSelection: null,
     };
   }
 
@@ -165,12 +155,25 @@ async function loadAssemblyContextForRun(
   let motionConfig: Partial<AnimeMotionConfig> | null = overrides.motionMode
     ? { mode: overrides.motionMode }
     : null;
+  let informationalSelection: InformationalContentSelection | null = null;
 
   if (projRow) {
     const pPkg =
       projRow.packaging && typeof projRow.packaging === "object"
         ? (projRow.packaging as Record<string, unknown>)
         : {};
+    const projContentType =
+      projRow.content_type === "informational" ? "informational" : "entertainment";
+    const projGenres = Array.isArray(projRow.genres) ? projRow.genres.map(String) : [];
+    informationalSelection = resolveInformationalSelectionFromRecord({
+      contentType: projContentType,
+      packaging: pPkg,
+      informationalCategory:
+        typeof pPkg.informationalCategory === "string" ? pPkg.informationalCategory : null,
+      presentationStyle:
+        typeof pPkg.presentationStyle === "string" ? pPkg.presentationStyle : null,
+      genres: projGenres,
+    });
     const aspectRatio: ProductionAspectRatio =
       runRow?.aspect_ratio === "9:16" || projRow.aspect_ratio === "9:16"
         ? "9:16"
@@ -182,15 +185,17 @@ async function loadAssemblyContextForRun(
       ...(overrides.visualEffectFlags ?? {}),
     };
     visualProfile = resolveProjectVisualProfileConfig({
-      contentType:
-        projRow.content_type === "informational" ? "informational" : "entertainment",
-      genres: Array.isArray(projRow.genres) ? projRow.genres.map(String) : [],
+      contentType: projContentType,
+      genres: projGenres,
       informationalCategory:
-        typeof pPkg.informationalCategory === "string"
+        informationalSelection?.primaryCategory ??
+        (typeof pPkg.informationalCategory === "string"
           ? pPkg.informationalCategory
-          : null,
+          : null),
       presentationStyle:
-        typeof pPkg.presentationStyle === "string" ? pPkg.presentationStyle : null,
+        informationalSelection?.primaryPresentationStyle ??
+        (typeof pPkg.presentationStyle === "string" ? pPkg.presentationStyle : null),
+      informationalSelection,
       ideaPrompt: typeof projRow.idea_prompt === "string" ? projRow.idea_prompt : "",
       overrideProfile:
         pPkg.visualProfile === "informational_anime" ||
@@ -198,18 +203,11 @@ async function loadAssemblyContextForRun(
           ? (pPkg.visualProfile as VisualProfileId)
           : null,
       overrideIntensity:
-        overrides.visualIntensity ??
-        (typeof pPkg.visualIntensity === "string" &&
-        isVisualIntensityId(pPkg.visualIntensity)
-          ? pPkg.visualIntensity
-          : null),
+        overrides.visualIntensity ?? normalizeVisualIntensityId(pPkg.visualIntensity),
       overridePalette:
         overrides.entertainmentPalette !== undefined
           ? overrides.entertainmentPalette
-          : typeof pPkg.entertainmentPalette === "string" &&
-              isEntertainmentPaletteId(pPkg.entertainmentPalette)
-            ? pPkg.entertainmentPalette
-            : null,
+          : normalizeEntertainmentPaletteId(pPkg.entertainmentPalette),
       overrideFlags: Object.keys(mergedFlags).length > 0 ? mergedFlags : null,
       aspectRatio,
     });
@@ -220,7 +218,7 @@ async function loadAssemblyContextForRun(
   }
 
   if (error || !Array.isArray(rows)) {
-    return { audioPaths: [], visualProfile, motionConfig };
+    return { audioPaths: [], visualProfile, motionConfig, informationalSelection };
   }
 
   const tracks: AssemblyAudioPathPayload[] = [];
@@ -279,7 +277,7 @@ async function loadAssemblyContextForRun(
     });
   }
 
-  return { audioPaths: tracks, visualProfile, motionConfig };
+  return { audioPaths: tracks, visualProfile, motionConfig, informationalSelection };
 }
 
 /**
@@ -351,7 +349,7 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const { audioPaths, visualProfile, motionConfig } =
+    const { audioPaths, visualProfile, motionConfig, informationalSelection } =
       await loadAssemblyContextForRun(auth.ownerId, parsed.data.runId, {
         visualIntensity: parsed.data.visualIntensity,
         entertainmentPalette: parsed.data.entertainmentPalette,
@@ -369,6 +367,7 @@ export async function POST(request: NextRequest) {
         nativeAudioVolume: parsed.data.nativeAudioVolume,
         visualProfile,
         motionConfig,
+        informationalSelection,
       }
     );
 

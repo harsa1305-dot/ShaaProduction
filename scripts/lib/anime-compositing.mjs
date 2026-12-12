@@ -4,8 +4,8 @@
  * Zero external dependencies (Node built-ins only). Mirrors `src/lib/worker/compositing-engine.ts`,
  * `src/lib/worker/paper-textures.ts`, and `src/lib/production/anime-motion.ts` 1:1 so the
  * standalone local manual FFmpeg worker (`scripts/ffmpeg-worker.mjs`) executes the exact same
- * Profile A (Informational), Profile B (Entertainment Storybook), Animate-on-Twos 12-in-24
- * motion cadence, filter capability probing/fallback, and mandatory `ffprobe` verification.
+ * Profile A (Informational), Profile B (Entertainment Cinematic Painterly Anime), Animate-on-Twos 12-in-24
+ * motion cadence, legacy preset normalization, filter capability probing/fallback, and mandatory `ffprobe` verification.
  */
 
 import { execFile } from "node:child_process";
@@ -13,6 +13,73 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
+
+export const LEGACY_ENTERTAINMENT_INTENSITY_MAP = Object.freeze({
+  soft_storybook: "soft_painterly",
+  classic_storybook: "cinematic_painterly",
+  expressive_storybook: "expressive_painterly",
+});
+
+export const LEGACY_ENTERTAINMENT_PALETTE_MAP = Object.freeze({
+  gentle_emotional: "emotional_evening",
+});
+
+export const ENTERTAINMENT_INTENSITY_IDS = Object.freeze([
+  "soft_painterly",
+  "cinematic_painterly",
+  "expressive_painterly",
+]);
+
+export const INFORMATIONAL_INTENSITY_IDS = Object.freeze([
+  "soft_informative",
+  "cinematic_informative",
+  "dramatic_informative",
+]);
+
+export const ENTERTAINMENT_PALETTE_IDS = Object.freeze([
+  "warm_daylight",
+  "soft_sunset",
+  "indoor_warm",
+  "cool_daylight",
+  "rainy_atmosphere",
+  "emotional_evening",
+  "night_fantasy",
+  "comedic_bright",
+]);
+
+export function normalizeVisualIntensityId(val) {
+  if (typeof val !== "string" || !val) return null;
+  if (INFORMATIONAL_INTENSITY_IDS.includes(val) || ENTERTAINMENT_INTENSITY_IDS.includes(val)) {
+    return val;
+  }
+  return LEGACY_ENTERTAINMENT_INTENSITY_MAP[val] ?? null;
+}
+
+export function normalizeEntertainmentPaletteId(val) {
+  if (typeof val !== "string" || !val) return null;
+  if (ENTERTAINMENT_PALETTE_IDS.includes(val)) return val;
+  return LEGACY_ENTERTAINMENT_PALETTE_MAP[val] ?? null;
+}
+
+/**
+ * Normalizes any persisted or queued `visualProfile` payload (including legacy `*_storybook`
+ * intensities & `gentle_emotional` palette) identically to TypeScript `visual-profiles.ts`.
+ */
+export function normalizeVisualProfileConfig(visualProfile) {
+  if (!visualProfile || typeof visualProfile !== "object") return null;
+  const normalizedIntensity =
+    normalizeVisualIntensityId(visualProfile.intensity) ?? visualProfile.intensity;
+  const normalizedPalette =
+    visualProfile.entertainmentPalette !== undefined && visualProfile.entertainmentPalette !== null
+      ? (normalizeEntertainmentPaletteId(visualProfile.entertainmentPalette) ??
+          visualProfile.entertainmentPalette)
+      : (visualProfile.entertainmentPalette ?? null);
+  return {
+    ...visualProfile,
+    intensity: normalizedIntensity,
+    entertainmentPalette: normalizedPalette,
+  };
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -412,6 +479,12 @@ export function buildModularCompositingFilterGraph({
       availableFilters.has("curves")
     ) {
       chain.push("curves=master='0/0 0.22/0.20 0.78/0.80 1/0.97'");
+    } else if (
+      flags.colorGrading &&
+      visualProfile.profile === "entertainment_anime" &&
+      availableFilters.has("curves")
+    ) {
+      chain.push("curves=master='0/0.012 0.22/0.215 0.78/0.805 1/0.985'");
     }
     if (chain.length > 0) {
       const out = lbl("grade");
@@ -505,7 +578,7 @@ export function buildModularCompositingFilterGraph({
       const sLbl = lbl("osrc");
       const dLbl = lbl("osoft");
       const oLbl = lbl("oout");
-      const eqSuf = availableFilters.has("eq") ? ",eq=brightness=0.015:saturation=1.05" : "";
+      const eqSuf = availableFilters.has("eq") ? ",eq=brightness=0.01:saturation=1.03" : "";
       filterParts.push(`${cur}split=2${bLbl}${sLbl}`);
       filterParts.push(`${sLbl}${blur}${eqSuf}${dLbl}`);
       filterParts.push(

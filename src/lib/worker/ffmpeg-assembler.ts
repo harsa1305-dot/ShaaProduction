@@ -9,7 +9,11 @@ import {
   buildEpisodeMotionPlan,
   type AnimeMotionConfig,
 } from "@/lib/production/anime-motion";
-import type { ResolvedVisualProfileConfig } from "@/lib/production/visual-profiles";
+import {
+  normalizeEntertainmentPaletteId,
+  normalizeVisualIntensityId,
+  type ResolvedVisualProfileConfig,
+} from "@/lib/production/visual-profiles";
 import {
   buildFfmpegAudioNormalizeFilter,
   DEFAULT_ANIME_AUDIO_POSTPROCESS,
@@ -1289,17 +1293,32 @@ export class LocalFfmpegAssembler implements MediaAssembler {
       }
     }
 
-    // Phase 2: Probe actual installed FFmpeg filter compatibility + prepare Profile B paper textures
-    const availableFilters = request.visualProfile?.flags.enabled
+    // Normalize any legacy intensity/palette in queued visualProfile payloads identically to standalone ESM worker
+    const normalizedVisualProfile: ResolvedVisualProfileConfig | null = request.visualProfile
+      ? {
+          ...request.visualProfile,
+          intensity:
+            normalizeVisualIntensityId(request.visualProfile.intensity) ??
+            request.visualProfile.intensity,
+          entertainmentPalette:
+            request.visualProfile.entertainmentPalette !== null
+              ? (normalizeEntertainmentPaletteId(request.visualProfile.entertainmentPalette) ??
+                  request.visualProfile.entertainmentPalette)
+              : null,
+        }
+      : null;
+
+    // Phase 2: Probe actual installed FFmpeg filter compatibility + prepare optional paper textures when opted in
+    const availableFilters = normalizedVisualProfile?.flags.enabled
       ? await probeFfmpegAvailableFilters(this.binaryPath)
       : DEFAULT_ASSUMED_FFMPEG_FILTERS;
 
     let paperTextureInputPath: string | null = null;
     let paperTextureInputIsConcatLoop = false;
     if (
-      request.visualProfile?.flags.enabled &&
-      request.visualProfile.flags.paperTexture &&
-      request.visualProfile.params.paperTextureOpacity > 0
+      normalizedVisualProfile?.flags.enabled &&
+      normalizedVisualProfile.flags.paperTexture &&
+      normalizedVisualProfile.params.paperTextureOpacity > 0
     ) {
       const texDir = ensurePathInsideDir(request.workDir, "paper-textures");
       const texPaths = await ensurePaperTextureAssetsInDir(texDir, {
@@ -1307,7 +1326,7 @@ export class LocalFfmpegAssembler implements MediaAssembler {
         height: 270,
       });
       if (
-        request.visualProfile.params.paperTextureCadence === "held_6fps" &&
+        normalizedVisualProfile.params.paperTextureCadence === "held_6fps" &&
         texPaths.length >= 2
       ) {
         const loopListPath = ensurePathInsideDir(request.workDir, "paper-texture-loop.txt");
@@ -1322,7 +1341,7 @@ export class LocalFfmpegAssembler implements MediaAssembler {
         paperTextureInputPath = loopListPath;
         paperTextureInputIsConcatLoop = true;
       } else {
-        const chosenIdx = request.visualProfile.params.paperTextureVariantIndex ?? 0;
+        const chosenIdx = normalizedVisualProfile.params.paperTextureVariantIndex ?? 0;
         paperTextureInputPath = texPaths[chosenIdx] ?? texPaths[0] ?? null;
         paperTextureInputIsConcatLoop = false;
       }
@@ -1353,7 +1372,7 @@ export class LocalFfmpegAssembler implements MediaAssembler {
       targetLufs: request.targetLufs,
       fontFile: request.fontFile !== undefined ? request.fontFile : this.fontFile,
       branding: request.branding,
-      visualProfile: request.visualProfile ?? null,
+      visualProfile: normalizedVisualProfile,
       applyGlobalAnimateOnTwos: allClipsUseTwos,
       availableFilters,
       paperTextureInputPath,
@@ -1427,13 +1446,13 @@ export class LocalFfmpegAssembler implements MediaAssembler {
       Math.round(((renderDurationMs / 1000) / Math.max(1, totalDurationSeconds)) * 60 * 100) / 100;
 
     const compositingReport: AssemblyCompositingReport = {
-      profile: request.visualProfile?.flags.enabled
-        ? request.visualProfile.profile
+      profile: normalizedVisualProfile?.flags.enabled
+        ? normalizedVisualProfile.profile
         : "passthrough",
-      intensity: request.visualProfile?.flags.enabled
-        ? request.visualProfile.intensity
+      intensity: normalizedVisualProfile?.flags.enabled
+        ? normalizedVisualProfile.intensity
         : "none",
-      entertainmentPalette: request.visualProfile?.entertainmentPalette ?? null,
+      entertainmentPalette: normalizedVisualProfile?.entertainmentPalette ?? null,
       appliedEffects: built.appliedEffects,
       skippedEffects: built.skippedEffects,
       fallbackDisclosures: built.fallbackDisclosures,

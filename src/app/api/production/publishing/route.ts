@@ -81,6 +81,7 @@ export async function POST(request: NextRequest) {
       episodeNumber: snapshot.project.episodeNumber,
       storySummary: snapshot.project.storySummary,
       genres: snapshot.project.genres,
+      informationalSelection: snapshot.project.informationalSelection ?? null,
       presenterSlug: snapshot.project.presenterSlug,
       language: snapshot.project.dialogueLanguage,
       clips: snapshot.clips,

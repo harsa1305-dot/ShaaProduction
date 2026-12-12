@@ -15,8 +15,8 @@ import {
 } from "@/lib/production/clip-planner";
 import type { CreativeSceneInput } from "@/lib/production/types";
 import {
-  isEntertainmentPaletteId,
-  isVisualIntensityId,
+  normalizeEntertainmentPaletteId,
+  normalizeVisualIntensityId,
   resolveProjectVisualProfileConfig,
   type CompositingEffectFlags,
   type EntertainmentPaletteId,
@@ -39,10 +39,12 @@ import { loadMascotVoiceBibleSummary } from "@/lib/voice/voice-repository";
 import {
   normalizePresenterSlugs,
   resolveEffectiveCastSelection,
+  resolveInformationalSelectionFromRecord,
   type CharacterBibleRecord,
   type CreateProjectInput,
   type CreativeReviewSnapshot,
   type EnvironmentRecord,
+  type InformationalContentSelection,
   type InformationalPresentationStyle,
   type InformationalResearchRecord,
   type ProductionWorkflowMode,
@@ -221,19 +223,34 @@ function mapProjectRow(
         ? ["tiktok"]
         : ["youtube_shorts"]
       : undefined;
+  const contentType: "entertainment" | "informational" =
+    r.content_type === "informational" ? "informational" : "entertainment";
+  const genresList = Array.isArray(r.genres) ? r.genres.map(String) : [];
+  const informationalSelection: InformationalContentSelection | null =
+    resolveInformationalSelectionFromRecord({
+      contentType,
+      packaging: pkg,
+      informationalCategory:
+        typeof pkg.informationalCategory === "string" ? pkg.informationalCategory : null,
+      presentationStyle:
+        typeof pkg.presentationStyle === "string" ? pkg.presentationStyle : null,
+      genres: genresList,
+    });
   const informationalCategory =
-    typeof pkg.informationalCategory === "string" && pkg.informationalCategory.trim()
+    informationalSelection?.primaryCategory ??
+    (typeof pkg.informationalCategory === "string" && pkg.informationalCategory.trim()
       ? pkg.informationalCategory.trim()
-      : null;
+      : null);
   const presentationStyle: InformationalPresentationStyle | null =
-    pkg.presentationStyle === "documentary" ||
+    informationalSelection?.primaryPresentationStyle ??
+    (pkg.presentationStyle === "documentary" ||
     pkg.presentationStyle === "explainer" ||
     pkg.presentationStyle === "storytelling" ||
     pkg.presentationStyle === "investigative" ||
     pkg.presentationStyle === "timeline" ||
     pkg.presentationStyle === "case_study"
       ? pkg.presentationStyle
-      : null;
+      : null);
   const narratorSlug: MascotSlug | null =
     pkg.narratorSlug === null
       ? null
@@ -244,15 +261,14 @@ function mapProjectRow(
       ? pkg.visualProfile
       : undefined;
   const visualIntensity: VisualIntensityId | undefined =
-    typeof pkg.visualIntensity === "string" && isVisualIntensityId(pkg.visualIntensity)
-      ? pkg.visualIntensity
+    typeof pkg.visualIntensity === "string"
+      ? (normalizeVisualIntensityId(pkg.visualIntensity) ?? undefined)
       : undefined;
   const entertainmentPalette: EntertainmentPaletteId | null | undefined =
     pkg.entertainmentPalette === null
       ? null
-      : typeof pkg.entertainmentPalette === "string" &&
-          isEntertainmentPaletteId(pkg.entertainmentPalette)
-        ? pkg.entertainmentPalette
+      : typeof pkg.entertainmentPalette === "string"
+        ? (normalizeEntertainmentPaletteId(pkg.entertainmentPalette) ?? undefined)
         : undefined;
   const visualEffectFlags =
     pkg.visualEffectFlags && typeof pkg.visualEffectFlags === "object" && !Array.isArray(pkg.visualEffectFlags)
@@ -281,13 +297,14 @@ function mapProjectRow(
     episodeTitle: ep?.title ?? null,
     title: String(r.title ?? ""),
     ideaPrompt: String(r.idea_prompt ?? ""),
-    contentType: r.content_type === "informational" ? "informational" : "entertainment",
-    genres: Array.isArray(r.genres) ? r.genres.map(String) : [],
+    contentType,
+    genres: genresList,
     platform,
     workflowMode,
     shortFormPlatforms,
     informationalCategory,
     presentationStyle,
+    informationalSelection,
     presenterSlug: rawPresenter,
     presenterSlugs,
     narratorSlug,
@@ -508,11 +525,33 @@ export class SupabaseCreativeStore implements CreativeStore {
             ? ["tiktok"]
             : ["youtube_shorts"]
         : undefined;
+    const resolvedInformationalSelection: InformationalContentSelection | null =
+      input.contentType === "informational"
+        ? input.informationalSelection ??
+          resolveInformationalSelectionFromRecord({
+            contentType: "informational",
+            informationalCategory: input.informationalCategory ?? null,
+            presentationStyle: input.presentationStyle ?? null,
+            genres: input.genres,
+          })
+        : null;
+    const effectiveGenres =
+      resolvedInformationalSelection
+        ? [
+            resolvedInformationalSelection.primaryCategory,
+            ...resolvedInformationalSelection.supportingCategories,
+          ]
+        : input.genres;
+    const effectiveInformationalCategory =
+      resolvedInformationalSelection?.primaryCategory ?? input.informationalCategory ?? null;
+    const effectivePresentationStyle =
+      resolvedInformationalSelection?.primaryPresentationStyle ?? input.presentationStyle ?? null;
     const resolvedVisual = resolveProjectVisualProfileConfig({
       contentType: input.contentType,
-      genres: input.genres,
-      informationalCategory: input.informationalCategory ?? null,
-      presentationStyle: input.presentationStyle ?? null,
+      genres: effectiveGenres,
+      informationalCategory: effectiveInformationalCategory,
+      presentationStyle: effectivePresentationStyle,
+      informationalSelection: resolvedInformationalSelection,
       ideaPrompt: input.ideaPrompt,
       overrideProfile: input.visualProfile ?? null,
       overrideIntensity: input.visualIntensity ?? null,
@@ -544,8 +583,13 @@ export class SupabaseCreativeStore implements CreativeStore {
       lockedCharacterSlugs: initialLockedSlugs,
       workflowMode: resolvedWorkflowMode,
       ...(resolvedShortPlatforms ? { shortFormPlatforms: resolvedShortPlatforms } : {}),
-      ...(input.informationalCategory ? { informationalCategory: input.informationalCategory } : {}),
-      ...(input.presentationStyle ? { presentationStyle: input.presentationStyle } : {}),
+      ...(effectiveInformationalCategory
+        ? { informationalCategory: effectiveInformationalCategory }
+        : {}),
+      ...(effectivePresentationStyle ? { presentationStyle: effectivePresentationStyle } : {}),
+      ...(resolvedInformationalSelection
+        ? { informationalSelection: resolvedInformationalSelection }
+        : {}),
       visualProfile: resolvedVisual.profile,
       visualIntensity: resolvedVisual.intensity,
       entertainmentPalette: resolvedVisual.entertainmentPalette,
@@ -563,7 +607,7 @@ export class SupabaseCreativeStore implements CreativeStore {
       title: input.title.trim(),
       idea_prompt: input.ideaPrompt.trim(),
       content_type: input.contentType,
-      genres: input.genres,
+      genres: effectiveGenres,
       platform: input.platform,
       presenter_slug: presenterSlug,
       dialogue_language: input.dialogueLanguage,
@@ -1089,6 +1133,9 @@ export class SupabaseCreativeStore implements CreativeStore {
             ...(project.presentationStyle
               ? { presentationStyle: project.presentationStyle }
               : {}),
+            ...(project.informationalSelection
+              ? { informationalSelection: project.informationalSelection }
+              : {}),
             ...(project.visualProfile ? { visualProfile: project.visualProfile } : {}),
             ...(project.visualIntensity
               ? { visualIntensity: project.visualIntensity }
@@ -1514,7 +1561,20 @@ export class SupabaseCreativeStore implements CreativeStore {
         | undefined) ??
       "neoz";
 
-    const nextPackaging = {
+    const existingContentType: "entertainment" | "informational" =
+      existing.content_type === "informational" ? "informational" : "entertainment";
+    const nextInformationalSelection: InformationalContentSelection | null =
+      existingContentType === "informational" && input.informationalSelection
+        ? input.informationalSelection
+        : null;
+    const nextGenres = nextInformationalSelection
+      ? [
+          nextInformationalSelection.primaryCategory,
+          ...nextInformationalSelection.supportingCategories,
+        ]
+      : undefined;
+
+    const nextPackaging: Record<string, unknown> = {
       ...pkg,
       generationResolution: nextGen,
       presenterMode: presenterSlugs.length === 0 ? "none" : "mascot",
@@ -1522,7 +1582,31 @@ export class SupabaseCreativeStore implements CreativeStore {
       presenterSlugs,
       mainCastSlugs,
       lockedCharacterSlugs: [...new Set(retainedLocks)],
+      ...(nextInformationalSelection
+        ? {
+            informationalSelection: nextInformationalSelection,
+            informationalCategory: nextInformationalSelection.primaryCategory,
+            presentationStyle: nextInformationalSelection.primaryPresentationStyle,
+          }
+        : {}),
     };
+
+    // Recompute visual profile recommendation cleanly when owner updates informational category/style
+    if (nextInformationalSelection) {
+      const recomputedVisual = resolveProjectVisualProfileConfig({
+        contentType: "informational",
+        genres: nextGenres,
+        informationalCategory: nextInformationalSelection.primaryCategory,
+        presentationStyle: nextInformationalSelection.primaryPresentationStyle,
+        informationalSelection: nextInformationalSelection,
+        ideaPrompt: typeof existing.idea_prompt === "string" ? existing.idea_prompt : "",
+        aspectRatio: existing.aspect_ratio === "9:16" ? "9:16" : "16:9",
+      });
+      nextPackaging.visualProfile = recomputedVisual.profile;
+      nextPackaging.visualIntensity = recomputedVisual.intensity;
+      nextPackaging.entertainmentPalette = recomputedVisual.entertainmentPalette;
+      nextPackaging.visualEffectFlags = recomputedVisual.flags;
+    }
 
     let { data: updated, error: updErr } = await admin
       .from("projects")
@@ -1531,6 +1615,7 @@ export class SupabaseCreativeStore implements CreativeStore {
         target_resolution: nextExport,
         generation_resolution: nextGen,
         main_cast_slugs: mainCastSlugs,
+        ...(nextGenres ? { genres: nextGenres } : {}),
         packaging: nextPackaging,
       })
       .eq("user_id", ownerId)
@@ -1548,6 +1633,7 @@ export class SupabaseCreativeStore implements CreativeStore {
         .update({
           presenter_slug: presenterSlug ?? legacyFallbackPresenter,
           target_resolution: nextExport,
+          ...(nextGenres ? { genres: nextGenres } : {}),
           packaging: nextPackaging,
         })
         .eq("user_id", ownerId)

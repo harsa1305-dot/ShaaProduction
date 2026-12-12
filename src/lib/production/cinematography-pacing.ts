@@ -1,5 +1,14 @@
 import type { MascotSlug } from "@/lib/mascots/official-mascots";
-import type { StructuredStoryOutput } from "@/lib/creative/types";
+import {
+  INFORMATIONAL_CATEGORY_METADATA,
+  PRESENTATION_STYLE_METADATA,
+  type InformationalCategory,
+  type InformationalContentSelection,
+} from "@/lib/creative/informational-selection";
+import type {
+  InformationalPresentationStyle,
+  StructuredStoryOutput,
+} from "@/lib/creative/types";
 
 export type ContentType = "entertainment" | "informational";
 export type CreativeAspectRatio = "16:9" | "9:16";
@@ -45,26 +54,64 @@ export interface InformationalFactCheckSummary {
   verifiedSourceCount: number;
   verifiedFactsCount: number;
   distinguishesFactsFromNarration: boolean;
+  primaryResearchFocus?: InformationalCategory | null;
+  supportingContextCategories?: InformationalCategory[];
+  primaryPresentationStyle?: InformationalPresentationStyle | null;
+  supportingPresentationStyle?: InformationalPresentationStyle | null;
   warnings: string[];
   researchLimitationNote: string;
 }
 
 /**
  * Computes purposeful anime cinematography direction tied to narrative beat,
- * cast size, and 9:16 vs 16:9 framing — avoiding random motion or distracting effects.
+ * cast size, optional informational presentation style, and 9:16 vs 16:9 framing —
+ * avoiding random motion or distracting effects.
  */
 export function selectPurposefulCinematographyShot(params: {
   beatRole: "hook" | "setup" | "development" | "tension" | "climax" | "resolution" | "cliffhanger";
   characterCount: number;
   aspectRatio: CreativeAspectRatio;
+  presentationStyle?: InformationalPresentationStyle | null;
+  supportingPresentationStyle?: InformationalPresentationStyle | null;
 }): CinematographyDirectionPlan {
   const isVertical = params.aspectRatio === "9:16";
   const verticalRule = isVertical
     ? "Center-weighted 9:16 vertical composition keeping character eyes in upper-middle third and lower 20% clear for subtitles."
     : "Rule-of-thirds 16:9 cinematic TV anime composition with clean breathing space and bottom safe zone.";
 
-  const cleanVisualDirective =
-    "Clean TV anime presentation: natural character acting, no popup overlays, no decorative stickers, no chaotic cuts.";
+  const primaryStyleMeta = params.presentationStyle
+    ? PRESENTATION_STYLE_METADATA[params.presentationStyle]
+    : null;
+  const supportingStyleMeta = params.supportingPresentationStyle
+    ? PRESENTATION_STYLE_METADATA[params.supportingPresentationStyle]
+    : null;
+  const styleDirectiveSuffix = primaryStyleMeta
+    ? ` Presentation framing (${primaryStyleMeta.label.en}${
+        supportingStyleMeta ? ` + ${supportingStyleMeta.label.en} nuance` : ""
+      }): ${primaryStyleMeta.cinematographyCues.cameraDirective}`
+    : "";
+
+  const cleanVisualDirective = `Clean TV anime presentation: natural character acting, no popup overlays, no decorative stickers, no chaotic cuts.${styleDirectiveSuffix}`;
+
+  if (params.beatRole === "hook" && primaryStyleMeta) {
+    return {
+      shotType:
+        primaryStyleMeta.cinematographyCues.openingShot === "wide"
+          ? "wide"
+          : primaryStyleMeta.cinematographyCues.openingShot === "close_up"
+            ? "close_up"
+            : params.characterCount > 1
+              ? "medium"
+              : "push_in",
+      cameraMovement:
+        primaryStyleMeta.id === "timeline" || primaryStyleMeta.id === "documentary"
+          ? "gentle_pan"
+          : "slow_push_in",
+      framingRule: verticalRule,
+      narrativePurpose: `Establish ${primaryStyleMeta.label.en} opening hook and core topic framing cleanly.`,
+      cleanVisualDirective,
+    };
+  }
 
   switch (params.beatRole) {
     case "hook":
@@ -135,6 +182,7 @@ export function buildDurationPacingProfile(params: {
   platform: ProjectPlatform;
   aspectRatio: CreativeAspectRatio;
   targetDurationSeconds: number;
+  informationalSelection?: InformationalContentSelection | null;
 }): DurationPacingProfile {
   const dur = Math.max(12, Math.min(900, Math.round(params.targetDurationSeconds)));
   const isLongYouTube = params.platform === "youtube" && params.aspectRatio === "16:9" && dur >= 90;
@@ -161,6 +209,19 @@ export function buildDurationPacingProfile(params: {
     pacingNotes = "10-minute informational/long-form chapter pacing: structured factual chapters with clear presenter signposting and smooth visual rhythm.";
   }
 
+  if (params.contentType === "informational" && params.informationalSelection) {
+    const primaryMeta =
+      PRESENTATION_STYLE_METADATA[params.informationalSelection.primaryPresentationStyle];
+    const supportingMeta = params.informationalSelection.supportingPresentationStyle
+      ? PRESENTATION_STYLE_METADATA[params.informationalSelection.supportingPresentationStyle]
+      : null;
+    pacingNotes = `${pacingNotes} Primary narrative style (${primaryMeta.label.en}): ${primaryMeta.cinematographyCues.pacingRhythm}${
+      supportingMeta
+        ? ` Supporting nuance (${supportingMeta.label.en}): ${supportingMeta.narrativeStructure.en}`
+        : ""
+    }`;
+  }
+
   const recommendedSceneCount = Math.max(2, Math.round(dur / preferredClipSeconds));
 
   return {
@@ -183,6 +244,7 @@ export function buildDurationPacingProfile(params: {
  */
 export function buildInformationalFactCheckSummary(params: {
   contentType: ContentType;
+  informationalSelection?: InformationalContentSelection | null;
   sources: Array<{
     title: string;
     sourceUrl: string;
@@ -197,6 +259,10 @@ export function buildInformationalFactCheckSummary(params: {
       verifiedSourceCount: 0,
       verifiedFactsCount: 0,
       distinguishesFactsFromNarration: true,
+      primaryResearchFocus: null,
+      supportingContextCategories: [],
+      primaryPresentationStyle: null,
+      supportingPresentationStyle: null,
       warnings: [],
       researchLimitationNote: "Entertainment fictional anime workflow; external fact citations not required.",
     };
@@ -210,14 +276,23 @@ export function buildInformationalFactCheckSummary(params: {
     0
   );
 
+  const selection = params.informationalSelection ?? null;
+  const focusNote = selection
+    ? ` Fokus riset utama: ${selection.primaryCategory} (${INFORMATIONAL_CATEGORY_METADATA[selection.primaryCategory].researchFocus.id})${
+        selection.supportingCategories.length > 0
+          ? ` | Konteks pendukung: ${selection.supportingCategories.join(", ")}`
+          : ""
+      }.`
+    : "";
+
   const warnings: string[] = [];
   if (validSources.length === 0) {
     warnings.push(
-      "Konten informasional belum memiliki sumber riset terverifikasi. Tambahkan minimal 1 sumber rujukan valid sebelum produksi final agar tidak ada fakta yang tidak terverifikasi."
+      `Konten informasional belum memiliki sumber riset terverifikasi. Tambahkan minimal 1 sumber rujukan valid sebelum produksi final agar tidak ada fakta yang tidak terverifikasi.${focusNote}`
     );
   } else if (verifiedFactsCount === 0) {
     warnings.push(
-      "Sumber riset sudah terdaftar tetapi belum memiliki poin keyFacts eksplisit untuk memisahkan fakta terverifikasi dari narasi kreatif."
+      `Sumber riset sudah terdaftar tetapi belum memiliki poin keyFacts eksplisit untuk memisahkan fakta terverifikasi dari narasi kreatif.${focusNote}`
     );
   }
 
@@ -227,11 +302,15 @@ export function buildInformationalFactCheckSummary(params: {
     verifiedSourceCount: validSources.length,
     verifiedFactsCount,
     distinguishesFactsFromNarration: true,
+    primaryResearchFocus: selection?.primaryCategory ?? null,
+    supportingContextCategories: selection?.supportingCategories ?? [],
+    primaryPresentationStyle: selection?.primaryPresentationStyle ?? null,
+    supportingPresentationStyle: selection?.supportingPresentationStyle ?? null,
     warnings,
     researchLimitationNote:
       validSources.length > 0
-        ? `Menggunakan ${validSources.length} sumber riset terisolasi proyek (${verifiedFactsCount} poin fakta). Fakta disajikan terpisah dari narasi kreatif; tidak ada sumber atau kutipan yang dikarang.`
-        : "Belum ada sumber riset eksternal tersimpan — draft hanya menandai bagian yang wajib diverifikasi fakta oleh owner.",
+        ? `Menggunakan ${validSources.length} sumber riset terisolasi proyek (${verifiedFactsCount} poin fakta). Fakta disajikan terpisah dari narasi kreatif; tidak ada sumber atau kutipan yang dikarang.${focusNote}`
+        : `Belum ada sumber riset eksternal tersimpan — draft hanya menandai bagian yang wajib diverifikasi fakta oleh owner.${focusNote}`,
   };
 }
 

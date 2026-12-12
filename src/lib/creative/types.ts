@@ -2,11 +2,13 @@ import { z } from "zod";
 import type { MascotSlug } from "@/lib/mascots/official-mascots";
 import type { AnimeMotionMode } from "@/lib/production/anime-motion";
 import type { DualCurrencyProductionEstimate } from "@/lib/production/types";
-import type {
-  CompositingEffectFlags,
-  EntertainmentPaletteId,
-  VisualIntensityId,
-  VisualProfileId,
+import {
+  normalizeEntertainmentPaletteId,
+  normalizeVisualIntensityId,
+  type CompositingEffectFlags,
+  type EntertainmentPaletteId,
+  type VisualIntensityId,
+  type VisualProfileId,
 } from "@/lib/production/visual-profiles";
 import type { VideoGenerationResolution } from "@/lib/providers/cost-calculator";
 import type { MediaProviderStatus, VideoProviderId } from "@/lib/video/types";
@@ -22,21 +24,152 @@ import {
   type ProductionWorkflowMode,
   type ShortFormTargetPlatform,
 } from "./constants";
+import {
+  buildAutoInformationalSelection,
+  getInformationalCategoryLabel,
+  getPresentationStyleLabel,
+  hasOwnerOverriddenRecommendation,
+  INFORMATIONAL_CATEGORY_METADATA,
+  isInformationalCategory,
+  isInformationalPresentationStyle,
+  MAX_SUPPORTING_INFORMATIONAL_CATEGORIES,
+  MAX_SUPPORTING_PRESENTATION_STYLES,
+  normalizeInformationalCategory,
+  PRESENTATION_STYLE_METADATA,
+  recommendInformationalSelection,
+  resolveInformationalSelectionFromRecord,
+  validateInformationalSelection,
+  type InformationalCategory,
+  type InformationalContentSelection,
+  type InformationalRecommendation,
+  type InformationalSelectionMode,
+} from "./informational-selection";
 
 export {
   AVAILABLE_GENRES,
   ENTERTAINMENT_GENRES,
   INFORMATIONAL_CATEGORIES,
+  INFORMATIONAL_CATEGORY_METADATA,
   INFORMATIONAL_PRESENTATION_STYLES,
+  MAX_SUPPORTING_INFORMATIONAL_CATEGORIES,
+  MAX_SUPPORTING_PRESENTATION_STYLES,
+  PRESENTATION_STYLE_METADATA,
   RECOMMENDED_DEFAULT_DURATIONS,
+  buildAutoInformationalSelection,
+  getInformationalCategoryLabel,
+  getPresentationStyleLabel,
+  hasOwnerOverriddenRecommendation,
+  isInformationalCategory,
+  isInformationalPresentationStyle,
+  normalizeInformationalCategory,
   normalizePresenterSlugs,
+  recommendInformationalSelection,
   resolveEffectiveCastSelection,
+  resolveInformationalSelectionFromRecord,
+  validateInformationalSelection,
 };
 export type {
+  InformationalCategory,
+  InformationalContentSelection,
   InformationalPresentationStyle,
+  InformationalRecommendation,
+  InformationalSelectionMode,
   ProductionWorkflowMode,
   ShortFormTargetPlatform,
 };
+
+export const informationalCategoryEnumSchema = z.enum([
+  "History",
+  "Science",
+  "Technology",
+  "Biography",
+  "Geography & Nature",
+  "Economics & Society",
+  "Psychology",
+  "Education",
+]);
+
+export const informationalPresentationStyleEnumSchema = z.enum([
+  "documentary",
+  "explainer",
+  "storytelling",
+  "investigative",
+  "timeline",
+  "case_study",
+]);
+
+export const informationalRecommendationSchema = z
+  .object({
+    primaryCategory: informationalCategoryEnumSchema,
+    supportingCategories: z
+      .array(informationalCategoryEnumSchema)
+      .max(MAX_SUPPORTING_INFORMATIONAL_CATEGORIES)
+      .default([]),
+    primaryPresentationStyle: informationalPresentationStyleEnumSchema,
+    supportingPresentationStyle: informationalPresentationStyleEnumSchema
+      .nullable()
+      .optional()
+      .default(null),
+    rationale: z
+      .object({
+        id: z.string().trim().min(4).max(1200),
+        en: z.string().trim().min(4).max(1200),
+      })
+      .strict(),
+    confidence: z.enum(["high", "medium"]).default("medium"),
+    matchedSignals: z.array(z.string().trim().min(1).max(80)).max(10).default([]),
+    engine: z.literal("deterministic_topic_analyzer").default("deterministic_topic_analyzer"),
+  })
+  .strict();
+
+export const informationalContentSelectionSchema = z
+  .object({
+    selectionMode: z.enum(["auto", "manual"]),
+    primaryCategory: z.string().trim(),
+    supportingCategories: z.array(z.string().trim()).default([]),
+    primaryPresentationStyle: z.string().trim(),
+    supportingPresentationStyle: z.string().trim().nullable().optional().default(null),
+    aiRecommendation: informationalRecommendationSchema.nullable().optional().default(null),
+    ownerOverridden: z.boolean().optional().default(false),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    const check = validateInformationalSelection(val);
+    if (!check.valid) {
+      for (const issue of check.issues) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [issue.field],
+          message: issue.message,
+        });
+      }
+    }
+  })
+  .transform((val): InformationalContentSelection => ({
+    selectionMode: val.selectionMode,
+    primaryCategory: val.primaryCategory as InformationalCategory,
+    supportingCategories: val.supportingCategories as InformationalCategory[],
+    primaryPresentationStyle: val.primaryPresentationStyle as InformationalPresentationStyle,
+    supportingPresentationStyle:
+      val.supportingPresentationStyle && val.supportingPresentationStyle.length > 0
+        ? (val.supportingPresentationStyle as InformationalPresentationStyle)
+        : null,
+    aiRecommendation: val.aiRecommendation ?? null,
+    ownerOverridden:
+      Boolean(val.ownerOverridden) ||
+      hasOwnerOverriddenRecommendation(
+        {
+          primaryCategory: val.primaryCategory as InformationalCategory,
+          supportingCategories: val.supportingCategories as InformationalCategory[],
+          primaryPresentationStyle: val.primaryPresentationStyle as InformationalPresentationStyle,
+          supportingPresentationStyle:
+            val.supportingPresentationStyle && val.supportingPresentationStyle.length > 0
+              ? (val.supportingPresentationStyle as InformationalPresentationStyle)
+              : null,
+        },
+        val.aiRecommendation
+      ),
+  }));
 
 export const informationalSourceInputSchema = z
   .object({
@@ -79,6 +212,39 @@ export const informationalResearchRecordSchema = z
 export type InformationalResearchRecord = z.infer<
   typeof informationalResearchRecordSchema
 >;
+
+export const visualIntensityInputSchema = z
+  .enum([
+    "soft_informative",
+    "cinematic_informative",
+    "dramatic_informative",
+    "soft_painterly",
+    "cinematic_painterly",
+    "expressive_painterly",
+    "soft_storybook",
+    "classic_storybook",
+    "expressive_storybook",
+  ])
+  .transform(
+    (value): VisualIntensityId => normalizeVisualIntensityId(value) ?? "cinematic_painterly"
+  );
+
+export const entertainmentPaletteInputSchema = z
+  .enum([
+    "warm_daylight",
+    "soft_sunset",
+    "indoor_warm",
+    "cool_daylight",
+    "rainy_atmosphere",
+    "emotional_evening",
+    "night_fantasy",
+    "comedic_bright",
+    "gentle_emotional",
+  ])
+  .transform(
+    (value): EntertainmentPaletteId =>
+      normalizeEntertainmentPaletteId(value) ?? "warm_daylight"
+  );
 
 export const visualEffectFlagsPatchSchema = z
   .object({
@@ -135,9 +301,9 @@ export const createProjectInputSchema = z
       .min(1)
       .max(2)
       .optional(),
-    /** Optional dedicated informational category (History, Science, Technology, etc.). */
+    /** Optional dedicated informational category (legacy primary scalar, synced with `informationalSelection`). */
     informationalCategory: z.string().trim().min(2).max(80).nullable().optional(),
-    /** Optional informational presentation style (Documentary, Explainer, Investigative, etc.). */
+    /** Optional informational presentation style (legacy primary scalar, synced with `informationalSelection`). */
     presentationStyle: z
       .enum([
         "documentary",
@@ -149,6 +315,8 @@ export const createProjectInputSchema = z
       ])
       .nullable()
       .optional(),
+    /** Full Informational Content Selection (Auto AI / Manual, 1 primary + <=2 supporting categories, 1 primary + <=1 supporting style). */
+    informationalSelection: informationalContentSelectionSchema.nullable().optional(),
     existingSeriesId: z.string().uuid().nullable().optional(),
     seriesTitle: z.string().trim().min(2).max(140).optional(),
     targetEpisodes: z.number().int().min(1).max(100).default(1),
@@ -197,27 +365,8 @@ export const createProjectInputSchema = z
     endingType: z.enum(["complete", "open"]).default("complete"),
     /** Optional category-aware visual profile & intensity overrides (Phase 1). */
     visualProfile: z.enum(["informational_anime", "entertainment_anime"]).optional(),
-    visualIntensity: z
-      .enum([
-        "soft_informative",
-        "cinematic_informative",
-        "dramatic_informative",
-        "soft_storybook",
-        "classic_storybook",
-        "expressive_storybook",
-      ])
-      .optional(),
-    entertainmentPalette: z
-      .enum([
-        "warm_daylight",
-        "soft_sunset",
-        "indoor_warm",
-        "night_fantasy",
-        "gentle_emotional",
-        "comedic_bright",
-      ])
-      .nullable()
-      .optional(),
+    visualIntensity: visualIntensityInputSchema.optional(),
+    entertainmentPalette: entertainmentPaletteInputSchema.nullable().optional(),
     visualEffectFlags: visualEffectFlagsPatchSchema.optional(),
     /** Optional Anime Motion Engine cadence mode (Phase 3). */
     motionMode: z
@@ -259,6 +408,28 @@ export const createProjectInputSchema = z
         code: z.ZodIssueCode.custom,
         path: ["mainCastSlugs"],
         message: "Saat tanpa presenter, wajib memilih minimal 1 karakter di Main Cast.",
+      });
+    }
+    if (val.contentType === "informational" && val.informationalSelection) {
+      const check = validateInformationalSelection(val.informationalSelection);
+      if (!check.valid) {
+        for (const issue of check.issues) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["informationalSelection", issue.field],
+            message: issue.message,
+          });
+        }
+      }
+    } else if (
+      val.contentType === "informational" &&
+      val.informationalCategory &&
+      !isInformationalCategory(val.informationalCategory)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["informationalCategory"],
+        message: `Kategori informasi '${val.informationalCategory}' tidak termasuk 8 kategori resmi.`,
       });
     }
   });
@@ -462,6 +633,8 @@ export const updateProjectCastSchema = z
       .max(12, "Maksimal 12 karakter Main Cast"),
     generationResolution: z.enum(["768P", "2K"]).optional(),
     targetResolution: z.enum(["720p", "1080p"]).optional(),
+    /** Optional owner override of Informational Content Selection directly from Creative Review ($0.00). */
+    informationalSelection: informationalContentSelectionSchema.nullable().optional(),
   })
   .strict();
 
@@ -545,6 +718,8 @@ export interface ProjectSummaryRecord {
   /** Informational category & presentation style (when `contentType === "informational"`). */
   informationalCategory?: string | null;
   presentationStyle?: InformationalPresentationStyle | null;
+  /** Full Informational Content Selection (primary + supporting categories/styles + AI Auto rationale). */
+  informationalSelection?: InformationalContentSelection | null;
   /** Optional primary visual presenter mascot (`null` = tanpa presenter). */
   presenterSlug: MascotSlug | null;
   /** Full multi-presenter selection (0..3 official mascots: solo, 2-mascot combo, or all 3). */

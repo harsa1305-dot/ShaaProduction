@@ -22,7 +22,24 @@ import {
   UserCheck,
   XCircle,
 } from "lucide-react";
-import { resolveEffectiveCastSelection } from "@/lib/creative/constants";
+import {
+  INFORMATIONAL_CATEGORIES,
+  INFORMATIONAL_PRESENTATION_STYLES,
+  resolveEffectiveCastSelection,
+  type InformationalPresentationStyle,
+} from "@/lib/creative/constants";
+import {
+  getInformationalCategoryLabel,
+  getPresentationStyleLabel,
+  hasOwnerOverriddenRecommendation,
+  MAX_SUPPORTING_INFORMATIONAL_CATEGORIES,
+  recommendInformationalSelection,
+  resolveInformationalSelectionFromRecord,
+  validateInformationalSelection,
+  type InformationalCategory,
+  type InformationalContentSelection,
+  type InformationalSelectionMode,
+} from "@/lib/creative/informational-selection";
 import type { CreativeReviewSnapshot } from "@/lib/creative/types";
 import type { UiLanguage } from "@/lib/i18n/types";
 import { OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
@@ -115,6 +132,42 @@ export function CreativeReviewClient({
   );
   const [savingCast, setSavingCast] = useState(false);
 
+  // Informational Content Selection editor (for Informational projects — owner can override AI recommendations anytime!)
+  const initialInfoSel = useMemo<InformationalContentSelection | null>(
+    () =>
+      project && project.contentType === "informational"
+        ? project.informationalSelection ??
+          resolveInformationalSelectionFromRecord({
+            contentType: "informational",
+            informationalCategory: project.informationalCategory ?? null,
+            presentationStyle: project.presentationStyle ?? null,
+            genres: project.genres,
+          })
+        : null,
+    [project]
+  );
+  const [editInfoMode, setEditInfoMode] = useState<InformationalSelectionMode>(
+    initialInfoSel?.selectionMode ?? "manual"
+  );
+  const [editInfoPrimaryCat, setEditInfoPrimaryCat] = useState<InformationalCategory>(
+    initialInfoSel?.primaryCategory ?? "Education"
+  );
+  const [editInfoSupportingCats, setEditInfoSupportingCats] = useState<
+    InformationalCategory[]
+  >(initialInfoSel?.supportingCategories ?? []);
+  const [editInfoPrimaryStyle, setEditInfoPrimaryStyle] =
+    useState<InformationalPresentationStyle>(
+      initialInfoSel?.primaryPresentationStyle ?? "explainer"
+    );
+  const [editInfoSupportingStyle, setEditInfoSupportingStyle] =
+    useState<InformationalPresentationStyle | null>(
+      initialInfoSel?.supportingPresentationStyle ?? null
+    );
+  const [editInfoAiRec, setEditInfoAiRec] = useState(
+    initialInfoSel?.aiRecommendation ?? null
+  );
+  const [savingInfoSelection, setSavingInfoSelection] = useState(false);
+
   // Per-Scene Character Assignment Editor state
   const [sceneSlugsDraft, setSceneSlugsDraft] = useState<Record<string, string[]>>(() => {
     const map: Record<string, string[]> = {};
@@ -187,6 +240,108 @@ export function CreativeReviewClient({
       });
     } finally {
       setSavingCast(false);
+    }
+  };
+
+  const handleSaveInformationalSelection = async () => {
+    if (!project || project.contentType !== "informational") return;
+    const aiRec =
+      editInfoMode === "auto"
+        ? editInfoAiRec ??
+          recommendInformationalSelection({
+            title: project.title,
+            ideaPrompt: project.ideaPrompt,
+            language: lang,
+          })
+        : null;
+    const candidate: InformationalContentSelection = {
+      selectionMode: editInfoMode,
+      primaryCategory: editInfoPrimaryCat,
+      supportingCategories: editInfoSupportingCats,
+      primaryPresentationStyle: editInfoPrimaryStyle,
+      supportingPresentationStyle: editInfoSupportingStyle,
+      aiRecommendation: aiRec,
+      ownerOverridden:
+        editInfoMode === "auto"
+          ? hasOwnerOverriddenRecommendation(
+              {
+                primaryCategory: editInfoPrimaryCat,
+                supportingCategories: editInfoSupportingCats,
+                primaryPresentationStyle: editInfoPrimaryStyle,
+                supportingPresentationStyle: editInfoSupportingStyle,
+              },
+              aiRec
+            )
+          : false,
+    };
+    const check = validateInformationalSelection(candidate);
+    if (!check.valid) {
+      setBanner({ tone: "err", text: check.issues.map((i) => i.message).join(" ") });
+      return;
+    }
+
+    setSavingInfoSelection(true);
+    setBanner(null);
+    try {
+      const res = await fetch("/api/creative/cast", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          projectId: project.id,
+          presenterSlug: editPresenter,
+          presenterSlugs: editPresenters,
+          mainCastSlugs: editMainCast,
+          generationResolution: editGenRes,
+          targetResolution: editExportRes,
+          informationalSelection: candidate,
+        }),
+      });
+      const data = (await res.json()) as { saved?: boolean; error?: string };
+      if (!res.ok || !data.saved) {
+        setBanner({
+          tone: "err",
+          text: data.error ?? "Failed to save informational category & presentation style.",
+        });
+        return;
+      }
+      setBanner({
+        tone: "ok",
+        text: isId
+          ? `Kategori Informasional (${candidate.primaryCategory}${
+              candidate.supportingCategories.length > 0
+                ? ` + ${candidate.supportingCategories.join(", ")}`
+                : ""
+            }) & Gaya (${getPresentationStyleLabel(
+              candidate.primaryPresentationStyle,
+              lang
+            )}${
+              candidate.supportingPresentationStyle
+                ? ` + ${getPresentationStyleLabel(candidate.supportingPresentationStyle, lang)}`
+                : ""
+            }) tersimpan ($0.00).`
+          : `Informational Category (${candidate.primaryCategory}${
+              candidate.supportingCategories.length > 0
+                ? ` + ${candidate.supportingCategories.join(", ")}`
+                : ""
+            }) & Style (${getPresentationStyleLabel(
+              candidate.primaryPresentationStyle,
+              lang
+            )}${
+              candidate.supportingPresentationStyle
+                ? ` + ${getPresentationStyleLabel(candidate.supportingPresentationStyle, lang)}`
+                : ""
+            }) saved ($0.00).`,
+      });
+      startTransition(() => {
+        router.refresh();
+      });
+    } catch (err) {
+      setBanner({
+        tone: "err",
+        text: err instanceof Error ? err.message : "Network error.",
+      });
+    } finally {
+      setSavingInfoSelection(false);
     }
   };
 
@@ -691,6 +846,209 @@ export function CreativeReviewClient({
                 )}
               </div>
             </div>
+
+            {/* Informational Category & Presentation Style Override Panel (Informational projects only) */}
+            {project.contentType === "informational" && (
+              <div className="rounded-xl bg-[#090A0F] border border-[#F59E0B]/30 p-4 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="font-bold text-white flex items-center gap-1.5">
+                      <BookOpen className="h-3.5 w-3.5 text-[#FBBF24]" />
+                      {isId
+                        ? "Kategori & Gaya Penyajian Informasional (Dapat Diubah Sebelum Produksi)"
+                        : "Informational Category & Presentation Style (Owner Editable Before Production)"}
+                    </span>
+                    <p className="text-[11px] text-gray-400 mt-0.5">
+                      {editInfoMode === "auto"
+                        ? hasOwnerOverriddenRecommendation(
+                            {
+                              primaryCategory: editInfoPrimaryCat,
+                              supportingCategories: editInfoSupportingCats,
+                              primaryPresentationStyle: editInfoPrimaryStyle,
+                              supportingPresentationStyle: editInfoSupportingStyle,
+                            },
+                            editInfoAiRec
+                          )
+                          ? isId
+                            ? "Mode: Auto AI (Disesuaikan Owner)"
+                            : "Mode: Auto AI (Owner Overridden)"
+                          : isId
+                            ? "Mode: Auto — Direkomendasikan AI"
+                            : "Mode: Auto — AI Recommended"
+                        : isId
+                          ? "Mode: Pemilihan Manual Owner"
+                          : "Mode: Owner Manual Selection"}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const fresh = recommendInformationalSelection({
+                          title: project.title,
+                          ideaPrompt: project.ideaPrompt,
+                          language: lang,
+                        });
+                        setEditInfoMode("auto");
+                        setEditInfoAiRec(fresh);
+                        setEditInfoPrimaryCat(fresh.primaryCategory);
+                        setEditInfoSupportingCats([...fresh.supportingCategories]);
+                        setEditInfoPrimaryStyle(fresh.primaryPresentationStyle);
+                        setEditInfoSupportingStyle(fresh.supportingPresentationStyle);
+                      }}
+                      className="rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 px-2.5 py-1.5 text-[11px] font-semibold text-[#FBBF24] cursor-pointer"
+                    >
+                      {isId ? "Analisis Ulang AI ($0.00)" : "Re-run AI Recommend ($0.00)"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingInfoSelection}
+                      onClick={() => void handleSaveInformationalSelection()}
+                      className="rounded-lg bg-[#E11D48] hover:bg-[#F43F5E] disabled:opacity-50 px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer"
+                    >
+                      {savingInfoSelection
+                        ? "..."
+                        : isId
+                          ? "Simpan Kategori & Gaya ($0.00)"
+                          : "Save Category & Style ($0.00)"}
+                    </button>
+                  </div>
+                </div>
+
+                {editInfoAiRec && (
+                  <p className="text-[11px] text-gray-300 rounded-lg bg-[#14161D] border border-white/8 px-3 py-2">
+                    <strong className="text-[#FBBF24]">
+                      {isId ? "Alasan Rekomendasi AI:" : "AI Rationale:"}
+                    </strong>{" "}
+                    {editInfoAiRec.rationale[lang]}
+                  </p>
+                )}
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div className="space-y-1">
+                    <span className="text-[10px] uppercase tracking-wider text-gray-400 font-semibold block">
+                      {isId ? "Kategori Utama (Wajib)" : "Primary Category (Required)"}
+                    </span>
+                    <select
+                      value={editInfoPrimaryCat}
+                      onChange={(e) => {
+                        const next = e.target.value as InformationalCategory;
+                        setEditInfoPrimaryCat(next);
+                        setEditInfoSupportingCats((prev) => prev.filter((c) => c !== next));
+                      }}
+                      className="w-full rounded-lg bg-[#14161D] border border-white/12 px-2.5 py-1.5 text-white"
+                    >
+                      {INFORMATIONAL_CATEGORIES.map((cat) => (
+                        <option key={cat} value={cat}>
+                          {getInformationalCategoryLabel(cat, lang)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <span className="text-[10px] uppercase tracking-wider text-gray-400 font-semibold block">
+                      {isId ? "Gaya Penyajian Utama (Wajib)" : "Primary Style (Required)"}
+                    </span>
+                    <select
+                      value={editInfoPrimaryStyle}
+                      onChange={(e) => {
+                        const next = e.target.value as InformationalPresentationStyle;
+                        setEditInfoPrimaryStyle(next);
+                        setEditInfoSupportingStyle((prev) => (prev === next ? null : prev));
+                      }}
+                      className="w-full rounded-lg bg-[#14161D] border border-white/12 px-2.5 py-1.5 text-white"
+                    >
+                      {INFORMATIONAL_PRESENTATION_STYLES.map((st) => (
+                        <option key={st.id} value={st.id}>
+                          {st.label[lang]}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <span className="text-[10px] uppercase tracking-wider text-gray-400 font-semibold block">
+                      {isId ? "Gaya Pendukung (Maks 1)" : "Supporting Style (Max 1)"}
+                    </span>
+                    <select
+                      value={editInfoSupportingStyle ?? ""}
+                      onChange={(e) =>
+                        setEditInfoSupportingStyle(
+                          e.target.value
+                            ? (e.target.value as InformationalPresentationStyle)
+                            : null
+                        )
+                      }
+                      className="w-full rounded-lg bg-[#14161D] border border-white/12 px-2.5 py-1.5 text-white"
+                    >
+                      <option value="">{isId ? "Tidak ada" : "None"}</option>
+                      {INFORMATIONAL_PRESENTATION_STYLES.filter(
+                        (st) => st.id !== editInfoPrimaryStyle
+                      ).map((st) => (
+                        <option key={st.id} value={st.id}>
+                          {st.label[lang]}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-gray-400 font-semibold">
+                    <span>
+                      {isId
+                        ? "Kategori Pendukung (Opsional · Maksimal 2)"
+                        : "Supporting Categories (Optional · Max 2)"}
+                    </span>
+                    <span className="font-mono text-[#FBBF24]">
+                      {editInfoSupportingCats.length}/{MAX_SUPPORTING_INFORMATIONAL_CATEGORIES}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {INFORMATIONAL_CATEGORIES.map((cat) => {
+                      const isPrimary = cat === editInfoPrimaryCat;
+                      const isSupp = editInfoSupportingCats.includes(cat);
+                      const disabled =
+                        isPrimary ||
+                        (!isSupp &&
+                          editInfoSupportingCats.length >=
+                            MAX_SUPPORTING_INFORMATIONAL_CATEGORIES);
+                      return (
+                        <button
+                          key={cat}
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => {
+                            if (isSupp) {
+                              setEditInfoSupportingCats((prev) =>
+                                prev.filter((c) => c !== cat)
+                              );
+                            } else if (
+                              editInfoSupportingCats.length <
+                              MAX_SUPPORTING_INFORMATIONAL_CATEGORIES
+                            ) {
+                              setEditInfoSupportingCats((prev) => [...prev, cat]);
+                            }
+                          }}
+                          className={`px-2 py-0.5 rounded-md text-[11px] font-semibold border ${
+                            isPrimary
+                              ? "bg-[#F59E0B]/15 border-[#F59E0B]/35 text-[#FBBF24] opacity-70 cursor-not-allowed"
+                              : isSupp
+                                ? "bg-[#E11D48] border-[#E11D48] text-white cursor-pointer"
+                                : disabled
+                                  ? "bg-[#14161D] border-white/5 text-gray-600 cursor-not-allowed"
+                                  : "bg-[#14161D] border-white/12 text-gray-300 hover:text-white cursor-pointer"
+                          }`}
+                        >
+                          {cat}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* Main Cast, Optional Presenter & Decoupled Resolution Controls */}
             <div className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-3 text-xs">

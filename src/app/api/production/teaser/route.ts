@@ -1,11 +1,17 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
-import { visualEffectFlagsPatchSchema } from "@/lib/creative/types";
+import {
+  entertainmentPaletteInputSchema,
+  resolveInformationalSelectionFromRecord,
+  visualEffectFlagsPatchSchema,
+  visualIntensityInputSchema,
+  type InformationalContentSelection,
+} from "@/lib/creative/types";
 import { isAnimeMotionMode, type AnimeMotionConfig } from "@/lib/production/anime-motion";
 import { createServerProductionOrchestrator } from "@/lib/production/production-repository";
 import {
-  isEntertainmentPaletteId,
-  isVisualIntensityId,
+  normalizeEntertainmentPaletteId,
+  normalizeVisualIntensityId,
   resolveProjectVisualProfileConfig,
   type CompositingEffectFlags,
   type EntertainmentPaletteId,
@@ -28,27 +34,8 @@ const teaserRequestSchema = z
     runId: z.string().uuid(),
     clipOrders: z.array(z.number().int().min(1)).max(10).optional(),
     maxTeaserSeconds: z.number().int().min(6).max(35).optional(),
-    visualIntensity: z
-      .enum([
-        "soft_informative",
-        "cinematic_informative",
-        "dramatic_informative",
-        "soft_storybook",
-        "classic_storybook",
-        "expressive_storybook",
-      ])
-      .optional(),
-    entertainmentPalette: z
-      .enum([
-        "warm_daylight",
-        "soft_sunset",
-        "indoor_warm",
-        "night_fantasy",
-        "gentle_emotional",
-        "comedic_bright",
-      ])
-      .nullable()
-      .optional(),
+    visualIntensity: visualIntensityInputSchema.optional(),
+    entertainmentPalette: entertainmentPaletteInputSchema.nullable().optional(),
     visualEffectFlags: visualEffectFlagsPatchSchema.optional(),
     motionMode: z
       .enum(["auto_smart", "animate_on_twos_12_in_24", "smooth_24fps"])
@@ -68,12 +55,14 @@ async function loadTeaserVisualContext(
 ): Promise<{
   visualProfile: ResolvedVisualProfileConfig | null;
   motionConfig: Partial<AnimeMotionConfig> | null;
+  informationalSelection: InformationalContentSelection | null;
 }> {
   const supabase = await createSupabaseServerClient();
   if (!supabase) {
     return {
       visualProfile: null,
       motionConfig: overrides.motionMode ? { mode: overrides.motionMode } : null,
+      informationalSelection: null,
     };
   }
   const { data: runRow } = await supabase
@@ -87,6 +76,7 @@ async function loadTeaserVisualContext(
     return {
       visualProfile: null,
       motionConfig: overrides.motionMode ? { mode: overrides.motionMode } : null,
+      informationalSelection: null,
     };
   }
   const { data: projRow } = await supabase
@@ -99,12 +89,25 @@ async function loadTeaserVisualContext(
     return {
       visualProfile: null,
       motionConfig: overrides.motionMode ? { mode: overrides.motionMode } : null,
+      informationalSelection: null,
     };
   }
   const pPkg =
     projRow.packaging && typeof projRow.packaging === "object"
       ? (projRow.packaging as Record<string, unknown>)
       : {};
+  const projContentType =
+    projRow.content_type === "informational" ? "informational" : "entertainment";
+  const projGenres = Array.isArray(projRow.genres) ? projRow.genres.map(String) : [];
+  const informationalSelection = resolveInformationalSelectionFromRecord({
+    contentType: projContentType,
+    packaging: pPkg,
+    informationalCategory:
+      typeof pPkg.informationalCategory === "string" ? pPkg.informationalCategory : null,
+    presentationStyle:
+      typeof pPkg.presentationStyle === "string" ? pPkg.presentationStyle : null,
+    genres: projGenres,
+  });
   const mergedFlags: Partial<CompositingEffectFlags> = {
     ...(pPkg.visualEffectFlags && typeof pPkg.visualEffectFlags === "object"
       ? (pPkg.visualEffectFlags as Partial<CompositingEffectFlags>)
@@ -112,15 +115,17 @@ async function loadTeaserVisualContext(
     ...(overrides.visualEffectFlags ?? {}),
   };
   const visualProfile = resolveProjectVisualProfileConfig({
-    contentType:
-      projRow.content_type === "informational" ? "informational" : "entertainment",
-    genres: Array.isArray(projRow.genres) ? projRow.genres.map(String) : [],
+    contentType: projContentType,
+    genres: projGenres,
     informationalCategory:
-      typeof pPkg.informationalCategory === "string"
+      informationalSelection?.primaryCategory ??
+      (typeof pPkg.informationalCategory === "string"
         ? pPkg.informationalCategory
-        : null,
+        : null),
     presentationStyle:
-      typeof pPkg.presentationStyle === "string" ? pPkg.presentationStyle : null,
+      informationalSelection?.primaryPresentationStyle ??
+      (typeof pPkg.presentationStyle === "string" ? pPkg.presentationStyle : null),
+    informationalSelection,
     ideaPrompt: typeof projRow.idea_prompt === "string" ? projRow.idea_prompt : "",
     overrideProfile:
       pPkg.visualProfile === "informational_anime" ||
@@ -128,25 +133,18 @@ async function loadTeaserVisualContext(
         ? (pPkg.visualProfile as VisualProfileId)
         : null,
     overrideIntensity:
-      overrides.visualIntensity ??
-      (typeof pPkg.visualIntensity === "string" &&
-      isVisualIntensityId(pPkg.visualIntensity)
-        ? pPkg.visualIntensity
-        : null),
+      overrides.visualIntensity ?? normalizeVisualIntensityId(pPkg.visualIntensity),
     overridePalette:
       overrides.entertainmentPalette !== undefined
         ? overrides.entertainmentPalette
-        : typeof pPkg.entertainmentPalette === "string" &&
-            isEntertainmentPaletteId(pPkg.entertainmentPalette)
-          ? pPkg.entertainmentPalette
-          : null,
+        : normalizeEntertainmentPaletteId(pPkg.entertainmentPalette),
     overrideFlags: Object.keys(mergedFlags).length > 0 ? mergedFlags : null,
     aspectRatio: "9:16",
   });
   const motionMode =
     overrides.motionMode ??
     (isAnimeMotionMode(pPkg.motionMode) ? pPkg.motionMode : "auto_smart");
-  return { visualProfile, motionConfig: { mode: motionMode } };
+  return { visualProfile, motionConfig: { mode: motionMode }, informationalSelection };
 }
 
 /**
@@ -196,7 +194,7 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const { visualProfile, motionConfig } = await loadTeaserVisualContext(
+    const { visualProfile, motionConfig, informationalSelection } = await loadTeaserVisualContext(
       auth.ownerId,
       parsed.data.runId,
       {
@@ -215,6 +213,7 @@ export async function POST(request: NextRequest) {
         maxTeaserSeconds: parsed.data.maxTeaserSeconds,
         visualProfile,
         motionConfig,
+        informationalSelection,
       }
     );
     return NextResponse.json(

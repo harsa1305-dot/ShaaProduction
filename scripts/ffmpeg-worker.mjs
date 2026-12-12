@@ -44,6 +44,7 @@ import {
   classifyClipMotionCadence,
   DEFAULT_ASSUMED_FFMPEG_FILTERS,
   ensurePaperTextureAssetsInDir,
+  normalizeVisualProfileConfig,
   probeFfmpegAvailableFilters,
   verifyAssembledVideoOutputWithFfprobe,
 } from "./lib/anime-compositing.mjs";
@@ -2214,20 +2215,21 @@ export function createRealFfmpegAssembler(options = {}) {
         }
       }
 
-      const availableFilters = visualProfile?.flags?.enabled
+      const normalizedVisualProfile = normalizeVisualProfileConfig(visualProfile);
+      const availableFilters = normalizedVisualProfile?.flags?.enabled
         ? await probeFfmpegAvailableFilters(binaryPath)
         : DEFAULT_ASSUMED_FFMPEG_FILTERS;
 
       let paperTextureInputPath = null;
       let paperTextureInputIsConcatLoop = false;
       if (
-        visualProfile?.flags?.enabled &&
-        visualProfile?.flags?.paperTexture &&
-        Number(visualProfile?.params?.paperTextureOpacity) > 0
+        normalizedVisualProfile?.flags?.enabled &&
+        normalizedVisualProfile?.flags?.paperTexture &&
+        Number(normalizedVisualProfile?.params?.paperTextureOpacity) > 0
       ) {
         const texDir = ensureSafeChildPath(workDir, "paper-textures");
         const texPaths = await ensurePaperTextureAssetsInDir(texDir, { width: 480, height: 270 });
-        if (visualProfile.params.paperTextureCadence === "held_6fps" && texPaths.length >= 2) {
+        if (normalizedVisualProfile.params.paperTextureCadence === "held_6fps" && texPaths.length >= 2) {
           const loopListPath = ensureSafeChildPath(workDir, "paper-texture-loop.txt");
           const loopLines = [
             ...texPaths.flatMap((tp) => [
@@ -2240,7 +2242,7 @@ export function createRealFfmpegAssembler(options = {}) {
           paperTextureInputPath = loopListPath;
           paperTextureInputIsConcatLoop = true;
         } else {
-          const idx = Number(visualProfile.params.paperTextureVariantIndex) || 0;
+          const idx = Number(normalizedVisualProfile.params.paperTextureVariantIndex) || 0;
           paperTextureInputPath = texPaths[idx] ?? texPaths[0] ?? null;
           paperTextureInputIsConcatLoop = false;
         }
@@ -2275,7 +2277,7 @@ export function createRealFfmpegAssembler(options = {}) {
         endingWindowSeconds,
         cornerPosition,
         fontFile: fontFile !== undefined ? fontFile : defaultFontFile,
-        visualProfile,
+        visualProfile: normalizedVisualProfile,
         applyGlobalAnimateOnTwos: allClipsUseTwos,
         availableFilters,
         paperTextureInputPath,
@@ -2354,10 +2356,14 @@ export function createRealFfmpegAssembler(options = {}) {
         100;
 
       const compositingReport = {
-        profile: visualProfile?.flags?.enabled ? visualProfile.profile : "passthrough",
-        intensity: visualProfile?.flags?.enabled ? visualProfile.intensity : "none",
-        entertainmentPalette: visualProfile?.flags?.enabled
-          ? (visualProfile.entertainmentPalette ?? null)
+        profile: normalizedVisualProfile?.flags?.enabled
+          ? normalizedVisualProfile.profile
+          : "passthrough",
+        intensity: normalizedVisualProfile?.flags?.enabled
+          ? normalizedVisualProfile.intensity
+          : "none",
+        entertainmentPalette: normalizedVisualProfile?.flags?.enabled
+          ? (normalizedVisualProfile.entertainmentPalette ?? null)
           : null,
         appliedEffects: built.appliedEffects,
         skippedEffects: built.skippedEffects,

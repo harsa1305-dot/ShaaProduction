@@ -3,19 +3,17 @@ import path from "node:path";
 import zlib from "node:zlib";
 
 /**
- * SHAA Productions — Original Procedural Watercolor / Paper Texture Generator (Phase 2 B1).
+ * SHAA Productions — Original Reusable Procedural Watercolor / Paper Texture Assets.
  *
  * Zero copyrighted assets, zero external npm dependencies.
- * Generates 4 reusable deterministic cold-press watercolor paper PNG sheets using
- * pure-Node PNG encoding (`node:zlib`) with organic multi-octave fiber & tooth variation:
+ * Preserves 4 reusable deterministic cold-press watercolor paper PNG sheets using
+ * pure-Node PNG encoding (`node:zlib`) as OPTIONAL visual assets (DISABLED by default
+ * in the Cinematic Painterly Anime Entertainment profile unless explicitly opted in):
  *
- *   0: `paper-warm-grain-01.png`   — Fine warm cold-press grain (Soft Storybook default)
- *   1: `paper-coldpress-02.png`    — Medium cotton watercolor tooth (Classic Storybook default)
- *   2: `paper-cotton-wash-03.png`  — Organic soft wash fibers (Expressive Storybook default)
- *   3: `paper-parchment-04.png`    — Subtle warm archival paper fiber (4th held-frame variation)
- *
- * Values stay tightly centered around neutral-warm midtones (212–248) so Soft Light / Multiply
- * compositing at 15–25% opacity NEVER obscures faces, subtitles, or lineart and NEVER flickers.
+ *   0: `paper-warm-grain-01.png`   — Fine warm cold-press grain (optional variant 0)
+ *   1: `paper-coldpress-02.png`    — Medium cotton watercolor tooth (optional variant 1)
+ *   2: `paper-cotton-wash-03.png`  — Organic soft wash fibers (optional variant 2)
+ *   3: `paper-parchment-04.png`    — Subtle warm archival paper fiber (optional variant 3)
  */
 
 export const PAPER_TEXTURE_FILENAMES = [

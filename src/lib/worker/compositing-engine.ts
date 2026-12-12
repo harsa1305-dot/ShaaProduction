@@ -254,6 +254,14 @@ export function buildModularCompositingFilterGraph(
     ) {
       // Highlight-rolloff curve preventing highlight clipping on Informational anime
       colorChain.push("curves=master='0/0 0.22/0.20 0.78/0.80 1/0.97'");
+    } else if (
+      flags.colorGrading &&
+      visualProfile.profile === "entertainment_anime" &&
+      available.has("curves")
+    ) {
+      // Refined natural shadow-preserving & highlight-rolloff curve for Cinematic Painterly Anime
+      // (avoids pure-black crush & bloom clipping WITHOUT flat muddy lifted blacks)
+      colorChain.push("curves=master='0/0.012 0.22/0.215 0.78/0.805 1/0.985'");
     }
 
     if (colorChain.length > 0) {
@@ -391,7 +399,7 @@ export function buildModularCompositingFilterGraph(
   }
 
   // =========================================================================
-  // STAGE 8B: PROFILE B SOFT DIFFUSION / ORTON EFFECT (Blur + Soft Light 20–30%)
+  // STAGE 8B: PROFILE B SUBTLE DIFFUSION / ORTON EFFECT (8–18% controlled glow)
   // =========================================================================
   if (flags.softDiffusion && p.diffusionOpacity > 0) {
     const blurFilter = resolveBlurFilter(p.diffusionSigma, "soft_diffusion");
@@ -401,7 +409,7 @@ export function buildModularCompositingFilterGraph(
       const softLbl = nextLabel("osoft");
       const outLbl = nextLabel("oout");
 
-      const eqSuffix = available.has("eq") ? ",eq=brightness=0.015:saturation=1.05" : "";
+      const eqSuffix = available.has("eq") ? ",eq=brightness=0.01:saturation=1.03" : "";
       filterParts.push(`${currentLabel}split=2${baseLbl}${srcLbl}`);
       filterParts.push(`${srcLbl}${blurFilter}${eqSuffix}${softLbl}`);
       filterParts.push(
@@ -418,7 +426,7 @@ export function buildModularCompositingFilterGraph(
   }
 
   // =========================================================================
-  // STAGE 9: PROFILE B ORIGINAL PAPER / WATERCOLOR TEXTURE OVERLAY (15–25%)
+  // STAGE 9: OPTIONAL PAPER / WATERCOLOR TEXTURE OVERLAY (Disabled by default)
   // =========================================================================
   if (flags.paperTexture && p.paperTextureOpacity > 0) {
     if (

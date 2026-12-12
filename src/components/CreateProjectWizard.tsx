@@ -17,7 +17,6 @@ import {
   Trash2,
 } from "lucide-react";
 import {
-  AVAILABLE_GENRES,
   ENTERTAINMENT_GENRES,
   INFORMATIONAL_CATEGORIES,
   INFORMATIONAL_PRESENTATION_STYLES,
@@ -26,6 +25,19 @@ import {
   type ProductionWorkflowMode,
   type ShortFormTargetPlatform,
 } from "@/lib/creative/constants";
+import {
+  getInformationalCategoryLabel,
+  getPresentationStyleLabel,
+  hasOwnerOverriddenRecommendation,
+  INFORMATIONAL_CATEGORY_METADATA,
+  MAX_SUPPORTING_INFORMATIONAL_CATEGORIES,
+  PRESENTATION_STYLE_METADATA,
+  recommendInformationalSelection,
+  validateInformationalSelection,
+  type InformationalCategory,
+  type InformationalContentSelection,
+  type InformationalSelectionMode,
+} from "@/lib/creative/informational-selection";
 import type {
   ProjectSummaryRecord,
   SelectableCharacterCardData,
@@ -143,9 +155,19 @@ export function CreateProjectWizard({
     "tiktok",
     "youtube_shorts",
   ]);
-  const [informationalCategory, setInformationalCategory] = useState<string>("Science");
-  const [presentationStyle, setPresentationStyle] =
+  const [informationalSelectionMode, setInformationalSelectionMode] =
+    useState<InformationalSelectionMode>("auto");
+  const [informationalPrimaryCategory, setInformationalPrimaryCategory] =
+    useState<InformationalCategory>("Science");
+  const [informationalSupportingCategories, setInformationalSupportingCategories] = useState<
+    InformationalCategory[]
+  >([]);
+  const [informationalPrimaryStyle, setInformationalPrimaryStyle] =
     useState<InformationalPresentationStyle>("explainer");
+  const [informationalSupportingStyle, setInformationalSupportingStyle] =
+    useState<InformationalPresentationStyle | null>(null);
+  const [informationalAutoOverridden, setInformationalAutoOverridden] = useState(false);
+  const [showAutoOverrideEditor, setShowAutoOverrideEditor] = useState(false);
   const [title, setTitle] = useState("");
   const [ideaPrompt, setIdeaPrompt] = useState("");
   const [genres, setGenres] = useState<string[]>(["Action", "Fantasy"]);
@@ -195,13 +217,82 @@ export function CreateProjectWizard({
   const [uncertaintyNotes, setUncertaintyNotes] = useState("");
   const [sources, setSources] = useState<SourceDraft[]>([]);
 
+  const liveAiInformationalRecommendation = useMemo(
+    () =>
+      recommendInformationalSelection({
+        title,
+        ideaPrompt,
+        language: lang,
+      }),
+    [ideaPrompt, lang, title]
+  );
+
+  const effectiveInformationalSelection = useMemo<InformationalContentSelection | null>(() => {
+    if (contentType !== "informational") return null;
+    if (informationalSelectionMode === "auto" && !informationalAutoOverridden) {
+      return {
+        selectionMode: "auto",
+        primaryCategory: liveAiInformationalRecommendation.primaryCategory,
+        supportingCategories: [...liveAiInformationalRecommendation.supportingCategories],
+        primaryPresentationStyle: liveAiInformationalRecommendation.primaryPresentationStyle,
+        supportingPresentationStyle:
+          liveAiInformationalRecommendation.supportingPresentationStyle,
+        aiRecommendation: liveAiInformationalRecommendation,
+        ownerOverridden: false,
+      };
+    }
+    const aiRec =
+      informationalSelectionMode === "auto" ? liveAiInformationalRecommendation : null;
+    return {
+      selectionMode: informationalSelectionMode,
+      primaryCategory: informationalPrimaryCategory,
+      supportingCategories: informationalSupportingCategories,
+      primaryPresentationStyle: informationalPrimaryStyle,
+      supportingPresentationStyle: informationalSupportingStyle,
+      aiRecommendation: aiRec,
+      ownerOverridden:
+        informationalSelectionMode === "auto"
+          ? hasOwnerOverriddenRecommendation(
+              {
+                primaryCategory: informationalPrimaryCategory,
+                supportingCategories: informationalSupportingCategories,
+                primaryPresentationStyle: informationalPrimaryStyle,
+                supportingPresentationStyle: informationalSupportingStyle,
+              },
+              aiRec
+            )
+          : false,
+    };
+  }, [
+    contentType,
+    informationalAutoOverridden,
+    informationalPrimaryCategory,
+    informationalPrimaryStyle,
+    informationalSelectionMode,
+    informationalSupportingCategories,
+    informationalSupportingStyle,
+    liveAiInformationalRecommendation,
+  ]);
+
+  const effectiveSubmissionGenres = useMemo(
+    () =>
+      contentType === "informational" && effectiveInformationalSelection
+        ? [
+            effectiveInformationalSelection.primaryCategory,
+            ...effectiveInformationalSelection.supportingCategories,
+          ]
+        : genres,
+    [contentType, effectiveInformationalSelection, genres]
+  );
+
   const resolvedVisual = useMemo(
     () =>
       resolveProjectVisualProfileConfig({
         contentType,
-        genres,
-        informationalCategory: contentType === "informational" ? informationalCategory : null,
-        presentationStyle: contentType === "informational" ? presentationStyle : null,
+        genres: effectiveSubmissionGenres,
+        informationalCategory: effectiveInformationalSelection?.primaryCategory ?? null,
+        presentationStyle: effectiveInformationalSelection?.primaryPresentationStyle ?? null,
+        informationalSelection: effectiveInformationalSelection,
         ideaPrompt,
         overrideIntensity,
         overridePalette,
@@ -211,15 +302,110 @@ export function CreateProjectWizard({
     [
       aspectRatio,
       contentType,
-      genres,
+      effectiveInformationalSelection,
+      effectiveSubmissionGenres,
       ideaPrompt,
-      informationalCategory,
       overrideFlags,
       overrideIntensity,
       overridePalette,
-      presentationStyle,
     ]
   );
+
+  const applyAiRecommendationToManualState = () => {
+    setInformationalPrimaryCategory(liveAiInformationalRecommendation.primaryCategory);
+    setInformationalSupportingCategories([
+      ...liveAiInformationalRecommendation.supportingCategories,
+    ]);
+    setInformationalPrimaryStyle(liveAiInformationalRecommendation.primaryPresentationStyle);
+    setInformationalSupportingStyle(
+      liveAiInformationalRecommendation.supportingPresentationStyle
+    );
+  };
+
+  const handleSelectInformationalMode = (nextMode: InformationalSelectionMode) => {
+    setInformationalSelectionMode(nextMode);
+    if (nextMode === "auto") {
+      setInformationalAutoOverridden(false);
+      setShowAutoOverrideEditor(false);
+    } else {
+      if (!informationalAutoOverridden) {
+        applyAiRecommendationToManualState();
+      }
+      setInformationalAutoOverridden(false);
+      setShowAutoOverrideEditor(false);
+    }
+  };
+
+  const beginOverrideFromAuto = () => {
+    if (informationalSelectionMode === "auto" && !informationalAutoOverridden) {
+      applyAiRecommendationToManualState();
+      setInformationalAutoOverridden(true);
+    }
+    setShowAutoOverrideEditor(true);
+  };
+
+  const handleInformationalPrimaryCategoryChange = (nextCat: InformationalCategory) => {
+    if (informationalSelectionMode === "auto" && !informationalAutoOverridden) {
+      applyAiRecommendationToManualState();
+      setInformationalAutoOverridden(true);
+    }
+    setInformationalPrimaryCategory(nextCat);
+    setInformationalSupportingCategories((prev) => prev.filter((c) => c !== nextCat));
+  };
+
+  const toggleInformationalSupportingCategory = (cat: InformationalCategory) => {
+    const activePrimary =
+      informationalSelectionMode === "auto" && !informationalAutoOverridden
+        ? liveAiInformationalRecommendation.primaryCategory
+        : informationalPrimaryCategory;
+    if (cat === activePrimary) return;
+
+    const baseSupporting =
+      informationalSelectionMode === "auto" && !informationalAutoOverridden
+        ? [...liveAiInformationalRecommendation.supportingCategories]
+        : informationalSupportingCategories;
+
+    if (informationalSelectionMode === "auto" && !informationalAutoOverridden) {
+      setInformationalPrimaryCategory(liveAiInformationalRecommendation.primaryCategory);
+      setInformationalPrimaryStyle(liveAiInformationalRecommendation.primaryPresentationStyle);
+      setInformationalSupportingStyle(
+        liveAiInformationalRecommendation.supportingPresentationStyle
+      );
+      setInformationalAutoOverridden(true);
+    }
+
+    if (baseSupporting.includes(cat)) {
+      setInformationalSupportingCategories(baseSupporting.filter((c) => c !== cat));
+    } else if (baseSupporting.length < MAX_SUPPORTING_INFORMATIONAL_CATEGORIES) {
+      setInformationalSupportingCategories([...baseSupporting, cat]);
+    }
+  };
+
+  const handleInformationalPrimaryStyleChange = (
+    nextStyle: InformationalPresentationStyle
+  ) => {
+    if (informationalSelectionMode === "auto" && !informationalAutoOverridden) {
+      applyAiRecommendationToManualState();
+      setInformationalAutoOverridden(true);
+    }
+    setInformationalPrimaryStyle(nextStyle);
+    setInformationalSupportingStyle((prev) => (prev === nextStyle ? null : prev));
+  };
+
+  const handleInformationalSupportingStyleChange = (
+    nextStyle: InformationalPresentationStyle | null
+  ) => {
+    const activePrimary =
+      informationalSelectionMode === "auto" && !informationalAutoOverridden
+        ? liveAiInformationalRecommendation.primaryPresentationStyle
+        : informationalPrimaryStyle;
+    if (nextStyle && nextStyle === activePrimary) return;
+    if (informationalSelectionMode === "auto" && !informationalAutoOverridden) {
+      applyAiRecommendationToManualState();
+      setInformationalAutoOverridden(true);
+    }
+    setInformationalSupportingStyle(nextStyle);
+  };
 
   const handleContentTypeChange = (nextType: "entertainment" | "informational") => {
     setContentType(nextType);
@@ -227,7 +413,10 @@ export function CreateProjectWizard({
     setOverridePalette(null);
     setOverrideFlags({});
     if (nextType === "informational") {
-      setGenres([informationalCategory]);
+      setGenres([
+        liveAiInformationalRecommendation.primaryCategory,
+        ...liveAiInformationalRecommendation.supportingCategories,
+      ]);
     } else {
       setGenres(["Fantasy", "Adventure"]);
     }
@@ -450,9 +639,18 @@ export function CreateProjectWizard({
       );
       return;
     }
-    if (genres.length === 0) {
+    if (contentType === "entertainment" && genres.length === 0) {
       setErrorMsg(isId ? "Pilih minimal 1 genre." : "Select at least 1 genre.");
       return;
+    }
+    if (contentType === "informational") {
+      const infoValidation = validateInformationalSelection(
+        effectiveInformationalSelection ?? {}
+      );
+      if (!infoValidation.valid) {
+        setErrorMsg(infoValidation.issues.map((i) => i.message).join(" "));
+        return;
+      }
     }
 
     const cleanedSources =
@@ -505,14 +703,15 @@ export function CreateProjectWizard({
         title: title.trim(),
         ideaPrompt: ideaPrompt.trim(),
         contentType,
-        genres,
+        genres: effectiveSubmissionGenres,
         platform,
         workflowMode,
         ...(workflowMode === "post_short" ? { shortFormPlatforms } : {}),
-        ...(contentType === "informational"
+        ...(contentType === "informational" && effectiveInformationalSelection
           ? {
-              informationalCategory,
-              presentationStyle,
+              informationalCategory: effectiveInformationalSelection.primaryCategory,
+              presentationStyle: effectiveInformationalSelection.primaryPresentationStyle,
+              informationalSelection: effectiveInformationalSelection,
             }
           : {}),
         existingSeriesId:
@@ -672,11 +871,11 @@ export function CreateProjectWizard({
                     {
                       id: "entertainment",
                       title: isId
-                        ? "Entertainment Anime (Profile B · Storybook)"
-                        : "Entertainment Anime (Profile B · Storybook)",
+                        ? "Entertainment Anime (Profile B · Cinematic Painterly)"
+                        : "Entertainment Anime (Profile B · Cinematic Painterly)",
                       desc: isId
-                        ? "Serial fiksi atau cerita lepas: Fantasi, Komedi, Misteri, Petualangan, Slice of Life, Drama, Aksi, Supranatural."
-                        : "Standalone or episodic fiction: Fantasy, Comedy, Mystery, Adventure, Slice of Life, Drama, Action, Supernatural.",
+                        ? "Anime 2D sinematik berlatar painterly (karakter tajam & latar cat air kaya cahaya): Fantasi, Komedi, Misteri, Petualangan, Slice of Life, Drama, Aksi, Supranatural."
+                        : "Cinematic painterly 2D anime (clean characters & atmospheric watercolor-like backgrounds): Fantasy, Comedy, Mystery, Adventure, Slice of Life, Drama, Action, Supernatural.",
                     },
                     {
                       id: "informational",
@@ -710,55 +909,307 @@ export function CreateProjectWizard({
                 })}
               </div>
 
-              {contentType === "informational" && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs rounded-xl bg-[#090A0F] border border-white/10 p-3.5">
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor="informational-category"
-                      className="font-semibold text-gray-200 block"
-                    >
-                      {isId ? "Kategori Informasi *" : "Informational Category *"}
-                    </label>
-                    <select
-                      id="informational-category"
-                      value={informationalCategory}
-                      onChange={(e) => {
-                        setInformationalCategory(e.target.value);
-                        setGenres([e.target.value]);
-                      }}
-                      className="w-full rounded-lg bg-[#14161D] border border-white/12 px-3 py-2 text-white"
-                    >
-                      {INFORMATIONAL_CATEGORIES.map((cat) => (
-                        <option key={cat} value={cat}>
-                          {cat}
-                        </option>
-                      ))}
-                    </select>
+              {contentType === "informational" && effectiveInformationalSelection && (
+                <div className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-4 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="font-bold text-white">
+                        {isId
+                          ? "Pemilihan Kategori & Gaya Penyajian Informasional"
+                          : "Informational Category & Presentation Style Selection"}
+                      </p>
+                      <p className="text-[11px] text-gray-400">
+                        {isId
+                          ? "Kategori utama menentukan fokus riset; pendukung (maks 2) memperkaya konteks. Gaya utama menentukan struktur narasi; gaya pendukung (maks 1) memperkaya penyampaian."
+                          : "Primary category anchors research focus; supporting categories (max 2) enrich context. Primary style defines narrative structure; supporting style (max 1) enriches delivery."}
+                      </p>
+                    </div>
+                    <div className="inline-flex rounded-lg bg-[#14161D] border border-white/10 p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => handleSelectInformationalMode("auto")}
+                        className={`px-3 py-1.5 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                          informationalSelectionMode === "auto"
+                            ? "bg-[#E11D48] text-white"
+                            : "text-gray-300 hover:text-white"
+                        }`}
+                      >
+                        {isId ? "Auto — Direkomendasikan AI" : "Auto — AI Recommended"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSelectInformationalMode("manual")}
+                        className={`px-3 py-1.5 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                          informationalSelectionMode === "manual"
+                            ? "bg-[#F59E0B] text-black"
+                            : "text-gray-300 hover:text-white"
+                        }`}
+                      >
+                        {isId ? "Pilih Manual" : "Manual"}
+                      </button>
+                    </div>
                   </div>
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor="presentation-style"
-                      className="font-semibold text-gray-200 block"
-                    >
-                      {isId ? "Gaya Penyajian *" : "Presentation Style *"}
-                    </label>
-                    <select
-                      id="presentation-style"
-                      value={presentationStyle}
-                      onChange={(e) =>
-                        setPresentationStyle(
-                          e.target.value as InformationalPresentationStyle
-                        )
-                      }
-                      className="w-full rounded-lg bg-[#14161D] border border-white/12 px-3 py-2 text-white"
-                    >
-                      {INFORMATIONAL_PRESENTATION_STYLES.map((st) => (
-                        <option key={st.id} value={st.id}>
-                          {st.label[lang]}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+
+                  {/* AI Auto Recommendation Card */}
+                  {informationalSelectionMode === "auto" && (
+                    <div className="rounded-xl bg-[#14161D] border border-[#F59E0B]/35 p-3.5 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 font-bold text-[#FBBF24]">
+                          <Sparkles className="h-3.5 w-3.5" />
+                          {effectiveInformationalSelection.ownerOverridden
+                            ? isId
+                              ? "Rekomendasi AI (Disesuaikan Owner)"
+                              : "AI Recommendation (Owner Overridden)"
+                            : isId
+                              ? "Auto — Direkomendasikan AI ($0.00 Analisis Topik)"
+                              : "Auto — AI Recommended ($0.00 Topic Analysis)"}
+                        </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {effectiveInformationalSelection.ownerOverridden ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setInformationalAutoOverridden(false);
+                                setShowAutoOverrideEditor(false);
+                              }}
+                              className="px-2.5 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 text-[11px] font-semibold text-gray-200 cursor-pointer"
+                            >
+                              {isId ? "Reset ke Rekomendasi AI" : "Reset to AI Recommendation"}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={beginOverrideFromAuto}
+                              className="px-2.5 py-1 rounded-md bg-white/[0.08] hover:bg-[#E11D48] border border-white/15 text-[11px] font-semibold text-white transition-colors cursor-pointer"
+                            >
+                              {isId ? "Ubah Rekomendasi" : "Override Recommendation"}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]">
+                        <div className="rounded-lg bg-[#090A0F] border border-white/8 p-2.5 space-y-1">
+                          <span className="text-[10px] uppercase tracking-wider text-gray-400 font-semibold block">
+                            {isId ? "Kategori Aktif (Fokus Riset)" : "Active Categories (Research Focus)"}
+                          </span>
+                          <p className="text-white font-bold">
+                            {isId ? "Utama:" : "Primary:"}{" "}
+                            <span className="text-[#FBBF24]">
+                              {getInformationalCategoryLabel(
+                                effectiveInformationalSelection.primaryCategory,
+                                lang
+                              )}
+                            </span>
+                          </p>
+                          <p className="text-gray-300">
+                            {isId ? "Pendukung (maks 2):" : "Supporting (max 2):"}{" "}
+                            {effectiveInformationalSelection.supportingCategories.length > 0
+                              ? effectiveInformationalSelection.supportingCategories.join(", ")
+                              : isId
+                                ? "Tidak ada"
+                                : "None"}
+                          </p>
+                        </div>
+                        <div className="rounded-lg bg-[#090A0F] border border-white/8 p-2.5 space-y-1">
+                          <span className="text-[10px] uppercase tracking-wider text-gray-400 font-semibold block">
+                            {isId ? "Gaya Penyajian Aktif (Struktur Narasi)" : "Active Presentation Style"}
+                          </span>
+                          <p className="text-white font-bold">
+                            {isId ? "Utama:" : "Primary:"}{" "}
+                            <span className="text-sky-300">
+                              {getPresentationStyleLabel(
+                                effectiveInformationalSelection.primaryPresentationStyle,
+                                lang
+                              )}
+                            </span>
+                          </p>
+                          <p className="text-gray-300">
+                            {isId ? "Pendukung (maks 1):" : "Supporting (max 1):"}{" "}
+                            {effectiveInformationalSelection.supportingPresentationStyle
+                              ? getPresentationStyleLabel(
+                                  effectiveInformationalSelection.supportingPresentationStyle,
+                                  lang
+                                )
+                              : isId
+                                ? "Tidak ada"
+                                : "None"}
+                          </p>
+                        </div>
+                      </div>
+
+                      <p className="text-[11px] text-gray-300 leading-relaxed">
+                        <strong className="text-white">
+                          {isId ? "Alasan AI:" : "AI Rationale:"}
+                        </strong>{" "}
+                        {liveAiInformationalRecommendation.rationale[lang]}
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Manual & Auto-Override Controls */}
+                  {(informationalSelectionMode === "manual" ||
+                    showAutoOverrideEditor ||
+                    informationalAutoOverridden) && (
+                    <div className="space-y-3.5 pt-1">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="space-y-1.5">
+                          <label
+                            htmlFor="informational-category"
+                            className="font-semibold text-gray-200 block"
+                          >
+                            {isId
+                              ? "Kategori Utama (1 Wajib · Fokus Riset) *"
+                              : "Primary Category (1 Required · Research Focus) *"}
+                          </label>
+                          <select
+                            id="informational-category"
+                            value={effectiveInformationalSelection.primaryCategory}
+                            onChange={(e) =>
+                              handleInformationalPrimaryCategoryChange(
+                                e.target.value as InformationalCategory
+                              )
+                            }
+                            className="w-full rounded-lg bg-[#14161D] border border-white/12 px-3 py-2 text-white"
+                          >
+                            {INFORMATIONAL_CATEGORIES.map((cat) => (
+                              <option key={cat} value={cat}>
+                                {getInformationalCategoryLabel(cat, lang)}
+                              </option>
+                            ))}
+                          </select>
+                          <p className="text-[10px] text-gray-400">
+                            {
+                              INFORMATIONAL_CATEGORY_METADATA[
+                                effectiveInformationalSelection.primaryCategory
+                              ].researchFocus[lang]
+                            }
+                          </p>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <label
+                            htmlFor="presentation-style"
+                            className="font-semibold text-gray-200 block"
+                          >
+                            {isId
+                              ? "Gaya Penyajian Utama (1 Wajib · Struktur Narasi) *"
+                              : "Primary Presentation Style (1 Required · Narrative) *"}
+                          </label>
+                          <select
+                            id="presentation-style"
+                            value={effectiveInformationalSelection.primaryPresentationStyle}
+                            onChange={(e) =>
+                              handleInformationalPrimaryStyleChange(
+                                e.target.value as InformationalPresentationStyle
+                              )
+                            }
+                            className="w-full rounded-lg bg-[#14161D] border border-white/12 px-3 py-2 text-white"
+                          >
+                            {INFORMATIONAL_PRESENTATION_STYLES.map((st) => (
+                              <option key={st.id} value={st.id}>
+                                {st.label[lang]}
+                              </option>
+                            ))}
+                          </select>
+                          <p className="text-[10px] text-gray-400">
+                            {
+                              PRESENTATION_STYLE_METADATA[
+                                effectiveInformationalSelection.primaryPresentationStyle
+                              ].narrativeStructure[lang]
+                            }
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="font-semibold text-gray-200">
+                            {isId
+                              ? "Kategori Pendukung (Opsional · Maksimal 2 · Memperkaya Konteks)"
+                              : "Supporting Categories (Optional · Max 2 · Enriches Context)"}
+                          </span>
+                          <span className="font-mono text-[#FBBF24]">
+                            {effectiveInformationalSelection.supportingCategories.length}/
+                            {MAX_SUPPORTING_INFORMATIONAL_CATEGORIES}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {INFORMATIONAL_CATEGORIES.map((cat) => {
+                            const isPrimary =
+                              cat === effectiveInformationalSelection.primaryCategory;
+                            const isSupporting =
+                              effectiveInformationalSelection.supportingCategories.includes(cat);
+                            const disabled =
+                              isPrimary ||
+                              (!isSupporting &&
+                                effectiveInformationalSelection.supportingCategories.length >=
+                                  MAX_SUPPORTING_INFORMATIONAL_CATEGORIES);
+                            return (
+                              <button
+                                key={cat}
+                                type="button"
+                                disabled={disabled}
+                                onClick={() => toggleInformationalSupportingCategory(cat)}
+                                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                                  isPrimary
+                                    ? "bg-[#F59E0B]/15 border-[#F59E0B]/40 text-[#FBBF24] opacity-70 cursor-not-allowed"
+                                    : isSupporting
+                                      ? "bg-[#E11D48] border-[#E11D48] text-white cursor-pointer"
+                                      : disabled
+                                        ? "bg-[#14161D] border-white/5 text-gray-600 cursor-not-allowed"
+                                        : "bg-[#14161D] border-white/12 text-gray-300 hover:border-white/30 hover:text-white cursor-pointer"
+                                }`}
+                              >
+                                {cat}
+                                {isPrimary ? (isId ? " (Utama)" : " (Primary)") : ""}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="supporting-presentation-style"
+                          className="font-semibold text-gray-200 block"
+                        >
+                          {isId
+                            ? "Gaya Penyajian Pendukung (Opsional · Maksimal 1 · Memperkaya Penyampaian)"
+                            : "Supporting Presentation Style (Optional · Max 1 · Delivery Enrichment)"}
+                        </label>
+                        <select
+                          id="supporting-presentation-style"
+                          value={
+                            effectiveInformationalSelection.supportingPresentationStyle ?? ""
+                          }
+                          onChange={(e) =>
+                            handleInformationalSupportingStyleChange(
+                              e.target.value
+                                ? (e.target.value as InformationalPresentationStyle)
+                                : null
+                            )
+                          }
+                          className="w-full sm:max-w-md rounded-lg bg-[#14161D] border border-white/12 px-3 py-2 text-white"
+                        >
+                          <option value="">
+                            {isId
+                              ? "Tidak ada (Fokus 1 Gaya Utama)"
+                              : "None (Pure Primary Style)"}
+                          </option>
+                          {INFORMATIONAL_PRESENTATION_STYLES.filter(
+                            (st) =>
+                              st.id !==
+                              effectiveInformationalSelection.primaryPresentationStyle
+                          ).map((st) => (
+                            <option key={st.id} value={st.id}>
+                              {st.label[lang]}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -817,42 +1268,37 @@ export function CreateProjectWizard({
               </div>
 
               {/* Genres (1..4) */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold text-gray-200">
-                    {contentType === "entertainment"
-                      ? isId
+              {contentType === "entertainment" && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-gray-200">
+                      {isId
                         ? "Genre Entertainment (Pilih 1–4) *"
-                        : "Entertainment Genres (Select 1–4) *"
-                      : isId
-                        ? "Tag Topik Tambahan (Pilih 1–4) *"
-                        : "Topic Tags (Select 1–4) *"}
-                  </span>
-                  <span className="font-mono text-[#FBBF24]">{genres.length}/4</span>
+                        : "Entertainment Genres (Select 1–4) *"}
+                    </span>
+                    <span className="font-mono text-[#FBBF24]">{genres.length}/4</span>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {ENTERTAINMENT_GENRES.map((genre) => {
+                      const selected = genres.includes(genre);
+                      return (
+                        <button
+                          key={genre}
+                          type="button"
+                          onClick={() => toggleGenre(genre)}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
+                            selected
+                              ? "bg-[#E11D48] border-[#E11D48] text-white"
+                              : "bg-[#090A0F] border-white/10 text-gray-300 hover:border-white/25 hover:text-white"
+                          }`}
+                        >
+                          {genre}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-                <div className="flex flex-wrap gap-2">
-                  {(contentType === "entertainment"
-                    ? ENTERTAINMENT_GENRES
-                    : AVAILABLE_GENRES
-                  ).map((genre) => {
-                    const selected = genres.includes(genre);
-                    return (
-                      <button
-                        key={genre}
-                        type="button"
-                        onClick={() => toggleGenre(genre)}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
-                          selected
-                            ? "bg-[#E11D48] border-[#E11D48] text-white"
-                            : "bg-[#090A0F] border-white/10 text-gray-300 hover:border-white/25 hover:text-white"
-                        }`}
-                      >
-                        {genre}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+              )}
             </section>
 
             {/* Informational Sources (shown when contentType === "informational") */}
@@ -1753,13 +2199,13 @@ export function CreateProjectWizard({
                 })}
               </div>
 
-              {/* Profile B Warm Scene Palette selector */}
+              {/* Profile B Refined Cinematic Painterly Palette selector (8 options) */}
               {resolvedVisual.profile === "entertainment_anime" && (
                 <div className="space-y-1.5">
                   <span className="font-semibold text-gray-200 block">
                     {isId
-                      ? "Palet Warna Storybook (Profile B — 6 Opsi Hangat)"
-                      : "Storybook Warm Palette (Profile B — 6 Warm Options)"}
+                      ? "Palet Warna Painterly Sinematik (Profile B — 8 Opsi Pencahayaan)"
+                      : "Cinematic Painterly Palette (Profile B — 8 Lighting Options)"}
                   </span>
                   <div className="flex flex-wrap gap-1.5">
                     {(Object.keys(ENTERTAINMENT_PALETTES) as EntertainmentPaletteId[]).map(
@@ -1806,10 +2252,13 @@ export function CreateProjectWizard({
                             { key: "filmGrain", label: "Fine Grain" },
                           ] as const)
                         : ([
-                            { key: "paperTexture", label: "Paper Texture" },
+                            { key: "bloomRimLight", label: "Bloom Highlights" },
                             { key: "softDiffusion", label: "Orton Diffusion" },
-                            { key: "liftedBlacks", label: "Lifted Blacks" },
-                            { key: "coloredLineart", label: "Warm Lineart" },
+                            { key: "vignette", label: "Vignette" },
+                            { key: "filmGrain", label: "Fine Grain" },
+                            { key: "paperTexture", label: "Paper Texture (Opt)" },
+                            { key: "liftedBlacks", label: "Lifted Blacks (Opt)" },
+                            { key: "coloredLineart", label: "Warm Lineart (Opt)" },
                           ] as const)),
                     ] as Array<{ key: keyof CompositingEffectFlags; label: string }>
                   ).map((item) => {

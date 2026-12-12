@@ -1,3 +1,4 @@
+import type { InformationalContentSelection } from "@/lib/creative/informational-selection";
 import { getOfficialMascot, type MascotSlug } from "@/lib/mascots/official-mascots";
 import type {
   PlannedClipSpec,
@@ -39,6 +40,7 @@ export function buildPublishingPackage(params: {
   episodeNumber?: number | null;
   storySummary: string;
   genres: string[];
+  informationalSelection?: InformationalContentSelection | null;
   presenterSlug: MascotSlug | null;
   language: ProductionLanguage;
   clips: Array<
@@ -89,9 +91,28 @@ export function buildPublishingPackage(params: {
     }
   }
 
-  const genreTags = params.genres
-    .map(toSafeHashtag)
-    .filter((t): t is string => t !== null);
+  const infoSel = params.informationalSelection ?? null;
+  const infoCategoryTags = infoSel
+    ? [infoSel.primaryCategory, ...infoSel.supportingCategories]
+        .map(toSafeHashtag)
+        .filter((t): t is string => t !== null)
+    : [];
+  const infoStyleTags = infoSel
+    ? [
+        infoSel.primaryPresentationStyle,
+        ...(infoSel.supportingPresentationStyle ? [infoSel.supportingPresentationStyle] : []),
+      ]
+        .map(toSafeHashtag)
+        .filter((t): t is string => t !== null)
+    : [];
+
+  const genreTags = [
+    ...new Set([
+      ...infoCategoryTags,
+      ...params.genres.map(toSafeHashtag).filter((t): t is string => t !== null),
+      ...infoStyleTags,
+    ]),
+  ];
 
   const baseHashtags = isId
     ? ["#ShaaProduction", "#AnimeIndonesia", "#AnimeOriginal", "#AnimasiAI"]
@@ -225,6 +246,16 @@ export function buildPublishingPackage(params: {
       hashtags: [...new Set([...teaserHashtags, "#YouTubeShorts"])],
     },
     generatedFromCreativeFlowOnly: true,
+    informationalContext: infoSel
+      ? {
+          selectionMode: infoSel.selectionMode,
+          primaryCategory: infoSel.primaryCategory,
+          supportingCategories: [...infoSel.supportingCategories],
+          primaryPresentationStyle: infoSel.primaryPresentationStyle,
+          supportingPresentationStyle: infoSel.supportingPresentationStyle,
+          ownerOverridden: infoSel.ownerOverridden,
+        }
+      : null,
     groundingStatus: params.finalExportStoragePath
       ? "grounded_to_final_video"
       : "draft_from_plan",

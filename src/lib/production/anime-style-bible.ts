@@ -1,6 +1,7 @@
 import type { AnimeMotionMode } from "./anime-motion";
 import type { ProductionAspectRatio } from "./types";
 import {
+  buildVisualProfileNegativeConstraints,
   buildVisualProfilePromptDirective,
   type ResolvedVisualProfileConfig,
 } from "./visual-profiles";
@@ -152,8 +153,9 @@ export function compileAnimeStyleLockedVideoPrompt(
     );
   }
 
+  const profileNegatives = buildVisualProfileNegativeConstraints(input.visualProfile);
   sections.push(
-    `Strict Negative Constraints: ${ANIME_STYLE_BIBLE.negativeConstraints.join(" ")}`
+    `Strict Negative Constraints: ${[...ANIME_STYLE_BIBLE.negativeConstraints, ...profileNegatives].join(" ")}`
   );
 
   const maxLen = Math.max(500, Math.min(7000, input.maxLength ?? 6900));

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type {
+  InformationalContentSelection,
   InformationalPresentationStyle,
   InformationalResearchRecord,
   ProductionWorkflowMode,
@@ -505,6 +506,15 @@ export interface PublishingPackageRecord {
     hashtags: string[];
   };
   generatedFromCreativeFlowOnly: true;
+  /** Optional Informational category & presentation style metadata grounded to project selection. */
+  informationalContext?: {
+    selectionMode: "auto" | "manual";
+    primaryCategory: string;
+    supportingCategories: string[];
+    primaryPresentationStyle: InformationalPresentationStyle;
+    supportingPresentationStyle: InformationalPresentationStyle | null;
+    ownerOverridden: boolean;
+  } | null;
   /** Distinguishes draft metadata derived from clip plans vs metadata grounded to an assembled final MP4. */
   groundingStatus?: "draft_from_plan" | "grounded_to_final_video";
   finalVideoStoragePath?: string | null;
@@ -601,6 +611,7 @@ export interface ProductionRoomSnapshot {
     shortFormPlatforms?: ShortFormTargetPlatform[];
     informationalCategory?: string | null;
     presentationStyle?: InformationalPresentationStyle | null;
+    informationalSelection?: InformationalContentSelection | null;
     /** Optional primary visual presenter mascot slug (`null` = tanpa presenter / ensemble cast). */
     presenterSlug: MascotSlug | null;
     /** Multi-presenter list (0..3 unique official mascots). */

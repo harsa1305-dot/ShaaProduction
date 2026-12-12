@@ -53,7 +53,10 @@ import { buildStudioSystemPrefix } from "@/lib/providers/sumopod-deepseek";
 import {
   ENTERTAINMENT_PALETTES,
   VISUAL_PROFILE_PRESETS,
+  buildVisualProfileNegativeConstraints,
   buildVisualProfilePromptDirective,
+  normalizeEntertainmentPaletteId,
+  normalizeVisualIntensityId,
   recommendVisualProfileForProject,
   resolveProjectVisualProfileConfig,
 } from "@/lib/production/visual-profiles";
@@ -378,8 +381,8 @@ describe("Phase 9 — Master Visual Engine, Compositing, Motion, Single-Owner Lo
       expect(scienceExp.intensity).toBe("cinematic_informative");
     });
 
-    it("routes Entertainment genres to Profile B storybook watercolor with all 6 warm palettes & owner override support", () => {
-      expect(Object.keys(ENTERTAINMENT_PALETTES)).toHaveLength(6);
+    it("routes Entertainment genres to Profile B Cinematic Painterly Anime with all 8 refined palettes, optional paper texture OFF by default & owner override support", () => {
+      expect(Object.keys(ENTERTAINMENT_PALETTES)).toHaveLength(8);
       expect(Object.keys(VISUAL_PROFILE_PRESETS)).toHaveLength(6);
 
       const fantasy = recommendVisualProfileForProject({
@@ -388,7 +391,7 @@ describe("Phase 9 — Master Visual Engine, Compositing, Motion, Single-Owner Lo
         ideaPrompt: "Petualangan Neoz, Vara, dan Yuji mencari lentera kuno di lembah angin",
       });
       expect(fantasy.profile).toBe("entertainment_anime");
-      expect(fantasy.intensity).toBe("classic_storybook");
+      expect(fantasy.intensity).toBe("cinematic_painterly");
       expect(fantasy.entertainmentPalette).toBe("warm_daylight");
 
       const mysteryNight = recommendVisualProfileForProject({
@@ -396,7 +399,7 @@ describe("Phase 9 — Master Visual Engine, Compositing, Motion, Single-Owner Lo
         genres: ["Mystery"],
         ideaPrompt: "Misteri bayangan di malam bulan purnama di stasiun tua",
       });
-      expect(mysteryNight.intensity).toBe("expressive_storybook");
+      expect(mysteryNight.intensity).toBe("expressive_painterly");
       expect(mysteryNight.entertainmentPalette).toBe("night_fantasy");
 
       const sliceOfLife = recommendVisualProfileForProject({
@@ -404,21 +407,41 @@ describe("Phase 9 — Master Visual Engine, Compositing, Motion, Single-Owner Lo
         genres: ["Comedy"],
         ideaPrompt: "Kekacauan Yuji di dapur pagi hari",
       });
-      expect(sliceOfLife.intensity).toBe("soft_storybook");
+      expect(sliceOfLife.intensity).toBe("soft_painterly");
       expect(sliceOfLife.entertainmentPalette).toBe("comedic_bright");
 
-      // Owner manual override + safe anti-artifact clamping
+      // Default Cinematic Painterly (and rainy drama Expressive Painterly) both keep strong paper texture & boiling-paper OFF
+      const defaultResolved = resolveProjectVisualProfileConfig({
+        contentType: "entertainment",
+        genres: ["Drama", "Fantasy"],
+        ideaPrompt: "Surat terakhir di bawah hujan sore yang tenang",
+      });
+      expect(defaultResolved.profile).toBe("entertainment_anime");
+      expect(defaultResolved.intensity).toBe("expressive_painterly");
+      expect(defaultResolved.entertainmentPalette).toBe("rainy_atmosphere");
+      expect(defaultResolved.flags.paperTexture).toBe(false);
+      expect(defaultResolved.flags.liftedBlacks).toBe(false);
+      expect(defaultResolved.flags.coloredLineart).toBe(false);
+      expect(defaultResolved.flags.bloomRimLight).toBe(true);
+      expect(defaultResolved.flags.softDiffusion).toBe(true);
+      expect(defaultResolved.flags.vignette).toBe(true);
+      expect(defaultResolved.flags.filmGrain).toBe(true);
+      expect(defaultResolved.params.paperTextureOpacity).toBe(0);
+      expect(defaultResolved.params.paperTextureCadence).toBe("static");
+
+      // Owner manual override + legacy normalization + safe anti-artifact clamping
       const overridden = resolveProjectVisualProfileConfig({
         contentType: "entertainment",
         genres: ["Comedy"],
         overrideIntensity: "classic_storybook",
-        overridePalette: "soft_sunset",
+        overridePalette: "gentle_emotional",
         overrideFlags: { paperTexture: true, coloredLineart: false },
         overrideParams: { paperTextureOpacity: 0.99, diffusionOpacity: 0.99, grainStrength: 99 },
       });
       expect(overridden.ownerOverridden).toBe(true);
-      expect(overridden.intensity).toBe("classic_storybook");
-      expect(overridden.entertainmentPalette).toBe("soft_sunset");
+      expect(overridden.intensity).toBe("cinematic_painterly");
+      expect(overridden.entertainmentPalette).toBe("emotional_evening");
+      expect(overridden.flags.paperTexture).toBe(true);
       expect(overridden.flags.coloredLineart).toBe(false);
       // Anti-artifact safe caps enforced
       expect(overridden.params.paperTextureOpacity).toBeLessThanOrEqual(0.25);
@@ -427,7 +450,10 @@ describe("Phase 9 — Master Visual Engine, Compositing, Motion, Single-Owner Lo
 
       const directive = buildVisualProfilePromptDirective(overridden);
       expect(directive).toContain("entertainment_anime");
-      expect(directive).toContain("soft_sunset");
+      expect(directive).toContain("cinematic_painterly");
+      expect(directive).toContain("emotional_evening");
+      expect(directive.toLowerCase()).toContain("painterly");
+      expect(buildVisualProfileNegativeConstraints(overridden).length).toBeGreaterThanOrEqual(5);
     });
   });
 
@@ -528,7 +554,8 @@ describe("Phase 9 — Master Visual Engine, Compositing, Motion, Single-Owner Lo
       const profileB = resolveProjectVisualProfileConfig({
         contentType: "entertainment",
         genres: ["Fantasy"],
-        overrideIntensity: "classic_storybook",
+        overrideIntensity: "cinematic_painterly",
+        overridePalette: "soft_sunset",
       });
 
       const tsBuilt = buildFfmpegAssemblyArgs({
@@ -540,8 +567,6 @@ describe("Phase 9 — Master Visual Engine, Compositing, Motion, Single-Owner Lo
         totalDurationSeconds: 12,
         targetLufs: -14,
         visualProfile: profileB,
-        paperTextureInputPath: "/tmp/paper-loop.txt",
-        paperTextureInputIsConcatLoop: true,
         fontFile: null,
         branding: {
           cornerWatermarkText: "ShaaProduction",
@@ -560,8 +585,6 @@ describe("Phase 9 — Master Visual Engine, Compositing, Motion, Single-Owner Lo
         totalDurationSeconds: 12,
         targetLufs: -14,
         visualProfile: profileB,
-        paperTextureInputPath: "/tmp/paper-loop.txt",
-        paperTextureInputIsConcatLoop: true,
         fontFile: null,
       });
 
@@ -570,12 +593,56 @@ describe("Phase 9 — Master Visual Engine, Compositing, Motion, Single-Owner Lo
       expect(tsBuilt.branding.separateEndCard).toBe(false);
       expect(mjsBuilt.separateEndCard).toBe(false);
       expect(tsBuilt.appliedEffects).toEqual(mjsBuilt.appliedEffects);
-      expect(tsBuilt.appliedEffects).toContain("paper_texture_softlight_held_6fps");
-      expect(tsBuilt.appliedEffects).toContain("soft_diffusion_orton");
-      expect(tsBuilt.appliedEffects).toContain("lifted_blacks");
-      expect(tsBuilt.appliedEffects).toContain("colored_lineart");
+      expect(tsBuilt.appliedEffects).toEqual(
+        expect.arrayContaining([
+          "color_grading",
+          "bloom_rim_light",
+          "soft_diffusion_orton",
+          "vignette",
+          "film_grain",
+        ])
+      );
+      expect(tsBuilt.appliedEffects.join(" ")).not.toContain("paper_texture");
+      expect(tsBuilt.appliedEffects).not.toContain("lifted_blacks");
+      expect(tsBuilt.appliedEffects).not.toContain("colored_lineart");
       expect(tsBuilt.args.join(" ")).toContain("ShaaProduction");
       expect(mjsBuilt.args.join(" ")).toContain("ShaaProduction");
+
+      // Optional opt-in paper texture still achieves exact TS <-> MJS parity when explicitly toggled ON
+      const profileBOptInPaper = resolveProjectVisualProfileConfig({
+        contentType: "entertainment",
+        genres: ["Fantasy"],
+        overrideIntensity: "cinematic_painterly",
+        overrideFlags: { paperTexture: true },
+      });
+      const tsOptIn = buildFfmpegAssemblyArgs({
+        concatListPath: "/tmp/concat.txt",
+        outputPath: "/tmp/out-optin.mp4",
+        exportResolution: "1080p",
+        aspectRatio: "16:9",
+        fps: 24,
+        totalDurationSeconds: 12,
+        targetLufs: -14,
+        visualProfile: profileBOptInPaper,
+        paperTextureInputPath: "/tmp/paper-static.png",
+        paperTextureInputIsConcatLoop: false,
+        fontFile: null,
+      });
+      const mjsOptIn = worker.buildFfmpegArgs({
+        concatListPath: "/tmp/concat.txt",
+        outputPath: "/tmp/out-optin.mp4",
+        exportResolution: "1080p",
+        aspectRatio: "16:9",
+        fps: 24,
+        totalDurationSeconds: 12,
+        targetLufs: -14,
+        visualProfile: profileBOptInPaper,
+        paperTextureInputPath: "/tmp/paper-static.png",
+        paperTextureInputIsConcatLoop: false,
+        fontFile: null,
+      });
+      expect(tsOptIn.appliedEffects).toEqual(mjsOptIn.appliedEffects);
+      expect(tsOptIn.appliedEffects).toContain("paper_texture_softlight_static");
     });
 
     it("verifies 4 original reusable watercolor paper textures exist on disk in assets/textures/paper/", async () => {
@@ -912,9 +979,9 @@ describe("Phase 9 — Master Visual Engine, Compositing, Motion, Single-Owner Lo
     });
   });
 
-  describe("Step 5 — Real Local FFmpeg 9.1 Compositing, Motion Cadence & ffprobe Verification Benchmarks", () => {
+  describe("Step 5 — Real Local FFmpeg 9.1 Compositing, 6-Scenario Visual QA Matrix & ffprobe Verification Benchmarks", () => {
     it(
-      "renders Profile A (Cinematic & Soft Informative), Profile B (Classic Storybook w/ 6 FPS held paper texture + Orton glow + lifted blacks + warm lineart), Mixed 12-in-24 + 24p Motion, and rejects corrupt outputs via ffprobe",
+      "renders all 6 required local FFmpeg 9.1 QA scenarios (4 Entertainment Painterly + 2 Informational Regression) with mixed 12-in-24/24p motion and rejects corrupt outputs via ffprobe",
       async () => {
         const ffmpegBin = findInstalledFfmpegBinary();
         if (!ffmpegBin || !(await isExecutableAvailable(ffmpegBin))) {
@@ -945,7 +1012,7 @@ describe("Phase 9 — Master Visual Engine, Compositing, Motion, Single-Owner Lo
           const clipPan16 = path.join(workDir, "clip-pan-16x9.mp4");
           const clipShort916 = path.join(workDir, "clip-short-9x16.mp4");
           const voicePath = path.join(workDir, "voice-narrator.mp3");
-          const bgmPath = path.join(workDir, "bgm-storybook.mp3");
+          const bgmPath = path.join(workDir, "bgm-painterly.mp3");
           const subPath = path.join(workDir, "episode.ass");
 
           await Promise.all([
@@ -1020,7 +1087,253 @@ describe("Phase 9 — Master Visual Engine, Compositing, Motion, Single-Owner Lo
             "utf8"
           );
 
-          // 1) Profile A — Cinematic Informative (16:9 720p) + Mixed 12-in-24 / 24p Motion + Voice/BGM + Subtitle
+          // Scenario 1: Entertainment soft_painterly (16:9 720p, warm_daylight, paper texture OFF)
+          const profileBSoft = resolveProjectVisualProfileConfig({
+            contentType: "entertainment",
+            genres: ["Slice of Life", "Comedy"],
+            overrideIntensity: "soft_painterly",
+            overridePalette: "warm_daylight",
+          });
+          const outBSoft = path.join(workDir, "out-ent-soft-painterly-16x9.mp4");
+          const resBSoft = await assembler.assemble({
+            workDir,
+            outputPath: outBSoft,
+            clips: [
+              {
+                clipOrder: 1,
+                localPath: clipActing16,
+                durationSeconds: 2.5,
+                cameraDirection: "Gentle medium two-shot",
+                promptVisual: "Vara and Yuji walk along a sunlit canal bridge",
+              },
+            ],
+            audioTracks: [
+              { kind: "voice", localPath: voicePath, startOffsetSeconds: 0.1, volume: 1.0 },
+              { kind: "bgm", localPath: bgmPath, startOffsetSeconds: 0, volume: 0.2, loop: true },
+            ],
+            subtitleLocalPath: subPath,
+            nativeResolution: "768P",
+            exportResolution: "720p",
+            aspectRatio: "16:9",
+            fps: 24,
+            targetLufs: -14,
+            clipCrossfadeSeconds: 0,
+            visualProfile: profileBSoft,
+            motionConfig: { mode: "auto_smart", targetOutputFps: 24 },
+            branding: {
+              cornerWatermarkText: "ShaaProduction",
+              endingCenterText: "ShaaProduction",
+              endingWindowSeconds: 1.5,
+              separateEndCard: false,
+            },
+          });
+          expect(resBSoft.realFfmpegExecuted).toBe(true);
+          expect(resBSoft.compositingReport?.profile).toBe("entertainment_anime");
+          expect(resBSoft.compositingReport?.intensity).toBe("soft_painterly");
+          expect(resBSoft.compositingReport?.appliedEffects).toEqual(
+            expect.arrayContaining([
+              "color_grading",
+              "bloom_rim_light",
+              "soft_diffusion_orton",
+              "film_grain",
+            ])
+          );
+          expect(resBSoft.compositingReport?.appliedEffects).not.toContain("vignette");
+          expect(resBSoft.compositingReport?.appliedEffects.join(" ")).not.toContain("paper_texture");
+          expect(resBSoft.outputVerification?.verified).toBe(true);
+          expect(resBSoft.outputVerification?.width).toBe(1280);
+          expect(resBSoft.outputVerification?.height).toBe(720);
+          expect(resBSoft.outputVerification?.fps).toBeCloseTo(24, 0);
+
+          // Scenario 2: Entertainment cinematic_painterly (16:9 720p, soft_sunset, mixed 12-in-24 / 24p motion, paper texture OFF)
+          const profileBCinematic = resolveProjectVisualProfileConfig({
+            contentType: "entertainment",
+            genres: ["Fantasy", "Adventure"],
+            overrideIntensity: "cinematic_painterly",
+            overridePalette: "soft_sunset",
+          });
+          const outBCinematic = path.join(workDir, "out-ent-cinematic-painterly-16x9.mp4");
+          const resBCinematic = await assembler.assemble({
+            workDir,
+            outputPath: outBCinematic,
+            clips: [
+              {
+                clipOrder: 1,
+                localPath: clipActing16,
+                durationSeconds: 2.5,
+                cameraDirection: "Calm medium shot",
+                promptVisual: "Vara holds a glowing lantern at golden sunset",
+              },
+              {
+                clipOrder: 2,
+                localPath: clipPan16,
+                durationSeconds: 2.5,
+                cameraDirection: "Smooth horizontal panning tracking shot across the valley",
+                promptVisual: "Wind ripples across painted lakeside grass at golden hour",
+              },
+            ],
+            audioTracks: [
+              { kind: "voice", localPath: voicePath, startOffsetSeconds: 0.1, volume: 1.0 },
+              { kind: "bgm", localPath: bgmPath, startOffsetSeconds: 0, volume: 0.22, loop: true },
+            ],
+            subtitleLocalPath: subPath,
+            nativeResolution: "768P",
+            exportResolution: "720p",
+            aspectRatio: "16:9",
+            fps: 24,
+            targetLufs: -14,
+            clipCrossfadeSeconds: 0,
+            visualProfile: profileBCinematic,
+            motionConfig: { mode: "auto_smart", targetOutputFps: 24 },
+            branding: {
+              cornerWatermarkText: "ShaaProduction",
+              endingCenterText: "ShaaProduction",
+              endingWindowSeconds: 2.5,
+              separateEndCard: false,
+            },
+          });
+          expect(resBCinematic.realFfmpegExecuted).toBe(true);
+          expect(resBCinematic.fileSizeBytes).toBeGreaterThan(20_000);
+          expect(resBCinematic.compositingReport?.profile).toBe("entertainment_anime");
+          expect(resBCinematic.compositingReport?.intensity).toBe("cinematic_painterly");
+          expect(resBCinematic.compositingReport?.appliedEffects).toEqual(
+            expect.arrayContaining([
+              "color_grading",
+              "bloom_rim_light",
+              "soft_diffusion_orton",
+              "vignette",
+              "film_grain",
+            ])
+          );
+          expect(resBCinematic.compositingReport?.appliedEffects.join(" ")).not.toContain(
+            "paper_texture"
+          );
+          expect(resBCinematic.compositingReport?.motionSummary.twosClipCount).toBe(1);
+          expect(resBCinematic.compositingReport?.motionSummary.smoothClipCount).toBe(1);
+          expect(resBCinematic.outputVerification?.verified).toBe(true);
+          expect(resBCinematic.outputVerification?.width).toBe(1280);
+          expect(resBCinematic.outputVerification?.height).toBe(720);
+          expect(resBCinematic.outputVerification?.fps).toBeCloseTo(24, 0);
+
+          // Scenario 3: Entertainment expressive_painterly (16:9 720p, emotional_evening, paper texture OFF)
+          const profileBExpressive = resolveProjectVisualProfileConfig({
+            contentType: "entertainment",
+            genres: ["Drama", "Mystery"],
+            overrideIntensity: "expressive_painterly",
+            overridePalette: "emotional_evening",
+          });
+          const outBExpressive = path.join(workDir, "out-ent-expressive-painterly-16x9.mp4");
+          const resBExpressive = await assembler.assemble({
+            workDir,
+            outputPath: outBExpressive,
+            clips: [
+              {
+                clipOrder: 1,
+                localPath: clipActing16,
+                durationSeconds: 2.5,
+                cameraDirection: "Intimate emotional close-up",
+                promptVisual: "Neoz stands quietly by a twilight window in emotional dusk light",
+              },
+            ],
+            audioTracks: [
+              { kind: "voice", localPath: voicePath, startOffsetSeconds: 0.1, volume: 1.0 },
+            ],
+            nativeResolution: "768P",
+            exportResolution: "720p",
+            aspectRatio: "16:9",
+            fps: 24,
+            targetLufs: -14,
+            clipCrossfadeSeconds: 0,
+            visualProfile: profileBExpressive,
+            motionConfig: { mode: "animate_on_twos_12_in_24", targetOutputFps: 24 },
+            branding: {
+              cornerWatermarkText: "ShaaProduction",
+              endingCenterText: "ShaaProduction",
+              endingWindowSeconds: 1.5,
+              separateEndCard: false,
+            },
+          });
+          expect(resBExpressive.realFfmpegExecuted).toBe(true);
+          expect(resBExpressive.compositingReport?.profile).toBe("entertainment_anime");
+          expect(resBExpressive.compositingReport?.intensity).toBe("expressive_painterly");
+          expect(resBExpressive.compositingReport?.appliedEffects).toEqual(
+            expect.arrayContaining([
+              "color_grading",
+              "bloom_rim_light",
+              "soft_diffusion_orton",
+              "vignette",
+              "film_grain",
+            ])
+          );
+          expect(resBExpressive.compositingReport?.appliedEffects.join(" ")).not.toContain(
+            "paper_texture"
+          );
+          expect(resBExpressive.outputVerification?.verified).toBe(true);
+          expect(resBExpressive.outputVerification?.width).toBe(1280);
+          expect(resBExpressive.outputVerification?.height).toBe(720);
+          expect(resBExpressive.outputVerification?.fps).toBeCloseTo(24, 0);
+
+          // Scenario 4: Entertainment cinematic_painterly (9:16 720p via standalone worker, rainy_atmosphere + legacy payload normalization verification)
+          const profileBVertical = resolveProjectVisualProfileConfig({
+            contentType: "entertainment",
+            genres: ["Drama"],
+            overrideIntensity: "cinematic_painterly",
+            overridePalette: "rainy_atmosphere",
+            aspectRatio: "9:16",
+          });
+          const resBVertical = await standaloneAssembler.assemble({
+            workDir,
+            clips: [
+              {
+                clipOrder: 1,
+                localPath: clipShort916,
+                durationSeconds: 3,
+                cameraDirection: "Vertical emotional close-up",
+                promptVisual: "Raindrops shimmer on cobblestone beside Vara under warm lamp glow",
+                hasSpokenDialogue: true,
+                dialogueWordCount: 8,
+              },
+            ],
+            audioTracks: [
+              { kind: "voice", localPath: voicePath, startOffsetSeconds: 0.1, volume: 1.0 },
+            ],
+            subtitleLocalPath: null,
+            outputFileName: "out-ent-cinematic-painterly-9x16.mp4",
+            nativeResolution: "768P",
+            exportResolution: "720p",
+            aspectRatio: "9:16",
+            framingMode: "pad",
+            fps: 24,
+            targetLufs: -14,
+            // Pass legacy intensity string to verify standalone worker normalizes transparently
+            visualProfile: {
+              ...profileBVertical,
+              intensity: "classic_storybook",
+              entertainmentPalette: "gentle_emotional",
+            },
+            motionConfig: { mode: "auto_smart", targetOutputFps: 24 },
+          });
+          expect(resBVertical.fileSizeBytes).toBeGreaterThan(10_000);
+          expect(resBVertical.width).toBe(720);
+          expect(resBVertical.height).toBe(1280);
+          expect(resBVertical.compositingReport?.profile).toBe("entertainment_anime");
+          expect(resBVertical.compositingReport?.intensity).toBe("cinematic_painterly");
+          expect(resBVertical.compositingReport?.appliedEffects).toEqual(
+            expect.arrayContaining([
+              "color_grading",
+              "bloom_rim_light",
+              "soft_diffusion_orton",
+              "vignette",
+              "film_grain",
+            ])
+          );
+          expect(resBVertical.compositingReport?.appliedEffects.join(" ")).not.toContain(
+            "paper_texture"
+          );
+          expect(resBVertical.outputVerification?.verified).toBe(true);
+          expect(resBVertical.outputVerification?.audioCodec).toBe("aac");
+
+          // Scenario 5: Informational cinematic_informative (16:9 720p — Profile A regression, UNCHANGED)
           const profileA = resolveProjectVisualProfileConfig({
             contentType: "informational",
             informationalCategory: "Science",
@@ -1068,7 +1381,6 @@ describe("Phase 9 — Master Visual Engine, Compositing, Motion, Single-Owner Lo
               separateEndCard: false,
             },
           });
-
           expect(resA.realFfmpegExecuted).toBe(true);
           expect(resA.fileSizeBytes).toBeGreaterThan(20_000);
           expect(resA.compositingReport?.profile).toBe("informational_anime");
@@ -1092,71 +1404,7 @@ describe("Phase 9 — Master Visual Engine, Compositing, Motion, Single-Owner Lo
           expect(resA.outputVerification?.fps).toBeCloseTo(24, 0);
           expect(resA.outputVerification?.audioSyncDriftSeconds ?? 0).toBeLessThanOrEqual(1.5);
 
-          // 2) Profile B — Classic Storybook Watercolor (16:9 720p) w/ 6 FPS held paper texture, Orton glow, lifted blacks & warm lineart
-          const profileB = resolveProjectVisualProfileConfig({
-            contentType: "entertainment",
-            genres: ["Fantasy", "Adventure"],
-            overrideIntensity: "classic_storybook",
-            overridePalette: "soft_sunset",
-          });
-          const outB = path.join(workDir, "out-profile-b-storybook.mp4");
-          const resB = await assembler.assemble({
-            workDir,
-            outputPath: outB,
-            clips: [
-              {
-                clipOrder: 1,
-                localPath: clipActing16,
-                durationSeconds: 2.5,
-                cameraDirection: "Calm medium shot",
-                promptVisual: "Vara holds a glowing lantern at sunset",
-              },
-              {
-                clipOrder: 2,
-                localPath: clipPan16,
-                durationSeconds: 2.5,
-                cameraDirection: "Gentle medium shot",
-                promptVisual: "Yuji laughs energetically",
-              },
-            ],
-            audioTracks: [
-              { kind: "voice", localPath: voicePath, startOffsetSeconds: 0.1, volume: 1.0 },
-            ],
-            nativeResolution: "768P",
-            exportResolution: "720p",
-            aspectRatio: "16:9",
-            fps: 24,
-            targetLufs: -14,
-            clipCrossfadeSeconds: 0,
-            visualProfile: profileB,
-            motionConfig: { mode: "animate_on_twos_12_in_24", targetOutputFps: 24 },
-            branding: {
-              cornerWatermarkText: "ShaaProduction",
-              endingCenterText: "ShaaProduction",
-              endingWindowSeconds: 2.5,
-              separateEndCard: false,
-            },
-          });
-
-          expect(resB.realFfmpegExecuted).toBe(true);
-          expect(resB.fileSizeBytes).toBeGreaterThan(20_000);
-          expect(resB.compositingReport?.profile).toBe("entertainment_anime");
-          expect(resB.compositingReport?.intensity).toBe("classic_storybook");
-          expect(resB.compositingReport?.appliedEffects).toEqual(
-            expect.arrayContaining([
-              "color_grading",
-              "lifted_blacks",
-              "colored_lineart",
-              "soft_diffusion_orton",
-              "paper_texture_softlight_held_6fps",
-            ])
-          );
-          expect(resB.outputVerification?.verified).toBe(true);
-          expect(resB.outputVerification?.width).toBe(1280);
-          expect(resB.outputVerification?.height).toBe(720);
-          expect(resB.outputVerification?.fps).toBeCloseTo(24, 0);
-
-          // 3) Standalone scripts/ffmpeg-worker.mjs parity test: Profile A Soft Informative 9:16 silent clip + external voice
+          // Scenario 6: Informational soft_informative (9:16 720p via standalone worker — Profile A regression, UNCHANGED)
           const profileASoft = resolveProjectVisualProfileConfig({
             contentType: "informational",
             informationalCategory: "Education",
@@ -1191,7 +1439,6 @@ describe("Phase 9 — Master Visual Engine, Compositing, Motion, Single-Owner Lo
             visualProfile: profileASoft,
             motionConfig: { mode: "auto_smart", targetOutputFps: 24 },
           });
-
           expect(resStandalone.fileSizeBytes).toBeGreaterThan(10_000);
           expect(resStandalone.width).toBe(720);
           expect(resStandalone.height).toBe(1280);
@@ -1199,7 +1446,7 @@ describe("Phase 9 — Master Visual Engine, Compositing, Motion, Single-Owner Lo
           expect(resStandalone.outputVerification?.audioCodec).toBe("aac");
           expect(resStandalone.compositingReport?.intensity).toBe("soft_informative");
 
-          // 4) Negative verification test: ffprobe verifier MUST reject broken / zero-byte / dimension-mismatched files
+          // Negative verification test: ffprobe verifier MUST reject broken / zero-byte / dimension-mismatched files
           const zeroByteFile = path.join(workDir, "broken-zero.mp4");
           await fsp.writeFile(zeroByteFile, Buffer.alloc(0));
           const brokenCheck = await verifyAssembledVideoOutputWithFfprobe({
@@ -1224,33 +1471,56 @@ describe("Phase 9 — Master Visual Engine, Compositing, Motion, Single-Owner Lo
           expect(wrongDimCheck.verified).toBe(false);
           expect(wrongDimCheck.issues.join(" ")).toContain("1920x1080");
 
-          // Log real benchmark measurements for QA report
+          // Verify optional reusable paper texture assets remain intact on disk
           const paperPaths = await ensurePaperTextureAssetsInDir(path.join(workDir, "paper-check"));
           expect(paperPaths).toHaveLength(4);
           console.info(
             JSON.stringify({
-              benchmark: "phase9_real_ffmpeg91_compositing",
-              profileA_cinematic_16x9_720p: {
+              benchmark: "phase11_6scenario_ffmpeg91_visual_qa",
+              s1_ent_soft_painterly_16x9: {
+                renderMs: resBSoft.performanceMetrics?.renderDurationMs,
+                outputBytes: resBSoft.fileSizeBytes,
+                durationSec: resBSoft.outputVerification?.durationSeconds,
+                fps: resBSoft.outputVerification?.fps,
+                audioSyncDriftSec: resBSoft.outputVerification?.audioSyncDriftSeconds,
+                appliedEffects: resBSoft.compositingReport?.appliedEffects,
+              },
+              s2_ent_cinematic_painterly_16x9: {
+                renderMs: resBCinematic.performanceMetrics?.renderDurationMs,
+                outputBytes: resBCinematic.fileSizeBytes,
+                durationSec: resBCinematic.outputVerification?.durationSeconds,
+                fps: resBCinematic.outputVerification?.fps,
+                audioSyncDriftSec: resBCinematic.outputVerification?.audioSyncDriftSeconds,
+                appliedEffects: resBCinematic.compositingReport?.appliedEffects,
+              },
+              s3_ent_expressive_painterly_16x9: {
+                renderMs: resBExpressive.performanceMetrics?.renderDurationMs,
+                outputBytes: resBExpressive.fileSizeBytes,
+                durationSec: resBExpressive.outputVerification?.durationSeconds,
+                fps: resBExpressive.outputVerification?.fps,
+                audioSyncDriftSec: resBExpressive.outputVerification?.audioSyncDriftSeconds,
+                appliedEffects: resBExpressive.compositingReport?.appliedEffects,
+              },
+              s4_ent_cinematic_painterly_9x16_standalone: {
+                renderMs: resBVertical.performanceMetrics?.renderDurationMs,
+                outputBytes: resBVertical.fileSizeBytes,
+                durationSec: resBVertical.outputVerification?.durationSeconds,
+                fps: resBVertical.outputVerification?.fps,
+                appliedEffects: resBVertical.compositingReport?.appliedEffects,
+              },
+              s5_info_cinematic_informative_16x9: {
                 renderMs: resA.performanceMetrics?.renderDurationMs,
-                secPerVideoMin: resA.performanceMetrics?.secondsPerVideoMinute,
                 outputBytes: resA.fileSizeBytes,
                 durationSec: resA.outputVerification?.durationSeconds,
+                fps: resA.outputVerification?.fps,
                 audioSyncDriftSec: resA.outputVerification?.audioSyncDriftSeconds,
                 appliedEffects: resA.compositingReport?.appliedEffects,
               },
-              profileB_classic_storybook_16x9_720p: {
-                renderMs: resB.performanceMetrics?.renderDurationMs,
-                secPerVideoMin: resB.performanceMetrics?.secondsPerVideoMinute,
-                outputBytes: resB.fileSizeBytes,
-                durationSec: resB.outputVerification?.durationSeconds,
-                audioSyncDriftSec: resB.outputVerification?.audioSyncDriftSeconds,
-                appliedEffects: resB.compositingReport?.appliedEffects,
-              },
-              standalone_soft_informative_9x16_720p: {
+              s6_info_soft_informative_9x16_standalone: {
                 renderMs: resStandalone.performanceMetrics?.renderDurationMs,
-                secPerVideoMin: resStandalone.performanceMetrics?.secondsPerVideoMinute,
                 outputBytes: resStandalone.fileSizeBytes,
                 durationSec: resStandalone.outputVerification?.durationSeconds,
+                fps: resStandalone.outputVerification?.fps,
                 appliedEffects: resStandalone.compositingReport?.appliedEffects,
               },
             })
@@ -1259,7 +1529,7 @@ describe("Phase 9 — Master Visual Engine, Compositing, Motion, Single-Owner Lo
           await fsp.rm(workDir, { recursive: true, force: true });
         }
       },
-      120_000
+      180_000
     );
   });
 
@@ -1281,7 +1551,8 @@ describe("Phase 9 — Master Visual Engine, Compositing, Motion, Single-Owner Lo
       const profileB = resolveProjectVisualProfileConfig({
         contentType: "entertainment",
         genres: ["Fantasy"],
-        overrideIntensity: "classic_storybook",
+        overrideIntensity: "cinematic_painterly",
+        overridePalette: "soft_sunset",
       });
 
       const directPrompt = compileAnimeStyleLockedVideoPrompt({
@@ -1295,57 +1566,65 @@ describe("Phase 9 — Master Visual Engine, Compositing, Motion, Single-Owner Lo
         motionMode: "auto_smart",
       });
       expect(directPrompt).toContain("NO hybrid 2D/3D");
-      expect(directPrompt).toContain("classic_storybook");
+      expect(directPrompt).toContain("cinematic_painterly");
+      expect(directPrompt).toContain("NO strong artificial full-frame paper texture overlay");
       expect(directPrompt).toContain("12-in-24");
 
-      const videoInput = buildProviderAwareVideoInput({
-        targetProvider: "kiosapi",
-        clip: {
-          clipOrder: 1,
-          sceneId: "scene-1",
-          sceneNumber: 1,
-          sceneTitle: "Opening",
-          idempotencyKey: "gap-audit-clip-1",
-          durationSeconds: 6,
-          startOffsetSeconds: 0,
-          endOffsetSeconds: 6,
-          promptVisual: "Neoz membuka gerbang kuil kuno",
-          cameraDirection: "Tracking medium shot",
-          environmentLock: "Ancient Shrine",
-          continuityMode: "text_only",
-          continuityFromClipOrder: null,
-          characterSlugs: ["neoz"],
-          referenceImagePaths: [],
-          dialogueCues: [],
-          audioDirection: {
-            mood: "mysterious",
-            bgmCue: "dark strings",
-            sfxCues: [],
-            ambientCue: "wind",
-            targetLufs: -14,
-            nativeAudioEnabled: true,
-          },
-          subtitleDirection: {
-            enabled: true,
-            language: "id",
-            position: "bottom_safe",
-            speakerStyled: true,
-            notes: "",
-          },
-          estimatedCostUsd: 0.936,
-          estimatedCostIdr: 24000,
+      const baseClip = {
+        clipOrder: 1,
+        sceneId: "scene-1",
+        sceneNumber: 1,
+        sceneTitle: "Opening",
+        idempotencyKey: "gap-audit-clip-1",
+        durationSeconds: 6,
+        startOffsetSeconds: 0,
+        endOffsetSeconds: 6,
+        promptVisual: "Neoz membuka gerbang kuil kuno",
+        cameraDirection: "Tracking medium shot",
+        environmentLock: "Ancient Shrine",
+        continuityMode: "text_only" as const,
+        continuityFromClipOrder: null,
+        characterSlugs: ["neoz"],
+        referenceImagePaths: [],
+        dialogueCues: [],
+        audioDirection: {
+          mood: "mysterious",
+          bgmCue: "dark strings",
+          sfxCues: [],
+          ambientCue: "wind",
+          targetLufs: -14,
+          nativeAudioEnabled: true,
         },
-        registry: [],
-        nativeResolution: "2K",
-        aspectRatio: "16:9",
-        generateAudio: true,
-        projectId: "proj-gap-1",
-        visualProfile: profileB,
-        motionMode: "animate_on_twos_12_in_24",
-      });
-      expect(videoInput.prompt).toContain("NO hybrid 2D/3D");
-      expect(videoInput.prompt).toContain("classic_storybook");
-      expect(videoInput.prompt).toContain("12-in-24");
+        subtitleDirection: {
+          enabled: true,
+          language: "id" as const,
+          position: "bottom_safe" as const,
+          speakerStyled: true,
+          notes: "",
+        },
+        estimatedCostUsd: 0.936,
+        estimatedCostIdr: 24000,
+      };
+
+      for (const targetProvider of ["kiosapi", "kiosapi_id"] as const) {
+        const videoInput = buildProviderAwareVideoInput({
+          targetProvider,
+          clip: baseClip,
+          registry: [],
+          nativeResolution: "2K",
+          aspectRatio: "16:9",
+          generateAudio: true,
+          projectId: "proj-gap-1",
+          visualProfile: profileB,
+          motionMode: "animate_on_twos_12_in_24",
+        });
+        expect(videoInput.prompt).toContain("NO hybrid 2D/3D");
+        expect(videoInput.prompt).toContain("cinematic_painterly");
+        expect(videoInput.prompt).toContain("NO strong artificial full-frame paper texture overlay");
+        expect(videoInput.prompt).toContain("12-in-24");
+      }
+      expect(normalizeVisualIntensityId("classic_storybook")).toBe("cinematic_painterly");
+      expect(normalizeEntertainmentPaletteId("gentle_emotional")).toBe("emotional_evening");
     });
 
     it("supports all 8 presenter combinations (none, solo, any 2-mascot pair, and all 3 simultaneously) across schemas, story prompts, draft templates, and cast discipline", () => {

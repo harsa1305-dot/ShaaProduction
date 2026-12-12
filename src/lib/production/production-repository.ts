@@ -1,6 +1,8 @@
 import { loadOwnerSpendingControls } from "@/lib/billing";
 import {
   normalizePresenterSlugs,
+  resolveInformationalSelectionFromRecord,
+  type InformationalContentSelection,
   type InformationalPresentationStyle,
   type InformationalResearchRecord,
   type ProductionWorkflowMode,
@@ -10,12 +12,10 @@ import { sanitizeSecrets } from "@/lib/env";
 import { OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
 import { isAnimeMotionMode, type AnimeMotionMode } from "./anime-motion";
 import {
-  isEntertainmentPaletteId,
-  isVisualIntensityId,
+  normalizeEntertainmentPaletteId,
+  normalizeVisualIntensityId,
   resolveProjectVisualProfileConfig,
   type CompositingEffectFlags,
-  type EntertainmentPaletteId,
-  type VisualIntensityId,
   type VisualProfileId,
 } from "./visual-profiles";
 import {
@@ -1978,19 +1978,31 @@ export async function loadProductionRoomSnapshot(
           p === "tiktok" || p === "youtube_shorts"
       )
     : undefined;
+  const informationalSelection: InformationalContentSelection | null =
+    resolveInformationalSelectionFromRecord({
+      contentType,
+      packaging: pPkg,
+      informationalCategory:
+        typeof pPkg.informationalCategory === "string" ? pPkg.informationalCategory : null,
+      presentationStyle:
+        typeof pPkg.presentationStyle === "string" ? pPkg.presentationStyle : null,
+      genres,
+    });
   const informationalCategory =
-    typeof pPkg.informationalCategory === "string" && pPkg.informationalCategory.trim()
+    informationalSelection?.primaryCategory ??
+    (typeof pPkg.informationalCategory === "string" && pPkg.informationalCategory.trim()
       ? pPkg.informationalCategory.trim()
-      : null;
+      : null);
   const presentationStyle: InformationalPresentationStyle | null =
-    pPkg.presentationStyle === "documentary" ||
+    informationalSelection?.primaryPresentationStyle ??
+    (pPkg.presentationStyle === "documentary" ||
     pPkg.presentationStyle === "explainer" ||
     pPkg.presentationStyle === "storytelling" ||
     pPkg.presentationStyle === "investigative" ||
     pPkg.presentationStyle === "timeline" ||
     pPkg.presentationStyle === "case_study"
       ? pPkg.presentationStyle
-      : null;
+      : null);
   const narratorSlug: MascotSlug | null =
     pPkg.narratorSlug === "neoz" ||
     pPkg.narratorSlug === "vara" ||
@@ -2002,6 +2014,7 @@ export async function loadProductionRoomSnapshot(
     genres,
     informationalCategory,
     presentationStyle,
+    informationalSelection,
     ideaPrompt: String(pRow.idea_prompt ?? ""),
     overrideProfile:
       pPkg.visualProfile === "informational_anime" ||
@@ -2009,13 +2022,12 @@ export async function loadProductionRoomSnapshot(
         ? (pPkg.visualProfile as VisualProfileId)
         : null,
     overrideIntensity:
-      typeof pPkg.visualIntensity === "string" && isVisualIntensityId(pPkg.visualIntensity)
-        ? (pPkg.visualIntensity as VisualIntensityId)
+      typeof pPkg.visualIntensity === "string"
+        ? normalizeVisualIntensityId(pPkg.visualIntensity)
         : null,
     overridePalette:
-      typeof pPkg.entertainmentPalette === "string" &&
-      isEntertainmentPaletteId(pPkg.entertainmentPalette)
-        ? (pPkg.entertainmentPalette as EntertainmentPaletteId)
+      typeof pPkg.entertainmentPalette === "string"
+        ? normalizeEntertainmentPaletteId(pPkg.entertainmentPalette)
         : null,
     overrideFlags:
       pPkg.visualEffectFlags && typeof pPkg.visualEffectFlags === "object"
@@ -2044,6 +2056,7 @@ export async function loadProductionRoomSnapshot(
               : null,
           storySummary,
           genres,
+          informationalSelection,
           presenterSlug,
           language: dialogueLanguage,
           clips: clips.length > 0 ? clips : plannedForEstimate,
@@ -2081,6 +2094,7 @@ export async function loadProductionRoomSnapshot(
       shortFormPlatforms,
       informationalCategory,
       presentationStyle,
+      informationalSelection,
       presenterSlug,
       presenterSlugs,
       narratorSlug,

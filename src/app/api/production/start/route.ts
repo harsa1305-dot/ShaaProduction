@@ -205,6 +205,7 @@ export async function POST(request: NextRequest) {
         dialogueLanguage: snapshot.project.dialogueLanguage,
         audioMode,
         scenes: snapshot.scenes,
+        informationalSelection: snapshot.project.informationalSelection ?? null,
         isMockRun: false,
       });
 

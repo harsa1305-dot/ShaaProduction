@@ -24,6 +24,7 @@ import {
 } from "./subtitle-generator";
 import { buildDefaultProductionTimeline } from "./timeline-service";
 import { buildPublishingPackage } from "./publishing-package";
+import type { InformationalContentSelection } from "@/lib/creative/informational-selection";
 import type { AnimeMotionConfig, AnimeMotionMode } from "./anime-motion";
 import type { ResolvedVisualProfileConfig } from "./visual-profiles";
 import type { AssemblyAudioPathPayload } from "@/lib/worker/types";
@@ -263,6 +264,7 @@ export interface CreatePlannedRunInput {
   audioMode: ProductionAudioMode;
   preferredClipSeconds?: number;
   scenes: CreativeSceneInput[];
+  informationalSelection?: InformationalContentSelection | null;
   isMockRun?: boolean;
 }
 
@@ -559,6 +561,9 @@ export class ProductionOrchestrator {
           exportResolution: run.exportResolution,
           nativeResolution: run.nativeResolution,
           aspectRatio: run.aspectRatio,
+          ...(input.informationalSelection
+            ? { informationalSelection: input.informationalSelection }
+            : {}),
           isMockRun: run.isMockRun,
         },
       });
@@ -1267,6 +1272,7 @@ export class ProductionOrchestrator {
       nativeAudioVolume?: number;
       visualProfile?: ResolvedVisualProfileConfig | null;
       motionConfig?: Partial<AnimeMotionConfig> | null;
+      informationalSelection?: InformationalContentSelection | null;
     }
   ): Promise<{
     run: ProductionRunRecord;
@@ -1402,6 +1408,9 @@ export class ProductionOrchestrator {
         nativeAudioVolume: options?.nativeAudioVolume ?? defaultNativeVol,
         ...(options?.visualProfile ? { visualProfile: options.visualProfile } : {}),
         ...(options?.motionConfig ? { motionConfig: options.motionConfig } : {}),
+        ...(options?.informationalSelection
+          ? { informationalSelection: options.informationalSelection }
+          : {}),
         branding: {
           cornerWatermarkText: "ShaaProduction",
           endingCenterText: "ShaaProduction",
@@ -1452,6 +1461,7 @@ export class ProductionOrchestrator {
       genres?: string[];
       visualProfile?: ResolvedVisualProfileConfig | null;
       motionConfig?: Partial<AnimeMotionConfig> | null;
+      informationalSelection?: InformationalContentSelection | null;
     }
   ): Promise<{
     run: ProductionRunRecord;
@@ -1490,6 +1500,7 @@ export class ProductionOrchestrator {
       projectTitle: run.title,
       storySummary: run.storySummary,
       genres: options?.genres ?? [],
+      informationalSelection: options?.informationalSelection ?? null,
       presenterSlug: null,
       language: run.dialogueLanguage,
       clips: allClips,
@@ -1603,6 +1614,9 @@ export class ProductionOrchestrator {
         fps: run.fps,
         ...(options?.visualProfile ? { visualProfile: options.visualProfile } : {}),
         ...(options?.motionConfig ? { motionConfig: options.motionConfig } : {}),
+        ...(options?.informationalSelection
+          ? { informationalSelection: options.informationalSelection }
+          : {}),
         branding: {
           cornerWatermarkText: "ShaaProduction",
           endingCenterText: "ShaaProduction",

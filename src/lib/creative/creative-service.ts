@@ -10,9 +10,18 @@ import {
   OFFICIAL_MASCOTS,
   type MascotSlug,
 } from "@/lib/mascots/official-mascots";
-import { enforceProjectCastDiscipline } from "@/lib/production/cinematography-pacing";
+import {
+  enforceProjectCastDiscipline,
+  selectPurposefulCinematographyShot,
+} from "@/lib/production/cinematography-pacing";
+import {
+  buildInformationalDirectionPromptBlock,
+  PRESENTATION_STYLE_METADATA,
+  resolveInformationalSelectionFromRecord,
+} from "./informational-selection";
 import { splitDurationIntoDualProviderClips } from "@/lib/production/clip-planner";
 import {
+  buildVisualProfileNegativeConstraints,
   buildVisualProfilePromptDirective,
   resolveProjectVisualProfileConfig,
 } from "@/lib/production/visual-profiles";
@@ -208,11 +217,28 @@ export function buildCreativeStoryMessages(params: {
     params.project.narratorSlug && isMascotSlug(params.project.narratorSlug)
       ? getOfficialMascot(params.project.narratorSlug)
       : null;
+  const effectiveInformationalSelection =
+    params.project.contentType === "informational"
+      ? params.project.informationalSelection ??
+        resolveInformationalSelectionFromRecord({
+          contentType: params.project.contentType,
+          informationalCategory: params.project.informationalCategory ?? null,
+          presentationStyle: params.project.presentationStyle ?? null,
+          genres: params.project.genres,
+        })
+      : null;
   const resolvedVisualProfile = resolveProjectVisualProfileConfig({
     contentType: params.project.contentType,
     genres: params.project.genres,
-    informationalCategory: params.project.informationalCategory ?? null,
-    presentationStyle: params.project.presentationStyle ?? null,
+    informationalCategory:
+      effectiveInformationalSelection?.primaryCategory ??
+      params.project.informationalCategory ??
+      null,
+    presentationStyle:
+      effectiveInformationalSelection?.primaryPresentationStyle ??
+      params.project.presentationStyle ??
+      null,
+    informationalSelection: effectiveInformationalSelection,
     ideaPrompt: params.project.ideaPrompt,
     overrideProfile: params.project.visualProfile ?? null,
     overrideIntensity: params.project.visualIntensity ?? null,
@@ -221,6 +247,7 @@ export function buildCreativeStoryMessages(params: {
     aspectRatio: params.project.aspectRatio,
   });
   const visualProfileDirective = buildVisualProfilePromptDirective(resolvedVisualProfile);
+  const visualProfileNegatives = buildVisualProfileNegativeConstraints(resolvedVisualProfile);
   const effectiveWorkflowMode =
     params.project.workflowMode ??
     (params.project.platform === "youtube" ? "post_youtube" : "post_short");
@@ -296,13 +323,27 @@ export function buildCreativeStoryMessages(params: {
     narrator
       ? `OWNER-SELECTED NARRATOR VOICE (STRICT OWNER CONTROL — SEPARATE FROM VISUAL PRESENTER): ${narrator.name} (${narrator.slug}) is the owner-selected Narrator Voice. NEVER silently switch or override the narrator voice and NEVER invent unauthorized recurring host/narrator personas.`
       : "NARRATOR VOICE POLICY: Use ONLY the selected cast/presenter voices (Neoz, Vara, or Yuji where selected). NEVER invent unauthorized recurring narrator personas or override owner voice choices.",
-    `CATEGORY-AWARE VISUAL DIRECTION: ${visualProfileDirective}`,
+    `CATEGORY-AWARE VISUAL DIRECTION: ${visualProfileDirective}${
+      visualProfileNegatives.length > 0
+        ? ` Visual Negative Guardrails: ${visualProfileNegatives.join(" ")}`
+        : ""
+    }`,
+    params.project.contentType === "entertainment"
+      ? "ENTERTAINMENT CINEMATOGRAPHY & ENVIRONMENT CRAFT: Compose varied cinematic anime shots (wide establishing, rich painterly environmental landscapes/interiors fitting the exact story & genre, medium character shots, expressive close-ups, over-the-shoulder, side profiles, environmental details, reaction shots) rather than repetitive centered portraits. Keep characters detailed and crisp 2D anime while placing painterly watercolor beauty primarily in the environment art."
+      : "",
     effectiveWorkflowMode === "post_youtube"
       ? "WORKFLOW MODE (POST YOUTUBE 16:9 + 30s TIKTOK TEASER): Structure the full-length narrative cleanly for YouTube without filler padding, and ensure the opening or pivotal beat includes a sharp, self-contained ~30-second vertical promotional teaser hook."
       : `WORKFLOW MODE (POST SHORT 9:16 — ${(params.project.shortFormPlatforms ?? [params.project.platform === "tiktok" ? "tiktok" : "youtube_shorts"]).join(" + ")}): Open with an immediate visual & verbal hook in the first 3 seconds, use concise punchy dialogue, and keep vertical 9:16 framing readable without filler.`,
     `ANIME MOTION CADENCE (${effectiveMotionMode}): Write cameraDirection cleanly distinguishing deliberate character acting shots (suited for 12-in-24 Animate-on-Twos) from smooth 24 FPS camera pans, tracking moves, and close-up dialogue lip-sync beats.`,
     params.project.contentType === "informational"
-      ? `INFORMATIONAL RESEARCH INTEGRITY (${params.project.informationalCategory ?? params.project.genres[0] ?? "General"} · style: ${params.project.presentationStyle ?? "explainer"}): Identify topic scope clearly, separate verified facts from interpretation and uncertainty, cross-check important claims across supplied sources, associate claims explicitly with supplied sources, and NEVER fabricate statistics, quotes, dates, names, URLs, or unverified citations. Use an appropriate restrained tone without forcing battle/action drama onto light educational topics.`
+      ? [
+          `INFORMATIONAL RESEARCH INTEGRITY (${effectiveInformationalSelection?.primaryCategory ?? params.project.informationalCategory ?? params.project.genres[0] ?? "General"} · style: ${effectiveInformationalSelection?.primaryPresentationStyle ?? params.project.presentationStyle ?? "explainer"}): Identify topic scope clearly, separate verified facts from interpretation and uncertainty, cross-check important claims across supplied sources, associate claims explicitly with supplied sources, and NEVER fabricate statistics, quotes, dates, names, URLs, or unverified citations. Use an appropriate restrained tone without forcing battle/action drama onto light educational topics.`,
+          effectiveInformationalSelection
+            ? buildInformationalDirectionPromptBlock(effectiveInformationalSelection)
+            : "",
+        ]
+          .filter(Boolean)
+          .join("\n")
       : "ENTERTAINMENT MODE: Craft compelling hook, authentic conflict, plot twist, emotional climax, and satisfying ending (standalone or episodic continuity without filler padding; respect TikTok <= 5 episode cap).",
     `ALL dialogue lines MUST be written strictly in ${params.project.dialogueLanguage === "id" ? "natural Indonesian (Bahasa Indonesia)" : "natural English"}.`,
     `VOICE & EXPRESSIVE DIALOGUE DIRECTION (KiosAPI.id MiniMax Speech 2.8 compatible): For EVERY dialogueLines item, set \`emotion\` strictly to one of the 17 canonical emotions [${CANONICAL_DIALOGUE_EMOTIONS.join(", ")}], set \`pauseBeforeMs\` (integer 0..5000) and \`pauseAfterMs\` (integer 0..5000) for conversational breath timing, and set \`interruptionMode\` to "none", "tight_turn" (quick banter reply), or "overlap_interrupt" (energetic cutoff/interruption such as Yuji cutting in). Shape natural TTS cadence using clean natural dialogue punctuation (commas, ellipses "...", em-dashes "—", exclamation/question marks) — NEVER write SSML tags or unsupported pitch/intonation markup.`,
@@ -339,13 +380,25 @@ export function buildCreativeStoryMessages(params: {
     `Project Title: ${params.project.title}`,
     `Episode: ${params.project.episodeNumber ?? 1}${params.project.episodeTitle ? ` — ${params.project.episodeTitle}` : ""}`,
     `Content Type: ${params.project.contentType} | Workflow Mode: ${effectiveWorkflowMode} | Platform: ${params.project.platform}${
-      params.project.informationalCategory
-        ? ` | Category: ${params.project.informationalCategory}`
-        : ""
-    }${
-      params.project.presentationStyle
-        ? ` | Presentation Style: ${params.project.presentationStyle}`
-        : ""
+      effectiveInformationalSelection
+        ? ` | Primary Category: ${effectiveInformationalSelection.primaryCategory}${
+            effectiveInformationalSelection.supportingCategories.length > 0
+              ? ` | Supporting Categories: ${effectiveInformationalSelection.supportingCategories.join(", ")}`
+              : ""
+          } | Primary Presentation Style: ${effectiveInformationalSelection.primaryPresentationStyle}${
+            effectiveInformationalSelection.supportingPresentationStyle
+              ? ` | Supporting Style: ${effectiveInformationalSelection.supportingPresentationStyle}`
+              : ""
+          } | Selection Mode: ${effectiveInformationalSelection.selectionMode}${
+            effectiveInformationalSelection.ownerOverridden ? " (Owner Overridden)" : ""
+          }`
+        : params.project.informationalCategory
+          ? ` | Category: ${params.project.informationalCategory}${
+              params.project.presentationStyle
+                ? ` | Presentation Style: ${params.project.presentationStyle}`
+                : ""
+            }`
+          : ""
     }`,
     `Visual Profile: ${resolvedVisualProfile.profile} (${resolvedVisualProfile.intensity}${
       resolvedVisualProfile.entertainmentPalette
@@ -427,6 +480,19 @@ export function buildZeroCostDraftStoryTemplate(params: {
         : presenters.length === 3
           ? `${presenters[0]!.name}, ${presenters[1]!.name}, and ${presenters[2]!.name}`
           : "";
+  const effectiveDraftInfoSelection =
+    project.contentType === "informational"
+      ? project.informationalSelection ??
+        resolveInformationalSelectionFromRecord({
+          contentType: project.contentType,
+          informationalCategory: project.informationalCategory ?? null,
+          presentationStyle: project.presentationStyle ?? null,
+          genres: project.genres,
+        })
+      : null;
+  const draftStyleMeta = effectiveDraftInfoSelection
+    ? PRESENTATION_STYLE_METADATA[effectiveDraftInfoSelection.primaryPresentationStyle]
+    : null;
   const envName =
     project.contentType === "informational"
       ? "SHAA Dark Observatory Studio"
@@ -613,20 +679,41 @@ export function buildZeroCostDraftStoryTemplate(params: {
     );
 
     const castSceneLabel = sceneSlugs.map(getCharacterDisplayName).join(" & ");
+    const cineShot = selectPurposefulCinematographyShot({
+      beatRole: beatKind,
+      characterCount: sceneSlugs.length,
+      aspectRatio: project.aspectRatio,
+      presentationStyle: effectiveDraftInfoSelection?.primaryPresentationStyle ?? null,
+      supportingPresentationStyle:
+        effectiveDraftInfoSelection?.supportingPresentationStyle ?? null,
+    });
+    const infoVisualTag = effectiveDraftInfoSelection
+      ? ` [Informational Focus: ${effectiveDraftInfoSelection.primaryCategory}${
+          effectiveDraftInfoSelection.supportingCategories.length > 0
+            ? ` + ${effectiveDraftInfoSelection.supportingCategories.join("/")}`
+            : ""
+        }; Style: ${effectiveDraftInfoSelection.primaryPresentationStyle}${
+          effectiveDraftInfoSelection.supportingPresentationStyle
+            ? `+${effectiveDraftInfoSelection.supportingPresentationStyle}`
+            : ""
+        }]`
+      : "";
 
     return {
       sceneNumber: idx + 1,
       title: sceneTitle,
       durationSeconds: dur,
       environmentName: envName,
-      promptVisual: `2D Japanese TV anime cel-shaded 24 FPS animation (NO 3D CGI, NO photorealistic, NO hybrid 2D/3D, NO slideshow) for '${project.title}' (${beatRole}). ${castSceneLabel} ${
+      promptVisual: `2D Japanese TV anime cel-shaded 24 FPS animation (NO 3D CGI, NO photorealistic, NO hybrid 2D/3D, NO slideshow) for '${project.title}' (${beatRole}).${infoVisualTag} ${castSceneLabel} ${
         sceneSlugs.length > 1 ? "interact dynamically" : "acts expressively"
-      } in ${envName}. Prompt basis: ${project.ideaPrompt.slice(0, 240)}.${revisionNote}`,
-      cameraDirection: isFirst
-        ? "Slow cinematic establishing push-in, shallow depth of field"
-        : sceneSlugs.length > 1
-          ? "Medium over-the-shoulder two-shot with reactive camera drift"
-          : "Dynamic dramatic pan with rim lighting highlight",
+      } in ${envName}. Prompt basis: ${project.ideaPrompt.slice(0, 220)}.${revisionNote}`,
+      cameraDirection: effectiveDraftInfoSelection && draftStyleMeta
+        ? `${cineShot.shotType} (${cineShot.cameraMovement}) — ${draftStyleMeta.cinematographyCues.cameraDirective}`
+        : isFirst
+          ? "Slow cinematic establishing push-in, shallow depth of field"
+          : sceneSlugs.length > 1
+            ? "Medium over-the-shoulder two-shot with reactive camera drift"
+            : "Dynamic dramatic pan with rim lighting highlight",
       actingDirection: {
         expression: leadActing
           ? `${leadName}: ${leadActing.expression}`
@@ -715,7 +802,19 @@ export function buildZeroCostDraftStoryTemplate(params: {
         : isId
           ? `Pembukaan naratif langsung (tanpa presenter) bersama ${primaryLeadName} dalam premis '${project.title}'.`
           : `Direct narrative cold open (no presenter) with ${primaryLeadName} in '${project.title}'.`,
-    storyOutline: `${project.ideaPrompt.trim()} (${chunks.length} scenes, ${project.targetDurationSeconds}s total, cast: ${allCastNames.join(", ")}, genres: ${project.genres.join(", ")}).${revisionNote}`,
+    storyOutline: `${project.ideaPrompt.trim()} (${chunks.length} scenes, ${project.targetDurationSeconds}s total, cast: ${allCastNames.join(", ")}, ${
+      effectiveDraftInfoSelection
+        ? `primaryCategory: ${effectiveDraftInfoSelection.primaryCategory}${
+            effectiveDraftInfoSelection.supportingCategories.length > 0
+              ? `, supportingCategories: [${effectiveDraftInfoSelection.supportingCategories.join(", ")}]`
+              : ""
+          }, presentationStyle: ${effectiveDraftInfoSelection.primaryPresentationStyle}${
+            effectiveDraftInfoSelection.supportingPresentationStyle
+              ? ` + ${effectiveDraftInfoSelection.supportingPresentationStyle}`
+              : ""
+          }`
+        : `genres: ${project.genres.join(", ")}`
+    }).${revisionNote}`,
     conflict: isId
       ? `Tantangan utama dari premis '${project.title}' menguji ${ensembleText}.`
       : `The core tension of '${project.title}' challenges ${ensembleTextEn}.`,

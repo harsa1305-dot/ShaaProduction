@@ -29,6 +29,9 @@ import {
   Video,
   XCircle,
 } from "lucide-react";
+import {
+  getPresentationStyleLabel,
+} from "@/lib/creative/informational-selection";
 import type { UiLanguage } from "@/lib/i18n/types";
 import type { AnimeMotionMode } from "@/lib/production/anime-motion";
 import type {
@@ -43,6 +46,8 @@ import {
   ENTERTAINMENT_PALETTES,
   INFORMATIONAL_INTENSITY_IDS,
   VISUAL_PROFILE_PRESETS,
+  normalizeEntertainmentPaletteId,
+  normalizeVisualIntensityId,
   type CompositingEffectFlags,
   type EntertainmentPaletteId,
   type VisualIntensityId,
@@ -196,13 +201,13 @@ export function ProductionRoomClient({
   // Category-aware Anime Compositing & Motion Engine overrides before queuing local FFmpeg render
   const initialVisual = initialSnapshot.project?.visualProfileConfig ?? null;
   const [renderIntensity, setRenderIntensity] = useState<VisualIntensityId>(
-    initialVisual?.intensity ??
+    normalizeVisualIntensityId(initialVisual?.intensity) ??
       (initialSnapshot.project?.contentType === "informational"
         ? "cinematic_informative"
-        : "classic_storybook")
+        : "cinematic_painterly")
   );
   const [renderPalette, setRenderPalette] = useState<EntertainmentPaletteId | null>(
-    initialVisual?.entertainmentPalette ?? null
+    normalizeEntertainmentPaletteId(initialVisual?.entertainmentPalette)
   );
   const [renderFlagsOverride, setRenderFlagsOverride] = useState<
     Partial<CompositingEffectFlags>
@@ -1070,6 +1075,46 @@ export function ProductionRoomClient({
               );
             })()}
 
+            {snapshot.project &&
+              snapshot.project.contentType === "informational" &&
+              snapshot.project.informationalSelection && (() => {
+                const infoSel = snapshot.project.informationalSelection!;
+                return (
+                  <div className="rounded-xl bg-[#090A0F] border border-[#F59E0B]/25 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="text-gray-300">
+                      <strong className="text-[#FBBF24]">
+                        {isId ? "Fokus Riset:" : "Research Focus:"}
+                      </strong>{" "}
+                      <strong className="text-white">{infoSel.primaryCategory}</strong>
+                      {infoSel.supportingCategories.length > 0
+                        ? ` (+ ${infoSel.supportingCategories.join(", ")})`
+                        : ""}{" "}
+                      ·{" "}
+                      <strong className="text-sky-300">
+                        {isId ? "Gaya Narasi:" : "Presentation:"}
+                      </strong>{" "}
+                      {getPresentationStyleLabel(infoSel.primaryPresentationStyle, lang)}
+                      {infoSel.supportingPresentationStyle
+                        ? ` + ${getPresentationStyleLabel(infoSel.supportingPresentationStyle, lang)}`
+                        : ""}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold border bg-white/[0.05] text-gray-300 border-white/10">
+                      {infoSel.selectionMode === "auto"
+                        ? infoSel.ownerOverridden
+                          ? isId
+                            ? "Auto AI (Disesuaikan Owner)"
+                            : "Auto AI (Owner Overridden)"
+                          : isId
+                            ? "Auto — Direkomendasikan AI"
+                            : "Auto — AI Recommended"
+                        : isId
+                          ? "Manual Owner"
+                          : "Owner Manual"}
+                    </span>
+                  </div>
+                );
+              })()}
+
             {snapshot.project && (
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                 <div className="rounded-xl bg-[#090A0F] border border-white/8 p-3">
@@ -1915,10 +1960,13 @@ export function ProductionRoomClient({
                           { key: "filmGrain", label: "Fine Grain" },
                         ] as const)
                       : ([
-                          { key: "paperTexture", label: "Paper Texture" },
-                          { key: "softDiffusion", label: "Orton Glow" },
-                          { key: "liftedBlacks", label: "Lifted Blacks" },
-                          { key: "coloredLineart", label: "Warm Lineart" },
+                          { key: "bloomRimLight", label: "Bloom Glow" },
+                          { key: "softDiffusion", label: "Orton Diffusion" },
+                          { key: "vignette", label: "Vignette" },
+                          { key: "filmGrain", label: "Fine Grain" },
+                          { key: "paperTexture", label: "Paper Texture (Opt)" },
+                          { key: "liftedBlacks", label: "Lifted Blacks (Opt)" },
+                          { key: "coloredLineart", label: "Warm Lineart (Opt)" },
                         ] as const)),
                   ] as Array<{ key: keyof CompositingEffectFlags; label: string }>
                 ).map((item) => {
