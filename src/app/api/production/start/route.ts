@@ -1,10 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
-import {
-  evaluateSpendingGuardrail,
-  loadOwnerSpendingControls,
-} from "@/lib/billing";
-import { loadOwnerCurrentMonthSpend } from "@/lib/production/assembly-context";
 import { buildClipReferenceResolver } from "@/lib/production/character-continuity";
 import {
   createServerProductionOrchestrator,
@@ -133,45 +128,9 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  // Server-side persistent spending guardrail pre-check before any paid dispatch (zero effect on $0.00 plan_only)
-  if (mode !== "plan_only") {
-    const [controls, snapshotForBudget, monthSpend] = await Promise.all([
-      loadOwnerSpendingControls(auth.ownerId),
-      loadProductionRoomSnapshot(auth.ownerId, projectId),
-      loadOwnerCurrentMonthSpend(auth.ownerId),
-    ]);
-    if (controls.persistenceStatus === "unavailable") {
-      return NextResponse.json(
-        {
-          error:
-            "Unable to load authoritative owner spending controls from Supabase. Paid dispatch blocked fail-closed.",
-          code: "SPENDING_CONTROLS_UNAVAILABLE",
-        },
-        { status: 503, headers: SECURITY_HEADERS }
-      );
-    }
-    const activeProvider = snapshotForBudget.activeVideoProvider;
-    const isIdrActive = activeProvider === "kiosapi_id";
-    const projectedCost = isIdrActive
-      ? (snapshotForBudget.estimate?.idr.subtotalWhenFallbackActiveIdr ?? 0)
-      : (snapshotForBudget.estimate?.usd.subtotalUsd ?? 0);
-    const guard = evaluateSpendingGuardrail({
-      config: controls,
-      currency: isIdrActive ? "IDR" : "USD",
-      projectedJobCost: projectedCost,
-      currentMonthSpend: isIdrActive ? monthSpend.monthIdr : monthSpend.monthUsd,
-    });
-    if (guard.decision === "block") {
-      return NextResponse.json(
-        {
-          error: guard.message,
-          code: "SPENDING_CAP_EXCEEDED",
-          guardrail: guard,
-        },
-        { status: 409, headers: SECURITY_HEADERS }
-      );
-    }
-  }
+  // Owner spending is unlimited (no per-job or monthly cap rejections);
+  // server-side owner auth, Stage 5 approval, paid gates, idempotency, retry protection,
+  // and actual cost tracking remain strictly enforced.
 
   try {
     const orchestrator = createServerProductionOrchestrator();

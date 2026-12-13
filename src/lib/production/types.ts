@@ -581,10 +581,11 @@ export interface ProductionAudioAssetTakeSummary {
 }
 
 export interface ProductionVoiceBudgetControlSummary {
-  perJobCapIdr: number;
-  monthlyCapIdr: number;
+  perJobCapIdr: number | null;
+  monthlyCapIdr: number | null;
   hardStopEnabled: boolean;
-  source: "default" | "owner_override";
+  capsEnforced?: boolean;
+  source: "unlimited_owner" | "default" | "owner_override";
 }
 
 export interface ProductionRoomSnapshot {

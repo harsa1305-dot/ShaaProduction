@@ -681,24 +681,11 @@ export class ProductionOrchestrator {
       1,
       options.maxConsecutiveFailures ?? approval.maxConsecutiveFailures ?? 3
     );
-    const stopOnCapExceeded =
-      options.stopOnCapExceeded ?? approval.stopOnCapExceeded ?? true;
     const stopOnReconciliation =
       options.stopOnReconciliation ?? approval.stopOnReconciliation ?? false;
-    const maxBudgetUsd =
-      typeof options.maxBudgetUsd === "number"
-        ? options.maxBudgetUsd
-        : typeof approval.maxBudgetUsd === "number"
-          ? approval.maxBudgetUsd
-          : null;
-    const maxBudgetIdr =
-      typeof options.maxBudgetIdr === "number"
-        ? options.maxBudgetIdr
-        : typeof approval.maxBudgetIdr === "number"
-          ? approval.maxBudgetIdr
-          : null;
 
-    // Track already-committed USD and IDR separately (NEVER summed across currencies).
+    // Track already-committed USD and IDR separately for cost reporting (never summed across currencies;
+    // owner spending caps are removed so dispatch never halts on budget caps).
     let committedUsd = 0;
     let committedIdr = 0;
     for (const existing of clips) {
@@ -713,7 +700,7 @@ export class ProductionOrchestrator {
 
     let consecutiveFailures = 0;
     let haltReason: string | null = null;
-    let haltAction: "halted_budget_cap" | "halted_stop_condition" | null = null;
+    let haltAction: "halted_stop_condition" | null = null;
 
     for (const clip of clips) {
       // NEVER regenerate completed clips!
@@ -775,7 +762,7 @@ export class ProductionOrchestrator {
         continue;
       }
 
-      // Hard stop if a prior clip tripped a spending cap or consecutive-failure stop condition
+      // Hard stop if a prior clip tripped a consecutive-failure or reconciliation stop condition
       if (haltReason && haltAction) {
         outcomes.push({
           clipId: clip.id,
@@ -784,10 +771,7 @@ export class ProductionOrchestrator {
           provider: clip.boundProvider,
           fallbackTriggered: false,
           videoProviderJobId: clip.videoProviderJobId,
-          errorCode:
-            haltAction === "halted_budget_cap"
-              ? "SPENDING_CAP_EXCEEDED"
-              : "STOP_CONDITION_TRIGGERED",
+          errorCode: "STOP_CONDITION_TRIGGERED",
           errorMessage: haltReason,
         });
         continue;
@@ -812,49 +796,8 @@ export class ProductionOrchestrator {
       const targetProvider: VideoProviderId =
         clip.boundProvider ?? providerState.activeProvider;
 
-      // Per-currency spending cap check before dispatching new clip
-      if (stopOnCapExceeded) {
-        const projectedUsd = roundUsd(committedUsd + clip.estimatedCostUsd);
-        const projectedIdr = roundIdr(committedIdr + clip.estimatedCostIdr);
-        if (
-          targetProvider === "kiosapi" &&
-          maxBudgetUsd !== null &&
-          projectedUsd > maxBudgetUsd
-        ) {
-          haltReason = `Projected USD spend ($${projectedUsd.toFixed(3)}) exceeds approved USD cap ($${maxBudgetUsd.toFixed(3)}) before clip #${clip.clipOrder}.`;
-          haltAction = "halted_budget_cap";
-          outcomes.push({
-            clipId: clip.id,
-            clipOrder: clip.clipOrder,
-            action: "halted_budget_cap",
-            provider: targetProvider,
-            fallbackTriggered: false,
-            videoProviderJobId: clip.videoProviderJobId,
-            errorCode: "SPENDING_CAP_EXCEEDED",
-            errorMessage: haltReason,
-          });
-          continue;
-        }
-        if (
-          targetProvider === "kiosapi_id" &&
-          maxBudgetIdr !== null &&
-          projectedIdr > maxBudgetIdr
-        ) {
-          haltReason = `Projected IDR spend (Rp ${projectedIdr.toLocaleString("id-ID")}) exceeds approved IDR cap (Rp ${maxBudgetIdr.toLocaleString("id-ID")}) before clip #${clip.clipOrder}.`;
-          haltAction = "halted_budget_cap";
-          outcomes.push({
-            clipId: clip.id,
-            clipOrder: clip.clipOrder,
-            action: "halted_budget_cap",
-            provider: targetProvider,
-            fallbackTriggered: false,
-            videoProviderJobId: clip.videoProviderJobId,
-            errorCode: "SPENDING_CAP_EXCEEDED",
-            errorMessage: haltReason,
-          });
-          continue;
-        }
-      }
+      // Owner spending is unlimited (no per-job, monthly, or per-run spending cap halts).
+      // Cost tracking, idempotency, bounded retries, and reconciliation remain active.
 
       // Failed clips get an attempt-scoped dispatch key so bounded retries can execute
       // without regenerating completed/in-flight/reconciliation clips.

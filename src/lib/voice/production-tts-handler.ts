@@ -1,6 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
-import { loadOwnerSpendingControls } from "@/lib/billing";
 import { shouldPersistOperationalWrites } from "@/lib/env";
 import {
   KiosApiIdAdapter,
@@ -225,23 +224,11 @@ export async function handleProductionVoiceSynthesize(
       requestedModelId: data.modelId ?? null,
     });
 
-    let spendingCapIdr: number | null;
-    if (deps.getSpendingCapIdr) {
-      spendingCapIdr = await deps.getSpendingCapIdr(auth.ownerId);
-    } else {
-      const ctrl = await loadOwnerSpendingControls(auth.ownerId);
-      if (ctrl.persistenceStatus === "unavailable") {
-        return NextResponse.json(
-          {
-            error:
-              "Unable to load authoritative owner spending controls from Supabase. Paid voice synthesis blocked fail-closed.",
-            code: "SPENDING_CONTROLS_UNAVAILABLE",
-          },
-          { status: 503, headers: SECURITY_HEADERS }
-        );
-      }
-      spendingCapIdr = ctrl.hardStopEnabled ? ctrl.perJobCapIdr : null;
-    }
+    // Owner spending caps are removed by default (`null` = unlimited).
+    // Honors an explicit caller-supplied `maxCapIdr` or test override only if provided.
+    const spendingCapIdr: number | null = deps.getSpendingCapIdr
+      ? await deps.getSpendingCapIdr(auth.ownerId)
+      : null;
     const effectiveMaxCapIdr = resolveEffectiveMaxCapIdr(data.maxCapIdr, spendingCapIdr);
 
     const store = deps.createStore ? deps.createStore() : new SupabaseAudioTakeStore();

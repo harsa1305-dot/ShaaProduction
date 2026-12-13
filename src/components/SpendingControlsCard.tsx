@@ -1,7 +1,6 @@
 "use client";
 
-import { useState } from "react";
-import { ExternalLink, ShieldAlert, ShieldCheck, Sliders, Wallet } from "lucide-react";
+import { CheckCircle2, ExternalLink, Infinity as InfinityIcon, ShieldAlert, Wallet } from "lucide-react";
 import type { PaymentReadinessReport } from "@/lib/billing/payment-readiness";
 import type { SpendingControlConfig } from "@/lib/billing/spending-controls";
 import type { UiLanguage } from "@/lib/i18n/types";
@@ -14,217 +13,99 @@ interface SpendingControlsCardProps {
 
 export function SpendingControlsCard({
   lang,
-  initialControls,
   paymentReadiness,
 }: SpendingControlsCardProps) {
   const isId = lang === "id";
-  const [controls, setControls] = useState<SpendingControlConfig>(initialControls);
-  const [perJobCapUsd, setPerJobCapUsd] = useState(String(initialControls.perJobCapUsd));
-  const [monthlyCapUsd, setMonthlyCapUsd] = useState(String(initialControls.monthlyCapUsd));
-  const [perJobCapIdr, setPerJobCapIdr] = useState(String(initialControls.perJobCapIdr));
-  const [monthlyCapIdr, setMonthlyCapIdr] = useState(String(initialControls.monthlyCapIdr));
-  const [warningPct, setWarningPct] = useState(String(initialControls.warningThresholdPct));
-  const [hardStopEnabled, setHardStopEnabled] = useState(initialControls.hardStopEnabled);
-  const [saving, setSaving] = useState(false);
-  const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSaving(true);
-    setFeedback(null);
-    try {
-      const res = await fetch("/api/billing/spending-controls", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          perJobCapUsd: Number(perJobCapUsd),
-          monthlyCapUsd: Number(monthlyCapUsd),
-          perJobCapIdr: Number(perJobCapIdr),
-          monthlyCapIdr: Number(monthlyCapIdr),
-          warningThresholdPct: Number(warningPct),
-          hardStopEnabled,
-        }),
-      });
-      const data = (await res.json()) as {
-        controls?: SpendingControlConfig;
-        error?: string;
-      };
-      if (!res.ok || !data.controls) {
-        setFeedback({
-          kind: "err",
-          text: data.error ?? (isId ? "Gagal menyimpan batas biaya." : "Failed to save spending limits."),
-        });
-      } else {
-        setControls(data.controls);
-        setFeedback({
-          kind: "ok",
-          text: isId
-            ? "Batas biaya terpisah (USD & IDR) tersimpan persisten di Supabase (tetap berlaku pasca cold start/redeploy)."
-            : "Separated USD & IDR spending guardrails persisted in Supabase (survives cold starts/redeploys).",
-        });
-      }
-    } catch {
-      setFeedback({
-        kind: "err",
-        text: isId ? "Kesalahan jaringan saat menyimpan batas biaya." : "Network error while saving spending limits.",
-      });
-    } finally {
-      setSaving(false);
-    }
-  };
+  const retainedSafeguards = isId
+    ? [
+        "Pencatatan biaya aktual (cost_records) terpisah USD & IDR tetap aktif penuh",
+        "Estimasi biaya pra-produksi & riwayat biaya tetap ditampilkan akurat",
+        "Provider billing ID & rekonsiliasi tagihan tetap tersimpan",
+        "Idempotency, pencegahan duplikasi job, proteksi retry, & preservasi aset selesai tetap aktif",
+        "Autentikasi single-owner & otorisasi server-only tetap wajib",
+      ]
+    : [
+        "Actual cost tracking (cost_records) with strict USD & IDR separation remains active",
+        "Pre-production cost estimates and lifetime cost history remain visible",
+        "Provider billing IDs and billing reconciliation remain intact",
+        "Idempotency, duplicate-job prevention, retry protection, and completed-asset preservation remain active",
+        "Single-owner authentication and server-only authorization remain enforced",
+      ];
 
   return (
     <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-      {/* Spending Guardrails */}
-      <form onSubmit={handleSave} className="studio-card rounded-2xl p-6 space-y-4">
+      {/* Unlimited Single-Owner Spending Policy */}
+      <div className="studio-card rounded-2xl p-6 space-y-4">
         <div className="flex items-start justify-between gap-3">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
-              <Sliders className="h-4 w-4 text-[#E11D48]" />
+              <InfinityIcon className="h-4 w-4 text-emerald-400" />
               <h2 className="text-base font-bold text-white">
                 {isId
-                  ? "Batas Belanja & Hard-Stop (USD vs IDR)"
-                  : "Spending Guardrails & Hard-Stop (USD vs IDR)"}
+                  ? "Kebijakan Belanja Owner — Tanpa Batas (Uncapped)"
+                  : "Owner Spending Policy — Unlimited (Uncapped)"}
               </h2>
             </div>
-            <p className="text-xs text-gray-400">
+            <p className="text-xs text-gray-400 leading-relaxed">
               {isId
-                ? "Batas USD (KiosAPI.com / Sumopod) dan IDR (Kiosapi.id) dikelola terpisah tanpa kurs fiktif."
-                : "USD (KiosAPI.com / Sumopod) and IDR (Kiosapi.id) caps are enforced separately without invented FX."}
+                ? "Batas pengeluaran per-job, batas bulanan, ambang peringatan, dan hard-stop spending cap telah dihapus atas persetujuan owner. Pemilik bertanggung jawab langsung atas saldo pada portal provider."
+                : "Per-job caps, monthly caps, spending warning thresholds, and spending hard-stops have been removed by owner approval. The owner manages provider balances directly."}
             </p>
           </div>
           <div className="flex flex-col items-end gap-1 shrink-0">
             <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-emerald-500/12 text-emerald-300 border border-emerald-500/30">
-              {controls.hardStopEnabled ? "HARD STOP ON" : "WARN ONLY"}
+              UNLIMITED OWNER
             </span>
-            <span
-              className={`px-2 py-0.5 rounded-full text-[9px] font-mono font-semibold border ${
-                controls.persistenceStatus === "persisted"
-                  ? "bg-sky-500/12 text-sky-300 border-sky-500/30"
-                  : controls.persistenceStatus === "default"
-                    ? "bg-white/[0.06] text-gray-300 border-white/12"
-                    : "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/40"
-              }`}
-            >
-              {controls.persistenceStatus === "persisted"
-                ? isId
-                  ? "PERSISTEN · SUPABASE"
-                  : "PERSISTED · SUPABASE"
-                : controls.persistenceStatus === "default"
-                  ? isId
-                    ? "DEFAULT KETAT"
-                    : "STRICT DEFAULTS"
-                  : controls.persistenceStatus === "migration_required"
-                    ? isId
-                      ? "BUTUH MIGRASI 000011"
-                      : "MIGRATION 000011 NEEDED"
-                    : isId
-                      ? "DB TIDAK TERSEDIA (FAIL-CLOSED)"
-                      : "DB UNAVAILABLE (FAIL-CLOSED)"}
+            <span className="px-2 py-0.5 rounded-full text-[9px] font-mono font-semibold bg-sky-500/12 text-sky-300 border border-sky-500/30">
+              {isId ? "COST TRACKING AKTIF" : "COST TRACKING ACTIVE"}
             </span>
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-          <label className="space-y-1">
-            <span className="text-gray-300 font-semibold">Per-Job Cap (USD)</span>
-            <input
-              type="number"
-              step="0.5"
-              min="0.1"
-              value={perJobCapUsd}
-              onChange={(e) => setPerJobCapUsd(e.target.value)}
-              className="w-full rounded-xl bg-[#090A0F] border border-white/12 px-3 py-2 text-white font-mono"
-            />
-          </label>
-          <label className="space-y-1">
-            <span className="text-gray-300 font-semibold">Monthly Cap (USD)</span>
-            <input
-              type="number"
-              step="1"
-              min="0.5"
-              value={monthlyCapUsd}
-              onChange={(e) => setMonthlyCapUsd(e.target.value)}
-              className="w-full rounded-xl bg-[#090A0F] border border-white/12 px-3 py-2 text-white font-mono"
-            />
-          </label>
-          <label className="space-y-1">
-            <span className="text-gray-300 font-semibold">Per-Job Cap (IDR)</span>
-            <input
-              type="number"
-              step="5000"
-              min="1000"
-              value={perJobCapIdr}
-              onChange={(e) => setPerJobCapIdr(e.target.value)}
-              className="w-full rounded-xl bg-[#090A0F] border border-white/12 px-3 py-2 text-white font-mono"
-            />
-          </label>
-          <label className="space-y-1">
-            <span className="text-gray-300 font-semibold">Monthly Cap (IDR)</span>
-            <input
-              type="number"
-              step="25000"
-              min="5000"
-              value={monthlyCapIdr}
-              onChange={(e) => setMonthlyCapIdr(e.target.value)}
-              className="w-full rounded-xl bg-[#090A0F] border border-white/12 px-3 py-2 text-white font-mono"
-            />
-          </label>
+        <div className="grid grid-cols-2 gap-3 text-xs">
+          <div className="rounded-xl bg-[#090A0F] border border-white/10 p-3.5 space-y-1">
+            <span className="text-[10px] text-gray-400 uppercase tracking-wide block">
+              USD (KiosAPI.com / Sumopod)
+            </span>
+            <p className="font-mono font-bold text-emerald-300">
+              {isId ? "Tanpa Batas" : "Unlimited"}
+            </p>
+            <p className="text-[10px] text-gray-500">
+              {isId ? "Per-job & bulanan tidak dibatasi" : "No per-job or monthly cap"}
+            </p>
+          </div>
+          <div className="rounded-xl bg-[#090A0F] border border-white/10 p-3.5 space-y-1">
+            <span className="text-[10px] text-gray-400 uppercase tracking-wide block">
+              IDR (Kiosapi.id)
+            </span>
+            <p className="font-mono font-bold text-emerald-300">
+              {isId ? "Tanpa Batas" : "Unlimited"}
+            </p>
+            <p className="text-[10px] text-gray-500">
+              {isId ? "Per-job & bulanan tidak dibatasi" : "No per-job or monthly cap"}
+            </p>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs">
-          <label className="flex items-center gap-2 text-gray-300">
-            <span>{isId ? "Ambang Peringatan (%)" : "Warning Threshold (%)"}:</span>
-            <input
-              type="number"
-              min="50"
-              max="99"
-              value={warningPct}
-              onChange={(e) => setWarningPct(e.target.value)}
-              className="w-20 rounded-lg bg-[#090A0F] border border-white/12 px-2.5 py-1 text-white font-mono"
-            />
-          </label>
-          <label className="inline-flex items-center gap-2 text-gray-200 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={hardStopEnabled}
-              onChange={(e) => setHardStopEnabled(e.target.checked)}
-              className="rounded border-white/20 bg-[#090A0F] accent-[#E11D48]"
-            />
-            <span>{isId ? "Hentikan otomatis jika melampaui cap" : "Hard-stop when cap exceeded"}</span>
-          </label>
-        </div>
-
-        {feedback && (
-          <p
-            role="status"
-            className={`text-xs rounded-xl px-3 py-2 border ${
-              feedback.kind === "ok"
-                ? "bg-emerald-500/10 border-emerald-500/35 text-emerald-300"
-                : "bg-rose-500/10 border-rose-500/35 text-rose-200"
-            }`}
-          >
-            {feedback.text}
+        <div className="rounded-xl bg-[#090A0F] border border-emerald-500/25 p-3.5 space-y-2 text-[11px]">
+          <p className="font-semibold text-emerald-300 flex items-center gap-1.5">
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              {isId
+                ? "Pengaman Produksi & Audit Biaya yang Tetap Aktif"
+                : "Production Safeguards & Cost Auditing Retained"}
+            </span>
           </p>
-        )}
-
-        <button
-          type="submit"
-          disabled={saving}
-          className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#E11D48] hover:bg-[#F43F5E] disabled:opacity-50 px-4 py-2 text-xs font-bold text-white cursor-pointer"
-        >
-          <ShieldCheck className="h-3.5 w-3.5" />
-          <span>
-            {saving
-              ? isId
-                ? "Menyimpan..."
-                : "Saving..."
-              : isId
-                ? "Simpan Batas Belanja"
-                : "Save Spending Guardrails"}
-          </span>
-        </button>
-      </form>
+          <ul className="space-y-1 text-gray-300">
+            {retainedSafeguards.map((line) => (
+              <li key={line} className="leading-relaxed">
+                • {line}
+              </li>
+            ))}
+          </ul>
+        </div>
+      </div>
 
       {/* Honest Single-Owner Official Provider Portals (Zero Payment Gateway / Zero Multi-User SaaS) */}
       <div className="studio-card rounded-2xl p-6 space-y-4">

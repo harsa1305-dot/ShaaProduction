@@ -197,11 +197,17 @@ describe("Phase 7 — Security Hardening, Env Isolation, Spending Controls & Ops
     expect(upsertMock).not.toHaveBeenCalled();
   });
 
-  it("enforces separated USD & IDR spending guardrails (allow, warn, block) and honest single-owner QRIS readiness", () => {
-    expect(DEFAULT_SPENDING_CONTROLS.perJobCapUsd).toBe(10);
-    expect(DEFAULT_SPENDING_CONTROLS.hardStopEnabled).toBe(true);
+  it("enforces unlimited owner spending policy (zero hidden caps) while keeping separated USD & IDR tracking and single-owner readiness", () => {
+    expect(DEFAULT_SPENDING_CONTROLS.mode).toBe("unlimited");
+    expect(DEFAULT_SPENDING_CONTROLS.capsEnforced).toBe(false);
+    expect(DEFAULT_SPENDING_CONTROLS.perJobCapUsd).toBeNull();
+    expect(DEFAULT_SPENDING_CONTROLS.monthlyCapUsd).toBeNull();
+    expect(DEFAULT_SPENDING_CONTROLS.perJobCapIdr).toBeNull();
+    expect(DEFAULT_SPENDING_CONTROLS.monthlyCapIdr).toBeNull();
+    expect(DEFAULT_SPENDING_CONTROLS.warningThresholdPct).toBeNull();
+    expect(DEFAULT_SPENDING_CONTROLS.hardStopEnabled).toBe(false);
 
-    const custom = normalizeSpendingControlUpdate({
+    const normalized = normalizeSpendingControlUpdate({
       perJobCapUsd: 5,
       monthlyCapUsd: 20,
       perJobCapIdr: 100_000,
@@ -209,56 +215,39 @@ describe("Phase 7 — Security Hardening, Env Isolation, Spending Controls & Ops
       warningThresholdPct: 80,
       hardStopEnabled: true,
     });
+    expect(normalized.capsEnforced).toBe(false);
+    expect(normalized.perJobCapUsd).toBeNull();
+    expect(normalized.hardStopEnabled).toBe(false);
 
-    // USD allow
-    expect(
-      evaluateSpendingGuardrail({
-        config: custom,
-        currency: "USD",
-        projectedJobCost: 2.88,
-        currentMonthSpend: 2.0,
-      }).decision
-    ).toBe("allow");
-
-    // USD warning (>=80% monthly utilization)
-    const usdWarn = evaluateSpendingGuardrail({
-      config: custom,
+    // USD large job + large monthly spend -> ALWAYS allowed, accurately summed in USD
+    const usdEval = evaluateSpendingGuardrail({
+      config: normalized,
       currency: "USD",
-      projectedJobCost: 3.0,
-      currentMonthSpend: 14.0,
+      projectedJobCost: 250.5,
+      currentMonthSpend: 1_200.25,
     });
-    expect(usdWarn.decision).toBe("warn");
-    expect(usdWarn.reasonCode).toBe("NEAR_MONTHLY_CAP");
+    expect(usdEval.decision).toBe("allow");
+    expect(usdEval.reasonCode).toBe("UNLIMITED_OWNER_SPENDING");
+    expect(usdEval.projectedMonthlySpend).toBe(1_450.75);
+    expect(usdEval.hardStopEnforced).toBe(false);
 
-    // USD hard block (> per-job cap)
-    const usdBlock = evaluateSpendingGuardrail({
-      config: custom,
-      currency: "USD",
-      projectedJobCost: 6.5,
-      currentMonthSpend: 0,
-    });
-    expect(usdBlock.decision).toBe("block");
-    expect(usdBlock.reasonCode).toBe("PER_JOB_CAP_EXCEEDED");
-
-    // IDR hard block (> monthly cap)
-    const idrBlock = evaluateSpendingGuardrail({
-      config: custom,
+    // IDR large job + large monthly spend -> ALWAYS allowed, accurately summed in IDR
+    const idrEval = evaluateSpendingGuardrail({
+      config: normalized,
       currency: "IDR",
-      projectedJobCost: 90_000,
-      currentMonthSpend: 450_000,
+      projectedJobCost: 5_000_000,
+      currentMonthSpend: 25_000_000,
     });
-    expect(idrBlock.decision).toBe("block");
-    expect(idrBlock.reasonCode).toBe("MONTHLY_CAP_EXCEEDED");
+    expect(idrEval.decision).toBe("allow");
+    expect(idrEval.reasonCode).toBe("UNLIMITED_OWNER_SPENDING");
+    expect(idrEval.projectedMonthlySpend).toBe(30_000_000);
+    expect(idrEval.hardStopEnforced).toBe(false);
 
-    // Invalid schema: monthly < perJob rejected
+    // Unknown extra fields remain strictly rejected by schema
     expect(
       spendingControlInputSchema.safeParse({
-        perJobCapUsd: 25,
-        monthlyCapUsd: 10,
-        perJobCapIdr: 100_000,
-        monthlyCapIdr: 500_000,
-        warningThresholdPct: 80,
-        hardStopEnabled: true,
+        perJobCapUsd: null,
+        unknownInjectedField: true,
       }).success
     ).toBe(false);
 

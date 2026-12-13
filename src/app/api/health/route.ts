@@ -1,5 +1,9 @@
 import { NextResponse } from "next/server";
 import { getStudioConfigStatus } from "@/lib/env";
+import {
+  isPaidVideoGenerationEnabled,
+  isPaidVoiceGenerationEnabled,
+} from "@/lib/production/types";
 
 const HEALTH_HEADERS = {
   "Cache-Control": "private, no-store",
@@ -23,6 +27,12 @@ export async function GET() {
         kiosapiIdReady: status.kiosapiIdReady,
         kiosapiIdConnectionStatus: status.kiosapiIdDiagnosis.connectionStatus,
         kiosapiIdWrongAliasesDetected: status.kiosapiIdDiagnosis.wrongAliasesDetected,
+        paidVideoGenerationEnabled: isPaidVideoGenerationEnabled(),
+        paidVoiceGenerationEnabled: isPaidVoiceGenerationEnabled(),
+        spendingPolicy: "unlimited_owner",
+        spendingCapsEnforced: false,
+        primaryVideoProvider: "kiosapi",
+        fallbackVideoProviderConfigured: status.kiosapiIdReady,
         endpoints: status.endpoints,
       },
       timestamp: new Date().toISOString(),

@@ -21,6 +21,7 @@ export async function GET() {
   return NextResponse.json(
     {
       controls,
+      capsEnforced: false,
       paymentReadiness: getOwnerPaymentReadinessReport(),
     },
     { status: 200, headers: SECURITY_HEADERS }
@@ -31,14 +32,17 @@ export async function POST(request: NextRequest) {
   const auth = await requireVerifiedOwnerApi({ headers: SECURITY_HEADERS });
   if (!auth.ok) return auth.response;
 
-  let json: unknown;
-  try {
-    json = await request.json();
-  } catch {
-    return NextResponse.json(
-      { error: "Invalid JSON payload.", code: "VALIDATION_ERROR" },
-      { status: 400, headers: SECURITY_HEADERS }
-    );
+  let json: unknown = {};
+  const rawBody = await request.text();
+  if (rawBody.trim().length > 0) {
+    try {
+      json = JSON.parse(rawBody);
+    } catch {
+      return NextResponse.json(
+        { error: "Invalid JSON payload.", code: "VALIDATION_ERROR" },
+        { status: 400, headers: SECURITY_HEADERS }
+      );
+    }
   }
 
   try {
@@ -65,28 +69,16 @@ export async function POST(request: NextRequest) {
   }
 
   const result = await saveOwnerSpendingControls(auth.ownerId, parsed.data);
-  if (!result.saved || !result.controls) {
-    const status = result.code === "PREVIEW_WRITE_ISOLATED" ? 409 : 503;
-    return NextResponse.json(
-      {
-        ok: false,
-        saved: false,
-        schemaReady: result.schemaReady,
-        code: result.code,
-        error:
-          result.error ??
-          "Failed to persist spending controls to Supabase (fail-closed).",
-      },
-      { status, headers: SECURITY_HEADERS }
-    );
-  }
-
   return NextResponse.json(
     {
       ok: true,
-      saved: true,
+      saved: result.saved,
+      capsEnforced: false,
       schemaReady: true,
+      code: result.code,
       controls: result.controls,
+      message:
+        "Owner spending caps are removed. Unlimited owner spending is active while full cost tracking remains enabled.",
     },
     { status: 200, headers: SECURITY_HEADERS }
   );

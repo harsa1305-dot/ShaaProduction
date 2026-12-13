@@ -68,11 +68,11 @@ class MockPersistentUserSettingsDb implements SpendingControlsStore {
   async saveForOwner(
     ownerId: string,
     config: {
-      perJobCapUsd: number;
-      monthlyCapUsd: number;
-      perJobCapIdr: number;
-      monthlyCapIdr: number;
-      warningThresholdPct: number;
+      perJobCapUsd: number | null;
+      monthlyCapUsd: number | null;
+      perJobCapIdr: number | null;
+      monthlyCapIdr: number | null;
+      warningThresholdPct: number | null;
       hardStopEnabled: boolean;
       updatedAt: string | null;
     }
@@ -215,11 +215,11 @@ describe("Prioritas 1 — Persistent Owner Spending Controls (Zero In-Memory Tru
     expect(repoSrc).not.toMatch(/new\s+Map\s*</);
   });
 
-  it("persists owner USD/IDR spending caps across simulated cold starts, restarts, and redeployments", async () => {
+  it("enforces unlimited owner spending policy across restarts with zero hidden fallback caps", async () => {
     const persistentDb = new MockPersistentUserSettingsDb();
     const prodEnv = { VERCEL: "1", VERCEL_ENV: "production", NODE_ENV: "production" };
 
-    // Process boot #1: before owner customizes anything, strict defaults apply
+    // Process boot #1: unlimited policy with zero hidden $10/$100/Rp250k fallback caps
     const boot1Service = new SpendingControlsService({
       store: persistentDb,
       envSource: prodEnv,
@@ -228,10 +228,18 @@ describe("Prioritas 1 — Persistent Owner Spending Controls (Zero In-Memory Tru
     const initial = await boot1Service.load(OWNER_ID);
     expect(initial).toEqual({
       ...DEFAULT_SPENDING_CONTROLS,
-      persistenceStatus: "default",
+      mode: "unlimited",
+      capsEnforced: false,
+      perJobCapUsd: null,
+      monthlyCapUsd: null,
+      perJobCapIdr: null,
+      monthlyCapIdr: null,
+      warningThresholdPct: null,
+      hardStopEnabled: false,
+      persistenceStatus: "unlimited",
     });
 
-    // Owner updates limits from /usage
+    // Save call never re-imposes legacy caps
     const saveRes = await boot1Service.save(OWNER_ID, {
       perJobCapUsd: 3.5,
       monthlyCapUsd: 25,
@@ -241,129 +249,77 @@ describe("Prioritas 1 — Persistent Owner Spending Controls (Zero In-Memory Tru
       hardStopEnabled: true,
     });
     expect(saveRes.saved).toBe(true);
-    expect(saveRes.code).toBe("OK");
-    expect(saveRes.controls?.source).toBe("owner_override");
-    expect(saveRes.controls?.persistenceStatus).toBe("persisted");
-    expect(saveRes.controls?.updatedAt).toBe("2026-12-11T10:00:00.000Z");
+    expect(saveRes.code).toBe("UNLIMITED_POLICY_ACTIVE");
+    expect(saveRes.controls.capsEnforced).toBe(false);
+    expect(saveRes.controls.perJobCapUsd).toBeNull();
+    expect(saveRes.controls.hardStopEnabled).toBe(false);
 
-    // Process boot #2 (COLD START / RESTART / REDEPLOY): brand-new service instance
-    // with ZERO shared in-memory state reads directly from persistent DB!
+    // Process boot #2: still unlimited with zero caps enforced
     const boot2Service = new SpendingControlsService({
       store: persistentDb,
       envSource: prodEnv,
       now: () => new Date("2026-12-12T08:00:00.000Z"),
     });
     const reloaded = await boot2Service.load(OWNER_ID);
-    expect(reloaded.perJobCapUsd).toBe(3.5);
-    expect(reloaded.monthlyCapUsd).toBe(25);
-    expect(reloaded.perJobCapIdr).toBe(80_000);
-    expect(reloaded.monthlyCapIdr).toBe(400_000);
-    expect(reloaded.warningThresholdPct).toBe(75);
-    expect(reloaded.hardStopEnabled).toBe(true);
-    expect(reloaded.source).toBe("owner_override");
-    expect(reloaded.persistenceStatus).toBe("persisted");
-    expect(reloaded.updatedAt).toBe("2026-12-11T10:00:00.000Z");
-    expect(persistentDb.loadCalls).toBe(2);
+    expect(reloaded.perJobCapUsd).toBeNull();
+    expect(reloaded.monthlyCapUsd).toBeNull();
+    expect(reloaded.perJobCapIdr).toBeNull();
+    expect(reloaded.monthlyCapIdr).toBeNull();
+    expect(reloaded.hardStopEnabled).toBe(false);
+    expect(reloaded.source).toBe("unlimited_owner");
+    expect(reloaded.persistenceStatus).toBe("unlimited");
 
-    // Enforcing tightened persisted cap AFTER cold start still hard-blocks USD & IDR over-cap operations
+    // High USD and IDR spend is always allowed and accurately tracked without caps
     const usdCheck = evaluateSpendingGuardrail({
       config: reloaded,
       currency: "USD",
-      projectedJobCost: 4.68,
-      currentMonthSpend: 0,
+      projectedJobCost: 500,
+      currentMonthSpend: 5_000,
     });
-    expect(usdCheck.decision).toBe("block");
-    expect(usdCheck.reasonCode).toBe("PER_JOB_CAP_EXCEEDED");
+    expect(usdCheck.decision).toBe("allow");
+    expect(usdCheck.reasonCode).toBe("UNLIMITED_OWNER_SPENDING");
+    expect(usdCheck.projectedMonthlySpend).toBe(5_500);
 
     const idrCheck = evaluateSpendingGuardrail({
       config: reloaded,
       currency: "IDR",
-      projectedJobCost: 90_000,
-      currentMonthSpend: 0,
+      projectedJobCost: 10_000_000,
+      currentMonthSpend: 25_000_000,
     });
-    expect(idrCheck.decision).toBe("block");
-    expect(idrCheck.reasonCode).toBe("PER_JOB_CAP_EXCEEDED");
+    expect(idrCheck.decision).toBe("allow");
+    expect(idrCheck.reasonCode).toBe("UNLIMITED_OWNER_SPENDING");
+    expect(idrCheck.projectedMonthlySpend).toBe(35_000_000);
   });
 
-  it("fails closed pre-migration (42703/PGRST204), on Preview write isolation, on DB outage, and on corrupt partial rows", async () => {
+  it("ignores legacy DB spending rows and never blocks owner spending due to migration/DB cap state", async () => {
     const db = new MockPersistentUserSettingsDb();
     const prodEnv = { VERCEL: "1", VERCEL_ENV: "production", NODE_ENV: "production" };
 
-    // 1) Pre-migration 000011: reads fall back to strict defaults (hardStopEnabled=true),
-    //    writes fail closed with MIGRATION_PENDING and NEVER pretend to persist in memory!
     db.schemaMigrated = false;
     const preMigService = new SpendingControlsService({ store: db, envSource: prodEnv });
     const preMigLoad = await preMigService.load(OWNER_ID);
-    expect(preMigLoad.persistenceStatus).toBe("migration_required");
-    expect(preMigLoad.hardStopEnabled).toBe(true);
-    expect(preMigLoad.perJobCapUsd).toBe(DEFAULT_SPENDING_CONTROLS.perJobCapUsd);
-    expect(preMigLoad.perJobCapIdr).toBe(DEFAULT_SPENDING_CONTROLS.perJobCapIdr);
+    expect(preMigLoad.persistenceStatus).toBe("unlimited");
+    expect(preMigLoad.hardStopEnabled).toBe(false);
+    expect(preMigLoad.perJobCapUsd).toBeNull();
+    expect(preMigLoad.perJobCapIdr).toBeNull();
 
-    const preMigSave = await preMigService.save(OWNER_ID, {
-      perJobCapUsd: 20,
-      monthlyCapUsd: 150,
-      perJobCapIdr: 500_000,
-      monthlyCapIdr: 3_000_000,
-      warningThresholdPct: 80,
-      hardStopEnabled: false,
-    });
-    expect(preMigSave.saved).toBe(false);
-    expect(preMigSave.schemaReady).toBe(false);
-    expect(preMigSave.code).toBe("MIGRATION_PENDING");
-    expect(preMigSave.controls).toBeNull();
-    // Subsequent load still returns strict defaults (NOT the unsaved disabled hardStop!)
-    const afterFailedSave = await preMigService.load(OWNER_ID);
-    expect(afterFailedSave.hardStopEnabled).toBe(true);
-
-    // 2) Vercel Preview isolation: fails closed without mutating shared Production DB
-    db.schemaMigrated = true;
-    const previewService = new SpendingControlsService({
-      store: db,
-      envSource: { VERCEL: "1", VERCEL_ENV: "preview", NODE_ENV: "production" },
-    });
-    const previewSave = await previewService.save(OWNER_ID, {
-      perJobCapUsd: 5,
-      monthlyCapUsd: 50,
-      perJobCapIdr: 120_000,
-      monthlyCapIdr: 1_000_000,
-      warningThresholdPct: 80,
-      hardStopEnabled: true,
-    });
-    expect(previewSave.saved).toBe(false);
-    expect(previewSave.code).toBe("PREVIEW_WRITE_ISOLATED");
-    expect(db.rows.size).toBe(0);
-
-    // 3) DB outage: read fails closed (`unavailable` + strict defaults), write fails closed
-    db.forceDbError = "ETIMEDOUT connecting to postgres";
-    const outageService = new SpendingControlsService({ store: db, envSource: prodEnv });
-    const outageLoad = await outageService.load(OWNER_ID);
-    expect(outageLoad.persistenceStatus).toBe("unavailable");
-    expect(outageLoad.hardStopEnabled).toBe(true);
-    const outageSave = await outageService.save(OWNER_ID, {
-      perJobCapUsd: 5,
-      monthlyCapUsd: 50,
-      perJobCapIdr: 120_000,
-      monthlyCapIdr: 1_000_000,
-      warningThresholdPct: 80,
-      hardStopEnabled: true,
-    });
-    expect(outageSave.saved).toBe(false);
-    expect(outageSave.code).toBe("PERSISTENCE_UNAVAILABLE");
-
-    // 4) Corrupt / partial row fails closed (`invalid` -> `unavailable` + strict defaults)
-    const partialParse = parseUserSettingsSpendingRow({
-      spending_per_job_cap_usd: 50,
-      spending_monthly_cap_usd: 10, // violates monthly >= per_job
-      spending_per_job_cap_idr: 100_000,
-      spending_monthly_cap_idr: 500_000,
+    // Historical row with legacy cap values still resolves to unlimited policy
+    const legacyParse = parseUserSettingsSpendingRow({
+      spending_per_job_cap_usd: 10,
+      spending_monthly_cap_usd: 100,
+      spending_per_job_cap_idr: 250_000,
+      spending_monthly_cap_idr: 2_500_000,
       spending_warning_threshold_pct: 80,
-      spending_hard_stop_enabled: false,
+      spending_hard_stop_enabled: true,
       spending_controls_updated_at: "2026-12-11T10:00:00.000Z",
     });
-    expect(partialParse.kind).toBe("invalid");
+    expect(legacyParse.kind).toBe("unlimited");
+    expect(legacyParse.config.capsEnforced).toBe(false);
+    expect(legacyParse.config.perJobCapUsd).toBeNull();
+    expect(legacyParse.config.hardStopEnabled).toBe(false);
   });
 
-  it("exercises SupabaseSpendingControlsStore and GET/POST /api/billing/spending-controls end-to-end with mock Supabase client across cold start", async () => {
+  it("exercises GET/POST /api/billing/spending-controls with owner-only auth and unlimited owner response", async () => {
     const dbState = {
       rows: new Map<string, Record<string, unknown>>(),
       schemaMigrated: true,
@@ -373,68 +329,60 @@ describe("Prioritas 1 — Persistent Owner Spending Controls (Zero In-Memory Tru
     mockCreateAdminClient.mockReturnValue(mockClient);
     mockCreateServerClient.mockResolvedValue(mockClient);
 
-    // Direct store cold-start round-trip
     const store1 = new SupabaseSpendingControlsStore();
     const svc1 = new SpendingControlsService({
       store: store1,
       envSource: { NODE_ENV: "development" },
     });
     const saved = await svc1.save(OWNER_ID, {
-      perJobCapUsd: 4.25,
-      monthlyCapUsd: 35,
-      perJobCapIdr: 95_000,
-      monthlyCapIdr: 600_000,
-      warningThresholdPct: 85,
-      hardStopEnabled: true,
+      perJobCapUsd: null,
+      monthlyCapUsd: null,
+      perJobCapIdr: null,
+      monthlyCapIdr: null,
+      warningThresholdPct: null,
+      hardStopEnabled: false,
     });
     expect(saved.saved).toBe(true);
+    expect(saved.controls.capsEnforced).toBe(false);
 
-    // Route handler GET/POST cold-start verification (fresh route import + separate store)
     const route = await import("@/app/api/billing/spending-controls/route");
     const getRes = await route.GET();
     expect(getRes.status).toBe(200);
     const getBody = (await getRes.json()) as {
+      capsEnforced: boolean;
       controls: {
-        perJobCapUsd: number;
-        monthlyCapUsd: number;
-        perJobCapIdr: number;
-        monthlyCapIdr: number;
-        warningThresholdPct: number;
+        mode: string;
+        perJobCapUsd: number | null;
+        monthlyCapIdr: number | null;
         hardStopEnabled: boolean;
         source: string;
         persistenceStatus: string;
       };
     };
-    expect(getBody.controls.perJobCapUsd).toBe(4.25);
-    expect(getBody.controls.monthlyCapIdr).toBe(600_000);
-    expect(getBody.controls.source).toBe("owner_override");
-    expect(getBody.controls.persistenceStatus).toBe("persisted");
+    expect(getBody.capsEnforced).toBe(false);
+    expect(getBody.controls.mode).toBe("unlimited");
+    expect(getBody.controls.perJobCapUsd).toBeNull();
+    expect(getBody.controls.monthlyCapIdr).toBeNull();
+    expect(getBody.controls.hardStopEnabled).toBe(false);
+    expect(getBody.controls.source).toBe("unlimited_owner");
+    expect(getBody.controls.persistenceStatus).toBe("unlimited");
 
-    // Pre-migration POST returns HTTP 503 MIGRATION_PENDING (fail-closed)
-    dbState.schemaMigrated = false;
-    const postPreMig = await route.POST(
+    const postRes = await route.POST(
       new NextRequest("http://localhost/api/billing/spending-controls", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          perJobCapUsd: 6,
-          monthlyCapUsd: 40,
-          perJobCapIdr: 150_000,
-          monthlyCapIdr: 1_000_000,
-          warningThresholdPct: 80,
-          hardStopEnabled: true,
-        }),
+        body: JSON.stringify({}),
       })
     );
-    expect(postPreMig.status).toBe(503);
-    const preMigBody = (await postPreMig.json()) as {
-      saved: boolean;
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as {
+      ok: boolean;
+      capsEnforced: boolean;
       code: string;
-      schemaReady: boolean;
     };
-    expect(preMigBody.saved).toBe(false);
-    expect(preMigBody.schemaReady).toBe(false);
-    expect(preMigBody.code).toBe("MIGRATION_PENDING");
+    expect(postBody.ok).toBe(true);
+    expect(postBody.capsEnforced).toBe(false);
+    expect(postBody.code).toBe("UNLIMITED_POLICY_ACTIVE");
   });
 
   it("audits migration 20261206000011_owner_spending_controls.sql as strictly additive, non-destructive, table-free, and Postgres best-practice compliant", () => {

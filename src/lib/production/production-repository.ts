@@ -1248,6 +1248,7 @@ export async function loadProductionRoomSnapshot(
     perJobCapIdr: ownerSpendingCtrl.perJobCapIdr,
     monthlyCapIdr: ownerSpendingCtrl.monthlyCapIdr,
     hardStopEnabled: ownerSpendingCtrl.hardStopEnabled,
+    capsEnforced: ownerSpendingCtrl.capsEnforced,
     source: ownerSpendingCtrl.source,
   };
 

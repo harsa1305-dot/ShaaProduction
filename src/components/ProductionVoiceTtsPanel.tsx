@@ -86,14 +86,16 @@ export function ProductionVoiceTtsPanel({
 }: ProductionVoiceTtsPanelProps) {
   const isId = lang === "id";
   const paidVoiceEnabled = Boolean(snapshot.paidVoiceGenerationEnabled);
-  const spendingCapIdr = snapshot.voiceBudgetControl?.perJobCapIdr ?? 250_000;
-  const monthlyCapIdr = snapshot.voiceBudgetControl?.monthlyCapIdr ?? 2_500_000;
-  const hardStopEnabled = snapshot.voiceBudgetControl?.hardStopEnabled !== false;
+  const spendingCapIdr = snapshot.voiceBudgetControl?.perJobCapIdr ?? null;
+  const monthlyCapIdr = snapshot.voiceBudgetControl?.monthlyCapIdr ?? null;
+  const hardStopEnabled = Boolean(snapshot.voiceBudgetControl?.hardStopEnabled);
 
   const [runtimeOverrides, setRuntimeOverrides] = useState<
     Record<string, ProductionVoiceCueState>
   >({});
-  const [maxCapInput, setMaxCapInput] = useState<string>(String(spendingCapIdr));
+  const [maxCapInput, setMaxCapInput] = useState<string>(
+    spendingCapIdr !== null ? String(spendingCapIdr) : ""
+  );
   const [busySceneId, setBusySceneId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [panelFeedback, setPanelFeedback] = useState<{
@@ -677,6 +679,7 @@ export function ProductionVoiceTtsPanel({
               type="number"
               min={0}
               step={500}
+              placeholder={isId ? "Tanpa batas" : "Unlimited"}
               value={maxCapInput}
               onChange={(e) => setMaxCapInput(e.target.value)}
               className="w-full rounded-lg bg-[#17181F] border border-white/15 px-2 py-1 text-xs font-mono font-bold text-white focus:outline-none focus:border-[#F59E0B]"
@@ -685,9 +688,15 @@ export function ProductionVoiceTtsPanel({
           <p className="text-[10px] font-mono text-gray-400">
             {isId ? "Efektif:" : "Effective:"}{" "}
             <strong className={summary.exceedsCap ? "text-rose-300" : "text-emerald-300"}>
-              {effectiveCapIdr !== null ? formatIdr(effectiveCapIdr) : "—"}
-            </strong>{" "}
-            · {isId ? "Bulanan:" : "Monthly:"} {formatIdr(monthlyCapIdr)}
+              {effectiveCapIdr !== null
+                ? formatIdr(effectiveCapIdr)
+                : isId
+                  ? "Tanpa Batas (Owner)"
+                  : "Unlimited (Owner)"}
+            </strong>
+            {monthlyCapIdr !== null
+              ? ` · ${isId ? "Bulanan:" : "Monthly:"} ${formatIdr(monthlyCapIdr)}`
+              : ""}
             {hardStopEnabled ? " (Hard Stop)" : ""}
           </p>
         </div>

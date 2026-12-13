@@ -827,7 +827,7 @@ describe("Phase 6 — Full Anime Production Engine (100% Mock, $0.00 / Rp 0)", (
       })
     ).rejects.toMatchObject({ code: "UNSUPPORTED_CAPABILITY" });
 
-    // 2. Mock-enabled orchestrator tests spending cap halt on first pass ($1.50 cap allows clip #1 @ $0.96, halts before clip #2!)
+    // 2. Mock-enabled orchestrator dispatches WITHOUT spending-cap rejection even if a small legacy maxBudgetUsd is passed!
     const mockOrchestrator = new ProductionOrchestrator({
       store,
       videoRouter: mockRouter,
@@ -836,43 +836,35 @@ describe("Phase 6 — Full Anime Production Engine (100% Mock, $0.00 / Rp 0)", (
       allowPaidVoiceGeneration: false,
     });
 
-    const cappedRes = await mockOrchestrator.dispatchClips(OWNER_ID, planned.run.id, {
+    const firstPass = await mockOrchestrator.dispatchClips(OWNER_ID, planned.run.id, {
       characterRegistry: REGISTRY,
       maxBudgetUsd: 1.5,
       stopOnCapExceeded: true,
     });
-    expect(cappedRes.outcomes[0]?.action).toBe("submitted");
-    expect(cappedRes.outcomes[1]?.action).toBe("halted_budget_cap");
-    expect(cappedRes.outcomes[2]?.action).toBe("halted_budget_cap");
-    expect(cappedRes.run.diagnostics.haltAction).toBe("halted_budget_cap");
+    // Clip #1 submits, clip #2 fails once (mock transient failure on clip #2 attempt 1), clip #3 submits — ZERO halted_budget_cap!
+    expect(firstPass.outcomes[0]?.action).toBe("submitted");
+    expect(firstPass.outcomes[1]?.action).toBe("failed");
+    expect(firstPass.outcomes[2]?.action).toBe("submitted");
+    expect(firstPass.outcomes.every((o) => o.action !== "halted_budget_cap")).toBe(true);
 
-    // Archive clip #1 so it is completed
+    // Archive clip #1 and clip #3 so they are completed
     const clipsAfter1 = await store.listClipsForRun(OWNER_ID, planned.run.id);
     await mockOrchestrator.pollAndArchiveClip(OWNER_ID, planned.run.id, clipsAfter1[0]!.id);
+    await mockOrchestrator.pollAndArchiveClip(OWNER_ID, planned.run.id, clipsAfter1[2]!.id);
 
-    // 3. Resume with full $5.00 cap: clip #1 MUST be skipped_completed, clip #2 fails once, clip #3 submits
-    const pass2 = await mockOrchestrator.dispatchClips(OWNER_ID, planned.run.id, {
-      characterRegistry: REGISTRY,
-      maxBudgetUsd: 5.0,
-    });
-    expect(pass2.outcomes[0]?.action).toBe("skipped_completed");
-    expect(pass2.outcomes[1]?.action).toBe("failed");
-    expect(pass2.outcomes[2]?.action).toBe("submitted");
-
-    // 4. Partial retry (onlyFailed: true) retries clip #2 with attempt-scoped retry key and NEVER regenerates clip #1!
+    // 3. Partial retry (onlyFailed: true) retries ONLY clip #2 with attempt-scoped retry key and NEVER regenerates completed clips #1 & #3!
     const retryRes = await mockOrchestrator.dispatchClips(OWNER_ID, planned.run.id, {
       characterRegistry: REGISTRY,
       onlyFailed: true,
-      maxBudgetUsd: 5.0,
     });
     expect(retryRes.outcomes[0]?.action).toBe("skipped_completed");
     expect(retryRes.outcomes[1]?.action).toBe("submitted");
+    expect(retryRes.outcomes[2]?.action).toBe("skipped_completed");
     expect(submittedKeys.some((k) => k.includes(":retry-2"))).toBe(true);
 
-    // Poll & archive clips #2 and #3
+    // Poll & archive clip #2
     const clipsAfterRetry = await store.listClipsForRun(OWNER_ID, planned.run.id);
     await mockOrchestrator.pollAndArchiveClip(OWNER_ID, planned.run.id, clipsAfterRetry[1]!.id);
-    await mockOrchestrator.pollAndArchiveClip(OWNER_ID, planned.run.id, clipsAfterRetry[2]!.id);
 
     // 5. Enqueue 30-second 9:16 TikTok promotional teaser from completed clips (zero extra video provider calls!)
     const submitCountBeforeTeaser = submittedKeys.length;

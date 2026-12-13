@@ -811,7 +811,7 @@ export function ProductionRoomClient({
         }));
       }
 
-      // 3) Dispatch asynchronous MiniMax H3 video generation (server enforces paid gate & spending caps)
+      // 3) Dispatch asynchronous MiniMax H3 video generation (server enforces owner auth, Stage 5 approval & paid gate — uncapped owner spending)
       const dispatchRes = await fetch("/api/production/start", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -2057,8 +2057,8 @@ export function ProductionRoomClient({
                   <span className="text-[11px] text-gray-500">
                     {snapshot.paidVideoGenerationEnabled
                       ? isId
-                        ? "Gate server aktif: terhubung ke POST /api/production/start (wajib Stage 5 approval + spending cap) lalu auto-poll & auto-assembly FFmpeg."
-                        : "Server gate active: wired to POST /api/production/start (requires Stage 5 approval + spending cap) followed by auto-poll & FFmpeg auto-assembly."
+                        ? "Gate server aktif: terhubung ke POST /api/production/start (wajib Stage 5 approval, belanja owner tanpa cap, cost tracking & idempotency aktif) lalu auto-poll & auto-assembly FFmpeg."
+                        : "Server gate active: wired to POST /api/production/start (requires Stage 5 approval, uncapped owner spending, cost tracking & idempotency active) followed by auto-poll & FFmpeg auto-assembly."
                       : isId
                         ? "Tombol terhubung langsung ke POST /api/production/start; server menolak dengan HTTP 409 saat PAID_VIDEO_GENERATION_ENABLED=false."
                         : "Wired directly to POST /api/production/start; server enforces HTTP 409 while PAID_VIDEO_GENERATION_ENABLED=false."}
