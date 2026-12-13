@@ -1,4 +1,5 @@
 import { CreativeReviewClient } from "@/components/CreativeReviewClient";
+import { CustomVoiceLibraryPanel } from "@/components/CustomVoiceLibraryPanel";
 import { VoiceAuditionStudioLazy } from "@/components/VoiceAuditionStudioLazy";
 import { loadCreativeReviewSnapshot } from "@/lib/creative/creative-repository";
 import { getServerI18n } from "@/lib/i18n/server";
@@ -6,7 +7,10 @@ import {
   getOwnerStudioSettings,
   requireOwnerSession,
 } from "@/lib/supabase/studio-service";
+import { loadCustomVoiceLibrarySnapshot } from "@/lib/voice/custom-voice-library";
 import { loadVoiceStudioState } from "@/lib/voice/voice-repository";
+
+export const dynamic = "force-dynamic";
 
 interface CreativeReviewPageProps {
   searchParams: Promise<{ project?: string }>;
@@ -24,10 +28,11 @@ export default async function CreativeReviewPage({
       ? resolvedParams.project.trim()
       : null;
 
-  const [settings, voiceSnapshot, creativeSnapshot] = await Promise.all([
+  const [settings, voiceSnapshot, creativeSnapshot, voiceLibrary] = await Promise.all([
     getOwnerStudioSettings(owner.id),
     loadVoiceStudioState(owner.id),
     loadCreativeReviewSnapshot(owner.id, requestedProjectId),
+    loadCustomVoiceLibrarySnapshot(owner.id, { includeArchived: true }),
   ]);
   const { lang, t } = await getServerI18n(settings.uiLanguage);
   const unapprovedMascots = voiceSnapshot.mascotBible
@@ -91,6 +96,9 @@ export default async function CreativeReviewPage({
           projectId={creativeSnapshot.selectedProject?.id ?? null}
         />
       )}
+
+      {/* Owner Custom Voice Library & Honest voice-clone-tts Status (Isolated from Mascot Approval Locks) */}
+      <CustomVoiceLibraryPanel lang={lang} initialLibrary={voiceLibrary} />
     </div>
   );
 }

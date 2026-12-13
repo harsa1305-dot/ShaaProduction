@@ -1575,7 +1575,7 @@ describe("Phase 4 — Orchestrator Integration, Fallback Archival, Resume/Idempo
     expect(d2.outcomes[2]?.action).toBe("needs_reconciliation");
     expect(primaryCreateCalls).toBe(4); // ONLY Clip 2 called primary again!
 
-    // Also test strict fallback archival on a fresh run with official 402 insufficient balance
+    // Also test zero auto-fallback on 402 insufficient balance + owner-controlled switch to Kiosapi.id archival
     const run2 = await restartedOrch.createPlannedRun(OWNER_UUID, {
       projectId: PROJECT_UUID,
       runKey: "ep02-fallback",
@@ -1596,12 +1596,28 @@ describe("Phase 4 — Orchestrator Integration, Fallback Archival, Resume/Idempo
     const fbDispatch = await restartedOrch.dispatchClips(OWNER_UUID, run2.run.id, {
       characterRegistry: makeCharacterRegistry(),
     });
+    // Clip 1 succeeds on owner-selected KiosAPI.com; Clip 2 hits 402 and MUST fail cleanly with zero auto-fallback!
     expect(fbDispatch.outcomes[0]?.provider).toBe("kiosapi");
-    expect(fbDispatch.outcomes[1]?.provider).toBe("kiosapi_id");
-    expect(fbDispatch.outcomes[1]?.fallbackTriggered).toBe(true);
-    expect(fbDispatch.outcomes[2]?.provider).toBe("kiosapi_id"); // Sticky fallback!
+    expect(fbDispatch.outcomes[1]?.action).toBe("failed");
+    expect(fbDispatch.outcomes[1]?.fallbackTriggered).toBe(false);
+    expect(secondaryCreateCalls).toBe(0);
 
-    // Poll & immediately archive all 3 clips (Clip 1 from KiosAPI USD, Clips 2 & 3 from Kiosapi.id IDR)
+    // Owner explicitly switches provider to Kiosapi.id ($0), then retries failed Clip 2 (boundProvider is still null!)
+    await videoStore.saveProviderState(OWNER_UUID, {
+      activeProvider: "kiosapi_id",
+      status: "fallback_active",
+      fallbackReason: "Owner manually switched to Kiosapi.id after balance check",
+      activatedAt: new Date().toISOString(),
+    });
+    const ownerSwitchedDispatch = await restartedOrch.dispatchClips(OWNER_UUID, run2.run.id, {
+      characterRegistry: makeCharacterRegistry(),
+      onlyFailed: true,
+    });
+    expect(ownerSwitchedDispatch.outcomes[1]?.provider).toBe("kiosapi_id");
+    expect(ownerSwitchedDispatch.outcomes[1]?.fallbackTriggered).toBe(false);
+    expect(ownerSwitchedDispatch.outcomes[2]?.action).toBe("deduplicated_in_flight");
+
+    // Poll & immediately archive all 3 clips (Clips 1 & 3 from KiosAPI USD, Clip 2 from owner-selected Kiosapi.id IDR)
     for (const c of run2.clips) {
       await restartedOrch.pollAndArchiveClip(OWNER_UUID, run2.run.id, c.id);
     }

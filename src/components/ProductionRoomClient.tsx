@@ -53,7 +53,9 @@ import {
   type VisualIntensityId,
 } from "@/lib/production/visual-profiles";
 import { resolveVideoResolutionPlan } from "@/lib/providers/cost-calculator";
+import type { OwnerProviderSelectionRecord } from "@/lib/providers/owner-selection-repository";
 import { resolveVideoProviderLabels } from "@/lib/video/provider-labels";
+import { ProductionRunLifecycleControls } from "./ProductionRunLifecycleControls";
 const TimelineEditor = dynamic(
   () => import("./TimelineEditor").then((mod) => mod.TimelineEditor),
   {
@@ -87,6 +89,7 @@ const ProductionVoiceTtsPanel = dynamic(
 interface ProductionRoomClientProps {
   lang: UiLanguage;
   initialSnapshot: ProductionRoomSnapshot;
+  initialProviderSelection?: OwnerProviderSelectionRecord;
 }
 
 type ActiveTab = "plan" | "orchestrator" | "timeline" | "player";
@@ -118,9 +121,28 @@ function statusPillClasses(status: ProductionJobState): string {
 export function ProductionRoomClient({
   lang,
   initialSnapshot,
+  initialProviderSelection,
 }: ProductionRoomClientProps) {
   const isId = lang === "id";
   const [snapshot, setSnapshot] = useState<ProductionRoomSnapshot>(initialSnapshot);
+  const resolvedProviderSelection = useMemo<OwnerProviderSelectionRecord>(() => {
+    if (initialProviderSelection) return initialProviderSelection;
+    const videoProvider = initialSnapshot.activeVideoProvider;
+    return {
+      userId: "studio-owner",
+      videoProvider,
+      videoModel: videoProvider === "kiosapi_id" ? "minimax/h3" : "MiniMax-H3",
+      ttsProvider: "kiosapi_id",
+      ttsModel: "xai/grok-tts",
+      llmProvider: "sumopod",
+      llmModel: "deepseek-flash",
+      autoFallbackEnabled: false,
+      primaryBackupHierarchy: "none",
+      preferencesTableReady: false,
+      persistenceSource: "media_provider_state_fallback",
+      updatedAt: "",
+    };
+  }, [initialProviderSelection, initialSnapshot.activeVideoProvider]);
   const [activeTab, setActiveTab] = useState<ActiveTab>("plan");
 
   const providerLabels = useMemo(
@@ -1044,6 +1066,28 @@ export function ProductionRoomClient({
           </Link>
         </div>
       </nav>
+
+      {/* Production Control Center: Owner-Controlled Provider Selection, Safe Cancellation & Recovery */}
+      <ProductionRunLifecycleControls
+        lang={lang}
+        activeRun={
+          snapshot.activeRun
+            ? {
+                id: snapshot.activeRun.id,
+                status: snapshot.activeRun.status,
+                stage: snapshot.activeRun.stage,
+                totalClips: snapshot.activeRun.totalClips,
+                completedClips: snapshot.activeRun.completedClips,
+                failedClips: snapshot.activeRun.failedClips,
+                reconcilingClips: snapshot.activeRun.reconcilingClips,
+                errorCode: snapshot.activeRun.errorCode,
+                errorMessage: snapshot.activeRun.errorMessage,
+              }
+            : null
+        }
+        initialSelection={resolvedProviderSelection}
+        onRefreshSnapshot={refreshProductionSnapshot}
+      />
 
       {/* Multi-Project Switcher */}
       {snapshot.availableProjects.length > 0 && (

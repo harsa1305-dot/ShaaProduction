@@ -16,7 +16,6 @@ import {
   getCurrencyForVideoProvider,
   mapUnifiedInputToKiosApiIdRequest,
   mapUnifiedInputToKiosApiRequest,
-  shouldTriggerVideoProviderFallback,
 } from "./provider-capabilities";
 import {
   PAID_VIDEO_GENERATION_ENABLED,
@@ -211,6 +210,16 @@ function assertValidIdempotencyKey(raw: string): string {
   return clean;
 }
 
+export interface SelectVideoProviderResult {
+  selected: boolean;
+  provider: VideoProviderId;
+  failureReason: string | null;
+  providerState: MediaProviderStateRecord;
+  verification: KiosApiVerificationResult | null;
+  billedCostUsd: 0;
+  billedCostIdr: 0;
+}
+
 function computePrimaryEstimate(input: UnifiedVideoJobInput): {
   modelId: string;
   estimatedCost: number;
@@ -218,7 +227,7 @@ function computePrimaryEstimate(input: UnifiedVideoJobInput): {
 } {
   const estimatedCost = calculateMiniMaxClipCostUsd(input.seconds, input.resolution);
   return {
-    modelId: "MiniMax-H3",
+    modelId: input.selectedModelId?.trim() || "MiniMax-H3",
     estimatedCost,
     unitPrice: Math.round((estimatedCost / input.seconds) * 1_000_000) / 1_000_000,
   };
@@ -235,7 +244,10 @@ function computeSecondaryEstimate(input: UnifiedVideoJobInput): {
     option,
   });
   const modelId: "minimax/h3" | "minimax/h3-i2v" =
-    input.fallbackImageBase64 && input.fallbackImageMime ? "minimax/h3-i2v" : "minimax/h3";
+    input.selectedModelId === "minimax/h3-i2v" ||
+    Boolean(input.fallbackImageBase64 && input.fallbackImageMime)
+      ? "minimax/h3-i2v"
+      : "minimax/h3";
   return {
     modelId,
     estimatedCost: calc.netIdr,
@@ -244,14 +256,16 @@ function computeSecondaryEstimate(input: UnifiedVideoJobInput): {
 }
 
 /**
- * Phase 3 Dual Video Provider Router:
- * - PRIMARY   : KiosAPI.com (`kiosapi` — MiniMax-H3, USD billing)
- * - SECONDARY : Kiosapi.id  (`kiosapi_id` — minimax/h3 & minimax/h3-i2v, IDR billing)
+ * Owner-Controlled Video Provider Router:
+ * - KiosAPI.com (`kiosapi` — MiniMax-H3, USD billing)
+ * - Kiosapi.id  (`kiosapi_id` — minimax/h3 & minimax/h3-i2v, IDR billing)
  *
  * Guarantees:
- *   1. Persistent `media_provider_state` is always the single source of truth.
- *   2. Switches to Kiosapi.id ONLY on verified official `INSUFFICIENT_BALANCE` from KiosAPI.com.
- *   3. NEVER auto-reverts to KiosAPI.com after fallback activates; requires explicit owner manual reactivation.
+ *   1. NO primary/backup hierarchy and NO automatic fallback or automatic provider switching.
+ *   2. Executes STRICTLY the owner-selected provider (per-job `selectedProvider` or persisted
+ *      `media_provider_state.activeProvider`) and owner-selected model.
+ *   3. On ANY upstream error (including `INSUFFICIENT_BALANCE`), fails cleanly without switching
+ *      providers so the owner retains 100% billing & provider control.
  *   4. Every job permanently binds to its creating provider for polling & download.
  *   5. Completed jobs are never recreated; duplicate idempotency keys and timeouts never cause duplicate billing.
  */
@@ -296,7 +310,7 @@ export class VideoProviderRouter {
     }
 
     const idempotencyKey = assertValidIdempotencyKey(input.idempotencyKey);
-    let providerState = await this.store.getOrInitProviderState(ownerId);
+    const providerState = await this.store.getOrInitProviderState(ownerId);
 
     // 1. Strict Idempotency & Duplicate Billing Protection BEFORE any upstream network call
     const existing = await this.store.getJobByIdempotencyKey(ownerId, idempotencyKey);
@@ -337,8 +351,8 @@ export class VideoProviderRouter {
       }
     }
 
-    // Determine active provider strictly from persistent DB state
-    const activeProvider = providerState.activeProvider;
+    // Determine target provider strictly from owner selection (per-job override or persisted state)
+    const activeProvider = input.selectedProvider ?? providerState.activeProvider;
     const initialEstimate =
       activeProvider === "kiosapi"
         ? computePrimaryEstimate(input)
@@ -510,84 +524,18 @@ export class VideoProviderRouter {
         },
       });
 
-      // STRICT CHECK: Fallback triggers ONLY on verified official INSUFFICIENT_BALANCE from KiosAPI.com
-      if (shouldTriggerVideoProviderFallback(providerErr)) {
-        // 1. Mark primary row failed WITHOUT mutating its immutable provider/model/currency binding
-        await this.store.updateJob(ownerId, reservedJob.id, {
-          status: "failed",
-          actualCost: 0,
-          errorCode: "INSUFFICIENT_BALANCE",
-          errorMessage: providerErr.message,
-        });
-
-        // 2. Persist sticky fallback state in `media_provider_state`
-        const nowIso = this.now().toISOString();
-        providerState = await this.store.saveProviderState(ownerId, {
-          activeProvider: "kiosapi_id",
-          status: "fallback_active",
-          fallbackReason: providerErr.message,
-          activatedAt: nowIso,
-          lastVerifiedAt: nowIso,
-          manualReactivatedAt: providerState.manualReactivatedAt,
-        });
-
-        // 3. Validate secondary capabilities BEFORE reserving the brand-new immutable fallback row
-        mapUnifiedInputToKiosApiIdRequest(input);
-        const secondaryEstimate = computeSecondaryEstimate(input);
-
-        const fallbackReservation = await this.store.reserveJob({
-          userId: ownerId,
-          projectId: input.projectId ?? null,
-          productionJobId: input.productionJobId ?? null,
-          sceneId: input.sceneId ?? null,
-          idempotencyKey,
-          provider: "kiosapi_id",
-          modelId: secondaryEstimate.modelId,
-          currency: "IDR",
-          estimatedCost: secondaryEstimate.estimatedCost,
-          requestPayload: {
-            prompt: input.prompt,
-            seconds: input.seconds,
-            resolution: input.resolution,
-            aspectRatio: input.aspectRatio,
-            fallbackFromJobId: reservedJob.id,
-          },
-        });
-
-        if (!fallbackReservation.created) {
-          return {
-            job: fallbackReservation.job,
-            providerState,
-            deduplicated: true,
-            fallbackTriggered: true,
-            reconciliationRequired:
-              fallbackReservation.job.status === "submitting" ||
-              fallbackReservation.job.status === "reconciling",
-          };
-        }
-
-        const boundFallbackJob = await this.submitToSecondaryKiosApiId(
-          ownerId,
-          fallbackReservation.job,
-          input
-        );
-
-        return {
-          job: boundFallbackJob,
-          providerState,
-          deduplicated: false,
-          fallbackTriggered: true,
-          reconciliationRequired: false,
-        };
-      }
-
-      // Non-balance error (401, 403, 429 rate-limit, 502, 504, timeout, 404, 400/422, non-balance 402):
-      // NEVER switch provider! Ambiguous timeout enters `reconciling` and locks out re-routing.
+      // STRICT OWNER-CONTROLLED INVARIANT:
+      // NEVER auto-switch provider and NEVER trigger automatic fallback on ANY error
+      // (including INSUFFICIENT_BALANCE, 401, 402, 403, 429, 502, 504, timeout, or network error).
+      // Ambiguous timeout/network enters `reconciling` and locks out re-routing; all other errors
+      // mark this job `failed` with actualCost = 0 on confirmed insufficient balance so the owner
+      // can top up or manually select another provider.
       const isAmbiguousNetworkOutcome =
         providerErr.code === "TIMEOUT" || providerErr.code === "NETWORK_ERROR";
 
       await this.store.updateJob(ownerId, reservedJob.id, {
         status: isAmbiguousNetworkOutcome ? "reconciling" : "failed",
+        ...(providerErr.code === "INSUFFICIENT_BALANCE" ? { actualCost: 0 } : {}),
         errorCode: providerErr.code,
         errorMessage: providerErr.message,
       });
@@ -1095,11 +1043,117 @@ export class VideoProviderRouter {
   }
 
   /**
-   * Owner-confirmed manual reactivation of PRIMARY KiosAPI.com after topping up balance.
+   * Explicit owner-controlled video provider selection (`kiosapi` or `kiosapi_id`).
+   * - NO primary/backup hierarchy; owner may switch freely in either direction.
+   * - Optional `verifyFirst` runs ONLY free `GET /v1/models` ($0.00 / Rp 0).
+   * - NEVER creates paid video jobs and NEVER mutates existing bound jobs.
+   */
+  async selectVideoProvider(
+    ownerId: string,
+    params: {
+      provider: VideoProviderId;
+      ownerConfirmed: boolean;
+      verifyFirst?: boolean;
+      reason?: string | null;
+    }
+  ): Promise<SelectVideoProviderResult> {
+    if (!params.ownerConfirmed) {
+      throw new ProviderError({
+        provider: params.provider,
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: "Explicit owner confirmation is required to change the selected video provider.",
+      });
+    }
+
+    if (params.provider === "kiosapi") {
+      if (params.verifyFirst !== false) {
+        const res = await this.reactivatePrimaryProvider(ownerId, {
+          ownerConfirmed: true,
+        });
+        return {
+          selected: res.reactivated,
+          provider: "kiosapi",
+          failureReason: res.failureReason,
+          providerState: res.providerState,
+          verification: res.verification,
+          billedCostUsd: 0,
+          billedCostIdr: 0,
+        };
+      }
+
+      const nowIso = this.now().toISOString();
+      const updatedState = await this.store.saveProviderState(ownerId, {
+        activeProvider: "kiosapi",
+        status: "primary_active",
+        fallbackReason: null,
+        activatedAt: null,
+        lastVerifiedAt: nowIso,
+        manualReactivatedAt: nowIso,
+      });
+
+      return {
+        selected: true,
+        provider: "kiosapi",
+        failureReason: null,
+        providerState: updatedState,
+        verification: null,
+        billedCostUsd: 0,
+        billedCostIdr: 0,
+      };
+    }
+
+    // Owner explicitly selected Kiosapi.id (`kiosapi_id`).
+    // Persists cleanly into `media_provider_state` respecting `chk_media_provider_state_alignment`
+    // while recording an unambiguous owner-selection audit reason (zero auto-fallback).
+    const currentState = await this.store.getOrInitProviderState(ownerId);
+    const nowIso = this.now().toISOString();
+    const updatedState = await this.store.saveProviderState(ownerId, {
+      activeProvider: "kiosapi_id",
+      status: "fallback_active",
+      fallbackReason:
+        params.reason?.trim() ||
+        "Owner manually selected Kiosapi.id (owner-controlled selection; automatic fallback disabled).",
+      activatedAt: nowIso,
+      lastVerifiedAt: nowIso,
+      manualReactivatedAt: currentState.manualReactivatedAt,
+    });
+
+    await this.store.recordLog({
+      userId: ownerId,
+      provider: "kiosapi_id",
+      endpoint: "internal://owner-provider-selection",
+      httpMethod: "POST",
+      httpStatus: 200,
+      modelId: "minimax/h3",
+      durationMs: 0,
+      success: true,
+      metadata: {
+        action: "owner_manual_provider_selection",
+        selectedProvider: "kiosapi_id",
+        autoFallbackEnabled: false,
+        billedCostUsd: 0,
+        billedCostIdr: 0,
+      },
+    });
+
+    return {
+      selected: true,
+      provider: "kiosapi_id",
+      failureReason: null,
+      providerState: updatedState,
+      verification: null,
+      billedCostUsd: 0,
+      billedCostIdr: 0,
+    };
+  }
+
+  /**
+   * Owner-confirmed selection & verification of KiosAPI.com (`MiniMax-H3`).
    * - Requires explicit `ownerConfirmed: true`.
    * - Verifies API key configuration AND calls ONLY free `GET /v1/models` ($0.00 / Rp 0).
-   * - NEVER reactivates solely because `/v1/models` returned HTTP 200; explicitly verifies
-   *   that `MiniMax-H3` is present and accessible by the configured token!
+   * - NEVER selects KiosAPI.com solely because `/v1/models` returned HTTP 200; explicitly verifies
+   *   that `MiniMax-H3` is present and accessible by the configured token.
    * - NEVER invokes `createVideoTask` or creates any paid video job.
    * - Never alters existing running/completed jobs bound to Kiosapi.id.
    */

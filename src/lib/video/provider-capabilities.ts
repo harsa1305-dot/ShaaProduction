@@ -1,5 +1,4 @@
 import {
-  isOfficialInsufficientBalanceError,
   ProviderError,
   type CreateKiosApiIdVideoInput,
   type CreateMiniMaxVideoInput,
@@ -9,7 +8,7 @@ import type { UnifiedVideoJobInput, VideoCurrency, VideoProviderId } from "./typ
 export interface VideoProviderSpec {
   id: VideoProviderId;
   displayName: string;
-  role: "primary" | "secondary_fallback";
+  role: "owner_selectable";
   currency: VideoCurrency;
   minSeconds: number;
   maxSeconds: number;
@@ -27,7 +26,7 @@ export const VIDEO_PROVIDER_SPECS: Record<VideoProviderId, VideoProviderSpec> = 
   kiosapi: {
     id: "kiosapi",
     displayName: "KiosAPI.com · MiniMax H3",
-    role: "primary",
+    role: "owner_selectable",
     currency: "USD",
     minSeconds: 4,
     maxSeconds: 15,
@@ -43,7 +42,7 @@ export const VIDEO_PROVIDER_SPECS: Record<VideoProviderId, VideoProviderSpec> = 
   kiosapi_id: {
     id: "kiosapi_id",
     displayName: "Kiosapi.id · MiniMax H3",
-    role: "secondary_fallback",
+    role: "owner_selectable",
     currency: "IDR",
     minSeconds: 4,
     maxSeconds: 12,
@@ -63,35 +62,28 @@ export function getCurrencyForVideoProvider(provider: VideoProviderId): VideoCur
 }
 
 /**
- * STRICT Phase 3 Fallback Trigger Classifier:
- * Returns true ONLY when PRIMARY (`kiosapi` / KiosAPI.com) fails with an official
- * insufficient-balance / exhausted-credit error (`INSUFFICIENT_BALANCE`).
+ * STRICT OWNER-CONTROLLED SELECTION INVARIANT:
+ * Automatic provider fallback and automatic provider switching are PERMANENTLY DISABLED.
+ * Always returns `false` for EVERY error (including `INSUFFICIENT_BALANCE`, 401, 402, 403,
+ * 429, 502, 504, timeout, network, or validation errors).
  *
- * Explicitly returns FALSE for:
- * - HTTP 401 (`AUTH_ERROR`)
- * - HTTP 403 (`TOKEN_GROUP_MISMATCH`)
- * - HTTP 429 ordinary rate-limit (`RATE_LIMITED`)
- * - HTTP 502 / 503 / 500 (`UPSTREAM_UNAVAILABLE`)
- * - HTTP 504 / TimeoutError (`TIMEOUT`)
- * - Network errors (`NETWORK_ERROR`)
- * - HTTP 404 (`MODEL_NOT_FOUND`)
- * - HTTP 400 / 422 (`VALIDATION_ERROR`, `MODERATION_BLOCKED`, `SPEND_CAP_REACHED`)
- * - Non-balance HTTP 402 (`PAYMENT_REQUIRED`, e.g., billing hold / card verification)
+ * The owner explicitly selects provider & model independently — SHAA Productions NEVER
+ * silently routes a job to another provider.
  */
-export function shouldTriggerVideoProviderFallback(error: unknown): boolean {
-  if (!(error instanceof ProviderError)) return false;
-  if (error.provider !== "kiosapi") return false;
-  return isOfficialInsufficientBalanceError(error);
+export function shouldTriggerVideoProviderFallback(_error: unknown): boolean {
+  void _error;
+  return false;
 }
 
 /**
  * Maps a unified SHAA video job request strictly into KiosAPI.com `/v1/videos` contract.
- * Does NOT assume identical parameters with Kiosapi.id.
+ * Preserves `MiniMax-H3` by default unless the owner explicitly selected another verified model.
  */
 export function mapUnifiedInputToKiosApiRequest(
   input: UnifiedVideoJobInput
 ): CreateMiniMaxVideoInput {
   return {
+    model: input.selectedModelId?.trim() || "MiniMax-H3",
     prompt: input.prompt,
     seconds: input.seconds,
     resolution: input.resolution,

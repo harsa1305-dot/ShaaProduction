@@ -830,7 +830,7 @@ describe("Phase 3 — VideoProviderRouter Core Routing, Fallback, Binding & Dupl
     expect(idrCosts).toHaveLength(0);
   });
 
-  it("triggers automatic fallback to Kiosapi.id ONLY on official insufficient balance and stays sticky across new jobs & restarts", async () => {
+  it("NEVER triggers automatic fallback even on official insufficient balance; switches ONLY on explicit owner selection and persists across restarts", async () => {
     mocks.setPrimaryCreateImpl(async () => {
       throw mapHttpErrorToProviderError({
         provider: "kiosapi",
@@ -850,20 +850,27 @@ describe("Phase 3 — VideoProviderRouter Core Routing, Fallback, Binding & Dupl
       allowPaidVideoGeneration: true,
     });
 
-    // Job 1 hits KiosAPI 402 insufficient_balance -> falls back cleanly to Kiosapi.id (IDR)
-    const job1 = await routerBeforeRestart.submitVideoJob(
-      OWNER_UUID,
-      makeBaseInput({ idempotencyKey: "ep01-scene01-clip01" })
-    );
-    expect(job1.fallbackTriggered).toBe(true);
-    expect(job1.job.provider).toBe("kiosapi_id");
-    expect(job1.job.currency).toBe("IDR");
-    expect(job1.job.modelId).toBe("minimax/h3");
-    expect(job1.job.providerTaskId).toBe("kiosapi-id-job-1");
-    expect(job1.providerState.activeProvider).toBe("kiosapi_id");
-    expect(job1.providerState.status).toBe("fallback_active");
-    expect(job1.providerState.fallbackReason).toMatch(/balance|quota/i);
-    expect(job1.providerState.activatedAt).toBeTruthy();
+    // Job 1 hits KiosAPI 402 insufficient_balance -> MUST fail cleanly WITHOUT auto-switching to Kiosapi.id!
+    await expect(
+      routerBeforeRestart.submitVideoJob(
+        OWNER_UUID,
+        makeBaseInput({ idempotencyKey: "ep01-scene01-clip01" })
+      )
+    ).rejects.toMatchObject({ code: "INSUFFICIENT_BALANCE" });
+
+    expect(mocks.calls.secondaryCreate).toHaveLength(0);
+    const stateAfter402 = await routerBeforeRestart.getProviderState(OWNER_UUID);
+    expect(stateAfter402.activeProvider).toBe("kiosapi");
+
+    // Owner explicitly chooses Kiosapi.id via selectVideoProvider ($0.00 / Rp 0)
+    const manualSelect = await routerBeforeRestart.selectVideoProvider(OWNER_UUID, {
+      provider: "kiosapi_id",
+      ownerConfirmed: true,
+    });
+    expect(manualSelect.selected).toBe(true);
+    expect(manualSelect.billedCostUsd).toBe(0);
+    expect(manualSelect.billedCostIdr).toBe(0);
+    expect(manualSelect.providerState.activeProvider).toBe("kiosapi_id");
 
     // Simulate FULL server restart / fresh deployment instance (brand-new router with same persistent store)
     const routerAfterRestart = new VideoProviderRouter({
@@ -875,9 +882,8 @@ describe("Phase 3 — VideoProviderRouter Core Routing, Fallback, Binding & Dupl
 
     const persistedState = await routerAfterRestart.getProviderState(OWNER_UUID);
     expect(persistedState.activeProvider).toBe("kiosapi_id");
-    expect(persistedState.status).toBe("fallback_active");
 
-    // Job 2 after restart goes STRAIGHT to Kiosapi.id (NEVER auto-reverts to KiosAPI.com!)
+    // Job 2 after restart runs strictly on owner-selected Kiosapi.id (NEVER auto-switches!)
     const job2 = await routerAfterRestart.submitVideoJob(
       OWNER_UUID,
       makeBaseInput({ idempotencyKey: "ep01-scene02-clip01" })
@@ -885,8 +891,8 @@ describe("Phase 3 — VideoProviderRouter Core Routing, Fallback, Binding & Dupl
     expect(job2.fallbackTriggered).toBe(false);
     expect(job2.job.provider).toBe("kiosapi_id");
     expect(job2.job.currency).toBe("IDR");
-    expect(mocks.calls.primaryCreate).toHaveLength(1); // Only job 1 ever hit primary
-    expect(mocks.calls.secondaryCreate).toHaveLength(2);
+    expect(mocks.calls.primaryCreate).toHaveLength(1);
+    expect(mocks.calls.secondaryCreate).toHaveLength(1);
 
     // Poll & download Job 2 via Kiosapi.id endpoints -> records IDR actual cost
     const polled2 = await routerAfterRestart.pollVideoJob(OWNER_UUID, job2.job.id);
@@ -897,8 +903,8 @@ describe("Phase 3 — VideoProviderRouter Core Routing, Fallback, Binding & Dupl
 
     const downloaded2 = await routerAfterRestart.downloadVideoJob(OWNER_UUID, job2.job.id);
     expect(downloaded2.providerUsed).toBe("kiosapi_id");
-    expect(mocks.calls.secondaryPoll).toEqual(["kiosapi-id-job-2"]);
-    expect(mocks.calls.secondaryDownload).toEqual(["kiosapi-id-job-2"]);
+    expect(mocks.calls.secondaryPoll).toEqual(["kiosapi-id-job-1"]);
+    expect(mocks.calls.secondaryDownload).toEqual(["kiosapi-id-job-1"]);
 
     const idrActuals = store.costRecords.filter(
       (c) => c.currency === "IDR" && c.recordType === "actual"
@@ -1034,21 +1040,17 @@ describe("Phase 3 — VideoProviderRouter Core Routing, Fallback, Binding & Dupl
     expect(jobA.job.provider).toBe("kiosapi");
     expect(jobA.job.providerTaskId).toBe("kiosapi-task-1");
 
-    // 2. Job B encounters KiosAPI.com 402 insufficient balance -> activates fallback to Kiosapi.id
-    mocks.setPrimaryCreateImpl(async () => {
-      throw mapHttpErrorToProviderError({
-        provider: "kiosapi",
-        status: 402,
-        bodyText: '{"error":{"code":"insufficient_balance","message":"Balance exhausted"}}',
-        endpoint: "https://kiosapi.com/v1/videos",
-      });
+    // 2. Owner explicitly switches to Kiosapi.id (no automatic fallback) and submits Job B
+    await router.selectVideoProvider(OWNER_UUID, {
+      provider: "kiosapi_id",
+      ownerConfirmed: true,
     });
 
     const jobB = await router.submitVideoJob(
       OWNER_UUID,
       makeBaseInput({ idempotencyKey: "job-b-secondary-bound" })
     );
-    expect(jobB.fallbackTriggered).toBe(true);
+    expect(jobB.fallbackTriggered).toBe(false);
     expect(jobB.job.provider).toBe("kiosapi_id");
     expect(jobB.job.providerTaskId).toBe("kiosapi-id-job-1");
 
@@ -1586,7 +1588,7 @@ describe("Phase 3 Hardening — Strict Provider Binding, Billing Integrity, 402 
     }
   });
 
-  it("7. triggers fallback on official insufficient balance WITHOUT mutating the immutable primary row (creates a fresh immutable kiosapi_id row)", async () => {
+  it("7. keeps immutable failed KiosAPI.com row on 402 insufficient balance WITHOUT auto-fallback, and creates fresh immutable Kiosapi.id row ONLY after owner manually switches", async () => {
     mocks.setPrimaryCreateImpl(async () => {
       throw mapHttpErrorToProviderError({
         provider: "kiosapi",
@@ -1610,22 +1612,38 @@ describe("Phase 3 Hardening — Strict Provider Binding, Billing Integrity, 402 
     });
 
     const sharedKey = "fallback-immutable-audit-001";
+    await expect(
+      router.submitVideoJob(
+        OWNER_UUID,
+        makeBaseInput({ idempotencyKey: sharedKey })
+      )
+    ).rejects.toMatchObject({ code: "INSUFFICIENT_BALANCE" });
+
+    // Strictly ZERO automatic fallback: only the single failed kiosapi row exists
+    expect(mocks.calls.secondaryCreate).toHaveLength(0);
+    expect((await router.getProviderState(OWNER_UUID)).activeProvider).toBe("kiosapi");
+
+    // Owner explicitly switches provider to Kiosapi.id, then retries with the same idempotencyKey
+    await router.selectVideoProvider(OWNER_UUID, {
+      provider: "kiosapi_id",
+      ownerConfirmed: true,
+    });
+
     const result = await router.submitVideoJob(
       OWNER_UUID,
       makeBaseInput({ idempotencyKey: sharedKey })
     );
 
-    expect(result.fallbackTriggered).toBe(true);
+    expect(result.fallbackTriggered).toBe(false);
     expect(result.job.provider).toBe("kiosapi_id");
     expect(result.job.modelId).toBe("minimax/h3");
     expect(result.job.currency).toBe("IDR");
     expect(result.job.providerTaskId).toBe("kiosapi-id-job-1");
     expect(result.providerState.activeProvider).toBe("kiosapi_id");
-    expect(result.providerState.status).toBe("fallback_active");
 
     // Verify TWO immutable rows exist for this idempotencyKey:
-    //   1) Failed Primary row (`kiosapi` / `MiniMax-H3` / `USD` / `actualCost: 0` / `providerTaskId: null`)
-    //   2) Active Secondary row (`kiosapi_id` / `minimax/h3` / `IDR` / `providerTaskId: kiosapi-id-job-1`)
+    //   1) Failed KiosAPI.com row (`kiosapi` / `MiniMax-H3` / `USD` / `actualCost: 0` / `providerTaskId: null`)
+    //   2) Owner-selected Kiosapi.id row (`kiosapi_id` / `minimax/h3` / `IDR` / `providerTaskId: kiosapi-id-job-1`)
     const rowsForKey = Array.from(store.jobsById.values()).filter(
       (j) => j.idempotencyKey === sharedKey
     );

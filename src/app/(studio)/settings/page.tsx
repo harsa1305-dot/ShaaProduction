@@ -14,22 +14,33 @@ import {
   requireOwnerSession,
 } from "@/lib/supabase/studio-service";
 import { ProviderBalanceMonitorLazy } from "@/components/ProviderBalanceMonitorLazy";
+import { ProviderIntelligenceCenter } from "@/components/ProviderIntelligenceCenter";
 import { SettingsClientPanel } from "@/components/SettingsClientPanel";
 import { SettingsVerificationSection } from "@/components/SettingsVerificationSection";
 import { VideoProviderRouterCard } from "@/components/VideoProviderRouterCard";
 import { loadProviderBalanceMonitorSnapshot } from "@/lib/billing";
+import { loadOwnerProviderSelection } from "@/lib/providers/owner-selection-repository";
 import { loadVideoProviderDashboardSnapshot } from "@/lib/video/video-repository";
+
+export const dynamic = "force-dynamic";
 
 export default async function SettingsPage() {
   const owner = await requireOwnerSession();
-  const [settings, mascots, infra, videoRouterSnapshot, balanceSnapshot] =
-    await Promise.all([
-      getOwnerStudioSettings(owner.id),
-      getOfficialMascotsWithReferences(owner.id),
-      checkSupabaseInfrastructure(),
-      loadVideoProviderDashboardSnapshot(owner.id),
-      loadProviderBalanceMonitorSnapshot(owner.id),
-    ]);
+  const [
+    settings,
+    mascots,
+    infra,
+    videoRouterSnapshot,
+    balanceSnapshot,
+    providerSelection,
+  ] = await Promise.all([
+    getOwnerStudioSettings(owner.id),
+    getOfficialMascotsWithReferences(owner.id),
+    checkSupabaseInfrastructure(),
+    loadVideoProviderDashboardSnapshot(owner.id),
+    loadProviderBalanceMonitorSnapshot(owner.id),
+    loadOwnerProviderSelection(owner.id),
+  ]);
 
   const { lang, t } = await getServerI18n(
     infra.schemaMigrated ? settings.uiLanguage : undefined
@@ -61,7 +72,10 @@ export default async function SettingsPage() {
       {/* Provider Balance & Budget Monitor (Live Kiosapi.id IDR + Manual USD Snapshots) */}
       <ProviderBalanceMonitorLazy lang={lang} initialSnapshot={balanceSnapshot} />
 
-      {/* Phase 3 Dual Video Provider Router Management (KiosAPI.com Primary + Kiosapi.id Fallback) */}
+      {/* Provider Intelligence Center, Dynamic Model Catalog & Owner-Controlled Selection */}
+      <ProviderIntelligenceCenter lang={lang} initialSelection={providerSelection} />
+
+      {/* Video Provider Selection Telemetry & Separated USD / IDR Costs */}
       <VideoProviderRouterCard lang={lang} initialSnapshot={videoRouterSnapshot} />
 
       {/* Unified One-Click Provider Verification & Synchronized Environment Variables Table */}

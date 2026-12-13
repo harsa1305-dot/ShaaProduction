@@ -1,10 +1,13 @@
 import { ProductionRoomClient } from "@/components/ProductionRoomClient";
 import { getServerI18n } from "@/lib/i18n/server";
 import { loadProductionRoomSnapshot } from "@/lib/production/production-repository";
+import { loadOwnerProviderSelection } from "@/lib/providers/owner-selection-repository";
 import {
   getOwnerStudioSettings,
   requireOwnerSession,
 } from "@/lib/supabase/studio-service";
+
+export const dynamic = "force-dynamic";
 
 interface ProductionRoomPageProps {
   searchParams: Promise<{ project?: string }>;
@@ -22,9 +25,10 @@ export default async function ProductionRoomPage({
       ? resolvedParams.project.trim()
       : null;
 
-  const [settings, snapshot] = await Promise.all([
+  const [settings, snapshot, providerSelection] = await Promise.all([
     getOwnerStudioSettings(owner.id),
     loadProductionRoomSnapshot(owner.id, requestedProjectId),
+    loadOwnerProviderSelection(owner.id),
   ]);
   const { lang, t } = await getServerI18n(settings.uiLanguage);
 
@@ -44,6 +48,7 @@ export default async function ProductionRoomPage({
         key={snapshot.project?.id ?? "no-project"}
         lang={lang}
         initialSnapshot={snapshot}
+        initialProviderSelection={providerSelection}
       />
     </div>
   );

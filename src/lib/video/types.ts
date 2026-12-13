@@ -2,7 +2,22 @@ import type { MiniMaxNativeResolution } from "@/lib/providers/cost-calculator";
 
 export type VideoProviderId = "kiosapi" | "kiosapi_id";
 
+/**
+ * HARD ARCHITECTURAL INVARIANT:
+ * Owner selects video provider & model independently.
+ * There is NO primary/backup hierarchy and NO automatic fallback or automatic provider switching.
+ */
+export const AUTOMATIC_VIDEO_FALLBACK_ENABLED = false as const;
+
+/**
+ * @deprecated Kept only for backward-compatible DB column mapping (`media_provider_state`).
+ * Runtime selection is strictly owner-controlled with zero primary/backup hierarchy.
+ */
 export const PRIMARY_VIDEO_PROVIDER: VideoProviderId = "kiosapi";
+/**
+ * @deprecated Kept only for backward-compatible DB column mapping (`media_provider_state`).
+ * Runtime selection is strictly owner-controlled with zero automatic fallback.
+ */
 export const FALLBACK_VIDEO_PROVIDER: VideoProviderId = "kiosapi_id";
 
 /**
@@ -85,6 +100,17 @@ export interface UnifiedVideoJobInput {
   seconds: number;
   resolution: MiniMaxNativeResolution;
   aspectRatio: "16:9" | "9:16" | "1:1" | "4:3" | "3:4" | "3:2" | "2:3" | "21:9";
+  /**
+   * Optional explicit owner-selected provider for this job.
+   * When omitted, uses the owner's persisted selection from `media_provider_state`.
+   * NEVER auto-switched on error.
+   */
+  selectedProvider?: VideoProviderId;
+  /**
+   * Optional explicit owner-selected video model ID for the chosen provider
+   * (e.g. `MiniMax-H3` on `kiosapi`, or `minimax/h3` / `minimax/h3-i2v` on `kiosapi_id`).
+   */
+  selectedModelId?: string;
   generateAudio?: boolean;
   /** KiosAPI.com first-frame URL (mutually exclusive with `images`). */
   inputReference?: string;

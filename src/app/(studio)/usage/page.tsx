@@ -1,5 +1,6 @@
 import { AlertTriangle, Coins, Receipt } from "lucide-react";
 import { ProviderBalanceMonitorLazy } from "@/components/ProviderBalanceMonitorLazy";
+import { ProviderIntelligenceCenter } from "@/components/ProviderIntelligenceCenter";
 import { SpendingControlsCard } from "@/components/SpendingControlsCard";
 import { VideoProviderRouterCard } from "@/components/VideoProviderRouterCard";
 import {
@@ -8,6 +9,7 @@ import {
   loadProviderBalanceMonitorSnapshot,
 } from "@/lib/billing";
 import { getServerI18n } from "@/lib/i18n/server";
+import { loadOwnerProviderSelection } from "@/lib/providers/owner-selection-repository";
 import {
   getOwnerStudioSettings,
   loadOwnerCostLedgerSummary,
@@ -36,6 +38,8 @@ function formatRowScope(
     : `${loaded.toLocaleString(locale)} rows (total unknown)`;
 }
 
+export const dynamic = "force-dynamic";
+
 export default async function UsageAndCostPage() {
   const owner = await requireOwnerSession();
   const [
@@ -44,12 +48,14 @@ export default async function UsageAndCostPage() {
     videoRouterSnapshot,
     balanceSnapshot,
     spendingControls,
+    providerSelection,
   ] = await Promise.all([
     getOwnerStudioSettings(owner.id),
     loadOwnerCostLedgerSummary(owner.id),
     loadVideoProviderDashboardSnapshot(owner.id),
     loadProviderBalanceMonitorSnapshot(owner.id),
     loadOwnerSpendingControls(owner.id),
+    loadOwnerProviderSelection(owner.id),
   ]);
   const costs = summarizeUsdActualCostsByCategory(ledgerSummary);
   const paymentReadiness = getOwnerPaymentReadinessReport();
@@ -153,7 +159,10 @@ export default async function UsageAndCostPage() {
         paymentReadiness={paymentReadiness}
       />
 
-      {/* Dual Video Provider Status & Separated USD / IDR Cost Overview */}
+      {/* Provider Intelligence Center & Independent Selection */}
+      <ProviderIntelligenceCenter lang={lang} initialSelection={providerSelection} />
+
+      {/* Video Provider Selection Telemetry & Separated USD / IDR Cost Overview */}
       <VideoProviderRouterCard lang={lang} initialSnapshot={videoRouterSnapshot} />
 
       <section className="studio-card rounded-2xl p-6 space-y-3">

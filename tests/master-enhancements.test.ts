@@ -310,35 +310,35 @@ describe("Master Completion & System Enhancement — 40 Mock Tests (T-01..T-40)"
   // --------------------------------------------------------------------------
   // B. PROVIDER LABELS & DYNAMIC ROUTING CLARITY (T-07 .. T-11)
   // --------------------------------------------------------------------------
-  describe("B. Provider Labels & Routing Clarity (T-07..T-11)", () => {
-    it("T-07: primary_active state renders KiosAPI.com as Provider Utama Aktif & Kiosapi.id as Provider Cadangan", () => {
+  describe("B. Provider Labels & Owner-Controlled Selection Clarity (T-07..T-11)", () => {
+    it("T-07: owner-selected KiosAPI.com renders neutral owner-selectable labels with autoFallbackEnabled=false", () => {
       const labels = resolveVideoProviderLabels(
         { activeProvider: "kiosapi", status: "primary_active" },
         "id"
       );
+      expect(labels.autoFallbackEnabled).toBe(false);
       expect(labels.isFallbackActive).toBe(false);
-      expect(labels.activeHeading).toBe("Provider Aktif Saat Ini");
+      expect(labels.activeHeading).toBe("Provider Video Pilihan Owner");
       expect(labels.activeDisplayName).toBe("KiosAPI.com");
-      expect(labels.primaryRoleLabel).toBe("Provider Utama");
-      expect(labels.primaryStatusBadge).toBe("Provider Utama Aktif");
-      expect(labels.secondaryRoleLabel).toBe("Provider Cadangan");
-      expect(labels.secondaryStatusBadge).toBe("Provider Cadangan");
+      expect(labels.primaryRoleLabel).toBe("Opsi Provider (USD)");
+      expect(labels.primaryStatusBadge).toBe("Aktif Dipilih Owner");
+      expect(labels.secondaryRoleLabel).toBe("Opsi Provider (IDR)");
+      expect(labels.secondaryStatusBadge).toBe("Tersedia untuk Dipilih");
     });
 
-    it("T-08: fallback_active state dynamically renders Kiosapi.id as Provider Aktif Saat Ini", () => {
+    it("T-08: owner-selected Kiosapi.id dynamically renders Kiosapi.id as Aktif Dipilih Owner without primary/backup hierarchy", () => {
       const labels = resolveVideoProviderLabels(
         { activeProvider: "kiosapi_id", status: "fallback_active" },
         "id"
       );
+      expect(labels.autoFallbackEnabled).toBe(false);
       expect(labels.isFallbackActive).toBe(true);
       expect(labels.activeDisplayName).toBe("Kiosapi.id");
-      expect(labels.secondaryStatusBadge).toBe("Provider Aktif Saat Ini");
-      expect(labels.primaryStatusBadge).toBe(
-        "Provider Utama (menunggu reaktivasi manual)"
-      );
+      expect(labels.secondaryStatusBadge).toBe("Aktif Dipilih Owner");
+      expect(labels.primaryStatusBadge).toBe("Tersedia untuk Dipilih");
     });
 
-    it("T-09: includes exact standardized routing & non-summing explanations verbatim", () => {
+    it("T-09: includes exact standardized owner-controlled selection & non-summing explanations verbatim", () => {
       const labels = resolveVideoProviderLabels(
         { activeProvider: "kiosapi", status: "primary_active" },
         "id"
@@ -347,7 +347,7 @@ describe("Master Completion & System Enhancement — 40 Mock Tests (T-01..T-40)"
       expect(labels.costSeparationExplanation).toBe(
         PROVIDER_COST_SEPARATION_EXPLANATION_ID
       );
-      expect(labels.routingExplanation).toContain("insufficient balance");
+      expect(labels.routingExplanation).toContain("tidak ada automatic fallback");
       expect(labels.costSeparationExplanation).toContain("tidak dijumlahkan");
     });
 
@@ -401,14 +401,14 @@ describe("Master Completion & System Enhancement — 40 Mock Tests (T-01..T-40)"
       }
     });
 
-    it("T-11: strict error classifier allows fallback ONLY on official insufficient balance", () => {
+    it("T-11: automatic fallback classifier returns false even on official insufficient balance (owner-controlled selection only)", () => {
       const balanceErr = new ProviderError({
         provider: "kiosapi",
         code: "INSUFFICIENT_BALANCE",
         httpStatus: 402,
         message: "insufficient_balance: account quota exhausted",
       });
-      expect(shouldTriggerVideoProviderFallback(balanceErr)).toBe(true);
+      expect(shouldTriggerVideoProviderFallback(balanceErr)).toBe(false);
     });
   });
 

@@ -1087,7 +1087,7 @@ describe("SHAA Productions — Phase 4 Full E2E Acceptance Suite (17 Criteria, $
     expect(secondaryCreate).not.toHaveBeenCalled();
     expect(store.state.activeProvider).toBe("kiosapi");
 
-    // 2. Official HTTP 402 insufficient balance triggers sticky fallback to kiosapi_id!
+    // 2. Official HTTP 402 insufficient balance NEVER triggers automatic fallback!
     primaryCreate.mockRejectedValueOnce(
       mapHttpErrorToProviderError({
         provider: "kiosapi",
@@ -1099,32 +1099,26 @@ describe("SHAA Productions — Phase 4 Full E2E Acceptance Suite (17 Criteria, $
         modelId: "MiniMax-H3",
       })
     );
-    secondaryCreate.mockResolvedValueOnce({
-      jobId: "kid-task-001",
-      model: "minimax/h3",
-      mode: "t2v",
-      status: "running",
-      pollUrl: "/v1/videos/generations/kid-task-001",
-      estimateRupiah: 15000,
-      option: "768p",
-      durationSeconds: 6,
-      durationMs: 120,
-    });
 
-    const fb = await router.submitVideoJob(OWNER_ID, {
-      idempotencyKey: "ac12-balance-exhausted-key",
-      prompt: "Neoz rooftop rain shot",
-      seconds: 6,
-      resolution: "768P",
-      aspectRatio: "16:9",
+    await expect(
+      router.submitVideoJob(OWNER_ID, {
+        idempotencyKey: "ac12-balance-exhausted-key",
+        prompt: "Neoz rooftop rain shot",
+        seconds: 6,
+        resolution: "768P",
+        aspectRatio: "16:9",
+      })
+    ).rejects.toMatchObject({ code: "INSUFFICIENT_BALANCE" });
+    expect(secondaryCreate).not.toHaveBeenCalled();
+    expect(store.state.activeProvider).toBe("kiosapi");
+
+    // 3. Owner explicitly switches to Kiosapi.id ($0), and subsequent clips use owner-selected Kiosapi.id!
+    await router.selectVideoProvider(OWNER_ID, {
+      provider: "kiosapi_id",
+      ownerConfirmed: true,
     });
-    expect(fb.fallbackTriggered).toBe(true);
-    expect(fb.job.provider).toBe("kiosapi_id");
-    expect(fb.job.currency).toBe("IDR");
     expect(store.state.activeProvider).toBe("kiosapi_id");
-    expect(store.state.status).toBe("fallback_active");
 
-    // 3. Subsequent clip stays sticky on kiosapi_id without retrying KiosAPI.com!
     primaryCreate.mockClear();
     secondaryCreate.mockResolvedValueOnce({
       jobId: "kid-task-002",
@@ -1138,14 +1132,16 @@ describe("SHAA Productions — Phase 4 Full E2E Acceptance Suite (17 Criteria, $
       durationMs: 110,
     });
     const nextClip = await router.submitVideoJob(OWNER_ID, {
-      idempotencyKey: "ac12-sticky-clip-2",
+      idempotencyKey: "ac12-owner-selected-clip-2",
       prompt: "Vara smiling in neon rain",
       seconds: 6,
       resolution: "768P",
       aspectRatio: "16:9",
     });
     expect(primaryCreate).not.toHaveBeenCalled();
+    expect(nextClip.fallbackTriggered).toBe(false);
     expect(nextClip.job.provider).toBe("kiosapi_id");
+    expect(nextClip.job.currency).toBe("IDR");
   });
 
   // -------------------------------------------------------------------------

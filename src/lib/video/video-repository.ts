@@ -736,3 +736,16 @@ export async function reactivatePrimaryVideoProvider(
   const router = createServerVideoProviderRouter();
   return router.reactivatePrimaryProvider(verifiedOwnerId, params);
 }
+
+export async function selectOwnerVideoProvider(
+  verifiedOwnerId: string,
+  params: {
+    provider: VideoProviderId;
+    ownerConfirmed: boolean;
+    verifyFirst?: boolean;
+    reason?: string | null;
+  }
+) {
+  const router = createServerVideoProviderRouter();
+  return router.selectVideoProvider(verifiedOwnerId, params);
+}

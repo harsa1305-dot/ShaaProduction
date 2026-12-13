@@ -95,8 +95,8 @@ export function VideoProviderRouterCard({
         setFeedback({
           tone: "success",
           text: isId
-            ? "KiosAPI.com (MiniMax H3) berhasil diaktifkan kembali sebagai provider video utama melalui verifikasi gratis GET /v1/models ($0.00 / Rp 0). Job video berjalan di Kiosapi.id tetap terikat ke provider asalnya."
-            : "KiosAPI.com (MiniMax H3) was reactivated as primary video provider via free GET /v1/models check ($0.00 / Rp 0). Existing Kiosapi.id jobs remain bound to their originating provider.",
+            ? "KiosAPI.com (MiniMax H3) berhasil dipilih & diverifikasi melalui GET /v1/models ($0.00 / Rp 0). Tidak ada automatic fallback; job video yang sudah berjalan tetap terikat ke provider asalnya."
+            : "KiosAPI.com (MiniMax H3) selected & verified via free GET /v1/models ($0.00 / Rp 0). Automatic fallback is disabled; existing bound jobs remain tied to their originating provider.",
         });
       } else {
         setFeedback({
@@ -106,8 +106,8 @@ export function VideoProviderRouterCard({
             data.verification?.error?.message ??
             data.error ??
             (isId
-              ? "Verifikasi KiosAPI.com belum berhasil. Fallback Kiosapi.id tetap dipertahankan."
-              : "KiosAPI.com verification did not pass. Secondary Kiosapi.id fallback remains active."),
+              ? "Verifikasi KiosAPI.com belum berhasil. Pilihan provider saat ini tetap dipertahankan tanpa perpindahan otomatis."
+              : "KiosAPI.com verification did not pass. Current owner provider selection remains unchanged with zero automatic switching."),
         });
       }
     } catch (err) {
@@ -137,8 +137,8 @@ export function VideoProviderRouterCard({
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-lg font-bold text-white">
                 {isId
-                  ? "Video Provider Router (Dual MiniMax H3)"
-                  : "Video Provider Router (Dual MiniMax H3)"}
+                  ? "Video Provider Selection (Owner-Controlled · Tanpa Auto-Fallback)"
+                  : "Video Provider Selection (Owner-Controlled · No Auto-Fallback)"}
               </h2>
               <span
                 className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
@@ -255,30 +255,30 @@ export function VideoProviderRouterCard({
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
         <div className="rounded-xl bg-[#090A0F] border border-white/8 p-4 space-y-2.5">
           <p className="font-bold text-white">
-            {isId ? "Status Fallback & Riwayat State Persisten" : "Fallback Status & Persistent State History"}
+            {isId
+              ? "Status Pemilihan Provider Persisten (Auto-Fallback: OFF)"
+              : "Persistent Provider Selection State (Auto-Fallback: OFF)"}
           </p>
           <div className="space-y-1.5">
             <div className="flex justify-between gap-3">
-              <span className="text-gray-400">{isId ? "Status Fallback" : "Fallback Status"}</span>
-              <span
-                className={`font-semibold ${
-                  isFallbackActive ? "text-[#FBBF24]" : "text-emerald-400"
-                }`}
-              >
-                {isFallbackActive
-                  ? isId
-                    ? "Aktif (Sticky di Kiosapi.id)"
-                    : "Active (Sticky on Kiosapi.id)"
-                  : isId
-                    ? "Tidak Aktif (Primary Normal)"
-                    : "Inactive (Primary Normal)"}
+              <span className="text-gray-400">
+                {isId ? "Mode Pemilihan" : "Selection Mode"}
+              </span>
+              <span className="font-semibold text-emerald-400">
+                {isId
+                  ? "Independen oleh Owner (Auto-Fallback OFF)"
+                  : "Owner-Controlled Independent (Auto-Fallback OFF)"}
               </span>
             </div>
             <div className="flex justify-between gap-3">
-              <span className="text-gray-400">{isId ? "Alasan Fallback" : "Fallback Reason"}</span>
+              <span className="text-gray-400">
+                {isId ? "Catatan Pemilihan" : "Selection Audit Note"}
+              </span>
               <span className="text-gray-200 text-right max-w-[65%] break-words">
                 {state.fallbackReason ??
-                  (isId ? "Tidak ada — Primary berjalan normal" : "None — Primary operating normally")}
+                  (isId
+                    ? "Dipilih langsung oleh owner (KiosAPI.com · MiniMax-H3)"
+                    : "Selected directly by owner (KiosAPI.com · MiniMax-H3)")}
               </span>
             </div>
             <div className="flex justify-between gap-3">
@@ -453,8 +453,8 @@ export function VideoProviderRouterCard({
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div className="text-xs text-gray-400">
             {isId
-              ? "Setelah saldo KiosAPI.com diisi kembali, aktifkan ulang Primary secara manual. Proses ini hanya memanggil GET /v1/models ($0.00 / Rp 0) dan tidak pernah membuat job video berbayar."
-              : "After topping up KiosAPI.com balance, manually reactivate Primary. This calls only GET /v1/models ($0.00 / Rp 0) and never creates paid video jobs."}
+              ? "Verifikasi gratis GET /v1/models ($0.00 / Rp 0) untuk memilih KiosAPI.com (MiniMax-H3). Untuk berganti antara KiosAPI.com dan Kiosapi.id secara independen, gunakan Provider Intelligence Center di atas."
+              : "Run free GET /v1/models ($0.00 / Rp 0) verification to select KiosAPI.com (MiniMax-H3). To switch independently between KiosAPI.com and Kiosapi.id, use the Provider Intelligence Center above."}
           </div>
 
           {!confirmOpen && (
@@ -472,8 +472,8 @@ export function VideoProviderRouterCard({
               <span>
                 {isFallbackActive
                   ? isId
-                    ? "Aktifkan Ulang Primary KiosAPI.com"
-                    : "Reactivate Primary KiosAPI.com"
+                    ? "Pilih & Verifikasi KiosAPI.com ($0.00)"
+                    : "Select & Verify KiosAPI.com ($0.00)"
                   : isId
                     ? "Verifikasi Ulang KiosAPI.com ($0.00)"
                     : "Re-verify KiosAPI.com ($0.00)"}
