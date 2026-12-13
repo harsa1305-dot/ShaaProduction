@@ -171,7 +171,7 @@ export class SumopodDeepSeekAdapter {
   constructor(options: SumopodClientOptions = {}) {
     const envCfg = getDeepSeekConfig();
     const apiKey = (options.apiKey ?? envCfg?.apiKey ?? "").trim();
-    const model = (options.model ?? envCfg?.model ?? "deepseek-v4.1-flash-1017").trim();
+    const model = (options.model ?? envCfg?.model ?? "deepseek-v4-flash").trim();
 
     if (!apiKey) {
       throw new ProviderError({
@@ -183,7 +183,7 @@ export class SumopodDeepSeekAdapter {
     }
 
     this.apiKey = apiKey;
-    this.defaultModel = model || "deepseek-v4.1-flash-1017";
+    this.defaultModel = model || "deepseek-v4-flash";
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
@@ -433,6 +433,18 @@ export class SumopodDeepSeekAdapter {
       ...request,
       responseFormatJson: true,
     });
+
+    if (!result.content.trim() && result.finishReason === "length") {
+      throw new ProviderError({
+        provider: "sumopod",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        endpoint: PROVIDER_ENDPOINTS.sumopod.chatCompletions,
+        modelId: result.model,
+        message:
+          "DeepSeek response hit max_tokens before emitting JSON content (finish_reason=length; reasoning tokens exhausted output budget).",
+      });
+    }
 
     const jsonString = extractJsonString(result.content);
     let parsedJson: unknown;

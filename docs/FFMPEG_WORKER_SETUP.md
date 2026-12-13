@@ -32,7 +32,7 @@ Semua perintah menggunakan Node.js ESM bawaan (`node >= 20`, zero dependency tam
 
 | Perintah | Flag | Deskripsi | Membutuhkan FFmpeg? | Biaya |
 | :--- | :--- | :--- | :---: | :---: |
-| `npm run worker:ffmpeg` | `--check` | Preflight binary `ffmpeg` & env Supabase | Tidak | `$0.00` |
+| `npm run worker:ffmpeg:check` (atau `npm run worker:ffmpeg`) | `--check` | Preflight binary `ffmpeg` & env Supabase | Tidak | `$0.00` |
 | `npm run worker:ffmpeg:test` | `--mock-self-test` | Self-test runtime in-memory (lease lock, stale-lease recovery, filtergraph, retry, temp cleanup) | Tidak (`realFfmpegExecuted: false`) | `$0.00` |
 | `npm run worker:ffmpeg:once` | `--once` | Klaim & proses maksimal 1 job `video_assembly` / `teaser_assembly` | **Ya** | `$0.00` |
 | `npm run worker:ffmpeg:poll` | `--poll=10` | Loop polling tiap 10 detik + heartbeat + graceful `SIGINT`/`SIGTERM` | **Ya** | `$0.00` |

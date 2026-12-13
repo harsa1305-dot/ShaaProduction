@@ -309,6 +309,45 @@ describe("Phase 2 — Sumopod DeepSeek V4.1 Flash Adapter (Mocked)", () => {
     expect(extractJsonString("prefix {\"a\":1} suffix")).toBe('{"a":1}');
   });
 
+  it("reports a clear VALIDATION_ERROR when deepseek-v4-flash exhausts max_tokens during reasoning", async () => {
+    const mockFetch = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      jsonResponse({
+        id: "chatcmpl_reason_trunc",
+        model: "deepseek-v4-flash",
+        choices: [
+          {
+            finish_reason: "length",
+            message: {
+              content: "",
+              reasoning_content: "Thinking through JSON format...",
+            },
+          },
+        ],
+        usage: {
+          prompt_tokens: 71,
+          completion_tokens: 32,
+          total_tokens: 103,
+        },
+      })
+    );
+
+    const adapter = createSumopodAdapter({
+      apiKey: "sk-mock-sumopod-key-0003",
+      model: "deepseek-v4-flash",
+      fetchImpl: mockFetch,
+    });
+
+    await expect(
+      adapter.createStructuredJsonCompletion(
+        {
+          messages: [{ role: "user", content: "ping" }],
+          maxTokens: 32,
+        },
+        z.object({ ok: z.boolean() })
+      )
+    ).rejects.toThrow(/finish_reason=length/);
+  });
+
   it("compacts long series continuity without resending unbounded history", () => {
     const compacted = compactSeriesContinuity({
       seriesTitle: "Chronicles of SHAA",

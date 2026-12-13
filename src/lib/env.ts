@@ -321,7 +321,7 @@ function getRawEnv(source: Record<string, string | undefined> = process.env) {
     SUPABASE_PUBLISHABLE_KEY: (source.SUPABASE_PUBLISHABLE_KEY ?? "").trim(),
     SUPABASE_SECRET_KEY: (source.SUPABASE_SECRET_KEY ?? "").trim(),
     DEEPSEEK_API_KEY: (source.DEEPSEEK_API_KEY ?? "").trim(),
-    DEEPSEEK_MODEL: (source.DEEPSEEK_MODEL ?? "deepseek-v4.1-flash-1017").trim(),
+    DEEPSEEK_MODEL: (source.DEEPSEEK_MODEL ?? "deepseek-v4-flash").trim(),
     MINIMAX_API_KEY: (source.MINIMAX_API_KEY ?? "").trim(),
     MINIMAX_MODEL: (source.MINIMAX_MODEL ?? "MiniMax-H3").trim(),
     /** Preserves existing KIOS_ID_API_KEY variable without duplicating API key env vars. */
@@ -500,7 +500,7 @@ export function getStudioConfigStatus(
       valid: Boolean(raw.DEEPSEEK_MODEL),
       isSecret: false,
       safePreview: raw.DEEPSEEK_MODEL || null,
-      issue: hasRawDeepseekModel ? undefined : "Using default model ID (deepseek-v4.1-flash-1017)",
+      issue: hasRawDeepseekModel ? undefined : "Using default model ID (deepseek-v4-flash)",
     },
     {
       key: "MINIMAX_API_KEY",

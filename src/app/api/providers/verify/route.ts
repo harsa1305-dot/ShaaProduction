@@ -92,7 +92,7 @@ export async function POST() {
         ok: false,
         provider: "sumopod",
         baseUrl: PROVIDER_ENDPOINTS.sumopod.baseUrl,
-        configuredModel: process.env.DEEPSEEK_MODEL ?? "deepseek-v4.1-flash-1017",
+        configuredModel: process.env.DEEPSEEK_MODEL ?? "deepseek-v4-flash",
         configuredModelFound: false,
         totalModelsAvailable: 0,
         matchingDeepSeekModels: [],

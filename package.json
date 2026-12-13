@@ -12,6 +12,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "worker:ffmpeg": "node scripts/ffmpeg-worker.mjs --check",
+    "worker:ffmpeg:check": "node scripts/ffmpeg-worker.mjs --check",
     "worker:ffmpeg:once": "node scripts/ffmpeg-worker.mjs --once",
     "worker:ffmpeg:poll": "node scripts/ffmpeg-worker.mjs --poll=10",
     "worker:ffmpeg:test": "node scripts/ffmpeg-worker.mjs --mock-self-test"

@@ -3719,6 +3719,7 @@ export async function runWorkerStartup({
     `[SHAA FFmpeg Worker] Polling target ${guard.maskedActualRef} every ${opts.pollSeconds}s (lease=${opts.leaseSeconds}s, concurrency=1, grace=${opts.shutdownGraceSeconds}s). Press Ctrl+C to stop.`
   );
 
+  let initialPollLogged = false;
   try {
     while (!stopping) {
       lastPollAt = new Date().toISOString();
@@ -3738,10 +3739,16 @@ export async function runWorkerStartup({
           },
         });
         if (res.status !== "idle") {
+          initialPollLogged = true;
           log(
             `[SHAA FFmpeg Worker] job=${res.jobId} status=${res.status}${res.exportStoragePath ? ` path=${res.exportStoragePath}` : ""}`
           );
           if (!stopping) continue; // Immediately check for next queued job when busy
+        } else if (!initialPollLogged) {
+          initialPollLogged = true;
+          log(
+            `[SHAA FFmpeg Worker] Connected to Supabase queue ${guard.maskedActualRef} (initial poll OK — status=idle, waiting for queued jobs).`
+          );
         }
       } catch (err) {
         errorLog(
