@@ -422,4 +422,139 @@ describe("Phase 12 — Uncapped Owner Paid Video Generation & Production Safegua
     expect(spendingPost.status).toBe(401);
     expect(mockDispatchClips).not.toHaveBeenCalled();
   });
+
+  it("6. unlocks paid voice generation cleanly when SHAA_ENABLE_PAID_VOICE_GENERATION=true (no 403 for owner, /api/health reports true, non-owner stays 401)", async () => {
+    process.env.SHAA_ENABLE_PAID_VIDEO_GENERATION = "true";
+    process.env.SHAA_ENABLE_PAID_VOICE_GENERATION = "true";
+
+    expect(isPaidVideoGenerationEnabled(process.env)).toBe(true);
+    expect(isPaidVoiceGenerationEnabled(process.env)).toBe(true);
+
+    // /api/health reports both paidVideoGenerationEnabled=true, paidVoiceGenerationEnabled=true, spendingCapsEnforced=false
+    const healthRoute = await import("@/app/api/health/route");
+    const healthRes = await healthRoute.GET();
+    expect(healthRes.status).toBe(200);
+    const healthBody = (await healthRes.json()) as {
+      config: {
+        paidVideoGenerationEnabled: boolean;
+        paidVoiceGenerationEnabled: boolean;
+        spendingCapsEnforced: boolean;
+      };
+    };
+    expect(healthBody.config.paidVideoGenerationEnabled).toBe(true);
+    expect(healthBody.config.paidVoiceGenerationEnabled).toBe(true);
+    expect(healthBody.config.spendingCapsEnforced).toBe(false);
+
+    // Authenticated owner passes voice gate on POST /api/production/start with voice_bible_tts_mix (no 409)
+    const startRoute = await import("@/app/api/production/start/route");
+    const voiceStartRes = await startRoute.POST(
+      new NextRequest("http://localhost/api/production/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          projectId: PROJECT_ID,
+          productionRunId: RUN_ID,
+          mode: "dispatch_live",
+          audioMode: "voice_bible_tts_mix",
+        }),
+      })
+    );
+    expect(voiceStartRes.status).toBe(200);
+
+    // Authenticated owner passes voice gate on POST /api/production/voice/synthesize (no 403; proceeds to synthesis with mocked adapter)
+    const { InMemoryAudioTakeStore } = await import("@/lib/voice/audio-take-service");
+    const memStore = new InMemoryAudioTakeStore();
+    const frameLen = 417;
+    const frameCount = 40;
+    const fakeMp3 = new Uint8Array(frameLen * frameCount);
+    for (let f = 0; f < frameCount; f += 1) {
+      const base = f * frameLen;
+      fakeMp3[base] = 0xff;
+      fakeMp3[base + 1] = 0xfb;
+      fakeMp3[base + 2] = 0x90;
+      fakeMp3[base + 3] = 0xc4;
+    }
+    const synthesizeSpeech = vi.fn().mockResolvedValue({
+      bytes: fakeMp3,
+      contentType: "audio/mpeg",
+      model: "minimax/speech-2.8-turbo",
+      voice: "Indonesian_BossyLeader",
+      inputChars: 17,
+      estimatedCostIdr: 43,
+      costIdr: 43,
+      remainingBalanceIdr: 100000,
+      durationMs: 120,
+    });
+    const mockAdapter = { synthesizeSpeech } as unknown as import("@/lib/providers").KiosApiIdAdapter;
+    const approvedNeozVoice = async () => ({
+      speakerSlug: "neoz",
+      speakerName: "Neoz",
+      isOfficialMascot: true,
+      isNpc: false,
+      voiceProfileId: "vp-neoz-1",
+      voiceProfileVersion: 1,
+      voiceId: "Indonesian_BossyLeader" as const,
+      modelId: "minimax/speech-2.8-turbo" as const,
+      approvedSpeed: 0.96,
+      baselineSpeed: 0.96,
+      approvedAt: "2026-12-13T00:00:00.000Z",
+    });
+
+    const synthReq = () =>
+      new NextRequest("http://localhost/api/production/voice/synthesize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          projectId: PROJECT_ID,
+          dialogueLineId: "line-voice-enabled-1",
+          characterSlug: "neoz",
+          text: "Halo dunia anime.",
+          language: "id",
+        }),
+      });
+
+    const synthRes1 = await handleProductionVoiceSynthesize(synthReq(), {
+      requireOwner: async () => ({
+        ok: true,
+        ownerId: OWNER_ID,
+        ownerEmail: "owner@shaa.local",
+      }),
+      resolveApprovedVoice: approvedNeozVoice,
+      createStore: () => memStore,
+      createAdapter: () => mockAdapter,
+      shouldPersistLogs: () => false,
+    });
+    expect(synthRes1.status).toBe(201);
+    expect(synthesizeSpeech).toHaveBeenCalledTimes(1);
+
+    // Duplicate voice request reuses idempotent take with ZERO second provider call (Rp 0)
+    const synthRes2 = await handleProductionVoiceSynthesize(synthReq(), {
+      requireOwner: async () => ({
+        ok: true,
+        ownerId: OWNER_ID,
+        ownerEmail: "owner@shaa.local",
+      }),
+      resolveApprovedVoice: approvedNeozVoice,
+      createStore: () => memStore,
+      createAdapter: () => mockAdapter,
+      shouldPersistLogs: () => false,
+    });
+    expect(synthRes2.status).toBe(200);
+    const body2 = (await synthRes2.json()) as { deduplicated: boolean; billedCostIdr: number };
+    expect(body2.deduplicated).toBe(true);
+    expect(body2.billedCostIdr).toBe(0);
+    expect(synthesizeSpeech).toHaveBeenCalledTimes(1);
+
+    // Non-owner remains strictly unauthorized (401) even with paid voice gate ON
+    const unauthVoiceRes = await handleProductionVoiceSynthesize(synthReq(), {
+      requireOwner: async () => ({
+        ok: false,
+        response: NextResponse.json(
+          { error: "Unauthorized — studio owner session required." },
+          { status: 401 }
+        ),
+      }),
+    });
+    expect(unauthVoiceRes.status).toBe(401);
+  });
 });

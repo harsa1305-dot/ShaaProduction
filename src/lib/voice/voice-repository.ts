@@ -3,6 +3,7 @@ import { cache } from "react";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
 import {
+  createKiosApiIdAdapter,
   KIOSAPI_ID_TTS_IDR_PER_1K_CHARS,
   ProviderError,
   recordCostEntry,
@@ -23,8 +24,8 @@ import {
 } from "./expressive-cues";
 import {
   detectVoicePresetConflicts,
+  isPaidVoiceGenerationEnabled,
   isVerifiedIndonesianVoiceId,
-  PAID_VOICE_GENERATION_ENABLED,
   type AuditionEvaluationScores,
   type VoicePresetConflictItem,
 } from "./presets";
@@ -490,7 +491,7 @@ export const loadVoiceStudioState = cache(
 
     if (!supabase) {
       return {
-        paidVoiceGenerationEnabled: PAID_VOICE_GENERATION_ENABLED,
+        paidVoiceGenerationEnabled: isPaidVoiceGenerationEnabled(),
         voiceTablesReady: false,
         audioBucketReady,
         mascotBible: buildInitialMascotVoiceBible(),
@@ -592,7 +593,7 @@ export const loadVoiceStudioState = cache(
       Math.round(auditions.reduce((sum, a) => sum + a.actualCostIdr, 0) * 100) / 100;
 
     return {
-      paidVoiceGenerationEnabled: PAID_VOICE_GENERATION_ENABLED,
+      paidVoiceGenerationEnabled: isPaidVoiceGenerationEnabled(),
       voiceTablesReady,
       audioBucketReady,
       mascotBible: hydratedMascotBible,
@@ -624,8 +625,13 @@ export async function runAndPersistVoiceAudition(
   const admin = createSupabaseAdminClient();
   let uploadedToPrivateStorage = false;
 
+  const paidVoiceAllowed = isPaidVoiceGenerationEnabled();
   const { record, audioBytes } = await executeVoiceAudition(verifiedOwnerId, input, {
-    allowPaidLiveGeneration: PAID_VOICE_GENERATION_ENABLED,
+    allowPaidLiveGeneration: paidVoiceAllowed,
+    kiosApiIdAdapter:
+      input.executionMode === "live_paid" && paidVoiceAllowed
+        ? createKiosApiIdAdapter()
+        : undefined,
     uploadToPrivateAudioStorage: supabase
       ? async ({ bucket, path, bytes, contentType }) => {
           const { error } = await supabase.storage

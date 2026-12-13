@@ -328,7 +328,10 @@ export function VoiceAuditionStudio({
     }
   };
 
-  const runMockAuditionForModel = async (modelId: KiosApiIdTtsModelId) => {
+  const runAuditionForModel = async (
+    modelId: KiosApiIdTtsModelId,
+    executionMode: "mock_preview" | "live_paid" = "mock_preview"
+  ) => {
     const slug =
       targetChar === "npc_custom"
         ? customNpcName
@@ -353,7 +356,7 @@ export function VoiceAuditionStudio({
         scriptText: scriptText.trim(),
         language: auditionLanguage,
         speed,
-        executionMode: "mock_preview",
+        executionMode,
       }),
     });
 
@@ -369,6 +372,43 @@ export function VoiceAuditionStudio({
     }
 
     return data;
+  };
+
+  const runMockAuditionForModel = (modelId: KiosApiIdTtsModelId) =>
+    runAuditionForModel(modelId, "mock_preview");
+
+  const handleGenerateLivePaidSample = async () => {
+    if (!initialSnapshot.paidVoiceGenerationEnabled) return;
+    if (scriptText.trim().length < 5) {
+      setStatusMessage({
+        tone: "error",
+        text: isId
+          ? "Naskah audisi minimal 5 karakter."
+          : "Audition script must be at least 5 characters.",
+      });
+      return;
+    }
+
+    setIsGenerating(true);
+    setStatusMessage(null);
+    try {
+      const res = await runAuditionForModel(selectedModelId, "live_paid");
+      setAuditions((prev) => [res.audition!, ...prev]);
+      setStatusMessage({
+        tone: "success",
+        text: isId
+          ? `Live MP3 Kiosapi.id (${selectedModelId} · ${selectedVoiceId}) berhasil dibuat & tersimpan ke private storage (biaya ${formatIdr(res.audition!.actualCostIdr)}). Putar sampai selesai lalu evaluasi untuk mengunci Voice ID.`
+          : `Live Kiosapi.id MP3 (${selectedModelId} · ${selectedVoiceId}) generated & saved to private storage (cost ${formatIdr(res.audition!.actualCostIdr)}). Play completely and evaluate to lock the Voice ID.`,
+      });
+    } catch (err) {
+      setStatusMessage({
+        tone: "error",
+        text:
+          err instanceof Error ? err.message : "Failed to generate live Kiosapi.id voice audition",
+      });
+    } finally {
+      setIsGenerating(false);
+    }
   };
 
   const handleGenerateMockSample = async (compareBoth = false) => {
@@ -1427,19 +1467,36 @@ export function VoiceAuditionStudio({
 
                 <button
                   type="button"
-                  disabled={!initialSnapshot.paidVoiceGenerationEnabled}
+                  disabled={!initialSnapshot.paidVoiceGenerationEnabled || isGenerating}
+                  onClick={() => void handleGenerateLivePaidSample()}
                   title={
-                    isId
-                      ? "Dinonaktifkan selama Phase 2 hingga pemilik proyek memberikan persetujuan eksplisit untuk audisi berbayar."
-                      : "Disabled during Phase 2 until explicit studio owner approval for paid live auditions."
+                    initialSnapshot.paidVoiceGenerationEnabled
+                      ? isId
+                        ? "Generate sampel MP3 asli via Kiosapi.id (MiniMax Speech 2.8) menggunakan saldo IDR owner."
+                        : "Generate a real MP3 sample via Kiosapi.id (MiniMax Speech 2.8) using owner IDR balance."
+                      : isId
+                        ? "Dinonaktifkan hingga pemilik proyek mengaktifkan SHAA_ENABLE_PAID_VOICE_GENERATION=true."
+                        : "Disabled until studio owner enables SHAA_ENABLE_PAID_VOICE_GENERATION=true."
                   }
-                  className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-white/[0.03] border border-white/10 px-4 py-2.5 text-xs font-semibold text-gray-500 cursor-not-allowed"
+                  className={
+                    initialSnapshot.paidVoiceGenerationEnabled
+                      ? "w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/45 disabled:opacity-50 px-4 py-2.5 text-xs font-bold text-emerald-300 transition-all cursor-pointer"
+                      : "w-full inline-flex items-center justify-center gap-2 rounded-xl bg-white/[0.03] border border-white/10 px-4 py-2.5 text-xs font-semibold text-gray-500 cursor-not-allowed"
+                  }
                 >
-                  <Lock className="h-3.5 w-3.5" />
+                  {initialSnapshot.paidVoiceGenerationEnabled ? (
+                    <Sparkles className="h-3.5 w-3.5" />
+                  ) : (
+                    <Lock className="h-3.5 w-3.5" />
+                  )}
                   <span>
-                    {isId
-                      ? "Generate Live MP3 via Kiosapi.id — Terkunci (Menunggu Persetujuan Pemilik)"
-                      : "Generate Live MP3 via Kiosapi.id — Locked (Awaiting Owner Approval)"}
+                    {initialSnapshot.paidVoiceGenerationEnabled
+                      ? isId
+                        ? `Generate Live MP3 via Kiosapi.id (${selectedModelId})`
+                        : `Generate Live MP3 via Kiosapi.id (${selectedModelId})`
+                      : isId
+                        ? "Generate Live MP3 via Kiosapi.id — Terkunci (Menunggu Persetujuan Pemilik)"
+                        : "Generate Live MP3 via Kiosapi.id — Locked (Awaiting Owner Approval)"}
                   </span>
                 </button>
               </div>
