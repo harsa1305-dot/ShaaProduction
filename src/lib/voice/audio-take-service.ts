@@ -1,11 +1,15 @@
 import type { SpokenLanguageCode } from "@/lib/mascots/character-identity-bible";
 import {
   calculateKiosApiIdTtsCostIdr,
+  PRIMARY_TTS_MODEL_ID,
   type KiosApiIdTtsModelId,
 } from "@/lib/providers/cost-calculator";
 import { ProviderError } from "@/lib/providers/errors";
 import type { KiosApiIdAdapter } from "@/lib/providers/kiosapi-id";
-import type { KiosApiIdIndonesianVoiceId } from "@/lib/providers/voice-presets";
+import {
+  isVoiceIdCompatibleWithModel,
+  type KiosApiIdIndonesianVoiceId,
+} from "@/lib/providers/voice-presets";
 import {
   extractVisemesFromLocalizedAudioBytes,
   probeAudioDurationFromBytes,
@@ -250,16 +254,16 @@ export async function synthesizeOrReuseAudioTake(
     });
   }
 
-  if (!isVerifiedIndonesianVoiceId(input.voiceId)) {
+  const modelId: KiosApiIdTtsModelId = input.modelId ?? PRIMARY_TTS_MODEL_ID;
+
+  if (!isVerifiedIndonesianVoiceId(input.voiceId) || !isVoiceIdCompatibleWithModel(input.voiceId, modelId)) {
     throw new ProviderError({
       provider: "kiosapi_id",
       code: "VALIDATION_ERROR",
       retryable: false,
-      message: `Voice ID '${input.voiceId}' is not in the 9 verified Kiosapi.id Indonesian presets.`,
+      message: `Voice ID '${input.voiceId}' is not a verified preset compatible with model '${modelId}'.`,
     });
   }
-
-  const modelId: KiosApiIdTtsModelId = input.modelId ?? "minimax/speech-2.8-turbo";
   const shortLang = toShortLanguageCode(input.language ?? "id");
   const spokenLang = toBcp47SpokenLanguage(shortLang);
   const responseFormat = input.responseFormat ?? "mp3";
@@ -387,6 +391,7 @@ export async function synthesizeOrReuseAudioTake(
         model: modelId,
         input: text,
         voice: input.voiceId,
+        language: shortLang,
         responseFormat,
         speed,
       },

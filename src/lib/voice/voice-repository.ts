@@ -6,6 +6,8 @@ import {
   classifyVoiceProviderError,
   createKiosApiIdAdapter,
   KIOSAPI_ID_TTS_IDR_PER_1K_CHARS,
+  normalizeKiosApiIdTtsModelId,
+  PRIMARY_TTS_MODEL_ID,
   ProviderError,
   recordCostEntry,
   recordProviderLog,
@@ -88,9 +90,7 @@ function toNumber(val: unknown, fallback = 0): number {
 }
 
 function asModelId(val: unknown): KiosApiIdTtsModelId {
-  return val === "minimax/speech-2.8-hd"
-    ? "minimax/speech-2.8-hd"
-    : "minimax/speech-2.8-turbo";
+  return normalizeKiosApiIdTtsModelId(val, PRIMARY_TTS_MODEL_ID);
 }
 
 function asDecision(
@@ -703,7 +703,7 @@ export async function runAndPersistVoiceAudition(
                   code: "UNKNOWN_ERROR",
                   retryable: false,
                   endpoint: `storage://${bucket}/${path}`,
-                  modelId: input.modelId ?? "minimax/speech-2.8-turbo",
+                  modelId: input.modelId ?? PRIMARY_TTS_MODEL_ID,
                   durationMs: Date.now() - startedAt,
                   message: `Generated Live MP3 could not be uploaded to private Supabase Storage bucket '${bucket}': ${error.message}`,
                 });
@@ -724,7 +724,7 @@ export async function runAndPersistVoiceAudition(
               code: "UNKNOWN_ERROR",
               retryable: false,
               endpoint: "https://api.kiosapi.id/v1/audio/speech",
-              modelId: input.modelId ?? "minimax/speech-2.8-turbo",
+              modelId: input.modelId ?? PRIMARY_TTS_MODEL_ID,
               durationMs: Date.now() - startedAt,
               message: err instanceof Error ? err.message : "Live voice audition failed.",
               cause: err,
@@ -736,7 +736,7 @@ export async function runAndPersistVoiceAudition(
         endpoint: providerErr.endpoint ?? "https://api.kiosapi.id/v1/audio/speech",
         httpMethod: "POST",
         httpStatus: providerErr.httpStatus ?? null,
-        modelId: providerErr.modelId ?? input.modelId ?? "minimax/speech-2.8-turbo",
+        modelId: providerErr.modelId ?? input.modelId ?? PRIMARY_TTS_MODEL_ID,
         durationMs: providerErr.durationMs ?? Date.now() - startedAt,
         success: false,
         errorMessage: providerErr.message,

@@ -1,11 +1,19 @@
 import type { MascotSlug } from "@/lib/mascots/official-mascots";
 import {
   estimateVoiceAuditionBatchIdr,
+  PRIMARY_TTS_MODEL_ID,
   type KiosApiIdTtsModelId,
 } from "@/lib/providers/cost-calculator";
 import {
+  isGrokVoiceId,
+  isLegacyMiniMaxVoiceId,
+  isVerifiedKiosApiIdVoiceId,
+  isVoiceIdCompatibleWithModel,
+  KIOSAPI_ID_GROK_VOICE_PRESETS,
   KIOSAPI_ID_INDONESIAN_VOICE_PRESETS,
+  type KiosApiIdGrokVoiceId,
   type KiosApiIdIndonesianVoiceId,
+  type KiosApiIdLegacyMiniMaxVoiceId,
 } from "@/lib/providers/voice-presets";
 import type {
   NpcVoiceAssignmentRecord,
@@ -21,7 +29,7 @@ import { MASCOT_BASELINE_SPEEDS } from "./expressive-cues";
 export const PAID_VOICE_GENERATION_ENABLED = false as const;
 
 /**
- * Runtime fail-closed server gate for paid voice TTS (`Kiosapi.id` MiniMax Speech 2.8).
+ * Runtime fail-closed server gate for paid voice TTS (`Kiosapi.id` Grok TTS `xai/grok-tts`).
  * Returns `true` ONLY when `SHAA_ENABLE_PAID_VOICE_GENERATION` is explicitly set to `"true"`.
  */
 export function isPaidVoiceGenerationEnabled(
@@ -30,31 +38,58 @@ export function isPaidVoiceGenerationEnabled(
   return env.SHAA_ENABLE_PAID_VOICE_GENERATION?.trim() === "true";
 }
 
+/**
+ * Active primary TTS model catalog exposed in Voice Identity Studio & Production TTS.
+ * MiniMax Speech 2.8 models are preserved separately as legacy restorable entries (zero auto-fallback).
+ */
 export const VOICE_TTS_MODELS: readonly {
   id: KiosApiIdTtsModelId;
   label: string;
-  role: "primary" | "hd_comparison";
+  role: "primary" | "hd_comparison" | "legacy";
+  priceIdrPer1kChars: number;
+  description: { id: string; en: string };
+}[] = [
+  {
+    id: "xai/grok-tts",
+    label: "Grok TTS (xai/grok-tts)",
+    role: "primary",
+    priceIdrPer1kChars: 500,
+    description: {
+      id: "Provider suara utama aktif melalui Kiosapi.id — 5 preset bawaan (leo, ara, rex, eve, sal), dukungan Bahasa Indonesia native (language: id) & Inggris, Rp 500 / 1.000 karakter.",
+      en: "Active primary voice engine via Kiosapi.id — 5 built-in presets (leo, ara, rex, eve, sal), native Indonesian (language: id) & English support, Rp 500 / 1,000 chars.",
+    },
+  },
+] as const;
+
+/**
+ * Preserved legacy MiniMax Speech 2.8 models (restorable if explicitly re-enabled by owner;
+ * NEVER active primary and NEVER used as automatic fallback).
+ */
+export const LEGACY_MINIMAX_VOICE_TTS_MODELS: readonly {
+  id: KiosApiIdTtsModelId;
+  label: string;
+  role: "legacy";
   priceIdrPer1kChars: number;
   description: { id: string; en: string };
 }[] = [
   {
     id: "minimax/speech-2.8-turbo",
-    label: "MiniMax Speech 2.8 Turbo",
-    role: "primary",
+    label: "MiniMax Speech 2.8 Turbo (Legacy)",
+    role: "legacy",
     priceIdrPer1kChars: 2500,
     description: {
-      id: "Model suara utama — respons cepat, natural, dan paling ekonomis untuk produksi serial.",
-      en: "Primary voice model — fast, natural Indonesian diction, most economical for series production.",
+      id: "Provider legacy nonaktif — disimpan untuk kompatibilitas riwayat dan pemulihan manual.",
+      en: "Inactive legacy provider — preserved for historical compatibility and manual restoration.",
     },
   },
   {
     id: "minimax/speech-2.8-hd",
-    label: "MiniMax Speech 2.8 HD",
-    role: "hd_comparison",
+    label: "MiniMax Speech 2.8 HD (Legacy)",
+    role: "legacy",
     priceIdrPer1kChars: 4000,
     description: {
-      id: "Model pembanding kualitas tinggi — detail artikulasi dan emosi lebih kaya untuk perbandingan audisi.",
-      en: "High-definition comparison model — richer articulation and emotional nuance for audition benchmarking.",
+      id: "Provider legacy nonaktif — disimpan untuk kompatibilitas riwayat dan pemulihan manual.",
+      en: "Inactive legacy provider — preserved for historical compatibility and manual restoration.",
     },
   },
 ] as const;
@@ -62,7 +97,7 @@ export const VOICE_TTS_MODELS: readonly {
 export interface VerifiedVoicePresetInfo {
   id: KiosApiIdIndonesianVoiceId;
   displayName: string;
-  gender: "male" | "female";
+  gender: "male" | "female" | "neutral";
   language: "id";
   isDefault: boolean;
   documentedNote: string;
@@ -70,78 +105,111 @@ export interface VerifiedVoicePresetInfo {
 }
 
 /**
- * All 9 verified native Indonesian MiniMax presets from Kiosapi.id official docs.
+ * Active primary xAI Grok TTS voice presets (5 built-in voices verified from Kiosapi.id llms.txt).
  * Zero invented Voice IDs.
  */
+export const VERIFIED_GROK_VOICE_PRESETS: readonly (VerifiedVoicePresetInfo & {
+  id: KiosApiIdGrokVoiceId;
+})[] = KIOSAPI_ID_GROK_VOICE_PRESETS.map((preset) => {
+  const mapRecommended: Record<KiosApiIdGrokVoiceId, Array<MascotSlug | "npc">> = {
+    leo: ["neoz", "npc"],
+    ara: ["vara", "npc"],
+    rex: ["yuji", "neoz", "npc"],
+    eve: ["vara", "npc"],
+    sal: ["npc", "neoz", "yuji"],
+  };
+
+  return {
+    id: preset.id,
+    displayName: preset.displayName,
+    gender: preset.gender,
+    language: preset.language,
+    isDefault: preset.isDefault,
+    documentedNote: preset.documentedNote,
+    recommendedFor: mapRecommended[preset.id],
+  };
+});
+
+/**
+ * Legacy MiniMax native Indonesian presets preserved for reading historical rows & restorable legacy mode.
+ */
+export const LEGACY_MINIMAX_VOICE_PRESETS: readonly (VerifiedVoicePresetInfo & {
+  id: KiosApiIdLegacyMiniMaxVoiceId;
+})[] = KIOSAPI_ID_INDONESIAN_VOICE_PRESETS.map((preset) => {
+  const mapRecommended: Record<KiosApiIdLegacyMiniMaxVoiceId, Array<MascotSlug | "npc">> = {
+    Indonesian_CalmWoman: ["vara", "npc"],
+    Indonesian_ConfidentWoman: ["vara", "npc"],
+    Indonesian_SweetGirl: ["npc"],
+    Indonesian_GentleGirl: ["vara", "npc"],
+    Indonesian_CharmingGirl: ["npc"],
+    Indonesian_CaringMan: ["neoz", "yuji", "npc"],
+    Indonesian_BossyLeader: ["neoz", "npc"],
+    Indonesian_ReservedYoungMan: ["neoz", "yuji", "npc"],
+    Indonesian_DeterminedBoy: ["yuji", "npc"],
+  };
+
+  return {
+    ...preset,
+    displayName: preset.id.replace(/^Indonesian_/, "").replace(/([a-z])([A-Z])/g, "$1 $2"),
+    recommendedFor: mapRecommended[preset.id],
+  };
+});
+
+/**
+ * Active verified voice presets exposed to Voice Identity Studio selectors (Grok TTS 5 built-in voices).
+ */
 export const VERIFIED_INDONESIAN_VOICE_PRESETS: readonly VerifiedVoicePresetInfo[] =
-  KIOSAPI_ID_INDONESIAN_VOICE_PRESETS.map((preset) => {
-    const mapRecommended: Record<KiosApiIdIndonesianVoiceId, Array<MascotSlug | "npc">> = {
-      Indonesian_CalmWoman: ["vara", "npc"],
-      Indonesian_ConfidentWoman: ["vara", "npc"],
-      Indonesian_SweetGirl: ["npc"],
-      Indonesian_GentleGirl: ["vara", "npc"],
-      Indonesian_CharmingGirl: ["npc"],
-      Indonesian_CaringMan: ["neoz", "yuji", "npc"],
-      Indonesian_BossyLeader: ["neoz", "npc"],
-      Indonesian_ReservedYoungMan: ["neoz", "yuji", "npc"],
-      Indonesian_DeterminedBoy: ["yuji", "npc"],
-    };
+  VERIFIED_GROK_VOICE_PRESETS;
 
-    return {
-      ...preset,
-      displayName: preset.id.replace(/^Indonesian_/, "").replace(/([a-z])([A-Z])/g, "$1 $2"),
-      recommendedFor: mapRecommended[preset.id],
-    };
-  });
-
-export const VERIFIED_VOICE_ID_SET = new Set<string>(
-  VERIFIED_INDONESIAN_VOICE_PRESETS.map((p) => p.id)
-);
+export const VERIFIED_VOICE_ID_SET = new Set<string>([
+  ...VERIFIED_GROK_VOICE_PRESETS.map((p) => p.id),
+  ...LEGACY_MINIMAX_VOICE_PRESETS.map((p) => p.id),
+]);
 
 export function isVerifiedIndonesianVoiceId(
   voiceId: string
 ): voiceId is KiosApiIdIndonesianVoiceId {
-  return VERIFIED_VOICE_ID_SET.has(voiceId);
+  return isVerifiedKiosApiIdVoiceId(voiceId);
 }
 
+export { isGrokVoiceId, isLegacyMiniMaxVoiceId, isVoiceIdCompatibleWithModel };
+
 /**
- * Owner-approved audition shortlists per main mascot (aligned 1:1 with `character-identity-bible.ts`).
+ * Active Grok TTS audition shortlists per main mascot (`xai/grok-tts`).
  * Order reflects audition priority ONLY — NEVER auto-selected or auto-locked by preset name.
  */
 export const MASCOT_AUDITION_SHORTLISTS: Record<
   MascotSlug,
-  readonly KiosApiIdIndonesianVoiceId[]
+  readonly KiosApiIdGrokVoiceId[]
 > = {
-  neoz: [
-    "Indonesian_BossyLeader",
-    "Indonesian_ReservedYoungMan",
-    "Indonesian_CaringMan",
-  ],
-  vara: [
-    "Indonesian_CalmWoman",
-    "Indonesian_GentleGirl",
-    "Indonesian_ConfidentWoman",
-  ],
-  yuji: [
-    "Indonesian_DeterminedBoy",
-    "Indonesian_CaringMan",
-    "Indonesian_ReservedYoungMan",
-  ],
+  neoz: ["leo", "rex", "sal"],
+  vara: ["ara", "eve"],
+  yuji: ["rex", "sal"],
+} as const;
+
+/** Preserved legacy MiniMax audition shortlists (not active). */
+export const LEGACY_MINIMAX_AUDITION_SHORTLISTS: Record<
+  MascotSlug,
+  readonly KiosApiIdLegacyMiniMaxVoiceId[]
+> = {
+  neoz: ["Indonesian_BossyLeader", "Indonesian_ReservedYoungMan", "Indonesian_CaringMan"],
+  vara: ["Indonesian_CalmWoman", "Indonesian_GentleGirl", "Indonesian_ConfidentWoman"],
+  yuji: ["Indonesian_DeterminedBoy", "Indonesian_CaringMan", "Indonesian_ReservedYoungMan"],
 } as const;
 
 export interface MascotVoiceCandidatePlan {
   characterSlug: MascotSlug;
   personalityCanon: "KEEP" | "SOFTEN" | "CHAOS";
-  primaryAuditionCandidates: readonly KiosApiIdIndonesianVoiceId[];
-  backupAuditionCandidates: readonly KiosApiIdIndonesianVoiceId[];
+  primaryAuditionCandidates: readonly KiosApiIdGrokVoiceId[];
+  backupAuditionCandidates: readonly KiosApiIdGrokVoiceId[];
   baselineSpeed: number;
   neverLockByPresetNameOnly: true;
   rationale: { id: string; en: string };
 }
 
 /**
- * Structured shortlist & candidate comparison guide for Neoz, Vara, and Yuji.
- * Preserves owner-approved initial candidates without locking any Voice ID prior to real audition.
+ * Structured Grok TTS (`xai/grok-tts`) shortlist & candidate guide for Neoz, Vara, and Yuji.
+ * Transparently notes Grok TTS's 5 built-in preset limitation without auto-locking any Voice ID.
  */
 export const MASCOT_VOICE_CANDIDATE_PLANS: Readonly<
   Record<MascotSlug, MascotVoiceCandidatePlan>
@@ -149,37 +217,37 @@ export const MASCOT_VOICE_CANDIDATE_PLANS: Readonly<
   neoz: {
     characterSlug: "neoz",
     personalityCanon: "KEEP",
-    primaryAuditionCandidates: ["Indonesian_BossyLeader", "Indonesian_ReservedYoungMan"],
-    backupAuditionCandidates: ["Indonesian_CaringMan"],
+    primaryAuditionCandidates: ["leo"],
+    backupAuditionCandidates: ["rex", "sal"],
     baselineSpeed: MASCOT_BASELINE_SPEEDS.neoz,
     neverLockByPresetNameOnly: true,
     rationale: {
-      id: "Bandingkan langsung Indonesian_BossyLeader (wibawa dingin/tegas) vs Indonesian_ReservedYoungMan (lebih tenang/tertahan) lewat audisi nyata sebelum mengunci Voice ID Neoz.",
-      en: "Compare Indonesian_BossyLeader (cold authority) vs Indonesian_ReservedYoungMan (quiet restraint) side-by-side in real auditions before locking Neoz's Voice ID.",
+      id: "Preset Grok TTS 'leo' adalah suara laki-laki terendah, dalam, dan tegas (dipadukan tempo terukur 0.94x) sebagai kandidat utama Neoz; 'rex' dan 'sal' menjadi pembanding cadangan.",
+      en: "Grok TTS 'leo' is the deepest, most authoritative male preset (paired with measured 0.94x speed) as Neoz's primary candidate; 'rex' and 'sal' serve as comparison backups.",
     },
   },
   vara: {
     characterSlug: "vara",
     personalityCanon: "SOFTEN",
-    primaryAuditionCandidates: ["Indonesian_CalmWoman"],
-    backupAuditionCandidates: ["Indonesian_GentleGirl", "Indonesian_ConfidentWoman"],
+    primaryAuditionCandidates: ["ara"],
+    backupAuditionCandidates: ["eve"],
     baselineSpeed: MASCOT_BASELINE_SPEEDS.vara,
     neverLockByPresetNameOnly: true,
     rationale: {
-      id: "Indonesian_CalmWoman menjadi kandidat utama untuk karakter hangat, lembut, dewasa, dan bijaksana; Indonesian_GentleGirl & Indonesian_ConfidentWoman disiapkan sebagai pembanding cadangan.",
-      en: "Indonesian_CalmWoman is the primary audition candidate for warm, gentle, mature poise; Indonesian_GentleGirl & Indonesian_ConfidentWoman serve as comparison backups.",
+      id: "Preset Grok TTS 'ara' adalah suara perempuan hangat, lembut, tenang, dan dewasa untuk Vara; 'eve' (lebih energik/ceria) disiapkan sebagai pembanding cadangan.",
+      en: "Grok TTS 'ara' provides a warm, gentle, calm, mature female tone for Vara; 'eve' (more upbeat) serves as a comparison backup.",
     },
   },
   yuji: {
     characterSlug: "yuji",
     personalityCanon: "CHAOS",
-    primaryAuditionCandidates: ["Indonesian_DeterminedBoy"],
-    backupAuditionCandidates: ["Indonesian_CaringMan", "Indonesian_ReservedYoungMan"],
+    primaryAuditionCandidates: ["rex"],
+    backupAuditionCandidates: ["sal"],
     baselineSpeed: MASCOT_BASELINE_SPEEDS.yuji,
     neverLockByPresetNameOnly: true,
     rationale: {
-      id: "Indonesian_DeterminedBoy menjadi kandidat utama untuk pria muda energik, ceria, jahil, dan spontan; cadangan hanya dipakai jika tidak bentrok dengan Neoz.",
-      en: "Indonesian_DeterminedBoy is the primary audition candidate for youthful, energetic, playful chaos; backups are only eligible if distinct from Neoz.",
+      id: "Preset Grok TTS 'rex' adalah preset laki-laki kedua yang tegas, jelas, dan ekspresif (dipadukan tempo lebih cepat 1.07x) untuk Yuji. Catatan transparan: Grok TTS hanya memiliki 2 preset pria bawaan ('leo' & 'rex') tanpa custom voice cloning.",
+      en: "Grok TTS 'rex' is the second built-in male voice (clear, expressive, paired with brisk 1.07x speed) for Yuji. Honest note: Grok TTS provides 2 built-in male presets ('leo' & 'rex') without custom voice cloning.",
     },
   },
 } as const;
@@ -592,10 +660,10 @@ export function detectVoicePresetConflicts(params: {
  */
 export function getAvailableNpcVoicePresets(
   lockedMainVoiceIds: string[],
-  preferredGender?: "male" | "female"
+  preferredGender?: "male" | "female" | "neutral"
 ) {
   const reserved = new Set(lockedMainVoiceIds);
-  return VERIFIED_INDONESIAN_VOICE_PRESETS.filter((preset) => {
+  return VERIFIED_GROK_VOICE_PRESETS.filter((preset) => {
     if (reserved.has(preset.id)) return false;
     if (preferredGender && preset.gender !== preferredGender) return false;
     return true;
@@ -656,7 +724,7 @@ export function resolveVoiceForEpisode(params: {
     speakerName: params.speakerName,
     source: "unassigned",
     voiceId: null,
-    modelId: "minimax/speech-2.8-turbo",
+    modelId: PRIMARY_TTS_MODEL_ID,
     locked: false,
   };
 }

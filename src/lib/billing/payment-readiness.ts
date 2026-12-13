@@ -46,7 +46,7 @@ export function getOwnerPaymentReadinessReport(): PaymentReadinessReport {
         providerId: "kiosapi_id",
         displayName: "Kiosapi.id",
         currency: "IDR",
-        role: "Primary Voice Engine (MiniMax Speech 2.8) & Fallback Video (MiniMax H3)",
+        role: "Primary Voice Engine (Grok TTS · xai/grok-tts) & Fallback Video (MiniMax H3)",
         portalUrl: PROVIDER_DASHBOARD_URLS.kiosapi_id,
         topUpMethodSummary:
           "Portal resmi Kiosapi.id (IDR). Saldo terverifikasi otomatis lewat GET /v1/saldo (gratis Rp 0).",

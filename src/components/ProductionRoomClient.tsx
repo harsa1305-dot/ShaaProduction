@@ -78,7 +78,7 @@ const ProductionVoiceTtsPanel = dynamic(
         aria-busy="true"
         className="studio-card rounded-2xl p-6 text-xs text-gray-400 animate-pulse"
       >
-        Memuat Panel Production TTS (KiosAPI.id · MiniMax Speech 2.8)...
+        Memuat Panel Production TTS (Kiosapi.id · Grok TTS · xai/grok-tts)...
       </div>
     ),
   }
@@ -1745,8 +1745,8 @@ export function ProductionRoomClient({
                       <div className="space-y-1 text-[11px] text-gray-400 font-mono">
                         <p>
                           Voice TTS (IDR):{" "}
-                          {formatIdr(snapshot.estimate?.idr.voiceTtsIdr ?? 0)} (Turbo Rp
-                          2.500/1k · HD Rp 4.000/1k)
+                          {formatIdr(snapshot.estimate?.idr.voiceTtsIdr ?? 0)} (Grok TTS
+                          xai/grok-tts · Rp 500/1k)
                         </p>
                         <p>
                           Video ({snapshot.estimate?.kiosApiIdOption ?? "2k"}):{" "}
@@ -2204,7 +2204,7 @@ export function ProductionRoomClient({
             </section>
           )}
 
-          {/* Stage 6 — Production Dialogue TTS Pipeline (KiosAPI.id · MiniMax Speech 2.8) */}
+          {/* Stage 6 — Production Dialogue TTS Pipeline (Kiosapi.id · Grok TTS · xai/grok-tts) */}
           <ProductionVoiceTtsPanel
             lang={lang}
             snapshot={snapshot}

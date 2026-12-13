@@ -1,6 +1,8 @@
 import type { UiLanguage } from "@/lib/i18n/types";
 import {
   calculateKiosApiIdTtsCostIdr,
+  normalizeKiosApiIdTtsModelId,
+  PRIMARY_TTS_MODEL_ID,
   roundIdr,
   type KiosApiIdTtsModelId,
 } from "@/lib/providers/cost-calculator";
@@ -172,9 +174,7 @@ function isValidUuid(value: string | null | undefined): value is string {
 export function normalizeTtsModelId(
   value: string | null | undefined
 ): KiosApiIdTtsModelId {
-  return value === "minimax/speech-2.8-hd"
-    ? "minimax/speech-2.8-hd"
-    : "minimax/speech-2.8-turbo";
+  return normalizeKiosApiIdTtsModelId(value, PRIMARY_TTS_MODEL_ID);
 }
 
 export function resolveEffectiveVoiceCapIdr(params: {

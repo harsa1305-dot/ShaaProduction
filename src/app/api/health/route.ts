@@ -32,7 +32,11 @@ export async function GET() {
         spendingPolicy: "unlimited_owner",
         spendingCapsEnforced: false,
         primaryVideoProvider: "kiosapi",
+        primaryVideoModel: process.env.MINIMAX_MODEL?.trim() || "MiniMax-H3",
         fallbackVideoProviderConfigured: status.kiosapiIdReady,
+        primaryVoiceProvider: "kiosapi_id",
+        primaryVoiceModel: process.env.KIOSAPI_ID_TTS_MODEL?.trim() || "xai/grok-tts",
+        primaryVoiceRateIdrPer1kChars: 500,
         autonomousResearch: {
           enabled: status.deepseekReady,
           searxngConfigured: Boolean(process.env.SEARXNG_BASE_URL?.trim()),

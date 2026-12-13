@@ -71,7 +71,9 @@ export const CENTRALIZED_VIDEO_PRICING = {
   kiosapi_id_tts: {
     provider: "kiosapi_id" as const,
     currency: "IDR" as const,
+    primaryModelId: "xai/grok-tts" as const,
     per1kChars: {
+      "xai/grok-tts": 500,
       "minimax/speech-2.8-turbo": 2500,
       "minimax/speech-2.8-hd": 4000,
     } as const,
@@ -476,19 +478,43 @@ export function estimateEpisodeProductionCost(
 // ============================================================================
 // Directly verified from Kiosapi.id official pricing catalog & OpenAPI spec:
 // - Voice TTS (per 1,000 input characters, charged on success):
-//     - minimax/speech-2.8-turbo : Rp 2.500 / 1,000 chars
-//     - minimax/speech-2.8-hd    : Rp 4.000 / 1,000 chars
+//     - xai/grok-tts             : Rp 500 / 1,000 chars (ACTIVE PRIMARY)
+//     - minimax/speech-2.8-turbo : Rp 2.500 / 1,000 chars (LEGACY — restorable, not active)
+//     - minimax/speech-2.8-hd    : Rp 4.000 / 1,000 chars (LEGACY — restorable, not active)
 // - Secondary Video MiniMax H3 (per output second, 4..12s, charged on success):
 //     - minimax/h3     (768p)    : Rp 2.500 / second
 //     - minimax/h3     (2k)      : Rp 4.000 / second
 //     - minimax/h3-i2v (768p)    : Rp 2.500 / second
 //     - minimax/h3-i2v (2k)      : Rp 4.000 / second
 
-export type KiosApiIdTtsModelId = "minimax/speech-2.8-turbo" | "minimax/speech-2.8-hd";
+export type KiosApiIdActiveTtsModelId = "xai/grok-tts";
+export type KiosApiIdLegacyTtsModelId =
+  | "minimax/speech-2.8-turbo"
+  | "minimax/speech-2.8-hd";
+export type KiosApiIdTtsModelId =
+  | KiosApiIdActiveTtsModelId
+  | KiosApiIdLegacyTtsModelId;
+export const PRIMARY_TTS_MODEL_ID: KiosApiIdActiveTtsModelId = "xai/grok-tts";
+
+export function normalizeKiosApiIdTtsModelId(
+  raw: unknown,
+  fallback: KiosApiIdTtsModelId = PRIMARY_TTS_MODEL_ID
+): KiosApiIdTtsModelId {
+  if (
+    raw === "xai/grok-tts" ||
+    raw === "minimax/speech-2.8-turbo" ||
+    raw === "minimax/speech-2.8-hd"
+  ) {
+    return raw;
+  }
+  return fallback;
+}
+
 export type KiosApiIdVideoModelId = "minimax/h3" | "minimax/h3-i2v";
 export type KiosApiIdVideoOption = "768p" | "2k";
 
 export const KIOSAPI_ID_TTS_IDR_PER_1K_CHARS: Record<KiosApiIdTtsModelId, number> = {
+  "xai/grok-tts": 500,
   "minimax/speech-2.8-turbo": 2500,
   "minimax/speech-2.8-hd": 4000,
 };
@@ -508,7 +534,9 @@ function clampDiscountPct(discountPct: number | undefined): number {
 }
 
 /**
- * Estimates Kiosapi.id MiniMax Speech TTS cost in IDR (billed per 1,000 input chars).
+ * Estimates Kiosapi.id TTS cost in IDR (billed per 1,000 input chars).
+ * Defaults to active primary model `xai/grok-tts` (Rp 500 / 1,000 chars);
+ * preserves legacy MiniMax Speech 2.8 Turbo (Rp 2.500) and HD (Rp 4.000) rates when explicitly passed.
  */
 export function calculateKiosApiIdTtsCostIdr(params: {
   inputChars: number;
@@ -526,10 +554,10 @@ export function calculateKiosApiIdTtsCostIdr(params: {
   if (!Number.isFinite(params.inputChars) || params.inputChars < 0) {
     throw new Error(`Invalid TTS inputChars: ${params.inputChars}`);
   }
-  const modelKey: KiosApiIdTtsModelId =
-    params.modelId === "minimax/speech-2.8-hd"
-      ? "minimax/speech-2.8-hd"
-      : "minimax/speech-2.8-turbo";
+  const modelKey: KiosApiIdTtsModelId = normalizeKiosApiIdTtsModelId(
+    params.modelId,
+    PRIMARY_TTS_MODEL_ID
+  );
   const unitPriceIdr = KIOSAPI_ID_TTS_IDR_PER_1K_CHARS[modelKey];
   const kiloChars = params.inputChars / 1000;
   const grossIdr = roundIdr(kiloChars * unitPriceIdr);
@@ -630,13 +658,19 @@ export function mapExportToKiosApiIdVideoOption(
 }
 
 /**
- * Pre-audition IDR cost estimator for Phase 2 Voice Identity Bible auditions.
+ * Pre-audition IDR cost estimator for Voice Identity Bible auditions.
+ * Supports active Grok TTS (`grokSamplesChars`, Rp 500/1k chars) as well as legacy
+ * MiniMax Speech 2.8 Turbo/HD batch inputs for backward compatibility.
  */
 export function estimateVoiceAuditionBatchIdr(params: {
-  turboSamplesChars: number[];
+  grokSamplesChars?: number[];
+  turboSamplesChars?: number[];
   hdSamplesChars?: number[];
   discountPct?: number;
 }): {
+  grokSampleCount: number;
+  grokTotalChars: number;
+  grokCostIdr: number;
   turboSampleCount: number;
   hdSampleCount: number;
   turboTotalChars: number;
@@ -646,10 +680,19 @@ export function estimateVoiceAuditionBatchIdr(params: {
   totalEstimatedIdr: number;
   currency: "IDR";
 } {
-  const turboTotalChars = params.turboSamplesChars.reduce((a, b) => a + Math.max(0, b), 0);
+  const grokCharsList = params.grokSamplesChars ?? [];
+  const turboCharsList = params.turboSamplesChars ?? [];
   const hdCharsList = params.hdSamplesChars ?? [];
+
+  const grokTotalChars = grokCharsList.reduce((a, b) => a + Math.max(0, b), 0);
+  const turboTotalChars = turboCharsList.reduce((a, b) => a + Math.max(0, b), 0);
   const hdTotalChars = hdCharsList.reduce((a, b) => a + Math.max(0, b), 0);
 
+  const grokCalc = calculateKiosApiIdTtsCostIdr({
+    inputChars: grokTotalChars,
+    modelId: "xai/grok-tts",
+    discountPct: params.discountPct,
+  });
   const turboCalc = calculateKiosApiIdTtsCostIdr({
     inputChars: turboTotalChars,
     modelId: "minimax/speech-2.8-turbo",
@@ -662,13 +705,16 @@ export function estimateVoiceAuditionBatchIdr(params: {
   });
 
   return {
-    turboSampleCount: params.turboSamplesChars.length,
+    grokSampleCount: grokCharsList.length,
+    grokTotalChars,
+    grokCostIdr: grokCalc.netIdr,
+    turboSampleCount: turboCharsList.length,
     hdSampleCount: hdCharsList.length,
     turboTotalChars,
     hdTotalChars,
     turboCostIdr: turboCalc.netIdr,
     hdCostIdr: hdCalc.netIdr,
-    totalEstimatedIdr: roundIdr(turboCalc.netIdr + hdCalc.netIdr),
+    totalEstimatedIdr: roundIdr(grokCalc.netIdr + turboCalc.netIdr + hdCalc.netIdr),
     currency: "IDR",
   };
 }

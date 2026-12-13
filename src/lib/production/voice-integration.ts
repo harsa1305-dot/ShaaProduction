@@ -6,6 +6,11 @@ import {
   type SpokenLanguageCode,
 } from "@/lib/mascots/character-identity-bible";
 import type { MascotSlug } from "@/lib/mascots/official-mascots";
+import {
+  normalizeKiosApiIdTtsModelId,
+  PRIMARY_TTS_MODEL_ID,
+  type KiosApiIdTtsModelId,
+} from "@/lib/providers/cost-calculator";
 import { ProviderError } from "@/lib/providers/errors";
 import { toBcp47SpokenLanguage } from "@/lib/voice/localization";
 import { isVerifiedIndonesianVoiceId, PAID_VOICE_GENERATION_ENABLED } from "@/lib/voice/presets";
@@ -25,7 +30,7 @@ export interface LockedSpeakerVoiceBinding {
   isNpc: boolean;
   voiceProfileId: string | null;
   providerVoiceId: string;
-  modelId: "minimax/speech-2.8-turbo" | "minimax/speech-2.8-hd";
+  modelId: KiosApiIdTtsModelId;
   version: number;
   approvedAt: string | null;
 }
@@ -56,7 +61,7 @@ export interface SceneVoiceTimelineEntry {
   voiceStatus: "locked_approved" | "voice_approval_required";
   voiceProfileId: string | null;
   providerVoiceId: string | null;
-  modelId: "minimax/speech-2.8-turbo" | "minimax/speech-2.8-hd" | null;
+  modelId: KiosApiIdTtsModelId | null;
   audioAssetId: string | null;
 }
 
@@ -106,10 +111,7 @@ export function buildSceneVoiceTimeline(params: {
         isNpc: false,
         voiceProfileId: `${entry.characterSlug}:v${entry.voiceVersion}`,
         providerVoiceId: entry.approvedVoiceId,
-        modelId:
-          entry.modelId === "minimax/speech-2.8-hd"
-            ? "minimax/speech-2.8-hd"
-            : "minimax/speech-2.8-turbo",
+        modelId: normalizeKiosApiIdTtsModelId(entry.modelId, PRIMARY_TTS_MODEL_ID),
         version: entry.voiceVersion,
         approvedAt: entry.approvedAt,
       };
@@ -129,10 +131,7 @@ export function buildSceneVoiceTimeline(params: {
         isNpc: true,
         voiceProfileId: npc.id,
         providerVoiceId: npc.voiceId,
-        modelId:
-          npc.modelId === "minimax/speech-2.8-hd"
-            ? "minimax/speech-2.8-hd"
-            : "minimax/speech-2.8-turbo",
+        modelId: normalizeKiosApiIdTtsModelId(npc.modelId, PRIMARY_TTS_MODEL_ID),
         version: 1,
         approvedAt: null,
       };

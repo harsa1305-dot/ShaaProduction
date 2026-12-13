@@ -38,6 +38,7 @@ import {
   getFocusedAuditionPlanEstimateIdr,
   INDONESIAN_EMOTION_ALIASES,
   InMemoryAudioTakeStore,
+  LEGACY_MINIMAX_AUDITION_SHORTLISTS,
   mapExpressiveCueToProviderAndMix,
   MASCOT_AUDITION_SHORTLISTS,
   MASCOT_BASELINE_SPEEDS,
@@ -75,32 +76,26 @@ function buildSyntheticMp3Frames(frameCount = 40): Uint8Array {
 }
 
 describe("Master Voice Identity & Audio Production Completion (100% Isolated, Rp 0)", () => {
-  it("B.1–B.5 aligns all 9 verified presets and Neoz/Vara/Yuji shortlists 1:1 between presets.ts and character-identity-bible.ts with zero auto-locking", () => {
+  it("B.1–B.5 aligns active Grok TTS presets and preserves legacy MiniMax shortlists with zero auto-locking", () => {
     expect(PAID_VOICE_GENERATION_ENABLED).toBe(false);
-    expect(VERIFIED_INDONESIAN_VOICE_PRESETS).toHaveLength(9);
+    expect(VERIFIED_INDONESIAN_VOICE_PRESETS).toHaveLength(5);
 
     for (const slug of ["neoz", "vara", "yuji"] as const) {
       const auditSpec = CHARACTER_REFERENCE_REVIEWS[slug];
-      const expectedOrdered = [
+      const expectedLegacyOrdered = [
         auditSpec.voiceAnalysis.closestMiniMaxIndonesianVoiceId,
         ...auditSpec.voiceAnalysis.auditionBackupVoiceIds,
       ];
-      expect(MASCOT_AUDITION_SHORTLISTS[slug]).toEqual(expectedOrdered);
+      expect(LEGACY_MINIMAX_AUDITION_SHORTLISTS[slug]).toEqual(expectedLegacyOrdered);
+      expect(MASCOT_AUDITION_SHORTLISTS[slug].length).toBeGreaterThanOrEqual(2);
       expect(CHARACTER_IDENTITY_BIBLE[slug].voice_id).toBeNull();
       expect(MASCOT_VOICE_CANDIDATE_PLANS[slug].neverLockByPresetNameOnly).toBe(true);
     }
 
-    // Owner-approved initial primary candidates
-    expect(MASCOT_VOICE_CANDIDATE_PLANS.neoz.primaryAuditionCandidates).toEqual([
-      "Indonesian_BossyLeader",
-      "Indonesian_ReservedYoungMan",
-    ]);
-    expect(MASCOT_VOICE_CANDIDATE_PLANS.vara.primaryAuditionCandidates).toEqual([
-      "Indonesian_CalmWoman",
-    ]);
-    expect(MASCOT_VOICE_CANDIDATE_PLANS.yuji.primaryAuditionCandidates).toEqual([
-      "Indonesian_DeterminedBoy",
-    ]);
+    // Active Grok TTS primary candidates (never locked without real audition)
+    expect(MASCOT_VOICE_CANDIDATE_PLANS.neoz.primaryAuditionCandidates).toEqual(["leo"]);
+    expect(MASCOT_VOICE_CANDIDATE_PLANS.vara.primaryAuditionCandidates).toEqual(["ara"]);
+    expect(MASCOT_VOICE_CANDIDATE_PLANS.yuji.primaryAuditionCandidates).toEqual(["rex"]);
 
     // Focused audition estimate uses verified KiosAPI.id IDR tariffs transparently
     const focused = getFocusedAuditionPlanEstimateIdr(0);
@@ -238,6 +233,7 @@ describe("Master Voice Identity & Audio Production Completion (100% Isolated, Rp
         {
           npcName: "Penjaga Gerbang",
           voiceId: "Indonesian_BossyLeader",
+          modelId: "minimax/speech-2.8-turbo",
         },
         ["Indonesian_BossyLeader"]
       )
@@ -728,6 +724,7 @@ describe("Master Voice Identity & Audio Production Completion (100% Isolated, Rp
           dialogueLineId: "s1-l2",
           characterSlug: "neoz",
           voiceId: "Indonesian_BossyLeader",
+          modelId: "minimax/speech-2.8-turbo",
           text: "Jangan gegabah.",
           executionMode: "live_paid",
         },

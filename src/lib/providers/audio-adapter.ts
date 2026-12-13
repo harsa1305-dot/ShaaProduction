@@ -1,10 +1,14 @@
 import { ProviderError } from "./errors";
 import type { KiosApiIdAdapter } from "./kiosapi-id";
 import {
-  KIOSAPI_ID_INDONESIAN_VOICE_PRESETS,
+  isVoiceIdCompatibleWithModel,
+  KIOSAPI_ID_GROK_VOICE_PRESETS,
   type KiosApiIdIndonesianVoiceId,
 } from "./voice-presets";
-import type { KiosApiIdTtsModelId } from "./cost-calculator";
+import {
+  PRIMARY_TTS_MODEL_ID,
+  type KiosApiIdTtsModelId,
+} from "./cost-calculator";
 
 /**
  * Modular Audio Strategy & Capability Registry (Bagian 17 & 18 + Confirmed Decision #3).
@@ -159,10 +163,12 @@ export function buildFfmpegAudioNormalizeFilter(
 
 export interface UnifiedVoiceEngineCapabilityStatus {
   primaryVoiceProvider: "kiosapi_id";
-  primaryModel: "minimax/speech-2.8-turbo";
-  hdComparisonModel: "minimax/speech-2.8-hd";
+  primaryModel: "xai/grok-tts";
+  legacyModels: readonly ["minimax/speech-2.8-turbo", "minimax/speech-2.8-hd"];
+  verifiedGrokVoiceCount: number;
   verifiedIndonesianPresetCount: number;
   pricingIdrPer1kChars: {
+    grokTts: number;
     turbo: number;
     hd: number;
   };
@@ -175,8 +181,8 @@ export interface UnifiedVoiceEngineCapabilityStatus {
 }
 
 /**
- * Unified Media Engine Phase 2 capability report combining Kiosapi.id MiniMax Speech 2.8
- * (Primary Voice Engine) with KiosAPI.com MiniMax-H3 native audio and local FFmpeg normalization.
+ * Unified Media Engine capability report combining Kiosapi.id Grok TTS (`xai/grok-tts`)
+ * as Primary Voice Engine with KiosAPI.com MiniMax-H3 native audio and local FFmpeg normalization.
  */
 export function getUnifiedVoiceEngineCapabilityStatus(
   paidGenerationEnabled = false
@@ -184,10 +190,12 @@ export function getUnifiedVoiceEngineCapabilityStatus(
   const base = getAudioCapabilityStatus();
   return {
     primaryVoiceProvider: "kiosapi_id",
-    primaryModel: "minimax/speech-2.8-turbo",
-    hdComparisonModel: "minimax/speech-2.8-hd",
-    verifiedIndonesianPresetCount: KIOSAPI_ID_INDONESIAN_VOICE_PRESETS.length,
+    primaryModel: "xai/grok-tts",
+    legacyModels: ["minimax/speech-2.8-turbo", "minimax/speech-2.8-hd"],
+    verifiedGrokVoiceCount: KIOSAPI_ID_GROK_VOICE_PRESETS.length,
+    verifiedIndonesianPresetCount: KIOSAPI_ID_GROK_VOICE_PRESETS.length,
     pricingIdrPer1kChars: {
+      grokTts: 500,
       turbo: 2500,
       hd: 4000,
     },
@@ -200,16 +208,13 @@ export function getUnifiedVoiceEngineCapabilityStatus(
   };
 }
 
-const VERIFIED_PRESET_IDS = new Set<string>(
-  KIOSAPI_ID_INDONESIAN_VOICE_PRESETS.map((p) => p.id)
-);
-
 /**
- * Modular Dedicated Voice TTS Adapter powered by Kiosapi.id MiniMax Speech 2.8 (Turbo & HD).
+ * Modular Dedicated Voice TTS Adapter powered by Kiosapi.id Grok TTS (`xai/grok-tts`).
+ * Preserves legacy MiniMax Speech 2.8 support when explicitly requested without automatic fallback.
  * Strictly enforces the paid generation safety gate so zero balance is spent unless explicitly authorized.
  */
 export class KiosApiIdVoiceAdapter implements DedicatedAudioProvider {
-  public readonly id = "kiosapi_id_minimax_speech_2_8";
+  public readonly id = "kiosapi_id_grok_tts";
   public readonly supportsVoiceTts = true;
   public readonly supportsMusic = false;
   public readonly supportsSfx = false;
@@ -236,20 +241,22 @@ export class KiosApiIdVoiceAdapter implements DedicatedAudioProvider {
       });
     }
 
+    const modelId = req.modelId ?? PRIMARY_TTS_MODEL_ID;
     const voiceId = req.voiceId;
-    if (!voiceId || !VERIFIED_PRESET_IDS.has(voiceId)) {
+    if (!voiceId || !isVoiceIdCompatibleWithModel(voiceId, modelId)) {
       throw new ProviderError({
         provider: "kiosapi_id",
         code: "VALIDATION_ERROR",
         retryable: false,
-        message: `Missing or unverified Indonesian voice_id '${voiceId ?? ""}' for character '${req.characterName}'.`,
+        message: `Missing or incompatible voice_id '${voiceId ?? ""}' for model '${modelId}' (character '${req.characterName}').`,
       });
     }
 
     const result = await this.adapter.synthesizeSpeech({
       input: req.text,
       voice: voiceId,
-      model: req.modelId ?? "minimax/speech-2.8-turbo",
+      model: modelId,
+      language: req.language,
       responseFormat: "mp3",
       speed: req.speed ?? 1.0,
     });

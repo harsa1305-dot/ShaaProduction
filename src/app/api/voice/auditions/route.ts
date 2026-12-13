@@ -123,7 +123,7 @@ export async function POST(request: NextRequest) {
           diagnostics: {
             provider: err.provider,
             endpoint: err.endpoint ?? "https://api.kiosapi.id/v1/audio/speech",
-            modelId: err.modelId ?? body?.modelId ?? "minimax/speech-2.8-turbo",
+            modelId: err.modelId ?? body?.modelId ?? "xai/grok-tts",
             httpStatus: err.httpStatus ?? status,
             upstreamCode: err.upstreamCode ?? null,
             requestId: err.requestId ?? null,

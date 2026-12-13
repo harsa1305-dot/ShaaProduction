@@ -378,7 +378,7 @@ export function ProviderVerificationCard({
             <div className="lg:col-span-2 rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-2.5 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-bold text-white">
-                  Kiosapi.id · Provider Cadangan Video &amp; Primary Voice (IDR)
+                  Kiosapi.id · Voice Utama Grok TTS (xai/grok-tts) &amp; Video Cadangan MiniMax H3 (IDR)
                 </span>
                 <span
                   className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
@@ -395,6 +395,13 @@ export function ProviderVerificationCard({
               </div>
               <div className="flex flex-wrap gap-x-5 gap-y-1 text-gray-400 font-mono text-[11px]">
                 <span>Base URL: {result.kiosapiId.baseUrl}</span>
+                <span>
+                  Voice Utama: {result.kiosapiId.ttsModels.primaryId ?? "xai/grok-tts"} (
+                  {result.kiosapiId.ttsModels.primaryFound
+                    ? result.kiosapiId.ttsModels.primaryHealth ?? "found"
+                    : "not found"}
+                  )
+                </span>
                 <span>Env: KIOS_ID_API_KEY ({result.runtimeEnvironment ?? "local"})</span>
                 <span>Latency: {result.kiosapiId.durationMs}ms</span>
                 {result.kiosapiId.balance && (

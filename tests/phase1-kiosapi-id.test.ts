@@ -45,7 +45,7 @@ describe("Phase 1 (Unified Media) — Preserved KIOS_ID_API_KEY & Secret Redacti
     const resolved = getKiosApiIdConfig(fakeEnv);
     expect(resolved).not.toBeNull();
     expect(resolved?.baseUrl).toBe("https://api.kiosapi.id/v1");
-    expect(resolved?.ttsModel).toBe("minimax/speech-2.8-turbo");
+    expect(resolved?.ttsModel).toBe("xai/grok-tts");
     expect(resolved?.ttsHdModel).toBe("minimax/speech-2.8-hd");
     expect(resolved?.videoModel).toBe("minimax/h3");
     expect(resolved?.videoI2vModel).toBe("minimax/h3-i2v");

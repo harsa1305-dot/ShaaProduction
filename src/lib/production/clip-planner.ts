@@ -11,6 +11,8 @@ import {
   COST_SCENARIOS_SEPARATION_NOTE_ID,
   defaultGenerationResolutionForExport,
   KIOSAPI_ID_TTS_IDR_PER_1K_CHARS,
+  normalizeKiosApiIdTtsModelId,
+  PRIMARY_TTS_MODEL_ID,
   resolveVideoResolutionPlan,
   roundIdr,
   roundUsd,
@@ -345,10 +347,10 @@ export function estimatePhase4ProductionCosts(params: {
   estimatedCompletionTokens?: number;
   kiosApiIdDiscountPct?: number;
 }): DualCurrencyProductionEstimate {
-  const ttsModelId: KiosApiIdTtsModelId =
-    params.ttsModelId === "minimax/speech-2.8-hd"
-      ? "minimax/speech-2.8-hd"
-      : "minimax/speech-2.8-turbo";
+  const ttsModelId: KiosApiIdTtsModelId = normalizeKiosApiIdTtsModelId(
+    params.ttsModelId,
+    PRIMARY_TTS_MODEL_ID
+  );
 
   const generationResolution: VideoGenerationResolution =
     params.generationResolution ??

@@ -3,8 +3,10 @@ import { z } from "zod";
 import { shouldPersistOperationalWrites } from "@/lib/env";
 import {
   KiosApiIdAdapter,
+  PRIMARY_TTS_MODEL_ID,
   ProviderError,
   recordProviderLog,
+  type KiosApiIdTtsModelId,
 } from "@/lib/providers";
 import { checkApiRouteRateLimit, STUDIO_RATE_LIMITS } from "@/lib/security/rate-limit";
 import {
@@ -55,11 +57,11 @@ export const productionVoiceSynthesizeSchema = z
     text: z.string().trim().min(1).max(8000),
     language: z.enum(["id", "en"]).default("id"),
     modelId: z
-      .enum(["minimax/speech-2.8-turbo", "minimax/speech-2.8-hd"])
+      .enum(["xai/grok-tts", "minimax/speech-2.8-turbo", "minimax/speech-2.8-hd"])
       .optional(),
     /** Optional verification voiceId: must match the already-locked Voice Identity Bible entry. */
     voiceId: z.string().trim().min(1).optional(),
-    /** Locked to `"mp3"` matching actual Kiosapi.id MiniMax Speech 2.8 gateway output. */
+    /** Locked to `"mp3"` matching actual Kiosapi.id TTS gateway output. */
     responseFormat: z.literal("mp3").default("mp3"),
     startOffsetSeconds: z.number().min(0).max(7200).default(0),
     offsetMs: z.number().int().min(-5000).max(30_000).optional(),
@@ -82,7 +84,7 @@ export interface ProductionVoiceSynthesizeDeps {
     characterSlug: string;
     npcAssignmentId?: string | null;
     requestedVoiceId?: string | null;
-    requestedModelId?: "minimax/speech-2.8-turbo" | "minimax/speech-2.8-hd" | null;
+    requestedModelId?: KiosApiIdTtsModelId | null;
   }) => Promise<ResolvedApprovedProductionVoice>;
   createStore?: () => AudioTakeStore;
   createAdapter?: () => KiosApiIdAdapter;
@@ -350,7 +352,7 @@ export async function handleProductionVoiceSynthesize(
           endpoint: "/v1/audio/speech",
           httpMethod: "POST",
           httpStatus: err.httpStatus ?? null,
-          modelId: err.modelId ?? data.modelId ?? "minimax/speech-2.8-turbo",
+          modelId: err.modelId ?? data.modelId ?? PRIMARY_TTS_MODEL_ID,
           durationMs: Date.now() - startedAt,
           success: false,
           errorMessage: err.message,

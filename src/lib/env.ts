@@ -64,7 +64,8 @@ const nonEmptySchema = z.string().trim().min(1);
 
 export const KIOSAPI_ID_DEFAULTS = {
   baseUrl: PROVIDER_ENDPOINTS.kiosapiId.baseUrl,
-  ttsModel: "minimax/speech-2.8-turbo",
+  ttsModel: "xai/grok-tts",
+  legacyTtsTurboModel: "minimax/speech-2.8-turbo",
   ttsHdModel: "minimax/speech-2.8-hd",
   videoModel: "minimax/h3",
   videoI2vModel: "minimax/h3-i2v",

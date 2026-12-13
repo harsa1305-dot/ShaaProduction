@@ -4,17 +4,38 @@ import { getKiosApiIdConfig, KIOSAPI_ID_DEFAULTS } from "@/lib/env";
 import {
   calculateKiosApiIdTtsCostIdr,
   calculateKiosApiIdVideoCostIdr,
+  PRIMARY_TTS_MODEL_ID,
+  type KiosApiIdTtsModelId,
   type KiosApiIdVideoOption,
 } from "./cost-calculator";
 import { mapHttpErrorToProviderError, ProviderError } from "./errors";
 import { executeWithRetry, type RetryPolicyOptions } from "./retry";
 
 import {
+  isGrokVoiceId,
+  isLegacyMiniMaxVoiceId,
+  isVerifiedKiosApiIdVoiceId,
+  isVoiceIdCompatibleWithModel,
+  KIOSAPI_ID_GROK_VOICE_PRESETS,
   KIOSAPI_ID_INDONESIAN_VOICE_PRESETS,
+  type KiosApiIdGrokVoiceId,
   type KiosApiIdIndonesianVoiceId,
+  type KiosApiIdLegacyMiniMaxVoiceId,
+  type KiosApiIdVoiceId,
 } from "./voice-presets";
 
-export { KIOSAPI_ID_INDONESIAN_VOICE_PRESETS, type KiosApiIdIndonesianVoiceId };
+export {
+  isGrokVoiceId,
+  isLegacyMiniMaxVoiceId,
+  isVerifiedKiosApiIdVoiceId,
+  isVoiceIdCompatibleWithModel,
+  KIOSAPI_ID_GROK_VOICE_PRESETS,
+  KIOSAPI_ID_INDONESIAN_VOICE_PRESETS,
+  type KiosApiIdGrokVoiceId,
+  type KiosApiIdIndonesianVoiceId,
+  type KiosApiIdLegacyMiniMaxVoiceId,
+  type KiosApiIdVoiceId,
+};
 
 export interface KiosApiIdModelEntry {
   id: string;
@@ -77,6 +98,9 @@ export interface KiosApiIdVerificationResult {
   };
   totalModelsAvailable: number;
   ttsModels: {
+    primaryId?: string;
+    primaryFound?: boolean;
+    primaryHealth?: string | null;
     turboId: string;
     turboFound: boolean;
     turboHealth: string | null;
@@ -94,6 +118,7 @@ export interface KiosApiIdVerificationResult {
     i2vOptions: string[];
     i2vHealth: string | null;
   };
+  verifiedGrokVoicesCount?: number;
   verifiedIndonesianPresetsCount: number;
   balance: KiosApiIdBalanceResult | null;
   tier: KiosApiIdTierResult | null;
@@ -106,7 +131,9 @@ export interface KiosApiIdVerificationResult {
 }
 
 /**
- * Verified OpenAPI 3.1 `SpeechRequest` schema for `POST /v1/audio/speech`.
+ * Verified OpenAPI 3.1 `SpeechRequest` + `llms.txt` schema for `POST /v1/audio/speech`.
+ * Active primary model: `xai/grok-tts` (voices: leo | ara | rex | eve | sal; native Indonesian via `language: "id"`).
+ * Legacy restorable models: `minimax/speech-2.8-turbo`, `minimax/speech-2.8-hd` (never auto-fallback).
  */
 export const kiosApiIdSpeechRequestSchema = z.object({
   input: z
@@ -116,8 +143,9 @@ export const kiosApiIdSpeechRequestSchema = z.object({
     .max(8000, "Kiosapi.id TTS supports up to 8,000 characters per request"),
   voice: z.string().trim().min(1, "Verified voice preset ID is required"),
   model: z
-    .enum(["minimax/speech-2.8-turbo", "minimax/speech-2.8-hd"])
-    .default("minimax/speech-2.8-turbo"),
+    .enum(["xai/grok-tts", "minimax/speech-2.8-turbo", "minimax/speech-2.8-hd"])
+    .default(PRIMARY_TTS_MODEL_ID),
+  language: z.enum(["id", "en"]).optional(),
   option: z.literal("standard").default("standard"),
   responseFormat: z.enum(["mp3", "wav", "opus", "aac", "flac"]).default("mp3"),
   speed: z.number().min(0.25).max(4.0).default(1.0),
@@ -429,13 +457,14 @@ export function verifyKiosApiIdWebhookSignature(params: {
  * Core server-side adapter for Kiosapi.id (`https://api.kiosapi.id/v1`).
  * Uses preserved `KIOS_ID_API_KEY` env var (never creates duplicate API key variables).
  * Role:
- * - Primary Voice Engine (`minimax/speech-2.8-turbo`, `minimax/speech-2.8-hd`)
+ * - Primary Voice Engine: Grok TTS (`xai/grok-tts`, Rp 500/1k chars; legacy MiniMax Speech 2.8 preserved without auto-fallback)
  * - Secondary Fallback Video Engine (`minimax/h3`, `minimax/h3-i2v`) — NOT activated as primary.
  */
 export class KiosApiIdAdapter {
   private readonly apiKey: string;
   public readonly baseUrl: string;
   public readonly ttsModel: string;
+  public readonly legacyTtsTurboModel: string;
   public readonly ttsHdModel: string;
   public readonly videoModel: string;
   public readonly videoI2vModel: string;
@@ -460,6 +489,7 @@ export class KiosApiIdAdapter {
       .trim()
       .replace(/\/+$/, "");
     this.ttsModel = (options.ttsModel ?? envCfg?.ttsModel ?? KIOSAPI_ID_DEFAULTS.ttsModel).trim();
+    this.legacyTtsTurboModel = KIOSAPI_ID_DEFAULTS.legacyTtsTurboModel;
     this.ttsHdModel = (
       options.ttsHdModel ??
       envCfg?.ttsHdModel ??
@@ -810,7 +840,8 @@ export class KiosApiIdAdapter {
       ]);
 
       const byId = new Map(models.map((m) => [m.id, m]));
-      const turbo = byId.get(this.ttsModel);
+      const primaryTts = byId.get(this.ttsModel);
+      const turbo = byId.get(this.legacyTtsTurboModel);
       const hd = byId.get(this.ttsHdModel);
       const t2v = byId.get(this.videoModel);
       const i2v = byId.get(this.videoI2vModel);
@@ -825,7 +856,10 @@ export class KiosApiIdAdapter {
         },
         totalModelsAvailable: models.length,
         ttsModels: {
-          turboId: this.ttsModel,
+          primaryId: this.ttsModel,
+          primaryFound: Boolean(primaryTts),
+          primaryHealth: primaryTts?.health ?? null,
+          turboId: this.legacyTtsTurboModel,
           turboFound: Boolean(turbo),
           turboHealth: turbo?.health ?? null,
           hdId: this.ttsHdModel,
@@ -842,6 +876,7 @@ export class KiosApiIdAdapter {
           i2vOptions: i2v?.media?.options ?? [],
           i2vHealth: i2v?.health ?? null,
         },
+        verifiedGrokVoicesCount: KIOSAPI_ID_GROK_VOICE_PRESETS.length,
         verifiedIndonesianPresetsCount: KIOSAPI_ID_INDONESIAN_VOICE_PRESETS.length,
         balance,
         tier,
@@ -869,7 +904,10 @@ export class KiosApiIdAdapter {
         },
         totalModelsAvailable: 0,
         ttsModels: {
-          turboId: this.ttsModel,
+          primaryId: this.ttsModel,
+          primaryFound: false,
+          primaryHealth: null,
+          turboId: this.legacyTtsTurboModel,
           turboFound: false,
           turboHealth: null,
           hdId: this.ttsHdModel,
@@ -886,6 +924,7 @@ export class KiosApiIdAdapter {
           i2vOptions: [],
           i2vHealth: null,
         },
+        verifiedGrokVoicesCount: KIOSAPI_ID_GROK_VOICE_PRESETS.length,
         verifiedIndonesianPresetsCount: KIOSAPI_ID_INDONESIAN_VOICE_PRESETS.length,
         balance: null,
         tier: null,
@@ -901,12 +940,15 @@ export class KiosApiIdAdapter {
 
   /**
    * Validates and builds a `POST /v1/audio/speech` request payload without network I/O.
+   * Enforces strict model-to-voice preset compatibility (NEVER sends MiniMax presets to Grok TTS
+   * and NEVER performs automatic fallback to MiniMax).
    */
   buildSpeechRequestPayload(input: SynthesizeKiosApiIdSpeechInput): {
     payload: {
-      model: "minimax/speech-2.8-turbo" | "minimax/speech-2.8-hd";
+      model: KiosApiIdTtsModelId;
       input: string;
       voice: string;
+      language?: "id" | "en";
       option: "standard";
       response_format: "mp3" | "wav" | "opus" | "aac" | "flac";
       speed: number;
@@ -932,20 +974,47 @@ export class KiosApiIdAdapter {
     }
 
     const v = parsed.data;
+    if (!isVoiceIdCompatibleWithModel(v.voice, v.model)) {
+      const expectedList =
+        v.model === "xai/grok-tts"
+          ? KIOSAPI_ID_GROK_VOICE_PRESETS.map((p) => p.id).join(", ")
+          : KIOSAPI_ID_INDONESIAN_VOICE_PRESETS.map((p) => p.id).join(", ");
+      throw new ProviderError({
+        provider: "kiosapi_id",
+        code: "INVALID_VOICE_ID",
+        upstreamCode: "invalid_voice_id",
+        retryable: false,
+        endpoint: this.url("/audio/speech"),
+        modelId: v.model,
+        message: `Voice ID '${v.voice}' is not compatible with model '${v.model}'. Verified voices for '${v.model}': ${expectedList}.`,
+      });
+    }
+
     const cost = calculateKiosApiIdTtsCostIdr({
       inputChars: v.input.length,
       modelId: v.model,
     });
 
+    const payload: {
+      model: KiosApiIdTtsModelId;
+      input: string;
+      voice: string;
+      language?: "id" | "en";
+      option: "standard";
+      response_format: "mp3" | "wav" | "opus" | "aac" | "flac";
+      speed: number;
+    } = {
+      model: v.model,
+      input: v.input,
+      voice: v.voice,
+      ...(v.model === "xai/grok-tts" ? { language: v.language ?? "id" } : {}),
+      option: v.option,
+      response_format: v.responseFormat,
+      speed: v.speed,
+    };
+
     return {
-      payload: {
-        model: v.model,
-        input: v.input,
-        voice: v.voice,
-        option: v.option,
-        response_format: v.responseFormat,
-        speed: v.speed,
-      },
+      payload,
       inputChars: v.input.length,
       estimatedCostIdr: cost.netIdr,
     };

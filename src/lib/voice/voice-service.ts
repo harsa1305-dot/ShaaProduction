@@ -3,11 +3,15 @@ import { checkDistinctMascotVoiceIds } from "@/lib/mascots/character-identity-bi
 import { OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
 import {
   calculateKiosApiIdTtsCostIdr,
+  PRIMARY_TTS_MODEL_ID,
   type KiosApiIdTtsModelId,
 } from "@/lib/providers/cost-calculator";
 import { ProviderError } from "@/lib/providers/errors";
 import type { KiosApiIdAdapter } from "@/lib/providers/kiosapi-id";
-import type { KiosApiIdIndonesianVoiceId } from "@/lib/providers/voice-presets";
+import {
+  isVoiceIdCompatibleWithModel,
+  type KiosApiIdIndonesianVoiceId,
+} from "@/lib/providers/voice-presets";
 import { probeAudioDurationFromBytes } from "./audio-analysis";
 import {
   assertVoiceBudgetCap,
@@ -44,8 +48,8 @@ export const runAuditionSchema = z.object({
   characterName: z.string().trim().min(1).max(80),
   voiceId: z.string().trim().min(1),
   modelId: z
-    .enum(["minimax/speech-2.8-turbo", "minimax/speech-2.8-hd"])
-    .default("minimax/speech-2.8-turbo"),
+    .enum(["xai/grok-tts", "minimax/speech-2.8-turbo", "minimax/speech-2.8-hd"])
+    .default(PRIMARY_TTS_MODEL_ID),
   sampleType: z
     .enum(["shared_script", "character_script", "custom"])
     .default("shared_script"),
@@ -303,7 +307,12 @@ export function buildAuditionStoragePath(params: {
   timestampMs?: number;
 }): string {
   const safeSlug = params.characterSlug.toLowerCase().replace(/[^a-z0-9_-]/g, "");
-  const modelSlug = params.modelId.includes("hd") ? "speech-2.8-hd" : "speech-2.8-turbo";
+  const modelSlug =
+    params.modelId === "xai/grok-tts"
+      ? "grok-tts"
+      : params.modelId.includes("hd")
+        ? "speech-2.8-hd"
+        : "speech-2.8-turbo";
   const ts = params.timestampMs ?? Date.now();
   return `${params.ownerId}/auditions/${safeSlug}/${modelSlug}-${params.voiceId}-${ts}.${params.ext}`;
 }
@@ -346,15 +355,18 @@ export async function executeVoiceAudition(
 
   const v = parsed.data;
 
-  if (!isVerifiedIndonesianVoiceId(v.voiceId)) {
+  if (!isVerifiedIndonesianVoiceId(v.voiceId) || !isVoiceIdCompatibleWithModel(v.voiceId, v.modelId)) {
     throw new ProviderError({
       provider: "kiosapi_id",
-      code: "VALIDATION_ERROR",
+      code: "INVALID_VOICE_ID",
       upstreamCode: "invalid_voice_id",
       retryable: false,
       endpoint: "https://api.kiosapi.id/v1/audio/speech",
       modelId: v.modelId,
-      message: `Unverified voice_id '${v.voiceId}'. Only the 9 verified Kiosapi.id Indonesian presets are permitted.`,
+      message:
+        v.modelId === "xai/grok-tts"
+          ? `Incompatible or unverified voice_id '${v.voiceId}' for model 'xai/grok-tts'. Only verified Grok TTS voices (leo, ara, rex, eve, sal) are permitted.`
+          : `Unverified or incompatible voice_id '${v.voiceId}' for legacy model '${v.modelId}'. Only the 9 verified MiniMax Indonesian presets are permitted for MiniMax Speech 2.8.`,
     });
   }
 
@@ -406,6 +418,7 @@ export async function executeVoiceAudition(
       input: v.scriptText,
       voice: v.voiceId,
       model: v.modelId,
+      language: v.language,
       responseFormat: "mp3",
       speed: v.speed,
     });
@@ -668,6 +681,7 @@ export function validateMascotVoiceApproval(params: {
   }
 
   if (
+    params.candidateModelId !== "xai/grok-tts" &&
     params.candidateModelId !== "minimax/speech-2.8-turbo" &&
     params.candidateModelId !== "minimax/speech-2.8-hd"
   ) {
@@ -675,16 +689,19 @@ export function validateMascotVoiceApproval(params: {
       provider: "kiosapi_id",
       code: "VALIDATION_ERROR",
       retryable: false,
-      message: `Unverified TTS model '${params.candidateModelId}'. Only MiniMax Speech 2.8 Turbo or HD is permitted.`,
+      message: `Unverified TTS model '${params.candidateModelId}'. Only Kiosapi.id Grok TTS (xai/grok-tts) or preserved legacy MiniMax Speech 2.8 is permitted.`,
     });
   }
 
-  if (!isVerifiedIndonesianVoiceId(params.candidateVoiceId)) {
+  if (
+    !isVerifiedIndonesianVoiceId(params.candidateVoiceId) ||
+    !isVoiceIdCompatibleWithModel(params.candidateVoiceId, params.candidateModelId)
+  ) {
     throw new ProviderError({
       provider: "kiosapi_id",
       code: "VALIDATION_ERROR",
       retryable: false,
-      message: `Voice ID '${params.candidateVoiceId}' is not in the verified Kiosapi.id Indonesian preset list.`,
+      message: `Voice ID '${params.candidateVoiceId}' is not a verified preset compatible with model '${params.candidateModelId}'.`,
     });
   }
 
@@ -844,7 +861,7 @@ export function buildInitialMascotVoiceBible(): VoiceIdentityBibleEntry[] {
       characterSlug: mascot.slug,
       characterName: mascot.name,
       provider: "kiosapi_id",
-      modelId: "minimax/speech-2.8-turbo",
+      modelId: PRIMARY_TTS_MODEL_ID,
       approvedVoiceId: null,
       voiceVersion: 1,
       approvedStatus: "draft",
@@ -876,8 +893,8 @@ export const npcVoiceAssignmentSchema = z.object({
   npcRole: z.string().trim().min(2).max(80).default("supporting"),
   isRecurring: z.boolean().default(true),
   modelId: z
-    .enum(["minimax/speech-2.8-turbo", "minimax/speech-2.8-hd"])
-    .default("minimax/speech-2.8-turbo"),
+    .enum(["xai/grok-tts", "minimax/speech-2.8-turbo", "minimax/speech-2.8-hd"])
+    .default(PRIMARY_TTS_MODEL_ID),
   voiceId: z.string().trim().min(1),
   language: z.enum(["id", "en"]).default("id"),
   emotionNotes: z.string().trim().max(400).default(""),
@@ -902,12 +919,12 @@ export function validateNpcVoiceAssignment(
   }
 
   const v = parsed.data;
-  if (!isVerifiedIndonesianVoiceId(v.voiceId)) {
+  if (!isVerifiedIndonesianVoiceId(v.voiceId) || !isVoiceIdCompatibleWithModel(v.voiceId, v.modelId)) {
     throw new ProviderError({
       provider: "kiosapi_id",
       code: "VALIDATION_ERROR",
       retryable: false,
-      message: `NPC voice_id '${v.voiceId}' is not a verified Kiosapi.id Indonesian preset.`,
+      message: `NPC voice_id '${v.voiceId}' is not a verified preset compatible with model '${v.modelId}'.`,
     });
   }
 

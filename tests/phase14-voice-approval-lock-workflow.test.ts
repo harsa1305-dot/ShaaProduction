@@ -355,10 +355,10 @@ describe("Phase 14 — Voice Audition Approval & Lock Workflow", () => {
   it("1. enforces strict DRAFT -> AUDITION -> SELECTED -> APPROVED & LOCKED workflow and zero auto-selected presets", () => {
     // All 3 official mascots have explicit identity descriptions & shortlists with zero auto-locked voices
     expect(MASCOT_APPROVAL_IDENTITIES.map((m) => m.slug)).toEqual(["neoz", "vara", "yuji"]);
-    expect(VERIFIED_INDONESIAN_VOICE_PRESETS).toHaveLength(9);
-    expect(MASCOT_AUDITION_SHORTLISTS.neoz).toContain("Indonesian_BossyLeader");
-    expect(MASCOT_AUDITION_SHORTLISTS.vara).toContain("Indonesian_CalmWoman");
-    expect(MASCOT_AUDITION_SHORTLISTS.yuji).toContain("Indonesian_DeterminedBoy");
+    expect(VERIFIED_INDONESIAN_VOICE_PRESETS).toHaveLength(5);
+    expect(MASCOT_AUDITION_SHORTLISTS.neoz).toContain("leo");
+    expect(MASCOT_AUDITION_SHORTLISTS.vara).toContain("ara");
+    expect(MASCOT_AUDITION_SHORTLISTS.yuji).toContain("rex");
 
     const draftBible = buildInitialMascotVoiceBible();
     const neozDraft = draftBible.find((m) => m.characterSlug === "neoz")!;

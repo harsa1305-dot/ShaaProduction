@@ -527,6 +527,7 @@ describe("Final Security Hardening — Full-Row Voice Version Protection & Serve
           characterSlug: "neoz",
           characterName: "Neoz",
           voiceId: "Indonesian_ReservedYoungMan",
+          modelId: "minimax/speech-2.8-turbo",
           scriptText: "Selamat datang di dunia SHAA Productions.",
           executionMode: "mock_preview",
         }),

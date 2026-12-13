@@ -22,7 +22,10 @@ import {
   sanitizeVerifyPayloadForClient,
   type SupabaseVerificationSummary,
 } from "@/lib/providers/env-verification";
-import { KIOSAPI_ID_INDONESIAN_VOICE_PRESETS } from "@/lib/providers/voice-presets";
+import {
+  KIOSAPI_ID_GROK_VOICE_PRESETS,
+  KIOSAPI_ID_INDONESIAN_VOICE_PRESETS,
+} from "@/lib/providers/voice-presets";
 
 const SECURITY_HEADERS = {
   "Cache-Control": "private, no-store",
@@ -135,6 +138,9 @@ export async function POST() {
         role: { voiceEngine: "primary", videoEngine: "secondary_fallback" },
         totalModelsAvailable: 0,
         ttsModels: {
+          primaryId: "xai/grok-tts",
+          primaryFound: false,
+          primaryHealth: null,
           turboId: "minimax/speech-2.8-turbo",
           turboFound: false,
           turboHealth: null,
@@ -152,6 +158,7 @@ export async function POST() {
           i2vOptions: [],
           i2vHealth: null,
         },
+        verifiedGrokVoicesCount: KIOSAPI_ID_GROK_VOICE_PRESETS.length,
         verifiedIndonesianPresetsCount: KIOSAPI_ID_INDONESIAN_VOICE_PRESETS.length,
         balance: null,
         tier: null,

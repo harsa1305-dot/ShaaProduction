@@ -4,7 +4,6 @@ import { startTransition, useDeferredValue, useEffect, useMemo, useRef, useState
 import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
-  AudioLines,
   BookOpenCheck,
   CheckCircle2,
   Coins,
@@ -48,8 +47,6 @@ import {
   detectVoicePresetConflicts,
   getAuditionScriptForCharacter,
   getAvailableNpcVoicePresets,
-  getFocusedAuditionPlanEstimateIdr,
-  getStandardAuditionPlanEstimateIdr,
   MASCOT_AUDITION_SHORTLISTS,
   MASCOT_VOICE_CANDIDATE_PLANS,
   resolveVoiceForEpisode,
@@ -114,7 +111,7 @@ export function VoiceAuditionStudio({
     MASCOT_AUDITION_SHORTLISTS.neoz[0]
   );
   const [selectedModelId, setSelectedModelId] = useState<KiosApiIdTtsModelId>(
-    "minimax/speech-2.8-turbo"
+    "xai/grok-tts"
   );
   const [scriptMode, setScriptMode] = useState<ScriptMode>("shared_script");
   const [auditionLanguage, setAuditionLanguage] = useState<"id" | "en">("id");
@@ -173,7 +170,7 @@ export function VoiceAuditionStudio({
   const [npcRole, setNpcRole] = useState("supporting");
   const [npcRecurring, setNpcRecurring] = useState(true);
   const [npcModelId, setNpcModelId] = useState<KiosApiIdTtsModelId>(
-    "minimax/speech-2.8-turbo"
+    "xai/grok-tts"
   );
   const [npcVoiceId, setNpcVoiceId] = useState<KiosApiIdIndonesianVoiceId | "">("");
   const [npcFirstEp, setNpcFirstEp] = useState<number>(1);
@@ -212,8 +209,6 @@ export function VoiceAuditionStudio({
   const [lookupSpeaker, setLookupSpeaker] = useState("Neoz");
   const [lookupEpisode, setLookupEpisode] = useState<number>(1);
 
-  const auditionPlanEstimate = useMemo(() => getStandardAuditionPlanEstimateIdr(0), []);
-
   const lockedMascotCount = useMemo(
     () => mascotBible.filter((m) => m.isLocked && m.approvedVoiceId).length,
     [mascotBible]
@@ -235,22 +230,25 @@ export function VoiceAuditionStudio({
   const deferredScriptText = useDeferredValue(scriptText);
   const deferredLookupSpeaker = useDeferredValue(lookupSpeaker);
 
-  const liveCostTurbo = useMemo(
+  const liveCostGrok = useMemo(
     () =>
       calculateKiosApiIdTtsCostIdr({
         inputChars: deferredScriptText.trim().length,
-        modelId: "minimax/speech-2.8-turbo",
+        modelId: "xai/grok-tts",
       }),
     [deferredScriptText]
   );
 
-  const liveCostHd = useMemo(
+  const grokThreeMascotEstimate = useMemo(
     () =>
       calculateKiosApiIdTtsCostIdr({
-        inputChars: deferredScriptText.trim().length,
-        modelId: "minimax/speech-2.8-hd",
+        inputChars:
+          AUDITION_SCRIPTS.neoz.text.length +
+          AUDITION_SCRIPTS.vara.text.length +
+          AUDITION_SCRIPTS.yuji.text.length,
+        modelId: "xai/grok-tts",
       }),
-    [deferredScriptText]
+    []
   );
 
   const totalActualIdr = useMemo(
@@ -444,7 +442,7 @@ export function VoiceAuditionStudio({
     }
   };
 
-  const handleGenerateMockSample = async (compareBoth = false) => {
+  const handleGenerateMockSample = async () => {
     if (scriptText.trim().length < 5) {
       setStatusMessage({
         tone: "error",
@@ -458,32 +456,18 @@ export function VoiceAuditionStudio({
     setIsGenerating(true);
     setStatusMessage(null);
     try {
-      if (compareBoth) {
-        const [turboRes, hdRes] = await Promise.all([
-          runMockAuditionForModel("minimax/speech-2.8-turbo"),
-          runMockAuditionForModel("minimax/speech-2.8-hd"),
-        ]);
-        setAuditions((prev) => [hdRes.audition!, turboRes.audition!, ...prev]);
-        setStatusMessage({
-          tone: "success",
-          text: isId
-            ? `Pasangan perbandingan Turbo & HD (Mock Preview Rp 0) berhasil dibuat untuk ${selectedVoiceId}.`
-            : `Turbo vs HD Mock Preview pair (Rp 0) generated for ${selectedVoiceId}.`,
-        });
-      } else {
-        const res = await runMockAuditionForModel(selectedModelId);
-        setAuditions((prev) => [res.audition!, ...prev]);
-        setStatusMessage({
-          tone: res.persistedToDb ? "success" : "warning",
-          text: res.persistedToDb
-            ? isId
-              ? `Mock Preview (Rp 0) dibuat & tersimpan ke Supabase private storage (${res.uploadedToPrivateStorage ? "server-verified playback aktif" : "inline fallback"}).`
-              : `Mock Preview (Rp 0) generated & persisted to Supabase.`
-            : isId
-              ? "Mock Preview (Rp 0) siap diputar di sesi ini. Jalankan SQL Phase 2 setelah pemeriksaan untuk persistensi DB & private bucket."
-              : "Mock Preview (Rp 0) ready to play in session. Apply Phase 2 SQL after review for DB & private Storage persistence.",
-        });
-      }
+      const res = await runMockAuditionForModel(selectedModelId);
+      setAuditions((prev) => [res.audition!, ...prev]);
+      setStatusMessage({
+        tone: res.persistedToDb ? "success" : "warning",
+        text: res.persistedToDb
+          ? isId
+            ? `Mock Preview (Rp 0) dibuat & tersimpan ke Supabase private storage (${res.uploadedToPrivateStorage ? "server-verified playback aktif" : "inline fallback"}).`
+            : `Mock Preview (Rp 0) generated & persisted to Supabase.`
+          : isId
+            ? "Mock Preview (Rp 0) siap diputar di sesi ini. Jalankan SQL migrasi terbaru untuk persistensi DB & private bucket."
+            : "Mock Preview (Rp 0) ready to play in session. Apply latest SQL migration for DB & private Storage persistence.",
+      });
     } catch (err) {
       setStatusMessage({
         tone: "error",
@@ -921,7 +905,7 @@ export function VoiceAuditionStudio({
             <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-[#E11D48]/15 text-[#FB7185] border border-[#E11D48]/40">
                 <Mic className="h-3.5 w-3.5" />
-                Kiosapi.id · MiniMax Speech 2.8 (Turbo & HD)
+                Kiosapi.id · Grok TTS (xai/grok-tts)
               </span>
               <span
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold border ${
@@ -968,8 +952,8 @@ export function VoiceAuditionStudio({
             </h2>
             <p className="text-xs sm:text-sm text-gray-400 max-w-3xl leading-relaxed">
               {isId
-                ? "Uji 9 preset suara bahasa Indonesia resmi Kiosapi.id, bandingkan MiniMax Speech 2.8 Turbo vs HD, nilai 7 kriteria, dan kunci Voice ID Neoz, Vara, serta Yuji hanya setelah Anda mendengarkan sampel langsung."
-                : "Audition all 9 verified Kiosapi.id native Indonesian presets, compare MiniMax Speech 2.8 Turbo vs HD, score 7 criteria, and lock Neoz, Vara, and Yuji Voice IDs strictly after listening to real samples."}
+                ? "Provider suara utama aktif: Kiosapi.id · Grok TTS (xai/grok-tts, Rp 500/1.000 karakter) dengan 5 preset bawaan (leo, ara, rex, eve, sal) dan dukungan Bahasa Indonesia native (language: id). Nilai 7 kriteria dan kunci Voice ID Neoz, Vara, serta Yuji hanya setelah Anda mendengarkan sampel MP3 langsung."
+                : "Active primary voice provider: Kiosapi.id · Grok TTS (xai/grok-tts, Rp 500/1,000 chars) with 5 built-in presets (leo, ara, rex, eve, sal) and native Indonesian support (language: id). Score 7 criteria and lock Neoz, Vara, and Yuji Voice IDs strictly after listening to real MP3 samples."}
             </p>
           </div>
 
@@ -1001,51 +985,49 @@ export function VoiceAuditionStudio({
           </div>
         </div>
 
-        {/* Transparent Pre-Audition IDR Plan Breakdown */}
+        {/* Transparent Grok TTS Pre-Audition IDR Plan Breakdown */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-4 border-t border-white/8 text-xs">
           <div className="rounded-xl bg-[#090A0F]/90 border border-white/8 p-3.5 flex items-center justify-between gap-3">
             <div>
               <p className="font-semibold text-gray-200">
-                {isId ? "Tahap 1A · 9 Sampel Umum (Turbo)" : "Round 1A · 9 Shared (Turbo)"}
+                {isId ? "Provider & Model Aktif" : "Active Provider & Model"}
               </p>
-              <p className="text-[11px] text-gray-400 mt-0.5">
-                {auditionPlanEstimate.round1TurboSharedOnly.turboTotalChars.toLocaleString("id-ID")}{" "}
-                {isId ? "karakter" : "chars"} · Rp 2.500/1k
-              </p>
-            </div>
-            <span className="font-mono font-bold text-[#FBBF24]">
-              {formatIdr(auditionPlanEstimate.round1TurboSharedOnly.totalEstimatedIdr)}
-            </span>
-          </div>
-
-          <div className="rounded-xl bg-[#090A0F]/90 border border-white/8 p-3.5 flex items-center justify-between gap-3">
-            <div>
-              <p className="font-semibold text-gray-200">
-                {isId ? "Tahap 1B · 18 Sampel Shortlist (Turbo)" : "Round 1B · 18 Shortlist (Turbo)"}
-              </p>
-              <p className="text-[11px] text-gray-400 mt-0.5">
-                {auditionPlanEstimate.round1TurboFullShortlist.turboTotalChars.toLocaleString("id-ID")}{" "}
-                {isId ? "karakter (Umum + Karakter)" : "chars (Shared + Char)"}
-              </p>
-            </div>
-            <span className="font-mono font-bold text-[#FBBF24]">
-              {formatIdr(auditionPlanEstimate.round1TurboFullShortlist.totalEstimatedIdr)}
-            </span>
-          </div>
-
-          <div className="rounded-xl bg-[#090A0F]/90 border border-white/8 p-3.5 flex items-center justify-between gap-3">
-            <div>
-              <p className="font-semibold text-gray-200">
-                {isId ? "Tahap 2 · +3 Finalis HD Pembanding" : "Round 2 · +3 HD Finalists"}
-              </p>
-              <p className="text-[11px] text-gray-400 mt-0.5">
-                18 Turbo + 3 HD (Rp 4.000/1k)
+              <p className="text-[11px] text-gray-400 mt-0.5 font-mono">
+                Kiosapi.id · xai/grok-tts · Rp 500/1k
               </p>
             </div>
             <span className="font-mono font-bold text-emerald-300">
-              {formatIdr(
-                auditionPlanEstimate.completeShortlistPlusHdFinalists.totalEstimatedIdr
-              )}
+              {VERIFIED_INDONESIAN_VOICE_PRESETS.length} preset
+            </span>
+          </div>
+
+          <div className="rounded-xl bg-[#090A0F]/90 border border-white/8 p-3.5 flex items-center justify-between gap-3">
+            <div>
+              <p className="font-semibold text-gray-200">
+                {isId ? "Audisi 3 Maskot (Neoz, Vara, Yuji)" : "3-Mascot Audition (Neoz, Vara, Yuji)"}
+              </p>
+              <p className="text-[11px] text-gray-400 mt-0.5">
+                {grokThreeMascotEstimate.inputChars.toLocaleString("id-ID")}{" "}
+                {isId ? "karakter · leo, ara, rex" : "chars · leo, ara, rex"}
+              </p>
+            </div>
+            <span className="font-mono font-bold text-[#FBBF24]">
+              {formatIdr(grokThreeMascotEstimate.netIdr)}
+            </span>
+          </div>
+
+          <div className="rounded-xl bg-[#090A0F]/90 border border-white/8 p-3.5 flex items-center justify-between gap-3">
+            <div>
+              <p className="font-semibold text-gray-200">
+                {isId ? "Status Audisi & Biaya Aktual" : "Audition Status & Actual Cost"}
+              </p>
+              <p className="text-[11px] text-gray-400 mt-0.5">
+                {auditions.filter((a) => !a.isMockPreview && a.modelId === "xai/grok-tts").length}{" "}
+                {isId ? "Live Grok MP3 tersimpan" : "Live Grok MP3s saved"}
+              </p>
+            </div>
+            <span className="font-mono font-bold text-emerald-300">
+              {formatIdr(totalActualIdr)}
             </span>
           </div>
         </div>
@@ -1206,7 +1188,7 @@ export function VoiceAuditionStudio({
                       <Users className="h-3.5 w-3.5 text-[#F59E0B]" />
                     </div>
                     <p className="text-[11px] text-gray-400 mt-0.5 truncate">
-                      {isId ? "Semua 9 preset" : "All 9 presets"}
+                      {isId ? "Semua 5 preset Grok" : "All 5 Grok presets"}
                     </p>
                   </button>
                 </div>
@@ -1245,17 +1227,17 @@ export function VoiceAuditionStudio({
                   <div>
                     <p className="text-xs font-bold uppercase tracking-wider text-[#F59E0B]">
                       {isId
-                        ? "2. Pilih Preset Suara Indonesia Resmi (9 Terverifikasi)"
-                        : "2. Select Verified Indonesian Preset (9 Official)"}
+                        ? "2. Pilih Preset Suara Grok TTS (5 Terverifikasi)"
+                        : "2. Select Verified Grok TTS Preset (5 Official)"}
                     </p>
                     <p className="text-[11px] text-gray-400 mt-0.5">
                       {targetChar !== "npc_custom" && !showAllNinePresets
                         ? isId
-                          ? `Menampilkan 3 shortlist resmi untuk ${targetChar.toUpperCase()}.`
-                          : `Showing 3 owner-approved shortlist presets for ${targetChar.toUpperCase()}.`
+                          ? `Menampilkan shortlist Grok TTS untuk ${targetChar.toUpperCase()}.`
+                          : `Showing Grok TTS shortlist presets for ${targetChar.toUpperCase()}.`
                         : isId
-                          ? "Menampilkan seluruh 9 preset bahasa Indonesia terverifikasi Kiosapi.id."
-                          : "Showing all 9 verified Kiosapi.id native Indonesian presets."}
+                          ? "Menampilkan seluruh 5 preset bawaan Grok TTS (leo, ara, rex, eve, sal) via Kiosapi.id."
+                          : "Showing all 5 built-in Grok TTS presets (leo, ara, rex, eve, sal) via Kiosapi.id."}
                     </p>
                   </div>
 
@@ -1267,11 +1249,11 @@ export function VoiceAuditionStudio({
                     >
                       {showAllNinePresets
                         ? isId
-                          ? "Tampilkan Shortlist (3)"
-                          : "Show Shortlist (3)"
+                          ? "Tampilkan Shortlist"
+                          : "Show Shortlist"
                         : isId
-                          ? "Lihat Semua 9 Preset"
-                          : "Show All 9 Presets"}
+                          ? "Lihat Semua 5 Preset"
+                          : "Show All 5 Presets"}
                     </button>
                   )}
                 </div>
@@ -1342,13 +1324,13 @@ export function VoiceAuditionStudio({
               </div>
             </div>
 
-            {/* Right Column: Turbo vs HD Model, Script, Live IDR Cost & Action Controls */}
+            {/* Right Column: Active Grok TTS Model, Script, Live IDR Cost & Action Controls */}
             <div className="xl:col-span-5 studio-card rounded-2xl p-5 sm:p-6 space-y-5">
               <div className="space-y-2.5">
                 <p className="text-xs font-bold uppercase tracking-wider text-[#F59E0B]">
-                  {isId ? "3. Model Suara (Turbo vs HD)" : "3. Voice Model (Turbo vs HD)"}
+                  {isId ? "3. Model Suara Aktif (Grok TTS)" : "3. Active Voice Model (Grok TTS)"}
                 </p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-1 gap-2.5">
                   {VOICE_TTS_MODELS.map((model) => {
                     const active = selectedModelId === model.id;
                     return (
@@ -1364,22 +1346,10 @@ export function VoiceAuditionStudio({
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-xs font-bold text-white">
-                            {model.role === "primary" ? "Speech 2.8 Turbo" : "Speech 2.8 HD"}
+                            {model.label}
                           </span>
-                          <span
-                            className={`text-[10px] px-1.5 py-0.5 rounded font-semibold ${
-                              model.role === "primary"
-                                ? "bg-emerald-500/15 text-emerald-300"
-                                : "bg-amber-500/15 text-amber-300"
-                            }`}
-                          >
-                            {model.role === "primary"
-                              ? isId
-                                ? "Utama"
-                                : "Primary"
-                              : isId
-                                ? "Pembanding"
-                                : "HD Compare"}
+                          <span className="text-[10px] px-1.5 py-0.5 rounded font-semibold bg-emerald-500/15 text-emerald-300">
+                            {isId ? "Utama Aktif" : "Active Primary"}
                           </span>
                         </div>
                         <p className="font-mono text-[11px] text-[#FBBF24]">
@@ -1508,10 +1478,7 @@ export function VoiceAuditionStudio({
                   </div>
                   <div className="font-mono text-[11px] flex items-center gap-3">
                     <span className="text-emerald-300">
-                      Turbo: {formatIdr(liveCostTurbo.netIdr)}
-                    </span>
-                    <span className="text-amber-300">
-                      HD: {formatIdr(liveCostHd.netIdr)}
+                      Grok TTS (xai/grok-tts): {formatIdr(liveCostGrok.netIdr)}
                     </span>
                   </div>
                 </div>
@@ -1519,37 +1486,23 @@ export function VoiceAuditionStudio({
 
               {/* Action Buttons */}
               <div className="space-y-2.5 pt-2 border-t border-white/8">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <button
-                    type="button"
-                    disabled={isGenerating}
-                    onClick={() => handleGenerateMockSample(false)}
-                    className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#E11D48] hover:bg-[#F43F5E] disabled:opacity-50 px-4 py-3 text-xs font-bold text-white shadow-lg shadow-[#E11D48]/25 transition-all cursor-pointer"
-                  >
-                    <Play className="h-4 w-4" />
-                    <span>
-                      {isGenerating
-                        ? isId
-                          ? "Memproses..."
-                          : "Generating..."
-                        : isId
-                          ? "Generate Mock Preview (Rp 0)"
-                          : "Generate Mock Preview (Rp 0)"}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={isGenerating}
-                    onClick={() => handleGenerateMockSample(true)}
-                    className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#F59E0B]/15 hover:bg-[#F59E0B]/25 border border-[#F59E0B]/45 disabled:opacity-50 px-4 py-3 text-xs font-bold text-[#FBBF24] transition-all cursor-pointer"
-                  >
-                    <AudioLines className="h-4 w-4" />
-                    <span>
-                      {isId ? "Bandingkan Turbo + HD (Rp 0)" : "Compare Turbo + HD (Rp 0)"}
-                    </span>
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  disabled={isGenerating}
+                  onClick={() => handleGenerateMockSample()}
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#E11D48] hover:bg-[#F43F5E] disabled:opacity-50 px-4 py-3 text-xs font-bold text-white shadow-lg shadow-[#E11D48]/25 transition-all cursor-pointer"
+                >
+                  <Play className="h-4 w-4" />
+                  <span>
+                    {isGenerating
+                      ? isId
+                        ? "Memproses..."
+                        : "Generating..."
+                      : isId
+                        ? "Generate Mock Preview (Rp 0)"
+                        : "Generate Mock Preview (Rp 0)"}
+                  </span>
+                </button>
 
                 <button
                   type="button"
@@ -1558,8 +1511,8 @@ export function VoiceAuditionStudio({
                   title={
                     initialSnapshot.paidVoiceGenerationEnabled
                       ? isId
-                        ? "Generate sampel MP3 asli via Kiosapi.id (MiniMax Speech 2.8) menggunakan saldo IDR owner."
-                        : "Generate a real MP3 sample via Kiosapi.id (MiniMax Speech 2.8) using owner IDR balance."
+                        ? "Generate sampel MP3 asli via Kiosapi.id · Grok TTS (xai/grok-tts) menggunakan saldo IDR owner."
+                        : "Generate a real MP3 sample via Kiosapi.id · Grok TTS (xai/grok-tts) using owner IDR balance."
                       : isId
                         ? "Dinonaktifkan hingga pemilik proyek mengaktifkan SHAA_ENABLE_PAID_VOICE_GENERATION=true."
                         : "Disabled until studio owner enables SHAA_ENABLE_PAID_VOICE_GENERATION=true."
@@ -1730,9 +1683,10 @@ export function VoiceAuditionStudio({
                   }}
                   className="rounded-lg bg-[#090A0F] border border-white/15 px-3 py-1.5 text-xs text-gray-200"
                 >
-                  <option value="all">{isId ? "Turbo & HD" : "Turbo & HD"}</option>
-                  <option value="minimax/speech-2.8-turbo">Speech 2.8 Turbo</option>
-                  <option value="minimax/speech-2.8-hd">Speech 2.8 HD</option>
+                  <option value="all">{isId ? "Semua Model" : "All Models"}</option>
+                  <option value="xai/grok-tts">Grok TTS (xai/grok-tts)</option>
+                  <option value="minimax/speech-2.8-turbo">Legacy Turbo</option>
+                  <option value="minimax/speech-2.8-hd">Legacy HD</option>
                 </select>
               </div>
             </div>
@@ -1747,8 +1701,8 @@ export function VoiceAuditionStudio({
                 </p>
                 <p className="text-xs text-gray-500 max-w-md mx-auto">
                   {isId
-                    ? "Klik 'Generate Mock Preview (Rp 0)' atau 'Bandingkan Turbo + HD (Rp 0)' di atas untuk menguji audio player, penilaian 7 kriteria, dan alur review tanpa memotong saldo."
-                    : "Click 'Generate Mock Preview (Rp 0)' or 'Compare Turbo + HD (Rp 0)' above to test the audio player, 7-criteria evaluation, and review workflow at zero cost."}
+                    ? "Klik 'Generate Mock Preview (Rp 0)' atau 'Generate Live MP3 via Kiosapi.id (xai/grok-tts)' di atas untuk menguji audio player, penilaian 7 kriteria, dan alur review."
+                    : "Click 'Generate Mock Preview (Rp 0)' or 'Generate Live MP3 via Kiosapi.id (xai/grok-tts)' above to test the audio player, 7-criteria evaluation, and review workflow."}
                 </p>
               </div>
             ) : (
@@ -1785,12 +1739,18 @@ export function VoiceAuditionStudio({
                             </span>
                             <span
                               className={`text-[10px] font-bold px-2 py-0.5 rounded uppercase ${
-                                item.modelId.includes("hd")
-                                  ? "bg-amber-500/20 text-amber-300"
-                                  : "bg-sky-500/20 text-sky-300"
+                                item.modelId === "xai/grok-tts"
+                                  ? "bg-emerald-500/20 text-emerald-300"
+                                  : item.modelId.includes("hd")
+                                    ? "bg-amber-500/20 text-amber-300"
+                                    : "bg-sky-500/20 text-sky-300"
                               }`}
                             >
-                              {item.modelId.includes("hd") ? "HD" : "Turbo"}
+                              {item.modelId === "xai/grok-tts"
+                                ? "Grok TTS"
+                                : item.modelId.includes("hd")
+                                  ? "Legacy HD"
+                                  : "Legacy Turbo"}
                             </span>
                             <span
                               className={`text-[10px] font-semibold px-2 py-0.5 rounded ${
@@ -2131,7 +2091,6 @@ export function VoiceAuditionStudio({
           mascotBible,
           npcAssignments,
         });
-        const focusedEstimate = getFocusedAuditionPlanEstimateIdr(0);
 
         return (
         <div className="space-y-5">
@@ -2142,18 +2101,18 @@ export function VoiceAuditionStudio({
               <div className="space-y-1.5">
                 <p className="font-bold text-white">
                   {isId
-                    ? "Aturan Perlindungan Identitas Suara SHAA Productions (KiosAPI.id · MiniMax Speech 2.8)"
-                    : "SHAA Productions Voice Identity Protection Rules (KiosAPI.id · MiniMax Speech 2.8)"}
+                    ? "Aturan Perlindungan Identitas Suara SHAA Productions (Kiosapi.id · Grok TTS · xai/grok-tts)"
+                    : "SHAA Productions Voice Identity Protection Rules (Kiosapi.id · Grok TTS · xai/grok-tts)"}
                 </p>
                 <p className="text-xs text-gray-400 leading-relaxed">
                   {isId
-                    ? "Voice ID untuk Neoz (KEEP), Vara (SOFTEN), dan Yuji (CHAOS) TIDAK PERNAH dikunci otomatis berdasarkan nama preset saja. Wajib audisi nyata KiosAPI.id (bukan mock preview), pemutaran terverifikasi server, bebas konflik antar-maskot maupun NPC retroaktif, serta full-row immutable versioning. API hanya mendukung speed (clamp 0.75–1.35x); volume ditangani FFmpeg; pitch, intonation, dan language_boost tidak tersedia di API."
-                    : "Voice IDs for Neoz (KEEP), Vara (SOFTEN), and Yuji (CHAOS) are NEVER auto-locked by preset name. Requires real non-mock KiosAPI.id auditions, server-verified playback, zero mascot/retroactive NPC conflicts, and immutable versioning. API supports speed only (0.75–1.35x clamped); FFmpeg handles volume; pitch, intonation, and language_boost are unavailable."}
+                    ? "Voice ID untuk Neoz (KEEP), Vara (SOFTEN), dan Yuji (CHAOS) TIDAK PERNAH dikunci otomatis berdasarkan nama preset saja. Wajib audisi nyata Kiosapi.id Grok TTS (xai/grok-tts, Rp 500/1.000 karakter), pemutaran terverifikasi server, bebas konflik antar-maskot maupun NPC retroaktif, serta full-row immutable versioning. Keterbatasan jujur Grok TTS: tersedia 5 preset bawaan (leo, ara, rex, eve, sal) tanpa custom voice cloning; API menerima language ('id'/'en') & speed (0.75–1.35x); volume ditangani FFmpeg; tanpa field emotion/pitch khusus."
+                    : "Voice IDs for Neoz (KEEP), Vara (SOFTEN), and Yuji (CHAOS) are NEVER auto-locked by preset name. Requires real non-mock Kiosapi.id Grok TTS (xai/grok-tts, Rp 500/1,000 chars) auditions, server-verified playback, zero mascot/retroactive NPC conflicts, and immutable versioning. Honest Grok TTS limitation: 5 built-in presets (leo, ara, rex, eve, sal) with no custom voice cloning; API supports language ('id'/'en') & speed (0.75–1.35x); FFmpeg handles volume; no dedicated emotion/pitch JSON fields."}
                 </p>
                 <p className="text-[11px] font-mono text-[#FBBF24]">
                   {isId
-                    ? `Estimasi Audisi Terfokus (Neoz 2 kandidat + Vara 1 + Yuji 1): Karakter ID Turbo ${formatIdr(focusedEstimate.focusedIdCharacterOnlyTurbo.totalEstimatedIdr)} · Shared+Karakter ID Turbo ${formatIdr(focusedEstimate.focusedIdSharedAndCharacterTurbo.totalEstimatedIdr)} · Paket Lengkap ID+EN+HD ${formatIdr(focusedEstimate.completeFocusedIdEnAndHd.totalEstimatedIdr)}`
-                    : `Focused Audition Est. (Neoz 2 + Vara 1 + Yuji 1): ID Character Turbo ${formatIdr(focusedEstimate.focusedIdCharacterOnlyTurbo.totalEstimatedIdr)} · Shared+Character ID Turbo ${formatIdr(focusedEstimate.focusedIdSharedAndCharacterTurbo.totalEstimatedIdr)} · Complete ID+EN+HD ${formatIdr(focusedEstimate.completeFocusedIdEnAndHd.totalEstimatedIdr)}`}
+                    ? `Estimasi Audisi Grok TTS 3 Maskot (Neoz leo + Vara ara + Yuji rex · ${grokThreeMascotEstimate.inputChars} kar): ${formatIdr(grokThreeMascotEstimate.netIdr)} (tarif referensi Rp 500 / 1.000 karakter)`
+                    : `3-Mascot Grok TTS Audition Est. (Neoz leo + Vara ara + Yuji rex · ${grokThreeMascotEstimate.inputChars} chars): ${formatIdr(grokThreeMascotEstimate.netIdr)} (reference rate Rp 500 / 1,000 chars)`}
                 </p>
               </div>
             </div>
@@ -2327,7 +2286,10 @@ export function VoiceAuditionStudio({
                       <div className="flex justify-between gap-2">
                         <span className="text-gray-400">Provider / Model</span>
                         <span className="font-mono text-gray-200 text-right">
-                          KiosAPI.id · {entry.modelId.replace("minimax/", "")}
+                          Kiosapi.id ·{" "}
+                          {entry.modelId === "xai/grok-tts"
+                            ? "Grok TTS (xai/grok-tts)"
+                            : `${entry.modelId} (legacy)`}
                         </span>
                       </div>
                       <div className="flex justify-between gap-2">
@@ -2647,10 +2609,9 @@ export function VoiceAuditionStudio({
                     }
                     className="w-full rounded-xl bg-[#090A0F] border border-white/15 px-3 py-2.5 text-xs text-white"
                   >
-                    <option value="minimax/speech-2.8-turbo">
-                      Turbo (Rp 2.500/1k)
+                    <option value="xai/grok-tts">
+                      Grok TTS · xai/grok-tts (Rp 500/1k)
                     </option>
-                    <option value="minimax/speech-2.8-hd">HD (Rp 4.000/1k)</option>
                   </select>
                 </div>
               </div>
@@ -2658,8 +2619,8 @@ export function VoiceAuditionStudio({
               <div>
                 <label className="block text-gray-300 font-semibold mb-1">
                   {isId
-                    ? `Preset Suara Tersedia (${availableNpcPresets.length}/9)`
-                    : `Available Voice Preset (${availableNpcPresets.length}/9)`}
+                    ? `Preset Suara Grok Tersedia (${availableNpcPresets.length}/${VERIFIED_INDONESIAN_VOICE_PRESETS.length})`
+                    : `Available Grok Voice Preset (${availableNpcPresets.length}/${VERIFIED_INDONESIAN_VOICE_PRESETS.length})`}
                 </label>
                 <select
                   value={npcVoiceId}

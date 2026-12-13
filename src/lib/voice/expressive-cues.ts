@@ -503,6 +503,7 @@ export function estimateVoiceBatchWithCapIdr(params: {
     "en-US": { items: 0, billableChars: 0, netIdr: 0 },
   };
   const byModel: Record<KiosApiIdTtsModelId, { items: number; billableChars: number; netIdr: number }> = {
+    "xai/grok-tts": { items: 0, billableChars: 0, netIdr: 0 },
     "minimax/speech-2.8-turbo": { items: 0, billableChars: 0, netIdr: 0 },
     "minimax/speech-2.8-hd": { items: 0, billableChars: 0, netIdr: 0 },
   };

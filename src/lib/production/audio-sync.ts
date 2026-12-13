@@ -200,7 +200,7 @@ export function buildAudioSyncPlan(params: {
   let nativeVoiceConsistencyNote: string | null = null;
   if (params.audioMode === "minimax_h3_native" && params.clips.length > 1) {
     nativeVoiceConsistencyNote =
-      "MiniMax-H3 generates audio independently per clip; subtle vocal timbre drift can occur across clip cuts. For strictly uniform character voices across episodes, switch to approved Voice Identity Bible dubbing (Kiosapi.id MiniMax Speech 2.8) once paid generation is authorized.";
+      "MiniMax-H3 generates audio independently per clip; subtle vocal timbre drift can occur across clip cuts. For strictly uniform character voices across episodes, switch to approved Voice Identity Bible dubbing (Kiosapi.id Grok TTS · xai/grok-tts) once paid generation is authorized.";
     issues.push({
       severity: "info",
       code: "NATIVE_VOICE_CONSISTENCY_NOTICE",

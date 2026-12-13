@@ -400,8 +400,8 @@ export function ProductionVoiceTtsPanel({
             <Mic className="h-4 w-4 text-[#E11D48]" />
             <h3 className="text-base font-bold text-white">
               {isId
-                ? "Production TTS Pipeline — Sintesis Dialog (KiosAPI.id · MiniMax Speech 2.8)"
-                : "Production TTS Pipeline — Dialogue Synthesis (KiosAPI.id · MiniMax Speech 2.8)"}
+                ? "Production TTS Pipeline — Sintesis Dialog (Kiosapi.id · Grok TTS · xai/grok-tts)"
+                : "Production TTS Pipeline — Dialogue Synthesis (Kiosapi.id · Grok TTS · xai/grok-tts)"}
             </h3>
             <span
               className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
@@ -417,8 +417,8 @@ export function ProductionVoiceTtsPanel({
           </div>
           <p className="text-xs text-gray-400">
             {isId
-              ? "Eksklusif KiosAPI.id (minimax/speech-2.8-turbo Rp 2.500/1k · hd Rp 4.000/1k · MP3 · maxAttempts=1). Setiap audio tersimpan ke private bucket audio & public.audio_assets serta otomatis terhubung ke FFmpeg Worker."
-              : "Exclusively KiosAPI.id (minimax/speech-2.8-turbo Rp 2,500/1k · hd Rp 4,000/1k · MP3 · maxAttempts=1). Persisted to private audio bucket & public.audio_assets and auto-loaded by FFmpeg Worker."}
+              ? "Eksklusif Kiosapi.id · Grok TTS (xai/grok-tts · Rp 500/1k karakter · MP3 · maxAttempts=1 · tanpa fallback otomatis ke MiniMax). Setiap audio tersimpan ke private bucket audio & public.audio_assets serta otomatis terhubung ke FFmpeg Worker."
+              : "Exclusively Kiosapi.id · Grok TTS (xai/grok-tts · Rp 500/1k chars · MP3 · maxAttempts=1 · no automatic fallback to MiniMax). Persisted to private audio bucket & public.audio_assets and auto-loaded by FFmpeg Worker."}
           </p>
         </div>
 

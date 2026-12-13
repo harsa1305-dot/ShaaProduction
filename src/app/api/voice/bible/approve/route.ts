@@ -15,7 +15,11 @@ const approveRequestSchema = z
     targetMascot: z.enum(["neoz", "vara", "yuji"]),
     auditionId: z.string().uuid(),
     candidateVoiceId: z.string().trim().min(1),
-    candidateModelId: z.enum(["minimax/speech-2.8-turbo", "minimax/speech-2.8-hd"]),
+    candidateModelId: z.enum([
+      "xai/grok-tts",
+      "minimax/speech-2.8-turbo",
+      "minimax/speech-2.8-hd",
+    ]),
     ownerExplicitlyApproved: z.boolean(),
     approvedSpeed: z.number().min(0.75).max(1.35).optional(),
     projectId: z.string().uuid().nullable().optional(),

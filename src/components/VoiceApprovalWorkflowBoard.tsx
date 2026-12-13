@@ -44,6 +44,7 @@ import {
   getAuditionScriptForCharacter,
   getAvailableNpcVoicePresets,
   MASCOT_AUDITION_SHORTLISTS,
+  VERIFIED_GROK_VOICE_PRESETS,
   VERIFIED_INDONESIAN_VOICE_PRESETS,
 } from "@/lib/voice/presets";
 import type {
@@ -129,13 +130,13 @@ export function VoiceApprovalWorkflowBoard({
     yuji: "",
   });
 
-  // Model chosen per mascot for live Kiosapi.id MP3 audition
+  // Model chosen per mascot for live Kiosapi.id MP3 audition (Active primary: Grok TTS)
   const [modelByMascot, setModelByMascot] = useState<
     Record<MascotSlug, KiosApiIdTtsModelId>
   >({
-    neoz: "minimax/speech-2.8-turbo",
-    vara: "minimax/speech-2.8-turbo",
-    yuji: "minimax/speech-2.8-turbo",
+    neoz: "xai/grok-tts",
+    vara: "xai/grok-tts",
+    yuji: "xai/grok-tts",
   });
 
   const [showAllPresetsByMascot, setShowAllPresetsByMascot] = useState<
@@ -182,7 +183,7 @@ export function VoiceApprovalWorkflowBoard({
     KiosApiIdIndonesianVoiceId | ""
   >("");
   const [npcModelId, setNpcModelId] = useState<KiosApiIdTtsModelId>(
-    "minimax/speech-2.8-turbo"
+    "xai/grok-tts"
   );
   const [npcSelectedCandidate, setNpcSelectedCandidate] =
     useState<SelectedVoiceCandidate | null>(null);
@@ -767,8 +768,8 @@ export function VoiceApprovalWorkflowBoard({
           const shortlist = MASCOT_AUDITION_SHORTLISTS[meta.slug];
           const showAll = showAllPresetsByMascot[meta.slug];
           const presetOptions = showAll
-            ? VERIFIED_INDONESIAN_VOICE_PRESETS
-            : VERIFIED_INDONESIAN_VOICE_PRESETS.filter((p) => shortlist.includes(p.id));
+            ? VERIFIED_GROK_VOICE_PRESETS
+            : VERIFIED_GROK_VOICE_PRESETS.filter((p) => shortlist.includes(p.id));
           const chosenCandidate = auditionCandidateByMascot[meta.slug];
           const chosenModel = modelByMascot[meta.slug];
           const scriptSample = getAuditionScriptForCharacter(meta.slug, "character_script", "id");
@@ -891,7 +892,10 @@ export function VoiceApprovalWorkflowBoard({
                       <div className="flex items-center justify-between gap-2 text-[11px]">
                         <span className="text-gray-400">Provider / Model</span>
                         <span className="font-mono text-gray-200">
-                          Kiosapi.id · {entry.modelId.replace("minimax/", "")}
+                          Kiosapi.id ·{" "}
+                          {entry.modelId === "xai/grok-tts"
+                            ? "Grok TTS (xai/grok-tts)"
+                            : `${entry.modelId} (legacy)`}
                         </span>
                       </div>
                       <div className="flex items-center justify-between gap-2 text-[11px]">
@@ -1005,11 +1009,11 @@ export function VoiceApprovalWorkflowBoard({
                         >
                           {showAll
                             ? isId
-                              ? "Shortlist (3)"
-                              : "Shortlist (3)"
+                              ? `Shortlist (${shortlist.length})`
+                              : `Shortlist (${shortlist.length})`
                             : isId
-                              ? "Semua 9 Preset"
-                              : "All 9 Presets"}
+                              ? `Semua ${VERIFIED_INDONESIAN_VOICE_PRESETS.length} Preset Grok`
+                              : `All ${VERIFIED_INDONESIAN_VOICE_PRESETS.length} Grok Presets`}
                         </button>
                       </div>
 
@@ -1061,8 +1065,7 @@ export function VoiceApprovalWorkflowBoard({
                           }
                           className="rounded-lg bg-[#14161D] border border-white/12 px-2.5 py-2 text-[11px] text-white font-mono"
                         >
-                          <option value="minimax/speech-2.8-turbo">Turbo</option>
-                          <option value="minimax/speech-2.8-hd">HD</option>
+                          <option value="xai/grok-tts">Grok TTS (Rp 500/1k)</option>
                         </select>
 
                         <button
@@ -1135,8 +1138,12 @@ export function VoiceApprovalWorkflowBoard({
                                     {aud.voiceId}
                                   </span>
                                   <span className="font-mono text-[10px] text-gray-400 shrink-0">
-                                    {aud.modelId.includes("hd") ? "HD" : "Turbo"} ·{" "}
-                                    {formatIdr(aud.actualCostIdr)}
+                                    {aud.modelId === "xai/grok-tts"
+                                      ? "Grok TTS"
+                                      : aud.modelId.includes("hd")
+                                        ? "Legacy HD"
+                                        : "Legacy Turbo"}{" "}
+                                    · {formatIdr(aud.actualCostIdr)}
                                   </span>
                                 </div>
 
@@ -1217,7 +1224,7 @@ export function VoiceApprovalWorkflowBoard({
                           <p className="font-mono text-white font-bold">
                             {selectedCandidate.voiceId}{" "}
                             <span className="text-gray-400 font-normal">
-                              ({selectedCandidate.modelId.replace("minimax/", "")})
+                              ({selectedCandidate.modelId})
                             </span>
                           </p>
                         </div>
@@ -1320,8 +1327,7 @@ export function VoiceApprovalWorkflowBoard({
                 onChange={(e) => setNpcModelId(e.target.value as KiosApiIdTtsModelId)}
                 className="rounded-xl bg-[#14161D] border border-white/12 px-3 py-2 text-white font-mono"
               >
-                <option value="minimax/speech-2.8-turbo">Turbo (Rp 2.500/1k)</option>
-                <option value="minimax/speech-2.8-hd">HD (Rp 4.000/1k)</option>
+                <option value="xai/grok-tts">Grok TTS · xai/grok-tts (Rp 500/1k)</option>
               </select>
             </div>
 
@@ -1338,8 +1344,8 @@ export function VoiceApprovalWorkflowBoard({
               >
                 <option value="">
                   {isId
-                    ? `-- Pilih kandidat preset NPC (${availableNpcPresets.length}/9 tersedia) --`
-                    : `-- Select NPC preset candidate (${availableNpcPresets.length}/9 available) --`}
+                    ? `-- Pilih kandidat preset Grok NPC (${availableNpcPresets.length}/${VERIFIED_INDONESIAN_VOICE_PRESETS.length} tersedia) --`
+                    : `-- Select Grok NPC preset candidate (${availableNpcPresets.length}/${VERIFIED_INDONESIAN_VOICE_PRESETS.length} available) --`}
                 </option>
                 {availableNpcPresets.map((p) => (
                   <option key={p.id} value={p.id}>

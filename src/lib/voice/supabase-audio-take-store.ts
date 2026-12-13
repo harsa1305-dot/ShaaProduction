@@ -7,6 +7,8 @@ import {
   type ProductionStoragePort,
 } from "@/lib/production/storage-service";
 import {
+  normalizeKiosApiIdTtsModelId,
+  PRIMARY_TTS_MODEL_ID,
   ProviderError,
   type KiosApiIdIndonesianVoiceId,
   type KiosApiIdTtsModelId,
@@ -35,9 +37,7 @@ function asFiniteNumber(value: unknown, fallback = 0): number {
 }
 
 function asTtsModelId(value: unknown): KiosApiIdTtsModelId {
-  return value === "minimax/speech-2.8-hd"
-    ? "minimax/speech-2.8-hd"
-    : "minimax/speech-2.8-turbo";
+  return normalizeKiosApiIdTtsModelId(value, PRIMARY_TTS_MODEL_ID);
 }
 
 function hydrateAudioTakeRow(row: Record<string, unknown>): AudioTakeRecord | null {

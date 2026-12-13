@@ -35,10 +35,11 @@ import {
 } from "@/lib/voice";
 
 describe("Phase 2 — Verified 9 Indonesian Presets, Shortlists & IDR Cost Estimator", () => {
-  it("contains all 9 verified native Indonesian presets and exact owner shortlists", () => {
-    expect(VERIFIED_INDONESIAN_VOICE_PRESETS).toHaveLength(9);
+  it("contains all 5 active Grok TTS presets, preserves 9 legacy MiniMax presets, and aligns shortlists", () => {
+    expect(VERIFIED_INDONESIAN_VOICE_PRESETS).toHaveLength(5);
 
-    const expectedIds = [
+    const expectedGrokIds = ["leo", "ara", "rex", "eve", "sal"];
+    const expectedLegacyIds = [
       "Indonesian_CalmWoman",
       "Indonesian_ConfidentWoman",
       "Indonesian_SweetGirl",
@@ -49,34 +50,20 @@ describe("Phase 2 — Verified 9 Indonesian Presets, Shortlists & IDR Cost Estim
       "Indonesian_ReservedYoungMan",
       "Indonesian_DeterminedBoy",
     ];
-    for (const id of expectedIds) {
+    for (const id of [...expectedGrokIds, ...expectedLegacyIds]) {
       expect(isVerifiedIndonesianVoiceId(id)).toBe(true);
     }
     expect(isVerifiedIndonesianVoiceId("Indonesian_InventedHero")).toBe(false);
 
-    // Exact owner-approved shortlists aligned 1:1 with character-identity-bible.ts
-    expect(MASCOT_AUDITION_SHORTLISTS.neoz).toEqual([
-      "Indonesian_BossyLeader",
-      "Indonesian_ReservedYoungMan",
-      "Indonesian_CaringMan",
-    ]);
-    expect(MASCOT_AUDITION_SHORTLISTS.vara).toEqual([
-      "Indonesian_CalmWoman",
-      "Indonesian_GentleGirl",
-      "Indonesian_ConfidentWoman",
-    ]);
-    expect(MASCOT_AUDITION_SHORTLISTS.yuji).toEqual([
-      "Indonesian_DeterminedBoy",
-      "Indonesian_CaringMan",
-      "Indonesian_ReservedYoungMan",
-    ]);
+    // Active Grok TTS shortlists per mascot
+    expect(MASCOT_AUDITION_SHORTLISTS.neoz).toEqual(["leo", "rex", "sal"]);
+    expect(MASCOT_AUDITION_SHORTLISTS.vara).toEqual(["ara", "eve"]);
+    expect(MASCOT_AUDITION_SHORTLISTS.yuji).toEqual(["rex", "sal"]);
 
-    // Primary Turbo (Rp 2.500/1k) & HD Comparison (Rp 4.000/1k)
-    expect(VOICE_TTS_MODELS).toHaveLength(2);
-    expect(VOICE_TTS_MODELS[0]?.id).toBe("minimax/speech-2.8-turbo");
-    expect(VOICE_TTS_MODELS[0]?.priceIdrPer1kChars).toBe(2500);
-    expect(VOICE_TTS_MODELS[1]?.id).toBe("minimax/speech-2.8-hd");
-    expect(VOICE_TTS_MODELS[1]?.priceIdrPer1kChars).toBe(4000);
+    // Active primary Grok TTS (Rp 500/1k)
+    expect(VOICE_TTS_MODELS).toHaveLength(1);
+    expect(VOICE_TTS_MODELS[0]?.id).toBe("xai/grok-tts");
+    expect(VOICE_TTS_MODELS[0]?.priceIdrPer1kChars).toBe(500);
   });
 
   it("provides comparable-length scripts and transparent pre-audition IDR cost estimates", () => {
@@ -152,9 +139,9 @@ describe("Phase 2 — Zero-Cost Safety Gate & Mocked Audition Execution", () => 
 
     const caps = getUnifiedVoiceEngineCapabilityStatus(PAID_VOICE_GENERATION_ENABLED);
     expect(caps.primaryVoiceProvider).toBe("kiosapi_id");
-    expect(caps.primaryModel).toBe("minimax/speech-2.8-turbo");
-    expect(caps.hdComparisonModel).toBe("minimax/speech-2.8-hd");
-    expect(caps.verifiedIndonesianPresetCount).toBe(9);
+    expect(caps.primaryModel).toBe("xai/grok-tts");
+    expect(caps.legacyModels).toEqual(["minimax/speech-2.8-turbo", "minimax/speech-2.8-hd"]);
+    expect(caps.verifiedIndonesianPresetCount).toBe(5);
     expect(caps.paidGenerationEnabled).toBe(false);
     expect(caps.mockPreviewReady).toBe(true);
   });
@@ -220,7 +207,7 @@ describe("Phase 2 — Zero-Cost Safety Gate & Mocked Audition Execution", () => 
         executionMode: "mock_preview",
       })
     ).rejects.toMatchObject({
-      code: "VALIDATION_ERROR",
+      code: "INVALID_VOICE_ID",
       provider: "kiosapi_id",
     });
   });
@@ -616,16 +603,12 @@ describe("Phase 2 — 7-Criteria Evaluation & Voice Identity Bible Guards", () =
 
 describe("Phase 2 — NPC Voice Assignment & Cross-Episode Consistency", () => {
   it("prevents NPCs from reusing locked mascot Voice IDs and resolves voices consistently across episodes", () => {
-    const lockedMainVoiceIds = [
-      "Indonesian_ReservedYoungMan",
-      "Indonesian_CalmWoman",
-      "Indonesian_DeterminedBoy",
-    ];
+    const lockedMainVoiceIds = ["leo", "ara", "rex"];
 
     const available = getAvailableNpcVoicePresets(lockedMainVoiceIds);
-    expect(available).toHaveLength(6);
-    expect(available.map((p) => p.id)).not.toContain("Indonesian_ReservedYoungMan");
-    expect(available.map((p) => p.id)).not.toContain("Indonesian_CalmWoman");
+    expect(available).toHaveLength(2);
+    expect(available.map((p) => p.id)).not.toContain("leo");
+    expect(available.map((p) => p.id)).not.toContain("ara");
 
     const availableFemale = getAvailableNpcVoicePresets(lockedMainVoiceIds, "female");
     expect(availableFemale.every((p) => p.gender === "female")).toBe(true);
@@ -635,7 +618,8 @@ describe("Phase 2 — NPC Voice Assignment & Cross-Episode Consistency", () => {
       validateNpcVoiceAssignment(
         {
           npcName: "Penjaga Gerbang",
-          voiceId: "Indonesian_ReservedYoungMan",
+          voiceId: "leo",
+          modelId: "xai/grok-tts",
           firstEpisodeNumber: 1,
         },
         lockedMainVoiceIds
@@ -647,7 +631,8 @@ describe("Phase 2 — NPC Voice Assignment & Cross-Episode Consistency", () => {
       validateNpcVoiceAssignment(
         {
           npcName: "Sensei Kaito",
-          voiceId: "Indonesian_BossyLeader",
+          voiceId: "sal",
+          modelId: "xai/grok-tts",
           firstEpisodeNumber: 5,
           lastEpisodeNumber: 2,
         },

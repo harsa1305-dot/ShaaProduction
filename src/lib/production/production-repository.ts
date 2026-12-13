@@ -20,6 +20,8 @@ import {
 } from "./visual-profiles";
 import {
   normalizeGenerationResolution,
+  normalizeKiosApiIdTtsModelId,
+  PRIMARY_TTS_MODEL_ID,
   type KiosApiIdTtsModelId,
   type VideoGenerationResolution,
 } from "@/lib/providers/cost-calculator";
@@ -2011,10 +2013,10 @@ export async function loadProductionRoomSnapshot(
     if (!lineId || !storagePath) continue;
 
     const takeVersion = Math.max(1, Math.round(toNum(meta.takeVersion, 1)));
-    const modelId: KiosApiIdTtsModelId =
-      meta.modelId === "minimax/speech-2.8-hd"
-        ? "minimax/speech-2.8-hd"
-        : "minimax/speech-2.8-turbo";
+    const modelId: KiosApiIdTtsModelId = normalizeKiosApiIdTtsModelId(
+      meta.modelId,
+      PRIMARY_TTS_MODEL_ID
+    );
     const summary: ProductionAudioAssetTakeSummary = {
       id: String(row.id ?? ""),
       sceneId: typeof row.scene_id === "string" ? row.scene_id : null,
