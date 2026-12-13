@@ -159,9 +159,25 @@ export async function POST(request: NextRequest) {
     }
 
     if (mode === "plan_only") {
+      // Completed runs are immutable: when initiating a new plan without an explicit runKey
+      // and the active run is already completed, automatically allocate a fresh versioned key
+      // so further production work gets a brand-new production run ID.
+      const resolvePlanRunKey = (): string => {
+        if (runKey) return runKey;
+        const prefix = `plan-${projectId.slice(0, 8)}`;
+        const active = snapshot.activeRun;
+        if (!active || active.status !== "completed") {
+          return `${prefix}-v1`;
+        }
+        const match = active.idempotencyKey.match(/-v(\d+)(?:-[a-z0-9]+)?$/i);
+        const nextVersion = match ? Number(match[1]) + 1 : 2;
+        const suffix = Date.now().toString(36).slice(-4);
+        return `${prefix}-v${nextVersion}-${suffix}`;
+      };
+
       const planned = await orchestrator.createPlannedRun(auth.ownerId, {
         projectId,
-        runKey: runKey ?? `plan-${projectId.slice(0, 8)}-v1`,
+        runKey: resolvePlanRunKey(),
         title: snapshot.project.title,
         storySummary: snapshot.project.storySummary,
         targetDurationSeconds: snapshot.project.targetDurationSeconds,

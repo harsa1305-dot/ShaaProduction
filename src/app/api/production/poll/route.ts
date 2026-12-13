@@ -111,6 +111,7 @@ export async function POST(request: NextRequest) {
     if (
       autoEnqueueAssembly &&
       outcome.allClipsCompleted &&
+      outcome.readyForAssembly !== false &&
       typeof orchestrator.prepareSubtitlesAndEnqueueAssembly === "function"
     ) {
       try {

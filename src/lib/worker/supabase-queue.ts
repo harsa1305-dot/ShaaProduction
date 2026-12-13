@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { sanitizeSecrets } from "@/lib/env";
 import { ProviderError } from "@/lib/providers/errors";
+import { recordProviderLog } from "@/lib/providers/provider-logger";
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
 import type { ClaimedAssemblyJob, WorkerQueuePort } from "./types";
 
@@ -295,29 +296,157 @@ export class SupabaseWorkerQueue implements WorkerQueuePort {
     }
 
     if (params.job.productionRunId) {
-      const runPatch: Record<string, unknown> = isTeaser
-        ? { teaser_video_asset_id: videoAssetId }
-        : {
+      const { data: currentRun, error: readRunErr } = await admin
+        .from("production_runs")
+        .select("id, status, completed_at, final_video_asset_id, teaser_video_asset_id")
+        .eq("user_id", params.job.userId)
+        .eq("id", params.job.productionRunId)
+        .maybeSingle();
+
+      if (readRunErr) {
+        throw new ProviderError({
+          provider: "supabase",
+          code: "UNKNOWN_ERROR",
+          retryable: true,
+          message: `Failed to inspect production run '${params.job.productionRunId}': ${sanitizeSecrets(readRunErr.message)}`,
+        });
+      }
+
+      if (!currentRun) {
+        throw new ProviderError({
+          provider: "supabase",
+          code: "UNKNOWN_ERROR",
+          retryable: false,
+          message: `Production run '${params.job.productionRunId}' not found after assembly completion.`,
+        });
+      }
+
+      const existingRun = currentRun as Record<string, unknown>;
+      const existingFinalAssetId =
+        typeof existingRun.final_video_asset_id === "string" &&
+        existingRun.final_video_asset_id.length > 0
+          ? existingRun.final_video_asset_id
+          : null;
+
+      if (isTeaser) {
+        const { data: updatedTeaserRun, error: runErr } = await admin
+          .from("production_runs")
+          .update({ teaser_video_asset_id: videoAssetId })
+          .eq("user_id", params.job.userId)
+          .eq("id", params.job.productionRunId)
+          .select("id")
+          .maybeSingle();
+
+        if (runErr || !updatedTeaserRun?.id) {
+          throw new ProviderError({
+            provider: "supabase",
+            code: "UNKNOWN_ERROR",
+            retryable: true,
+            message: `Failed to attach teaser asset to production run: ${sanitizeSecrets(runErr?.message ?? "Conditional update affected 0 rows")}`,
+          });
+        }
+      } else if (existingRun.status === "completed") {
+        // Idempotent duplicate/delayed completion callback: preserve terminal status, completed_at, and final_video_asset_id.
+        await recordProviderLog({
+          userId: params.job.userId,
+          projectId: params.job.projectId,
+          productionJobId: params.job.id,
+          provider: "ffmpeg",
+          endpoint: "worker.completeAssemblyJob",
+          httpMethod: "PUT",
+          httpStatus: 200,
+          durationMs: 0,
+          success: true,
+          errorMessage: `Skipped conflicting completion update on already-completed run '${params.job.productionRunId}'.`,
+          metadata: {
+            event: "completed_run_duplicate_completion_skipped",
+            productionRunId: params.job.productionRunId,
+            jobId: params.job.id,
+            preservedCompletedAt: existingRun.completed_at ?? null,
+            preservedFinalVideoAssetId: existingFinalAssetId,
+            incomingVideoAssetId: videoAssetId,
+          },
+        });
+        return { videoAssetId: existingFinalAssetId ?? videoAssetId };
+      } else {
+        const { data: updatedRun, error: runErr } = await admin
+          .from("production_runs")
+          .update({
             final_video_asset_id: videoAssetId,
             status: "completed",
             stage: "completed",
             progress: 100,
             completed_at: params.completedAt,
-          };
+          })
+          .eq("user_id", params.job.userId)
+          .eq("id", params.job.productionRunId)
+          .neq("status", "completed")
+          .select("id")
+          .maybeSingle();
 
-      const { error: runErr } = await admin
-        .from("production_runs")
-        .update(runPatch)
-        .eq("user_id", params.job.userId)
-        .eq("id", params.job.productionRunId);
+        if (runErr) {
+          throw new ProviderError({
+            provider: "supabase",
+            code: "UNKNOWN_ERROR",
+            retryable: true,
+            message: `Failed to update production run after assembly completion: ${sanitizeSecrets(runErr.message)}`,
+          });
+        }
 
-      if (runErr) {
-        throw new ProviderError({
-          provider: "supabase",
-          code: "UNKNOWN_ERROR",
-          retryable: true,
-          message: `Failed to update production run after assembly completion: ${sanitizeSecrets(runErr.message)}`,
-        });
+        if (!updatedRun?.id) {
+          const { data: rereadRun, error: rereadErr } = await admin
+            .from("production_runs")
+            .select("id, status, completed_at, final_video_asset_id")
+            .eq("user_id", params.job.userId)
+            .eq("id", params.job.productionRunId)
+            .maybeSingle();
+
+          if (rereadErr) {
+            throw new ProviderError({
+              provider: "supabase",
+              code: "UNKNOWN_ERROR",
+              retryable: true,
+              message: `Failed to re-check production run after 0-row conditional update: ${sanitizeSecrets(rereadErr.message)}`,
+            });
+          }
+
+          if ((rereadRun as Record<string, unknown> | null)?.status === "completed") {
+            const preservedAssetId =
+              typeof (rereadRun as Record<string, unknown>).final_video_asset_id === "string" &&
+              String((rereadRun as Record<string, unknown>).final_video_asset_id).length > 0
+                ? String((rereadRun as Record<string, unknown>).final_video_asset_id)
+                : null;
+            await recordProviderLog({
+              userId: params.job.userId,
+              projectId: params.job.projectId,
+              productionJobId: params.job.id,
+              provider: "ffmpeg",
+              endpoint: "worker.completeAssemblyJob",
+              httpMethod: "PUT",
+              httpStatus: 200,
+              durationMs: 0,
+              success: true,
+              errorMessage: `Concurrent completion detected on run '${params.job.productionRunId}'; preserved completed state.`,
+              metadata: {
+                event: "completed_run_concurrent_completion_skipped",
+                productionRunId: params.job.productionRunId,
+                jobId: params.job.id,
+                preservedCompletedAt:
+                  (rereadRun as Record<string, unknown>).completed_at ?? null,
+                preservedFinalVideoAssetId: preservedAssetId,
+                incomingVideoAssetId: videoAssetId,
+              },
+            });
+            return { videoAssetId: preservedAssetId ?? videoAssetId };
+          }
+
+          throw new ProviderError({
+            provider: "supabase",
+            code: "UNKNOWN_ERROR",
+            retryable: true,
+            message: `Conditional completion update matched 0 rows on production run '${params.job.productionRunId}'.`,
+          });
+        }
       }
     }
 
@@ -356,7 +485,39 @@ export class SupabaseWorkerQueue implements WorkerQueuePort {
       params.nextStatus === "failed" &&
       params.job.jobType !== "teaser_assembly"
     ) {
-      await admin
+      const { data: currentRun } = await admin
+        .from("production_runs")
+        .select("id, status, final_video_asset_id")
+        .eq("user_id", params.job.userId)
+        .eq("id", params.job.productionRunId)
+        .maybeSingle();
+
+      if (
+        (currentRun as Record<string, unknown> | null)?.status === "completed" ||
+        Boolean((currentRun as Record<string, unknown> | null)?.final_video_asset_id)
+      ) {
+        await recordProviderLog({
+          userId: params.job.userId,
+          projectId: params.job.projectId,
+          productionJobId: params.job.id,
+          provider: "ffmpeg",
+          endpoint: "worker.failAssemblyJob",
+          httpMethod: "PUT",
+          httpStatus: 200,
+          durationMs: 0,
+          success: true,
+          errorMessage: `Skipped failure status transition on already-completed run '${params.job.productionRunId}'.`,
+          metadata: {
+            event: "completed_run_late_failure_skipped",
+            productionRunId: params.job.productionRunId,
+            jobId: params.job.id,
+            errorCode: params.errorCode,
+          },
+        });
+        return;
+      }
+
+      const { data: failedRun, error: failRunErr } = await admin
         .from("production_runs")
         .update({
           status: "failed",
@@ -367,7 +528,38 @@ export class SupabaseWorkerQueue implements WorkerQueuePort {
         .eq("user_id", params.job.userId)
         .eq("id", params.job.productionRunId)
         .neq("status", "completed")
-        .is("final_video_asset_id", null);
+        .is("final_video_asset_id", null)
+        .select("id")
+        .maybeSingle();
+
+      if (failRunErr) {
+        throw new ProviderError({
+          provider: "supabase",
+          code: "UNKNOWN_ERROR",
+          retryable: true,
+          message: `Failed to record failure on production run '${params.job.productionRunId}': ${sanitizeSecrets(failRunErr.message)}`,
+        });
+      }
+      if (!failedRun?.id) {
+        await recordProviderLog({
+          userId: params.job.userId,
+          projectId: params.job.projectId,
+          productionJobId: params.job.id,
+          provider: "ffmpeg",
+          endpoint: "worker.failAssemblyJob",
+          httpMethod: "PUT",
+          httpStatus: 200,
+          durationMs: 0,
+          success: true,
+          errorMessage: `Conditional failure update matched 0 rows (run '${params.job.productionRunId}' likely completed concurrently).`,
+          metadata: {
+            event: "completed_run_concurrent_failure_skipped",
+            productionRunId: params.job.productionRunId,
+            jobId: params.job.id,
+            errorCode: params.errorCode,
+          },
+        });
+      }
     }
   }
 }

@@ -1571,6 +1571,37 @@ export async function checkFfmpegBinary(binaryPath) {
   }
 }
 
+async function recordWorkerRunGuardLog(
+  supabaseClient,
+  { userId, projectId, jobId, endpoint, message, metadata }
+) {
+  try {
+    if (
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+        String(userId ?? "")
+      )
+    ) {
+      return;
+    }
+    await supabaseClient.from("provider_logs").insert({
+      user_id: userId,
+      project_id: projectId ?? null,
+      production_job_id: jobId ?? null,
+      provider: "ffmpeg",
+      endpoint,
+      http_method: "PUT",
+      http_status: 200,
+      model_id: null,
+      duration_ms: 0,
+      success: true,
+      error_message: message ? sanitizeSecrets(message) : null,
+      sanitized_metadata: metadata ?? {},
+    });
+  } catch {
+    // Non-throwing operational log helper
+  }
+}
+
 /**
  * Creates the persistent Supabase queue adapter implementing optimistic CAS lease-locking
  * and stale-lease recovery over `public.production_jobs`.
@@ -1809,29 +1840,144 @@ export function createSupabaseQueueAdapter(supabaseClient) {
       }
 
       if (job.productionRunId) {
-        const runPatch = isTeaser
-          ? { teaser_video_asset_id: videoAssetId }
-          : {
+        const { data: currentRun, error: readRunErr } = await supabaseClient
+          .from("production_runs")
+          .select("id, status, completed_at, final_video_asset_id, teaser_video_asset_id")
+          .eq("user_id", job.userId)
+          .eq("id", job.productionRunId)
+          .maybeSingle();
+
+        if (readRunErr) {
+          const err = new Error(
+            `Failed to inspect production_runs before completion: ${sanitizeSecrets(readRunErr.message)}`
+          );
+          err.code = "DB_TRANSIENT_ERROR";
+          err.retryable = true;
+          throw err;
+        }
+
+        if (!currentRun) {
+          const err = new Error(
+            `Production run '${job.productionRunId}' not found after assembly completion.`
+          );
+          err.code = "NOT_FOUND";
+          err.retryable = false;
+          throw err;
+        }
+
+        const existingFinalAssetId =
+          typeof currentRun.final_video_asset_id === "string" &&
+          currentRun.final_video_asset_id.length > 0
+            ? currentRun.final_video_asset_id
+            : null;
+
+        if (isTeaser) {
+          const { data: updatedTeaserRun, error: runErr } = await supabaseClient
+            .from("production_runs")
+            .update({ teaser_video_asset_id: videoAssetId })
+            .eq("user_id", job.userId)
+            .eq("id", job.productionRunId)
+            .select("id")
+            .maybeSingle();
+
+          if (runErr || !updatedTeaserRun?.id) {
+            const err = new Error(
+              `Failed to attach teaser asset on production_runs: ${sanitizeSecrets(runErr?.message ?? "Conditional update matched 0 rows")}`
+            );
+            err.code = "DB_TRANSIENT_ERROR";
+            err.retryable = true;
+            throw err;
+          }
+        } else if (currentRun.status === "completed") {
+          await recordWorkerRunGuardLog(supabaseClient, {
+            userId: job.userId,
+            projectId: job.projectId,
+            jobId: job.id,
+            endpoint: "worker.completeAssemblyJob",
+            message: `Skipped duplicate completion update on already-completed run '${job.productionRunId}'.`,
+            metadata: {
+              event: "completed_run_duplicate_completion_skipped",
+              productionRunId: job.productionRunId,
+              jobId: job.id,
+              preservedCompletedAt: currentRun.completed_at ?? null,
+              preservedFinalVideoAssetId: existingFinalAssetId,
+              incomingVideoAssetId: videoAssetId,
+            },
+          });
+          return { videoAssetId: existingFinalAssetId ?? videoAssetId };
+        } else {
+          const { data: updatedRun, error: runErr } = await supabaseClient
+            .from("production_runs")
+            .update({
               final_video_asset_id: videoAssetId,
               status: "completed",
               stage: "completed",
               progress: 100,
               completed_at: completedAt,
-            };
+            })
+            .eq("user_id", job.userId)
+            .eq("id", job.productionRunId)
+            .neq("status", "completed")
+            .select("id")
+            .maybeSingle();
 
-        const { error: runErr } = await supabaseClient
-          .from("production_runs")
-          .update(runPatch)
-          .eq("user_id", job.userId)
-          .eq("id", job.productionRunId);
+          if (runErr) {
+            const err = new Error(
+              `Failed to update production_runs after completion: ${sanitizeSecrets(runErr.message)}`
+            );
+            err.code = "DB_TRANSIENT_ERROR";
+            err.retryable = true;
+            throw err;
+          }
 
-        if (runErr) {
-          const err = new Error(
-            `Failed to update production_runs after completion: ${sanitizeSecrets(runErr.message)}`
-          );
-          err.code = "DB_TRANSIENT_ERROR";
-          err.retryable = true;
-          throw err;
+          if (!updatedRun?.id) {
+            const { data: rereadRun, error: rereadErr } = await supabaseClient
+              .from("production_runs")
+              .select("id, status, completed_at, final_video_asset_id")
+              .eq("user_id", job.userId)
+              .eq("id", job.productionRunId)
+              .maybeSingle();
+
+            if (rereadErr) {
+              const err = new Error(
+                `Failed to re-check production_runs after 0-row conditional update: ${sanitizeSecrets(rereadErr.message)}`
+              );
+              err.code = "DB_TRANSIENT_ERROR";
+              err.retryable = true;
+              throw err;
+            }
+
+            if (rereadRun?.status === "completed") {
+              const preservedAssetId =
+                typeof rereadRun.final_video_asset_id === "string" &&
+                rereadRun.final_video_asset_id.length > 0
+                  ? rereadRun.final_video_asset_id
+                  : null;
+              await recordWorkerRunGuardLog(supabaseClient, {
+                userId: job.userId,
+                projectId: job.projectId,
+                jobId: job.id,
+                endpoint: "worker.completeAssemblyJob",
+                message: `Concurrent completion preserved on run '${job.productionRunId}'.`,
+                metadata: {
+                  event: "completed_run_concurrent_completion_skipped",
+                  productionRunId: job.productionRunId,
+                  jobId: job.id,
+                  preservedCompletedAt: rereadRun.completed_at ?? null,
+                  preservedFinalVideoAssetId: preservedAssetId,
+                  incomingVideoAssetId: videoAssetId,
+                },
+              });
+              return { videoAssetId: preservedAssetId ?? videoAssetId };
+            }
+
+            const err = new Error(
+              `Conditional completion update on production_runs matched 0 rows for '${job.productionRunId}'.`
+            );
+            err.code = "DB_TRANSIENT_ERROR";
+            err.retryable = true;
+            throw err;
+          }
         }
       }
 
@@ -1863,7 +2009,34 @@ export function createSupabaseQueueAdapter(supabaseClient) {
         nextStatus === "failed" &&
         job.jobType !== "teaser_assembly"
       ) {
-        await supabaseClient
+        const { data: currentRun } = await supabaseClient
+          .from("production_runs")
+          .select("id, status, final_video_asset_id")
+          .eq("user_id", job.userId)
+          .eq("id", job.productionRunId)
+          .maybeSingle();
+
+        if (
+          currentRun?.status === "completed" ||
+          Boolean(currentRun?.final_video_asset_id)
+        ) {
+          await recordWorkerRunGuardLog(supabaseClient, {
+            userId: job.userId,
+            projectId: job.projectId,
+            jobId: job.id,
+            endpoint: "worker.failAssemblyJob",
+            message: `Skipped failure transition on already-completed run '${job.productionRunId}'.`,
+            metadata: {
+              event: "completed_run_late_failure_skipped",
+              productionRunId: job.productionRunId,
+              jobId: job.id,
+              errorCode,
+            },
+          });
+          return;
+        }
+
+        const { data: failedRun, error: failRunErr } = await supabaseClient
           .from("production_runs")
           .update({
             status: "failed",
@@ -1874,7 +2047,33 @@ export function createSupabaseQueueAdapter(supabaseClient) {
           .eq("user_id", job.userId)
           .eq("id", job.productionRunId)
           .neq("status", "completed")
-          .is("final_video_asset_id", null);
+          .is("final_video_asset_id", null)
+          .select("id")
+          .maybeSingle();
+
+        if (failRunErr) {
+          const err = new Error(
+            `Failed to record failure on production_runs '${job.productionRunId}': ${sanitizeSecrets(failRunErr.message)}`
+          );
+          err.code = "DB_TRANSIENT_ERROR";
+          err.retryable = true;
+          throw err;
+        }
+        if (!failedRun?.id) {
+          await recordWorkerRunGuardLog(supabaseClient, {
+            userId: job.userId,
+            projectId: job.projectId,
+            jobId: job.id,
+            endpoint: "worker.failAssemblyJob",
+            message: `Conditional failure update matched 0 rows (run '${job.productionRunId}' likely completed concurrently).`,
+            metadata: {
+              event: "completed_run_concurrent_failure_skipped",
+              productionRunId: job.productionRunId,
+              jobId: job.id,
+              errorCode,
+            },
+          });
+        }
       }
     },
   };

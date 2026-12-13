@@ -247,6 +247,20 @@ export interface ProductionStore {
     ownerId: string,
     pkg: PublishingPackageRecord
   ): Promise<PublishingPackageRecord>;
+  getJobByIdempotencyKey?(
+    ownerId: string,
+    idempotencyKey: string
+  ): Promise<PersistedProductionJobRecord | null>;
+  recordOperationalLog?(entry: {
+    ownerId: string;
+    projectId?: string | null;
+    productionJobId?: string | null;
+    endpoint: string;
+    message?: string | null;
+    metadata?: Record<string, unknown>;
+    success?: boolean;
+    provider?: "supabase" | "ffmpeg";
+  }): Promise<void>;
 }
 
 export interface CreatePlannedRunInput {
@@ -411,6 +425,34 @@ export class ProductionOrchestrator {
     this.now = options.now ?? (() => new Date());
   }
 
+  private async logCompletedRunGuard(
+    ownerId: string,
+    run: ProductionRunRecord,
+    event: string,
+    details: Record<string, unknown> = {}
+  ): Promise<void> {
+    if (!this.store.recordOperationalLog) return;
+    try {
+      await this.store.recordOperationalLog({
+        ownerId,
+        projectId: run.projectId,
+        productionJobId: run.parentJobId,
+        endpoint: `orchestrator.${event}`,
+        message: `Completed Run Protection skipped '${event}' on completed run '${run.id}'.`,
+        metadata: {
+          event,
+          productionRunId: run.id,
+          status: run.status,
+          completedAt: run.completedAt,
+          finalVideoAssetId: run.finalVideoAssetId,
+          ...details,
+        },
+      });
+    } catch {
+      // Operational diagnostics must never mask primary guard behavior.
+    }
+  }
+
   /**
    * Persists verified owner's Stage 5 Production Approval Gate (5 checkpoints required).
    * Strictly NEVER turns on paid generation flags!
@@ -436,10 +478,19 @@ export class ProductionOrchestrator {
     if (input.productionRunId) {
       const existingRun = await this.store.getRunById(ownerId, input.productionRunId);
       if (existingRun) {
-        await this.store.updateRun(ownerId, existingRun.id, {
-          approvalId: record.id,
-          stage: existingRun.stage === "planning" ? "approved" : existingRun.stage,
-        });
+        if (existingRun.status === "completed") {
+          await this.logCompletedRunGuard(
+            ownerId,
+            existingRun,
+            "completed_run_approval_attach_skipped",
+            { approvalId: record.id }
+          );
+        } else {
+          await this.store.updateRun(ownerId, existingRun.id, {
+            approvalId: record.id,
+            stage: existingRun.stage === "planning" ? "approved" : existingRun.stage,
+          });
+        }
       }
     }
 
@@ -541,9 +592,9 @@ export class ProductionOrchestrator {
       plan.clips
     );
 
-    // Ensure parent job record exists for queue traceability
+    // Ensure parent job record exists for queue traceability (never mutate an already-completed run)
     let finalRun = run;
-    if (!run.parentJobId) {
+    if (!run.parentJobId && run.status !== "completed") {
       const parent = await this.store.enqueueJob({
         userId: ownerId,
         projectId: run.projectId,
@@ -632,6 +683,19 @@ export class ProductionOrchestrator {
         code: "VALIDATION_ERROR",
         retryable: false,
         message: `Production run '${runId}' not found.`,
+      });
+    }
+
+    // Completed runs are immutable terminal states: never reopen, retry, or revert status.
+    if (run.status === "completed") {
+      await this.logCompletedRunGuard(ownerId, run, "completed_run_dispatch_blocked", {
+        onlyFailed: Boolean(options.onlyFailed),
+      });
+      throw new ProviderError({
+        provider: "supabase",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: `Production run '${run.id}' is already completed and immutable (${run.completedAt ?? "terminal"}). Create a new production run with a new ID instead of dispatching or retrying a completed run.`,
       });
     }
 
@@ -991,6 +1055,16 @@ export class ProductionOrchestrator {
       }
     }
 
+    const latestRun = await this.store.getRunById(ownerId, run.id);
+    if (latestRun?.status === "completed") {
+      await this.logCompletedRunGuard(
+        ownerId,
+        latestRun,
+        "completed_run_post_dispatch_rollup_skipped"
+      );
+      return { run: latestRun, outcomes };
+    }
+
     const refreshedClips = await this.store.listClipsForRun(ownerId, run.id);
     const rollup = computeRunProgressRollup(refreshedClips);
     const updatedRun = await this.store.updateRun(ownerId, run.id, {
@@ -1052,6 +1126,23 @@ export class ProductionOrchestrator {
         retryable: false,
         message: `Clip '${clipId}' not found on run '${runId}'.`,
       });
+    }
+
+    // Stale poll on an already-completed run is harmless and never reverts terminal run status.
+    if (run.status === "completed") {
+      await this.logCompletedRunGuard(ownerId, run, "completed_run_late_clip_poll_ignored", {
+        clipId: clip.id,
+        clipOrder: clip.clipOrder,
+      });
+      const existingAsset = clip.videoAssetId
+        ? await this.store.getVideoAssetById(ownerId, clip.videoAssetId)
+        : null;
+      return {
+        clip,
+        run,
+        archivedAsset: existingAsset,
+        providerUsed: clip.boundProvider,
+      };
     }
 
     // Completed & archived clip: idempotent return with ZERO upstream calls
@@ -1179,6 +1270,22 @@ export class ProductionOrchestrator {
       }
     }
 
+    const latestRun = await this.store.getRunById(ownerId, run.id);
+    if (latestRun?.status === "completed") {
+      await this.logCompletedRunGuard(
+        ownerId,
+        latestRun,
+        "completed_run_late_poll_rollup_skipped",
+        { clipId: clip.id }
+      );
+      return {
+        clip: updatedClip,
+        run: latestRun,
+        archivedAsset,
+        providerUsed: poll.providerUsed,
+      };
+    }
+
     const refreshed = await this.store.listClipsForRun(ownerId, run.id);
     const rollup = computeRunProgressRollup(refreshed);
     const updatedRun = await this.store.updateRun(ownerId, run.id, {
@@ -1238,6 +1345,42 @@ export class ProductionOrchestrator {
         retryable: false,
         message: `Production run '${runId}' not found.`,
       });
+    }
+
+    if (run.status === "completed") {
+      const existingClips = [...(await this.store.listClipsForRun(ownerId, run.id))].sort(
+        (a, b) => a.clipOrder - b.clipOrder
+      );
+      const staleInFlightCount = existingClips.filter(
+        (c) => c.status === "processing" || c.status === "retrying"
+      ).length;
+      if (staleInFlightCount > 0) {
+        await this.logCompletedRunGuard(ownerId, run, "completed_run_stale_batch_poll_ignored", {
+          staleInFlightCount,
+        });
+      }
+      const completedList = existingClips.filter(
+        (c) => c.status === "completed" && Boolean(c.storagePath)
+      );
+      const failedList = existingClips.filter((c) => c.status === "failed");
+      return {
+        runId: run.id,
+        polled: 0,
+        completed: completedList.length,
+        stillRunning: 0,
+        failed: failedList.length,
+        allClipsCompleted:
+          existingClips.length > 0 && completedList.length === existingClips.length,
+        readyForAssembly: false,
+        clips: existingClips.map((c) => ({
+          clipId: c.id,
+          clipOrder: c.clipOrder,
+          status: c.status,
+          archived: c.status === "completed" && Boolean(c.storagePath),
+          errorCode: c.errorCode ?? null,
+          pollError: null,
+        })),
+      };
     }
 
     const maxClips = Math.max(1, Math.min(options?.maxClips ?? 12, 24));
@@ -1322,6 +1465,32 @@ export class ProductionOrchestrator {
         code: "VALIDATION_ERROR",
         retryable: false,
         message: `Production run '${runId}' not found.`,
+      });
+    }
+
+    if (run.status === "completed") {
+      const existingAssemblyJob = this.store.getJobByIdempotencyKey
+        ? await this.store.getJobByIdempotencyKey(ownerId, `assembly:${run.id}:v1`)
+        : null;
+      if (existingAssemblyJob) {
+        await this.logCompletedRunGuard(ownerId, run, "completed_run_late_assemble_ignored", {
+          assemblyJobId: existingAssemblyJob.id,
+          assemblyJobStatus: existingAssemblyJob.status,
+        });
+        return {
+          run,
+          subtitleStoragePath: `${ownerId}/runs/${run.id}/subtitles-${run.dialogueLanguage}.ass`,
+          subtitleCueCount: 0,
+          assemblyJob: existingAssemblyJob,
+          created: false,
+        };
+      }
+      await this.logCompletedRunGuard(ownerId, run, "completed_run_late_assemble_blocked");
+      throw new ProviderError({
+        provider: "ffmpeg",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: `Production run '${run.id}' is already completed and immutable. Create a new production run with a new ID for further production work.`,
       });
     }
 
@@ -1454,13 +1623,23 @@ export class ProductionOrchestrator {
       },
     });
 
-    // Never downgrade an already-completed episode run or overwrite its completed final_video_asset_id
+    // Re-read latest DB state so an async completion during subtitle/job enqueue NEVER reverts `completed`!
+    const latestRun = (await this.store.getRunById(ownerId, run.id)) ?? run;
     const alreadyCompleted =
-      (run.status === "completed" && Boolean(run.finalVideoAssetId)) ||
+      latestRun.status === "completed" ||
       (!assemblyJobRes.created && assemblyJobRes.job.status === "completed");
 
+    if (latestRun.status === "completed") {
+      await this.logCompletedRunGuard(
+        ownerId,
+        latestRun,
+        "completed_run_concurrent_assemble_skipped",
+        { assemblyJobId: assemblyJobRes.job.id }
+      );
+    }
+
     const updatedRun = alreadyCompleted
-      ? run
+      ? latestRun
       : await this.store.updateRun(ownerId, run.id, {
           subtitleId: subRow.id,
           stage: "assembling",

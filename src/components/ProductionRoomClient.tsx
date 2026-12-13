@@ -286,7 +286,7 @@ export function ProductionRoomClient({
     const pollInFlightVideoClips = async () => {
       const current = latestSnapshotRef.current;
       const runId = current.activeRun?.id;
-      if (!runId || clipPollBusy) return;
+      if (!runId || current.activeRun?.status === "completed" || clipPollBusy) return;
       const hasInFlight = current.clips.some(
         (c) =>
           (c.status === "processing" || c.status === "retrying") &&
@@ -777,8 +777,11 @@ export function ProductionRoomClient({
         }
       }
 
-      // 2) Ensure persistent run & 4–12s clip plan exist
-      let targetRunId = snapshot.activeRun?.id ?? null;
+      // 2) Ensure persistent run & 4–12s clip plan exist (completed runs are immutable, so allocate a new run!)
+      let targetRunId =
+        snapshot.activeRun && snapshot.activeRun.status !== "completed"
+          ? snapshot.activeRun.id
+          : null;
       if (!targetRunId) {
         const planRes = await fetch("/api/production/start", {
           method: "POST",
@@ -2004,65 +2007,99 @@ export function ProductionRoomClient({
 
                 {/* Stage 6 Server-Gated Dispatch Controls (honestly reflects server paid video gate) */}
                 <div className="pt-3 border-t border-white/8 flex flex-wrap items-center gap-2.5 text-xs">
-                  <button
-                    type="button"
-                    disabled={dispatchingMode !== null}
-                    onClick={() => void handleDispatchLiveAttempt("dispatch_live")}
-                    className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-bold cursor-pointer ${
-                      snapshot.paidVideoGenerationEnabled
-                        ? "bg-emerald-600/20 hover:bg-emerald-600/30 border-emerald-500/50 text-emerald-200"
-                        : "bg-white/[0.06] hover:bg-white/[0.12] border-[#F59E0B]/40 text-[#FBBF24]"
-                    }`}
-                  >
-                    {snapshot.paidVideoGenerationEnabled ? (
-                      <Play className="h-3.5 w-3.5" />
-                    ) : (
-                      <Lock className="h-3.5 w-3.5" />
-                    )}
-                    <span>
-                      {dispatchingMode === "dispatch_live"
-                        ? isId
-                          ? "Mengirim Klip MiniMax H3..."
-                          : "Dispatching MiniMax H3 Clips..."
-                        : snapshot.paidVideoGenerationEnabled
+                  {snapshot.activeRun.status === "completed" ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={
+                          !snapshot.project ||
+                          !snapshot.phase4TablesReady ||
+                          snapshot.scenes.length === 0 ||
+                          creatingPlan
+                        }
+                        onClick={handleCreatePersistentPlan}
+                        className="inline-flex items-center gap-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/50 disabled:opacity-40 disabled:cursor-not-allowed px-3.5 py-2 text-xs font-bold text-emerald-200 cursor-pointer"
+                      >
+                        <Cpu className="h-3.5 w-3.5" />
+                        <span>
+                          {creatingPlan
+                            ? isId
+                              ? "Membuat Run Baru..."
+                              : "Creating New Run..."
+                            : isId
+                              ? "Buat Production Run Baru ($0.00 Plan)"
+                              : "Create New Production Run ($0.00 Plan)"}
+                        </span>
+                      </button>
+                      <span className="text-[11px] text-emerald-300/90">
+                        {isId
+                          ? "Run ini sudah selesai (status terminal permanen) dan aset ekspornya terkunci aman. Buat run baru di atas jika perlu memproduksi versi baru."
+                          : "This run is completed (immutable terminal state) and its exported assets are locked safely. Create a new run above to produce a new version."}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        disabled={dispatchingMode !== null}
+                        onClick={() => void handleDispatchLiveAttempt("dispatch_live")}
+                        className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-bold cursor-pointer ${
+                          snapshot.paidVideoGenerationEnabled
+                            ? "bg-emerald-600/20 hover:bg-emerald-600/30 border-emerald-500/50 text-emerald-200"
+                            : "bg-white/[0.06] hover:bg-white/[0.12] border-[#F59E0B]/40 text-[#FBBF24]"
+                        }`}
+                      >
+                        {snapshot.paidVideoGenerationEnabled ? (
+                          <Play className="h-3.5 w-3.5" />
+                        ) : (
+                          <Lock className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {dispatchingMode === "dispatch_live"
+                            ? isId
+                              ? "Mengirim Klip MiniMax H3..."
+                              : "Dispatching MiniMax H3 Clips..."
+                            : snapshot.paidVideoGenerationEnabled
+                              ? isId
+                                ? "Dispatch Live Clips (MiniMax H3)"
+                                : "Dispatch Live Clips (MiniMax H3)"
+                              : isId
+                                ? "Dispatch Live Clips (Locked OFF)"
+                                : "Dispatch Live Clips (Locked OFF)"}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={dispatchingMode !== null}
+                        onClick={() => void handleDispatchLiveAttempt("retry_failed")}
+                        className="inline-flex items-center gap-2 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/12 px-3.5 py-2 text-xs font-semibold text-gray-200 cursor-pointer"
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${
+                            dispatchingMode === "retry_failed" ? "animate-spin" : ""
+                          }`}
+                        />
+                        <span>
+                          {snapshot.paidVideoGenerationEnabled
+                            ? isId
+                              ? "Retry Klip Gagal Saja (Aman)"
+                              : "Retry Failed Clips Only (Safe)"
+                            : isId
+                              ? "Retry Failed Clips Only (Locked OFF)"
+                              : "Retry Failed Clips Only (Locked OFF)"}
+                        </span>
+                      </button>
+                      <span className="text-[11px] text-gray-500">
+                        {snapshot.paidVideoGenerationEnabled
                           ? isId
-                            ? "Dispatch Live Clips (MiniMax H3)"
-                            : "Dispatch Live Clips (MiniMax H3)"
+                            ? "Gate server aktif: terhubung ke POST /api/production/start (wajib Stage 5 approval, belanja owner tanpa cap, cost tracking & idempotency aktif) lalu auto-poll & auto-assembly FFmpeg."
+                            : "Server gate active: wired to POST /api/production/start (requires Stage 5 approval, uncapped owner spending, cost tracking & idempotency active) followed by auto-poll & FFmpeg auto-assembly."
                           : isId
-                            ? "Dispatch Live Clips (Locked OFF)"
-                            : "Dispatch Live Clips (Locked OFF)"}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={dispatchingMode !== null}
-                    onClick={() => void handleDispatchLiveAttempt("retry_failed")}
-                    className="inline-flex items-center gap-2 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/12 px-3.5 py-2 text-xs font-semibold text-gray-200 cursor-pointer"
-                  >
-                    <RefreshCw
-                      className={`h-3.5 w-3.5 ${
-                        dispatchingMode === "retry_failed" ? "animate-spin" : ""
-                      }`}
-                    />
-                    <span>
-                      {snapshot.paidVideoGenerationEnabled
-                        ? isId
-                          ? "Retry Klip Gagal Saja (Aman)"
-                          : "Retry Failed Clips Only (Safe)"
-                        : isId
-                          ? "Retry Failed Clips Only (Locked OFF)"
-                          : "Retry Failed Clips Only (Locked OFF)"}
-                    </span>
-                  </button>
-                  <span className="text-[11px] text-gray-500">
-                    {snapshot.paidVideoGenerationEnabled
-                      ? isId
-                        ? "Gate server aktif: terhubung ke POST /api/production/start (wajib Stage 5 approval, belanja owner tanpa cap, cost tracking & idempotency aktif) lalu auto-poll & auto-assembly FFmpeg."
-                        : "Server gate active: wired to POST /api/production/start (requires Stage 5 approval, uncapped owner spending, cost tracking & idempotency active) followed by auto-poll & FFmpeg auto-assembly."
-                      : isId
-                        ? "Tombol terhubung langsung ke POST /api/production/start; server menolak dengan HTTP 409 saat PAID_VIDEO_GENERATION_ENABLED=false."
-                        : "Wired directly to POST /api/production/start; server enforces HTTP 409 while PAID_VIDEO_GENERATION_ENABLED=false."}
-                  </span>
+                            ? "Tombol terhubung langsung ke POST /api/production/start; server menolak dengan HTTP 409 saat PAID_VIDEO_GENERATION_ENABLED=false."
+                            : "Wired directly to POST /api/production/start; server enforces HTTP 409 while PAID_VIDEO_GENERATION_ENABLED=false."}
+                      </span>
+                    </>
+                  )}
                 </div>
               </>
             )}

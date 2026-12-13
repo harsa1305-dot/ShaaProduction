@@ -24,6 +24,11 @@ import {
   type VideoGenerationResolution,
 } from "@/lib/providers/cost-calculator";
 import { ProviderError } from "@/lib/providers/errors";
+import { recordProviderLog } from "@/lib/providers/provider-logger";
+import {
+  buildProductionRunUpdatePayload,
+  partitionCompletedRunPatch,
+} from "./completed-run-guard";
 import {
   createSupabaseAdminClient,
   createSupabaseServerClient,
@@ -667,55 +672,207 @@ export class SupabaseProductionStore implements ProductionStore {
     return { run: mappedRun, clips: insertedClips, created: true };
   }
 
+  async recordOperationalLog(entry: {
+    ownerId: string;
+    projectId?: string | null;
+    productionJobId?: string | null;
+    endpoint: string;
+    message?: string | null;
+    metadata?: Record<string, unknown>;
+    success?: boolean;
+    provider?: "supabase" | "ffmpeg";
+  }): Promise<void> {
+    await recordProviderLog({
+      userId: entry.ownerId,
+      projectId: entry.projectId ?? null,
+      productionJobId: entry.productionJobId ?? null,
+      provider: entry.provider ?? "supabase",
+      endpoint: entry.endpoint,
+      httpMethod: "PUT",
+      httpStatus: 200,
+      durationMs: 0,
+      success: entry.success ?? true,
+      errorMessage: entry.message ?? null,
+      metadata: entry.metadata,
+    });
+  }
+
+  async getJobByIdempotencyKey(
+    ownerId: string,
+    idempotencyKey: string
+  ): Promise<PersistedProductionJobRecord | null> {
+    const admin = this.requireAdmin();
+    const { data, error } = await admin
+      .from("production_jobs")
+      .select("*")
+      .eq("user_id", ownerId)
+      .eq("idempotency_key", idempotencyKey)
+      .maybeSingle();
+
+    if (error) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to read production job by idempotency key: ${sanitizeSecrets(error.message)}`,
+      });
+    }
+    return data ? mapJobRow(data as Record<string, unknown>) : null;
+  }
+
   async updateRun(
     ownerId: string,
     runId: string,
     patch: ProductionRunPatch
   ): Promise<ProductionRunRecord> {
     const admin = this.requireAdmin();
-    const payload: Record<string, unknown> = {};
-    if (patch.approvalId !== undefined) payload.approval_id = patch.approvalId;
-    if (patch.parentJobId !== undefined) payload.parent_job_id = patch.parentJobId;
-    if (patch.status !== undefined) payload.status = patch.status;
-    if (patch.stage !== undefined) payload.stage = patch.stage;
-    if (patch.actualCostUsd !== undefined) payload.actual_cost_usd = patch.actualCostUsd;
-    if (patch.actualCostIdr !== undefined) payload.actual_cost_idr = patch.actualCostIdr;
-    if (patch.completedClips !== undefined) payload.completed_clips = patch.completedClips;
-    if (patch.failedClips !== undefined) payload.failed_clips = patch.failedClips;
-    if (patch.reconcilingClips !== undefined)
-      payload.reconciling_clips = patch.reconcilingClips;
-    if (patch.progress !== undefined) payload.progress = patch.progress;
-    if (patch.finalVideoAssetId !== undefined)
-      payload.final_video_asset_id = patch.finalVideoAssetId;
-    if (patch.teaserVideoAssetId !== undefined)
-      payload.teaser_video_asset_id = patch.teaserVideoAssetId;
-    if (patch.subtitleId !== undefined) payload.subtitle_id = patch.subtitleId;
-    if (patch.diagnostics !== undefined) payload.diagnostics = patch.diagnostics;
-    if (patch.errorCode !== undefined) payload.error_code = patch.errorCode;
-    if (patch.errorMessage !== undefined) {
-      payload.error_message = patch.errorMessage
-        ? sanitizeSecrets(patch.errorMessage)
-        : null;
+    const current = await this.getRunById(ownerId, runId);
+    if (!current) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to update production run '${runId}': Not found`,
+      });
     }
-    if (patch.startedAt !== undefined) payload.started_at = patch.startedAt;
-    if (patch.completedAt !== undefined) payload.completed_at = patch.completedAt;
 
+    if (current.status === "completed") {
+      const { safePatch, skippedFields, attemptedConflictingMutation } =
+        partitionCompletedRunPatch(current, patch);
+
+      if (attemptedConflictingMutation) {
+        await this.recordOperationalLog({
+          ownerId,
+          projectId: current.projectId,
+          productionJobId: current.parentJobId,
+          endpoint: "production_runs.updateRun",
+          message: `Skipped conflicting update on completed run '${runId}': ${skippedFields.join(", ")}`,
+          metadata: {
+            event: "completed_run_late_update_skipped",
+            productionRunId: runId,
+            currentStatus: current.status,
+            currentCompletedAt: current.completedAt,
+            currentFinalVideoAssetId: current.finalVideoAssetId,
+            skippedFields,
+            attemptedStatus: patch.status ?? null,
+            attemptedStage: patch.stage ?? null,
+          },
+        });
+      }
+
+      const safePayload = buildProductionRunUpdatePayload(safePatch, sanitizeSecrets);
+      if (Object.keys(safePayload).length === 0) {
+        return current;
+      }
+
+      const { data: safeUpdated, error: safeErr } = await admin
+        .from("production_runs")
+        .update(safePayload)
+        .eq("user_id", ownerId)
+        .eq("id", runId)
+        .eq("status", "completed")
+        .select("*")
+        .maybeSingle();
+
+      if (safeErr || !safeUpdated) {
+        throw new ProviderError({
+          provider: "supabase",
+          code: "UNKNOWN_ERROR",
+          retryable: false,
+          message: `Failed to apply non-conflicting post-completion update to run '${runId}': ${sanitizeSecrets(safeErr?.message ?? "Conditional update affected 0 rows")}`,
+        });
+      }
+      return mapRunRow(safeUpdated as Record<string, unknown>);
+    }
+
+    const payload = buildProductionRunUpdatePayload(patch, sanitizeSecrets);
+    if (Object.keys(payload).length === 0) {
+      return current;
+    }
+
+    // Conditional update prevents racing an async completion callback back into `processing`/`failed`.
     const { data, error } = await admin
       .from("production_runs")
       .update(payload)
       .eq("user_id", ownerId)
       .eq("id", runId)
+      .neq("status", "completed")
       .select("*")
-      .single();
+      .maybeSingle();
 
-    if (error || !data) {
+    if (error) {
       throw new ProviderError({
         provider: "supabase",
         code: "UNKNOWN_ERROR",
         retryable: false,
-        message: `Failed to update production run '${runId}': ${sanitizeSecrets(error?.message ?? "Not found")}`,
+        message: `Failed to update production run '${runId}': ${sanitizeSecrets(error.message)}`,
       });
     }
+
+    if (!data) {
+      const latest = await this.getRunById(ownerId, runId);
+      if (!latest) {
+        throw new ProviderError({
+          provider: "supabase",
+          code: "UNKNOWN_ERROR",
+          retryable: false,
+          message: `Failed to update production run '${runId}': Not found`,
+        });
+      }
+
+      if (latest.status === "completed") {
+        const { safePatch, skippedFields } = partitionCompletedRunPatch(latest, patch);
+        await this.recordOperationalLog({
+          ownerId,
+          projectId: latest.projectId,
+          productionJobId: latest.parentJobId,
+          endpoint: "production_runs.updateRun",
+          message: `Skipped concurrent update on newly completed run '${runId}': ${skippedFields.join(", ") || "no-op"}`,
+          metadata: {
+            event: "completed_run_concurrent_update_skipped",
+            productionRunId: runId,
+            currentStatus: latest.status,
+            currentCompletedAt: latest.completedAt,
+            currentFinalVideoAssetId: latest.finalVideoAssetId,
+            skippedFields,
+            attemptedStatus: patch.status ?? null,
+            attemptedStage: patch.stage ?? null,
+          },
+        });
+
+        const safePayload = buildProductionRunUpdatePayload(safePatch, sanitizeSecrets);
+        if (Object.keys(safePayload).length > 0) {
+          const { data: safeUpdated, error: safeErr } = await admin
+            .from("production_runs")
+            .update(safePayload)
+            .eq("user_id", ownerId)
+            .eq("id", runId)
+            .eq("status", "completed")
+            .select("*")
+            .maybeSingle();
+
+          if (safeErr || !safeUpdated) {
+            throw new ProviderError({
+              provider: "supabase",
+              code: "UNKNOWN_ERROR",
+              retryable: false,
+              message: `Failed to apply non-conflicting post-completion update to run '${runId}': ${sanitizeSecrets(safeErr?.message ?? "Conditional update affected 0 rows")}`,
+            });
+          }
+          return mapRunRow(safeUpdated as Record<string, unknown>);
+        }
+
+        return latest;
+      }
+
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to update production run '${runId}': Conditional update matched 0 rows (current status: '${latest.status}')`,
+      });
+    }
+
     return mapRunRow(data as Record<string, unknown>);
   }
 
