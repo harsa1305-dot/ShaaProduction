@@ -606,9 +606,13 @@ export function ProductionRoomClient({
         setSnapshot((prev) => ({ ...prev, approval: data.approval! }));
         setActionBanner({
           tone: "ok",
-          text: isId
-            ? "Stage 5 Production Approval berhasil disimpan persisten di Supabase. Paid generation tetap terkunci OFF ($0.00 / Rp 0)."
-            : "Stage 5 Production Approval saved persistently to Supabase. Paid generation remains locked OFF ($0.00 / Rp 0).",
+          text: snapshot.paidVideoGenerationEnabled
+            ? isId
+              ? "Stage 5 Production Approval berhasil disimpan persisten di Supabase ($0.00 / Rp 0). Paid Video Gen: ON — generasi baru berjalan setelah Anda menekan tombol Generate/Dispatch."
+              : "Stage 5 Production Approval saved persistently to Supabase ($0.00 / Rp 0). Paid Video Gen: ON — generation only starts after you click Generate/Dispatch."
+            : isId
+              ? "Stage 5 Production Approval berhasil disimpan persisten di Supabase. Paid generation tetap terkunci OFF ($0.00 / Rp 0)."
+              : "Stage 5 Production Approval saved persistently to Supabase. Paid generation remains locked OFF ($0.00 / Rp 0).",
         });
       } else {
         setActionBanner({
@@ -1082,13 +1086,41 @@ export function ProductionRoomClient({
 
       {/* Global Safety & Pipeline Status Strip */}
       <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
-        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/[0.04] border border-white/10 text-gray-200">
-          <ShieldCheck className="h-3.5 w-3.5 text-[#F59E0B]" />
-          Paid Video Gen: OFF
+        <span
+          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border ${
+            snapshot.paidVideoGenerationEnabled
+              ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+              : "bg-white/[0.04] border-white/10 text-gray-200"
+          }`}
+        >
+          <ShieldCheck
+            className={`h-3.5 w-3.5 ${
+              snapshot.paidVideoGenerationEnabled
+                ? "text-emerald-300"
+                : "text-[#F59E0B]"
+            }`}
+          />
+          {snapshot.paidVideoGenerationEnabled
+            ? "Paid Video Gen: ON"
+            : "Paid Video Gen: OFF"}
         </span>
-        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/[0.04] border border-white/10 text-gray-200">
-          <Mic className="h-3.5 w-3.5 text-[#F59E0B]" />
-          Paid Voice Gen: OFF
+        <span
+          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border ${
+            snapshot.paidVoiceGenerationEnabled
+              ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+              : "bg-white/[0.04] border-white/10 text-gray-200"
+          }`}
+        >
+          <Mic
+            className={`h-3.5 w-3.5 ${
+              snapshot.paidVoiceGenerationEnabled
+                ? "text-emerald-300"
+                : "text-[#F59E0B]"
+            }`}
+          />
+          {snapshot.paidVoiceGenerationEnabled
+            ? "Paid Voice Gen: ON"
+            : "Paid Voice Gen: OFF"}
         </span>
         <span
           className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border ${
@@ -1473,7 +1505,16 @@ export function ProductionRoomClient({
                   {snapshot.scenes.reduce((acc, s) => acc + s.dialogueCues.length, 0)}{" "}
                   {isId ? "dialog selesai" : "lines completed"}
                 </strong>{" "}
-                · Paid Gate: OFF
+                · Paid Gate:{" "}
+                <strong
+                  className={
+                    snapshot.paidVoiceGenerationEnabled
+                      ? "text-emerald-300"
+                      : "text-[#FBBF24]"
+                  }
+                >
+                  {snapshot.paidVoiceGenerationEnabled ? "ON" : "OFF"}
+                </strong>
               </span>
               <button
                 type="button"

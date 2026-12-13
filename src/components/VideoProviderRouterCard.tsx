@@ -162,10 +162,24 @@ export function VideoProviderRouterCard({
           </div>
         </div>
 
-        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold bg-white/[0.04] border border-white/10 text-gray-300 self-start shrink-0">
-          <ShieldCheck className="h-3.5 w-3.5 text-[#F59E0B]" />
+        <span
+          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold border self-start shrink-0 ${
+            snapshot.paidVideoGenerationEnabled
+              ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+              : "bg-white/[0.04] border-white/10 text-gray-300"
+          }`}
+        >
+          <ShieldCheck
+            className={`h-3.5 w-3.5 ${
+              snapshot.paidVideoGenerationEnabled
+                ? "text-emerald-300"
+                : "text-[#F59E0B]"
+            }`}
+          />
           <span>
-            {isId ? "Paid Video Gen: OFF" : "Paid Video Gen: OFF"}
+            {snapshot.paidVideoGenerationEnabled
+              ? "Paid Video Gen: ON"
+              : "Paid Video Gen: OFF"}
           </span>
         </span>
       </div>

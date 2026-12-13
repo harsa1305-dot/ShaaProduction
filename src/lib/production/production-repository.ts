@@ -1913,6 +1913,7 @@ export async function loadProductionRoomSnapshot(
     mascotBible: voiceSnap.mascotBible,
     npcAssignments: voiceSnap.npcAssignments,
     audioMode,
+    allowPaidVoiceGeneration: isPaidVoiceGenerationEnabled(),
   });
 
   const combinedCharacters: CharacterReferenceSummary[] = [

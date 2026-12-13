@@ -8,8 +8,8 @@ import {
   type VideoGenerationResolution,
 } from "@/lib/providers/cost-calculator";
 import {
-  PAID_VIDEO_GENERATION_ENABLED,
-  PAID_VOICE_GENERATION_ENABLED,
+  isPaidVideoGenerationEnabled,
+  isPaidVoiceGenerationEnabled,
 } from "./types";
 import { ANIME_STYLE_BIBLE_VERSION } from "./anime-style-bible";
 import {
@@ -55,8 +55,8 @@ export interface PilotShotPlan {
 export interface ConsolidatedLivePilotPackage {
   packageVersion: "pilot-2026-12-10.v1";
   animeStyleBibleVersion: typeof ANIME_STYLE_BIBLE_VERSION;
-  paidVideoGenerationEnabled: typeof PAID_VIDEO_GENERATION_ENABLED;
-  paidVoiceGenerationEnabled: typeof PAID_VOICE_GENERATION_ENABLED;
+  paidVideoGenerationEnabled: boolean;
+  paidVoiceGenerationEnabled: boolean;
   ownerApprovalRequiredBeforeExecution: true;
   externalTransfersExecutedSoFar: 0;
   pilotSpec: {
@@ -231,6 +231,7 @@ const PILOT_SHOTS: readonly PilotShotPlan[] = Object.freeze([
 export function buildConsolidatedLivePilotPackage(options?: {
   videoGenerationResolution?: VideoGenerationResolution;
   ffmpegAvailableLocally?: boolean;
+  env?: Record<string, string | undefined>;
 }): ConsolidatedLivePilotPackage {
   const preferredRes: VideoGenerationResolution =
     options?.videoGenerationResolution ?? "768P";
@@ -301,8 +302,8 @@ export function buildConsolidatedLivePilotPackage(options?: {
   return {
     packageVersion: "pilot-2026-12-10.v1",
     animeStyleBibleVersion: ANIME_STYLE_BIBLE_VERSION,
-    paidVideoGenerationEnabled: PAID_VIDEO_GENERATION_ENABLED,
-    paidVoiceGenerationEnabled: PAID_VOICE_GENERATION_ENABLED,
+    paidVideoGenerationEnabled: isPaidVideoGenerationEnabled(options?.env),
+    paidVoiceGenerationEnabled: isPaidVoiceGenerationEnabled(options?.env),
     ownerApprovalRequiredBeforeExecution: true,
     externalTransfersExecutedSoFar: 0,
     pilotSpec: {
