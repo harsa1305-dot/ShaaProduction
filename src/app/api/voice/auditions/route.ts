@@ -127,6 +127,10 @@ export async function POST(request: NextRequest) {
             httpStatus: err.httpStatus ?? status,
             upstreamCode: err.upstreamCode ?? null,
             requestId: err.requestId ?? null,
+            cfRay: err.cfRay ?? null,
+            responseOrigin: err.responseOrigin ?? null,
+            billedCostIdrHeader: err.billedCostIdrHeader ?? null,
+            remainingBalanceIdrHeader: err.remainingBalanceIdrHeader ?? null,
             durationMs: err.durationMs ?? Date.now() - startedAt,
             characterSlug: body?.characterSlug ?? null,
             voiceId: body?.voiceId ?? null,
@@ -140,7 +144,32 @@ export async function POST(request: NextRequest) {
       );
     }
     return NextResponse.json(
-      { error: "Failed to run voice audition sample.", code: "UNKNOWN_ERROR" },
+      {
+        error: "Failed to run voice audition sample.",
+        code: "UNKNOWN_ERROR",
+        errorCategory: "internal_application_error",
+        diagnostics: {
+          provider: "supabase",
+          endpoint: "/api/voice/auditions",
+          modelId: body?.modelId ?? "xai/grok-tts",
+          httpStatus: 500,
+          upstreamCode: null,
+          requestId: null,
+          cfRay: null,
+          responseOrigin: "shaa_application",
+          billedCostIdrHeader: null,
+          remainingBalanceIdrHeader: null,
+          durationMs: Date.now() - startedAt,
+          characterSlug: body?.characterSlug ?? null,
+          voiceId: body?.voiceId ?? null,
+          labelId: "Kesalahan Internal Aplikasi (HTTP 500)",
+          labelEn: "Internal Application Error (HTTP 500)",
+          hintId:
+            "Kesalahan internal terjadi di server aplikasi SHAA Productions (bukan HTTP 502 dari Kiosapi.id). Periksa provider_logs dan verifikasi saldo sebelum mencoba ulang.",
+          hintEn:
+            "An internal error occurred in the SHAA Productions server (not a Kiosapi.id 502). Inspect provider_logs and verify balance before retrying.",
+        },
+      },
       { status: 500, headers: SECURITY_HEADERS }
     );
   }

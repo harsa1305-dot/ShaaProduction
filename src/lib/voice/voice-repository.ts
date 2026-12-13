@@ -669,6 +669,7 @@ export async function runAndPersistVoiceAudition(
     modelId: string;
     durationMs: number;
     requestId: string | null;
+    cfRay?: string | null;
     costHeaderVerified: boolean;
     remainingBalanceIdr: number | null;
     byteLength: number;
@@ -720,13 +721,14 @@ export async function runAndPersistVoiceAudition(
         err instanceof ProviderError
           ? err
           : new ProviderError({
-              provider: "kiosapi_id",
+              provider: "supabase",
               code: "UNKNOWN_ERROR",
               retryable: false,
               endpoint: "https://api.kiosapi.id/v1/audio/speech",
               modelId: input.modelId ?? PRIMARY_TTS_MODEL_ID,
+              responseOrigin: "shaa_application",
               durationMs: Date.now() - startedAt,
-              message: err instanceof Error ? err.message : "Live voice audition failed.",
+              message: err instanceof Error ? err.message : "Internal error running live voice audition.",
               cause: err,
             });
       const classified = classifyVoiceProviderError(providerErr);
@@ -744,8 +746,13 @@ export async function runAndPersistVoiceAudition(
           event: "voice_audition_live_failed",
           errorCode: providerErr.code,
           errorCategory: classified.category,
+          responseOrigin: providerErr.responseOrigin ?? null,
           upstreamCode: providerErr.upstreamCode ?? null,
+          upstreamBodySnippet: providerErr.upstreamBodySnippet ?? null,
           requestId: providerErr.requestId ?? null,
+          cfRay: providerErr.cfRay ?? null,
+          billedCostIdrHeader: providerErr.billedCostIdrHeader ?? null,
+          remainingBalanceIdrHeader: providerErr.remainingBalanceIdrHeader ?? null,
           characterSlug: input.characterSlug,
           characterName: input.characterName,
           voiceId: input.voiceId,
@@ -826,15 +833,44 @@ export async function runAndPersistVoiceAudition(
       persistedToDb = true;
       persistedId = inserted.id;
     } else if (isLivePaid) {
-      throw new ProviderError({
+      const dbErr = new ProviderError({
         provider: "supabase",
         code: "UNKNOWN_ERROR",
         retryable: false,
         endpoint: "voice_auditions.insert",
         modelId: record.modelId,
+        requestId: diagnostics?.requestId ?? undefined,
+        cfRay: diagnostics?.cfRay ?? undefined,
+        billedCostIdrHeader: diagnostics?.costHeaderVerified ? record.actualCostIdr : null,
+        remainingBalanceIdrHeader: diagnostics?.remainingBalanceIdr ?? null,
+        responseOrigin: "shaa_application",
         durationMs: Date.now() - startedAt,
         message: `Live MP3 generated and uploaded, but saving audition metadata to Supabase failed: ${insertErr?.message ?? "no row returned"}`,
       });
+      await recordProviderLog({
+        userId: verifiedOwnerId,
+        provider: "supabase",
+        endpoint: "voice_auditions.insert",
+        httpMethod: "POST",
+        httpStatus: 500,
+        modelId: record.modelId,
+        durationMs: Date.now() - startedAt,
+        success: false,
+        errorMessage: dbErr.message,
+        metadata: {
+          event: "voice_audition_db_persist_failed_after_tts",
+          errorCategory: "internal_application_error",
+          responseOrigin: "shaa_application",
+          requestId: diagnostics?.requestId ?? null,
+          cfRay: diagnostics?.cfRay ?? null,
+          actualCostIdr: record.actualCostIdr,
+          costHeaderVerified: diagnostics?.costHeaderVerified ?? false,
+          remainingBalanceIdr: diagnostics?.remainingBalanceIdr ?? null,
+          characterSlug: record.characterSlug,
+          voiceId: record.voiceId,
+        },
+      });
+      throw dbErr;
     }
 
     await recordCostEntry({
@@ -884,6 +920,7 @@ export async function runAndPersistVoiceAudition(
           costHeaderVerified: diagnostics?.costHeaderVerified ?? false,
           remainingBalanceIdr: diagnostics?.remainingBalanceIdr ?? null,
           requestId: diagnostics?.requestId ?? null,
+          cfRay: diagnostics?.cfRay ?? null,
           byteLength: diagnostics?.byteLength ?? audioBytes.byteLength,
           durationSeconds: record.durationSeconds,
           mp3Probed: diagnostics?.mp3Probed ?? false,

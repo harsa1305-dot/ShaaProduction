@@ -10,6 +10,10 @@ import {
   getCharacterBaselineSpeed,
   mapExpressiveCueToProviderAndMix,
 } from "@/lib/voice/expressive-cues";
+import {
+  formatVoiceAuditionErrorMessage,
+  type VoiceAuditionErrorPayload,
+} from "@/lib/voice/approval-workflow";
 import type {
   CharacterReferenceSummary,
   ProductionAudioAssetTakeSummary,
@@ -627,7 +631,7 @@ export async function synthesizeDialogueLineRequest(params: {
     });
 
     const body = (await res.json().catch(() => ({}))) as Partial<
-      ProductionVoiceSynthesizeApiSuccess & { error?: string; code?: string }
+      ProductionVoiceSynthesizeApiSuccess & VoiceAuditionErrorPayload
     >;
 
     if (!res.ok || !body.ok || !body.audioAssetId || !body.storagePath) {
@@ -635,8 +639,9 @@ export async function synthesizeDialogueLineRequest(params: {
         typeof body.code === "string" && body.code.length > 0
           ? body.code
           : `HTTP_${res.status}`;
-      const message =
-        typeof body.error === "string" && body.error.length > 0
+      const message = body.diagnostics
+        ? formatVoiceAuditionErrorMessage(body, res.status, params.lang)
+        : typeof body.error === "string" && body.error.length > 0
           ? body.error
           : params.lang === "id"
             ? `Sintesis suara gagal (HTTP ${res.status}).`

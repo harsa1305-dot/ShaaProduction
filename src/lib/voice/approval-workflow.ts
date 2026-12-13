@@ -188,6 +188,10 @@ export interface VoiceAuditionErrorDiagnostics {
   httpStatus?: number | null;
   upstreamCode?: string | null;
   requestId?: string | null;
+  cfRay?: string | null;
+  responseOrigin?: string | null;
+  billedCostIdrHeader?: number | null;
+  remainingBalanceIdrHeader?: number | null;
   durationMs?: number | null;
   characterSlug?: string | null;
   voiceId?: string | null;
@@ -206,8 +210,8 @@ export interface VoiceAuditionErrorPayload {
 
 /**
  * Formats a credential-safe, actionable error banner message for failed Live MP3
- * auditions using structured server diagnostics (`httpStatus`, `upstreamCode`, `requestId`,
- * `modelId`, `durationMs`, category label, and hint).
+ * auditions & production TTS using structured server diagnostics (`httpStatus`, `upstreamCode`,
+ * `requestId`, `cfRay`, `modelId`, `durationMs`, `billedCostIdrHeader`, category label, and hint).
  */
 export function formatVoiceAuditionErrorMessage(
   payload: VoiceAuditionErrorPayload | null | undefined,
@@ -225,6 +229,14 @@ export function formatVoiceAuditionErrorMessage(
   if (diag?.httpStatus) metaParts.push(`HTTP ${diag.httpStatus}`);
   if (diag?.upstreamCode) metaParts.push(`code: ${diag.upstreamCode}`);
   if (diag?.requestId) metaParts.push(`reqId: ${diag.requestId}`);
+  if (diag?.cfRay && diag.cfRay !== diag.requestId) {
+    metaParts.push(`cf-ray: ${diag.cfRay}`);
+  }
+  if (typeof diag?.billedCostIdrHeader === "number") {
+    metaParts.push(
+      `X-Kiosapi-Cost-IDR: Rp ${Math.round(diag.billedCostIdrHeader).toLocaleString("id-ID")}`
+    );
+  }
   if (typeof diag?.durationMs === "number" && diag.durationMs > 0) {
     metaParts.push(`${diag.durationMs}ms`);
   }

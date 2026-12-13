@@ -38,7 +38,14 @@ export type VoiceErrorCategory =
   | "rate_limited"
   | "moderation_blocked"
   | "feature_disabled"
+  | "internal_application_error"
   | "unknown_error";
+
+export type ProviderErrorOrigin =
+  | "provider_gateway"
+  | "network_transport"
+  | "shaa_validation"
+  | "shaa_application";
 
 export interface ProviderErrorOptions {
   provider: ProviderName;
@@ -51,6 +58,16 @@ export interface ProviderErrorOptions {
   modelId?: string;
   upstreamCode?: string;
   requestId?: string;
+  /** Cloudflare Ray ID header (`cf-ray`), preserved separately even when `x-request-id` is also present. */
+  cfRay?: string;
+  /** Exact `X-Kiosapi-Cost-IDR` header value parsed even on non-2xx responses (null if omitted). */
+  billedCostIdrHeader?: number | null;
+  /** Exact `X-Kiosapi-Balance-IDR` header value parsed even on non-2xx responses (null if omitted). */
+  remainingBalanceIdrHeader?: number | null;
+  /** Credential-sanitized raw upstream response body snippet (max 500 chars) for audit forensics. */
+  upstreamBodySnippet?: string;
+  /** Distinguishes gateway errors from network transport, local validation, or internal SHAA errors. */
+  responseOrigin?: ProviderErrorOrigin;
   durationMs?: number;
   cause?: unknown;
 }
@@ -69,6 +86,11 @@ export class ProviderError extends Error {
   public readonly modelId?: string;
   public readonly upstreamCode?: string;
   public readonly requestId?: string;
+  public readonly cfRay?: string;
+  public readonly billedCostIdrHeader?: number | null;
+  public readonly remainingBalanceIdrHeader?: number | null;
+  public readonly upstreamBodySnippet?: string;
+  public readonly responseOrigin?: ProviderErrorOrigin;
   public readonly durationMs?: number;
 
   constructor(options: ProviderErrorOptions) {
@@ -83,6 +105,25 @@ export class ProviderError extends Error {
     this.modelId = options.modelId;
     this.upstreamCode = options.upstreamCode;
     this.requestId = options.requestId ? sanitizeSecrets(options.requestId) : undefined;
+    this.cfRay = options.cfRay ? sanitizeSecrets(options.cfRay).slice(0, 128) : undefined;
+    this.billedCostIdrHeader =
+      typeof options.billedCostIdrHeader === "number" &&
+      Number.isFinite(options.billedCostIdrHeader)
+        ? options.billedCostIdrHeader
+        : options.billedCostIdrHeader === null
+          ? null
+          : undefined;
+    this.remainingBalanceIdrHeader =
+      typeof options.remainingBalanceIdrHeader === "number" &&
+      Number.isFinite(options.remainingBalanceIdrHeader)
+        ? options.remainingBalanceIdrHeader
+        : options.remainingBalanceIdrHeader === null
+          ? null
+          : undefined;
+    this.upstreamBodySnippet = options.upstreamBodySnippet
+      ? sanitizeSecrets(options.upstreamBodySnippet).slice(0, 500)
+      : undefined;
+    this.responseOrigin = options.responseOrigin;
     this.durationMs =
       typeof options.durationMs === "number" && Number.isFinite(options.durationMs)
         ? Math.max(0, Math.round(options.durationMs))
@@ -102,6 +143,11 @@ export class ProviderError extends Error {
       modelId: this.modelId ?? null,
       upstreamCode: this.upstreamCode ?? null,
       requestId: this.requestId ?? null,
+      cfRay: this.cfRay ?? null,
+      billedCostIdrHeader: this.billedCostIdrHeader ?? null,
+      remainingBalanceIdrHeader: this.remainingBalanceIdrHeader ?? null,
+      upstreamBodySnippet: this.upstreamBodySnippet ?? null,
+      responseOrigin: this.responseOrigin ?? null,
       durationMs: this.durationMs ?? null,
     };
   }
@@ -145,6 +191,9 @@ export function mapHttpErrorToProviderError(params: {
   modelId?: string;
   retryAfterHeader?: string | null;
   requestId?: string | null;
+  cfRay?: string | null;
+  billedCostIdrHeader?: number | null;
+  remainingBalanceIdrHeader?: number | null;
   durationMs?: number;
 }): ProviderError {
   const { provider, status, bodyText, endpoint, modelId, retryAfterHeader, durationMs } = params;
@@ -189,11 +238,20 @@ export function mapHttpErrorToProviderError(params: {
   }
 
   const resolvedRequestId = params.requestId?.trim() || bodyRequestId || undefined;
+  const resolvedCfRay = params.cfRay?.trim() || undefined;
+  const rawBodySnippet = bodyText.trim()
+    ? sanitizeSecrets(bodyText.trim().slice(0, 500))
+    : undefined;
   const meta = {
     endpoint,
     modelId,
     upstreamCode,
     requestId: resolvedRequestId,
+    cfRay: resolvedCfRay,
+    billedCostIdrHeader: params.billedCostIdrHeader,
+    remainingBalanceIdrHeader: params.remainingBalanceIdrHeader,
+    upstreamBodySnippet: rawBodySnippet,
+    responseOrigin: "provider_gateway" as const,
     durationMs,
   };
 
@@ -445,6 +503,23 @@ export function classifyVoiceProviderError(err: ProviderError): {
 } {
   const codeLower = (err.upstreamCode ?? "").toLowerCase();
   const msgLower = err.message.toLowerCase();
+  const activeModelLabel = err.modelId || "xai/grok-tts";
+  const isLegacyMiniMax = activeModelLabel.startsWith("minimax/speech-2.8");
+
+  if (
+    err.responseOrigin === "shaa_application" ||
+    (err.provider === "supabase" && err.code !== "VALIDATION_ERROR")
+  ) {
+    return {
+      category: "internal_application_error",
+      labelId: "Kesalahan Internal Aplikasi (HTTP 500)",
+      labelEn: "Internal Application Error (HTTP 500)",
+      hintId:
+        "Kesalahan terjadi di sisi aplikasi/storage SHAA Productions (bukan HTTP 502 dari gateway Kiosapi.id). Periksa provider_logs dan verifikasi apakah saldo Kiosapi.id berubah sebelum mencoba ulang.",
+      hintEn:
+        "The failure originated inside SHAA Productions application/storage handling (not a Kiosapi.id 502 gateway error). Check provider_logs and verify Kiosapi.id balance before retrying.",
+    };
+  }
 
   if (err.code === "AUTH_ERROR" || err.code === "CONFIG_ERROR") {
     return {
@@ -467,10 +542,8 @@ export function classifyVoiceProviderError(err: ProviderError): {
       category: "invalid_model",
       labelId: "Model TTS Tidak Valid / Dinonaktifkan",
       labelEn: "Invalid or Disabled TTS Model",
-      hintId:
-        "Pastikan model `minimax/speech-2.8-turbo` atau `minimax/speech-2.8-hd` masih aktif di katalog GET /v1/models Kiosapi.id.",
-      hintEn:
-        "Verify `minimax/speech-2.8-turbo` or `minimax/speech-2.8-hd` is active in Kiosapi.id GET /v1/models.",
+      hintId: `Pastikan model \`${activeModelLabel}\` masih aktif di katalog GET /v1/models Kiosapi.id (provider suara utama: \`xai/grok-tts\`).`,
+      hintEn: `Verify \`${activeModelLabel}\` is active in Kiosapi.id GET /v1/models (primary voice model: \`xai/grok-tts\`).`,
     };
   }
 
@@ -483,24 +556,26 @@ export function classifyVoiceProviderError(err: ProviderError): {
   ) {
     return {
       category: "invalid_voice_id",
-      labelId: "Voice ID / Preset Tidak Valid",
-      labelEn: "Invalid Voice ID / Preset",
-      hintId:
-        "Gunakan hanya salah satu dari 9 preset resmi bahasa Indonesia MiniMax pada Kiosapi.id.",
-      hintEn:
-        "Use only one of the 9 verified native Indonesian MiniMax presets supported by Kiosapi.id.",
+      labelId: "Voice ID / Preset Tidak Valid (Invalid Request)",
+      labelEn: "Invalid Voice ID / Preset (Invalid Request)",
+      hintId: isLegacyMiniMax
+        ? "Gunakan salah satu dari 9 preset resmi bahasa Indonesia MiniMax pada Kiosapi.id, atau beralih ke Grok TTS (`xai/grok-tts`: leo, ara, rex, eve, sal)."
+        : "Gunakan hanya salah satu dari 5 preset resmi Grok TTS (`xai/grok-tts`): leo, ara, rex, eve, atau sal.",
+      hintEn: isLegacyMiniMax
+        ? "Use one of the 9 verified MiniMax Indonesian presets on Kiosapi.id, or switch to primary Grok TTS (`xai/grok-tts`: leo, ara, rex, eve, sal)."
+        : "Use only one of the 5 verified Grok TTS (`xai/grok-tts`) presets: leo, ara, rex, eve, or sal.",
     };
   }
 
   if (err.code === "VALIDATION_ERROR") {
     return {
       category: "invalid_request_payload",
-      labelId: "Payload Request Ditolak Provider",
-      labelEn: "Invalid Request Payload",
+      labelId: "Permintaan Tidak Valid (Invalid Request · HTTP 400)",
+      labelEn: "Invalid Request Payload (HTTP 400)",
       hintId:
-        "Periksa format teks, kecepatan (speed 0.25–4.0), response_format (mp3), dan parameter request sesuai OpenAPI Kiosapi.id.",
+        "Periksa format teks, voice preset, language (`id`/`en`), kecepatan (`speed` 0.25–4.0), dan `response_format` (`mp3`) sesuai OpenAPI Kiosapi.id.",
       hintEn:
-        "Verify input text, speed (0.25–4.0), response_format (mp3), and request parameters against the Kiosapi.id OpenAPI spec.",
+        "Verify input text, voice preset, language (`id`/`en`), speed (0.25–4.0), and `response_format` (`mp3`) against the Kiosapi.id OpenAPI spec.",
     };
   }
 
@@ -511,10 +586,10 @@ export function classifyVoiceProviderError(err: ProviderError): {
   ) {
     return {
       category: "insufficient_balance",
-      labelId: "Saldo / Batas Pengeluaran Kiosapi.id Tidak Cukup",
-      labelEn: "Insufficient Balance or Spend Cap Reached",
+      labelId: "Saldo Kiosapi.id Tidak Cukup (HTTP 402)",
+      labelEn: "Insufficient Balance (HTTP 402)",
       hintId:
-        "Periksa saldo Rupiah (`GET /v1/saldo`) dan monthly cap di dashboard Kiosapi.id sebelum mencoba lagi.",
+        "Periksa saldo Rupiah (`GET /v1/saldo`) dan batas pengeluaran bulanan di dashboard Kiosapi.id sebelum mencoba lagi.",
       hintEn:
         "Check Rupiah balance (`GET /v1/saldo`) and monthly cap in the Kiosapi.id dashboard before retrying.",
     };
@@ -523,36 +598,48 @@ export function classifyVoiceProviderError(err: ProviderError): {
   if (err.code === "INVALID_AUDIO_RESPONSE") {
     return {
       category: "invalid_audio_response",
-      labelId: "Respons Audio MP3 Tidak Valid",
-      labelEn: "Invalid Audio Response",
+      labelId: "Respons Audio MP3 Tidak Valid (Validasi SHAA)",
+      labelEn: "Invalid Audio Response (SHAA Validation)",
       hintId:
-        "Server mengembalikan respons kosong atau bukan file MP3 yang valid (bisa berupa HTML/JSON error). Audisi tidak disimpan.",
+        "Kiosapi.id mengembalikan respons kosong atau bukan byte MP3 valid (mis. HTML/JSON error). Audisi tidak disimpan; periksa GET /v1/saldo & GET /v1/pemakaian untuk memverifikasi status biaya.",
       hintEn:
-        "Provider returned empty or non-MP3 bytes (such as HTML/JSON error text). Audition was not saved.",
+        "Kiosapi.id returned empty or non-MP3 bytes (such as HTML/JSON error text). Audition was not saved; verify GET /v1/saldo & GET /v1/pemakaian for billing confirmation.",
     };
   }
 
   if (err.code === "TIMEOUT") {
     return {
       category: "timeout",
-      labelId: "Timeout Sintesis Suara",
-      labelEn: "Voice Synthesis Timeout",
+      labelId: "Timeout Sintesis Suara (HTTP 504)",
+      labelEn: "Voice Synthesis Timeout (HTTP 504)",
       hintId:
-        "Permintaan TTS melebihi batas waktu tunggu. Tidak ada retry otomatis untuk mencegah tagihan ganda; coba 1 kali lagi nanti.",
+        "Permintaan TTS melebihi batas waktu tunggu (`maxAttempts=1`, tanpa retry otomatis & tanpa fallback MiniMax). Periksa GET /v1/saldo & GET /v1/pemakaian sebelum mencoba ulang agar tidak terjadi tagihan ganda.",
       hintEn:
-        "TTS request timed out. Auto-retry is disabled to prevent duplicate charges; try once more later.",
+        "TTS request timed out (`maxAttempts=1`, no auto-retry and no MiniMax fallback). Check GET /v1/saldo & GET /v1/pemakaian before manually retrying to prevent duplicate charges.",
     };
   }
 
   if (err.code === "UPSTREAM_UNAVAILABLE" || err.code === "NETWORK_ERROR") {
+    const costHeaderNoteId =
+      typeof err.billedCostIdrHeader === "number"
+        ? ` Header X-Kiosapi-Cost-IDR melaporkan Rp ${Math.round(err.billedCostIdrHeader).toLocaleString("id-ID")}.`
+        : " Jangan mengasumsikan otomatis gratis — pastikan saldo lewat GET /v1/saldo & GET /v1/pemakaian.";
+    const costHeaderNoteEn =
+      typeof err.billedCostIdrHeader === "number"
+        ? ` Header X-Kiosapi-Cost-IDR reported Rp ${Math.round(err.billedCostIdrHeader).toLocaleString("id-ID")}.`
+        : " Do not assume it was unbilled — verify actual balance via GET /v1/saldo & GET /v1/pemakaian.";
     return {
       category: "provider_unavailable",
-      labelId: "Upstream Provider Sedang Bermasalah (HTTP 5xx)",
-      labelEn: "Upstream Provider Unavailable (HTTP 5xx)",
-      hintId:
-        "Kiosapi.id melaporkan error upstream dari layanan model MiniMax (tidak ditagih bila gagal). Periksa log diagnostik & coba kembali atau bandingkan model HD/Turbo setelah layanan pulih.",
-      hintEn:
-        "Kiosapi.id reported an upstream MiniMax model error (failed requests are not billed). Check diagnostics and retry once upstream recovers.",
+      labelId:
+        err.code === "NETWORK_ERROR"
+          ? "Gangguan Jaringan ke Gateway Kiosapi.id (502)"
+          : `Provider Upstream Bermasalah (HTTP ${err.httpStatus ?? 502})`,
+      labelEn:
+        err.code === "NETWORK_ERROR"
+          ? "Network Transport Error to Kiosapi.id (502)"
+          : `Provider Upstream Unavailable (HTTP ${err.httpStatus ?? 502})`,
+      hintId: `Gateway Kiosapi.id melaporkan gangguan upstream pada model \`${activeModelLabel}\` (maxAttempts=1, tanpa retry otomatis & tanpa fallback ke MiniMax).${costHeaderNoteId}`,
+      hintEn: `Kiosapi.id gateway reported an upstream error on model \`${activeModelLabel}\` (maxAttempts=1, no auto-retry and no fallback to MiniMax).${costHeaderNoteEn}`,
     };
   }
 
@@ -561,8 +648,8 @@ export function classifyVoiceProviderError(err: ProviderError): {
       category: "rate_limited",
       labelId: "Terkena Rate Limit Provider (429)",
       labelEn: "Provider Rate Limited (429)",
-      hintId: "Tunggu beberapa detik sebelum mengirim satu permintaan audisi lagi.",
-      hintEn: "Wait a few seconds before submitting another single audition request.",
+      hintId: "Tunggu beberapa detik sebelum mengirim satu permintaan lagi (`maxAttempts=1`).",
+      hintEn: "Wait a few seconds before submitting another single request (`maxAttempts=1`).",
     };
   }
 
@@ -571,8 +658,8 @@ export function classifyVoiceProviderError(err: ProviderError): {
       category: "moderation_blocked",
       labelId: "Naskah Ditolak Filter Moderasi (422)",
       labelEn: "Script Rejected by Moderation Filter (422)",
-      hintId: "Ubah kalimat naskah audisi agar sesuai kebijakan penggunaan Kiosapi.id.",
-      hintEn: "Adjust the audition script text to comply with Kiosapi.id moderation policies.",
+      hintId: "Ubah kalimat naskah agar sesuai kebijakan moderasi Kiosapi.id.",
+      hintEn: "Adjust the script text to comply with Kiosapi.id moderation policies.",
     };
   }
 
@@ -587,11 +674,11 @@ export function classifyVoiceProviderError(err: ProviderError): {
   }
 
   return {
-    category: "unknown_error",
-    labelId: "Kesalahan Tidak Dikenal pada Provider Suara",
-    labelEn: "Unknown Voice Provider Error",
-    hintId: "Periksa detail diagnostik pada provider_logs di Supabase.",
-    hintEn: "Inspect sanitized diagnostics in Supabase provider_logs.",
+    category: "internal_application_error",
+    labelId: "Kesalahan Internal Aplikasi (HTTP 500)",
+    labelEn: "Internal Application Error (HTTP 500)",
+    hintId: "Terjadi kesalahan internal saat memproses permintaan suara. Periksa detail diagnostik pada provider_logs di Supabase.",
+    hintEn: "An internal application error occurred while processing the voice request. Inspect sanitized diagnostics in Supabase provider_logs.",
   };
 }
 

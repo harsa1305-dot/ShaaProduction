@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { shouldPersistOperationalWrites } from "@/lib/env";
 import {
+  classifyVoiceProviderError,
   KiosApiIdAdapter,
   PRIMARY_TTS_MODEL_ID,
   ProviderError,
@@ -272,19 +273,24 @@ export async function handleProductionVoiceSynthesize(
         userId: auth.ownerId,
         projectId: data.projectId,
         provider: "kiosapi_id",
-        endpoint: "/v1/audio/speech",
+        endpoint: "https://api.kiosapi.id/v1/audio/speech",
         httpMethod: "POST",
         httpStatus: 200,
         modelId: result.take.modelId,
         durationMs: Date.now() - startedAt,
         success: true,
         metadata: {
+          event: "production_voice_tts_succeeded",
           dialogueLineId: result.take.dialogueLineId,
           characterSlug: result.take.characterSlug,
           voiceId: result.take.voiceId,
+          language: result.take.language,
           takeVersion: result.take.takeVersion,
           billedCostIdr: result.billedCostIdr,
+          remainingBalanceIdr: result.remainingBalanceIdr,
           costHeaderVerified: result.costHeaderVerified,
+          requestId: result.requestId ?? null,
+          cfRay: result.cfRay ?? null,
           responseFormat: "mp3",
         },
       });
@@ -336,65 +342,163 @@ export async function handleProductionVoiceSynthesize(
     );
   } catch (err) {
     if (err instanceof ProviderError) {
-      if (
-        persistLogs() &&
-        (err.code === "UPSTREAM_UNAVAILABLE" ||
-          err.code === "TIMEOUT" ||
-          err.code === "NETWORK_ERROR" ||
-          err.code === "RATE_LIMITED" ||
-          err.code === "INSUFFICIENT_BALANCE" ||
-          err.code === "AUTH_ERROR")
-      ) {
+      const classified = classifyVoiceProviderError(err);
+      const shouldLogProviderFailure =
+        err.code === "UPSTREAM_UNAVAILABLE" ||
+        err.code === "TIMEOUT" ||
+        err.code === "NETWORK_ERROR" ||
+        err.code === "INVALID_AUDIO_RESPONSE" ||
+        err.code === "RATE_LIMITED" ||
+        err.code === "INSUFFICIENT_BALANCE" ||
+        err.code === "PAYMENT_REQUIRED" ||
+        err.code === "SPEND_CAP_REACHED" ||
+        err.code === "MODERATION_BLOCKED" ||
+        err.code === "MODEL_NOT_FOUND" ||
+        err.code === "INVALID_VOICE_ID" ||
+        err.code === "AUTH_ERROR" ||
+        (err.provider === "kiosapi_id" && err.responseOrigin === "provider_gateway") ||
+        (err.provider === "supabase" && err.code === "UNKNOWN_ERROR");
+
+      if (persistLogs() && shouldLogProviderFailure) {
         await logProvider({
           userId: auth.ownerId,
           projectId: data.projectId,
-          provider: "kiosapi_id",
-          endpoint: "/v1/audio/speech",
+          provider: err.provider === "supabase" ? "supabase" : "kiosapi_id",
+          endpoint: err.endpoint ?? "https://api.kiosapi.id/v1/audio/speech",
           httpMethod: "POST",
           httpStatus: err.httpStatus ?? null,
           modelId: err.modelId ?? data.modelId ?? PRIMARY_TTS_MODEL_ID,
-          durationMs: Date.now() - startedAt,
+          durationMs: err.durationMs ?? Date.now() - startedAt,
           success: false,
           errorMessage: err.message,
           metadata: {
+            event: "production_voice_tts_failed",
             code: err.code,
+            errorCategory: classified.category,
+            responseOrigin: err.responseOrigin ?? null,
+            upstreamCode: err.upstreamCode ?? null,
+            upstreamBodySnippet: err.upstreamBodySnippet ?? null,
+            requestId: err.requestId ?? null,
+            cfRay: err.cfRay ?? null,
+            billedCostIdrHeader: err.billedCostIdrHeader ?? null,
+            remainingBalanceIdrHeader: err.remainingBalanceIdrHeader ?? null,
             dialogueLineId: data.dialogueLineId,
             characterSlug: data.characterSlug,
+            voiceId: data.voiceId ?? null,
+            language: data.language,
+            inputChars: data.text.length,
           },
         });
       }
 
       const status =
-        err.code === "UNSUPPORTED_CAPABILITY"
-          ? 403
-          : err.httpStatus === 404
-            ? 404
-            : err.code === "VALIDATION_ERROR"
-              ? 400
-              : err.code === "TASK_NOT_READY"
-                ? 409
-                : err.code === "INSUFFICIENT_BALANCE"
-                  ? 402
-                  : err.code === "RATE_LIMITED"
-                    ? 429
-                    : err.code === "CONFIG_ERROR"
-                      ? 503
-                      : err.code === "UPSTREAM_UNAVAILABLE" ||
-                          err.code === "TIMEOUT" ||
-                          err.code === "NETWORK_ERROR"
-                        ? 502
-                        : 500;
+        err.code === "AUTH_ERROR"
+          ? 401
+          : err.code === "INSUFFICIENT_BALANCE" ||
+              err.code === "PAYMENT_REQUIRED" ||
+              err.code === "SPEND_CAP_REACHED"
+            ? 402
+            : err.code === "UNSUPPORTED_CAPABILITY" ||
+                err.code === "TOKEN_GROUP_MISMATCH"
+              ? 403
+              : err.code === "MODEL_NOT_FOUND" || err.httpStatus === 404
+                ? 404
+                : err.code === "VALIDATION_ERROR" || err.code === "INVALID_VOICE_ID"
+                  ? 400
+                  : err.code === "TASK_NOT_READY"
+                    ? 409
+                    : err.code === "MODERATION_BLOCKED"
+                      ? 422
+                      : err.code === "RATE_LIMITED"
+                        ? 429
+                        : err.code === "TIMEOUT"
+                          ? 504
+                          : err.code === "CONFIG_ERROR"
+                            ? 503
+                            : err.code === "UPSTREAM_UNAVAILABLE" ||
+                                err.code === "INVALID_AUDIO_RESPONSE" ||
+                                err.code === "NETWORK_ERROR"
+                              ? 502
+                              : 500;
 
       return NextResponse.json(
-        { error: err.message, code: err.code },
+        {
+          error: err.message,
+          code: err.code,
+          errorCategory: classified.category,
+          diagnostics: {
+            provider: err.provider,
+            endpoint: err.endpoint ?? "https://api.kiosapi.id/v1/audio/speech",
+            modelId: err.modelId ?? data.modelId ?? PRIMARY_TTS_MODEL_ID,
+            httpStatus: err.httpStatus ?? status,
+            upstreamCode: err.upstreamCode ?? null,
+            requestId: err.requestId ?? null,
+            cfRay: err.cfRay ?? null,
+            responseOrigin: err.responseOrigin ?? null,
+            billedCostIdrHeader: err.billedCostIdrHeader ?? null,
+            remainingBalanceIdrHeader: err.remainingBalanceIdrHeader ?? null,
+            durationMs: err.durationMs ?? Date.now() - startedAt,
+            characterSlug: data.characterSlug,
+            voiceId: data.voiceId ?? null,
+            labelId: classified.labelId,
+            labelEn: classified.labelEn,
+            hintId: classified.hintId,
+            hintEn: classified.hintEn,
+          },
+        },
         { status, headers: SECURITY_HEADERS }
       );
+    }
+
+    if (persistLogs()) {
+      await logProvider({
+        userId: auth.ownerId,
+        projectId: data.projectId,
+        provider: "supabase",
+        endpoint: "/api/production/voice/synthesize",
+        httpMethod: "POST",
+        httpStatus: 500,
+        modelId: data.modelId ?? PRIMARY_TTS_MODEL_ID,
+        durationMs: Date.now() - startedAt,
+        success: false,
+        errorMessage:
+          err instanceof Error ? err.message : "Failed to synthesize production voice dialogue.",
+        metadata: {
+          event: "production_voice_tts_internal_error",
+          errorCategory: "internal_application_error",
+          responseOrigin: "shaa_application",
+          dialogueLineId: data.dialogueLineId,
+          characterSlug: data.characterSlug,
+        },
+      });
     }
 
     return NextResponse.json(
       {
         error: "Failed to synthesize production voice dialogue.",
         code: "UNKNOWN_ERROR",
+        errorCategory: "internal_application_error",
+        diagnostics: {
+          provider: "supabase",
+          endpoint: "/api/production/voice/synthesize",
+          modelId: data.modelId ?? PRIMARY_TTS_MODEL_ID,
+          httpStatus: 500,
+          upstreamCode: null,
+          requestId: null,
+          cfRay: null,
+          responseOrigin: "shaa_application",
+          billedCostIdrHeader: null,
+          remainingBalanceIdrHeader: null,
+          durationMs: Date.now() - startedAt,
+          characterSlug: data.characterSlug,
+          voiceId: data.voiceId ?? null,
+          labelId: "Kesalahan Internal Aplikasi (HTTP 500)",
+          labelEn: "Internal Application Error (HTTP 500)",
+          hintId:
+            "Kesalahan internal terjadi di server aplikasi SHAA Productions (bukan HTTP 502 dari Kiosapi.id). Periksa provider_logs dan verifikasi saldo sebelum mencoba ulang.",
+          hintEn:
+            "An internal error occurred in the SHAA Productions server (not a Kiosapi.id 502). Inspect provider_logs and verify balance before retrying.",
+        },
       },
       { status: 500, headers: SECURITY_HEADERS }
     );

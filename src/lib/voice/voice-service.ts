@@ -335,6 +335,7 @@ export async function executeVoiceAudition(
   diagnostics?: {
     durationMs: number;
     requestId: string | null;
+    cfRay?: string | null;
     costHeaderVerified: boolean;
     remainingBalanceIdr: number | null;
     byteLength: number;
@@ -482,6 +483,7 @@ export async function executeVoiceAudition(
       diagnostics: {
         durationMs: synthesized.durationMs,
         requestId: synthesized.requestId ?? null,
+        cfRay: synthesized.cfRay ?? null,
         costHeaderVerified: synthesized.actualCostIdr !== null,
         remainingBalanceIdr: synthesized.remainingBalanceIdr,
         byteLength: synthesized.byteLength,

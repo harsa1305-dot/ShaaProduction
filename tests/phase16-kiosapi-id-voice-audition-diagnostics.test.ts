@@ -424,5 +424,310 @@ describe("Phase 16 — Kiosapi.id Live Voice Audition Diagnostics, Audio Validat
         }),
       })
     );
+
+    vi.doUnmock("@/lib/providers");
+    vi.doUnmock("@/lib/supabase/server");
+    vi.doMock("@/lib/voice/voice-repository", () => ({
+      runAndPersistVoiceAudition: (...args: unknown[]) => mockRunAndPersistVoiceAudition(...args),
+      loadVoiceStudioState: (...args: unknown[]) => mockLoadVoiceStudioState(...args),
+    }));
+    vi.resetModules();
+  });
+
+  it("5. captures cf-ray, x-request-id, X-Kiosapi-Cost-IDR, X-Kiosapi-Balance-IDR & sanitized body on 502 Grok TTS failure without claiming zero cost", async () => {
+    const fetch502 = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error: {
+            message: "Layanan model sedang bermasalah. Coba lagi nanti.",
+            type: "upstream_error",
+            code: "upstream_unavailable",
+          },
+        }),
+        {
+          status: 502,
+          headers: {
+            "Content-Type": "application/json",
+            "x-request-id": "req-grok-502-xyz",
+            "cf-ray": "a69814f40ddd5fff-SIN",
+            "X-Kiosapi-Cost-IDR": "0",
+            "X-Kiosapi-Balance-IDR": "398000",
+          },
+        }
+      )
+    );
+
+    const adapter = new KiosApiIdAdapter({
+      apiKey: "kios_live_secret_do_not_leak_9999",
+      fetchImpl: fetch502,
+    });
+
+    let caught: unknown;
+    try {
+      await adapter.synthesizeSpeech({
+        model: "xai/grok-tts",
+        input: "Tes diagnostik Grok TTS 502.",
+        voice: "leo",
+        language: "id",
+        responseFormat: "mp3",
+        speed: 0.94,
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    // Strict maxAttempts=1: ZERO auto-retry and ZERO MiniMax fallback
+    expect(fetch502).toHaveBeenCalledTimes(1);
+    expect(caught).toBeInstanceOf(ProviderError);
+    const pe = caught as ProviderError;
+    expect(pe.code).toBe("UPSTREAM_UNAVAILABLE");
+    expect(pe.httpStatus).toBe(502);
+    expect(pe.modelId).toBe("xai/grok-tts");
+    expect(pe.requestId).toBe("req-grok-502-xyz");
+    expect(pe.cfRay).toBe("a69814f40ddd5fff-SIN");
+    expect(pe.billedCostIdrHeader).toBe(0);
+    expect(pe.remainingBalanceIdrHeader).toBe(398000);
+    expect(pe.responseOrigin).toBe("provider_gateway");
+    expect(pe.upstreamBodySnippet).toContain("upstream_unavailable");
+    expect(pe.message).not.toContain("kios_live_secret_do_not_leak_9999");
+
+    const classified = classifyVoiceProviderError(pe);
+    expect(classified.category).toBe("provider_unavailable");
+    expect(classified.hintId).toContain("xai/grok-tts");
+    expect(classified.hintId).not.toContain("tidak ditagih bila gagal");
+    expect(classified.hintId).toContain("tanpa fallback ke MiniMax");
+  });
+
+  it("6. distinguishes all 5 core categories: upstream 502, timeout 504, invalid request 400, insufficient balance 402, and internal app error 500", async () => {
+    const internalErr = new ProviderError({
+      provider: "supabase",
+      code: "UNKNOWN_ERROR",
+      httpStatus: 500,
+      endpoint: "voice_auditions.insert",
+      modelId: "xai/grok-tts",
+      responseOrigin: "shaa_application",
+      message: "Database write failed after synthesis",
+    });
+
+    const cInternal = classifyVoiceProviderError(internalErr);
+    expect(cInternal.category).toBe("internal_application_error");
+    expect(cInternal.labelId).toContain("Kesalahan Internal Aplikasi");
+
+    const { POST } = await import("@/app/api/voice/auditions/route");
+    mockRunAndPersistVoiceAudition.mockRejectedValueOnce(new Error("Unexpected internal failure"));
+    const res500 = await POST(
+      new NextRequest("http://localhost/api/voice/auditions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          characterSlug: "neoz",
+          characterName: "Neoz",
+          voiceId: "leo",
+          modelId: "xai/grok-tts",
+          sampleType: "character_script",
+          scriptText: "Jangan bergerak gegabah di dekat gerbang itu.",
+          language: "id",
+          speed: 0.94,
+          executionMode: "live_paid",
+        }),
+      })
+    );
+    expect(res500.status).toBe(500);
+    const json500 = (await res500.json()) as {
+      code: string;
+      errorCategory: string;
+      diagnostics: { responseOrigin: string; labelId: string };
+    };
+    expect(json500.errorCategory).toBe("internal_application_error");
+    expect(json500.diagnostics.responseOrigin).toBe("shaa_application");
+    expect(json500.diagnostics.labelId).toContain("Kesalahan Internal Aplikasi");
+
+    // Verify formatVoiceAuditionErrorMessage includes distinct cf-ray & X-Kiosapi-Cost-IDR
+    const formatted = formatVoiceAuditionErrorMessage(
+      {
+        error: "kiosapi_id upstream error (502): Layanan model sedang bermasalah.",
+        errorCategory: "provider_unavailable",
+        diagnostics: {
+          modelId: "xai/grok-tts",
+          httpStatus: 502,
+          upstreamCode: "upstream_unavailable",
+          requestId: "req-1",
+          cfRay: "ray-999-SIN",
+          billedCostIdrHeader: 500,
+          durationMs: 3200,
+          labelId: "Provider Upstream Bermasalah (HTTP 502)",
+          hintId: "Periksa GET /v1/saldo.",
+        },
+      },
+      502,
+      "id"
+    );
+    expect(formatted).toContain("reqId: req-1");
+    expect(formatted).toContain("cf-ray: ray-999-SIN");
+    expect(formatted).toContain("X-Kiosapi-Cost-IDR: Rp 500");
+    expect(formatted).toContain("xai/grok-tts");
+  });
+
+  it("7. POST /api/production/voice/synthesize returns distinct HTTP codes & sanitized diagnostics for 502, 504, 402, 400, and 500", async () => {
+    const { handleProductionVoiceSynthesize } = await import(
+      "@/lib/voice/production-tts-handler"
+    );
+    const { KiosApiIdAdapter: FreshKiosApiIdAdapter } = await import("@/lib/providers");
+    const { InMemoryAudioTakeStore } = await import("@/lib/voice");
+
+    const logSpy = vi.fn().mockResolvedValue(undefined);
+    const PROJECT_ID = "00000000-0000-4000-8000-0000000000aa";
+
+    const makeReq = (lineId: string) =>
+      new NextRequest("http://localhost/api/production/voice/synthesize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          projectId: PROJECT_ID,
+          dialogueLineId: lineId,
+          characterSlug: "neoz",
+          text: "Tetap di belakangku sekarang.",
+          language: "id",
+          modelId: "xai/grok-tts",
+          voiceId: "leo",
+          responseFormat: "mp3",
+          startOffsetSeconds: 0,
+        }),
+      });
+
+    const makeDeps = (fetchImpl: typeof fetch) => ({
+      requireOwner: async () => ({
+        ok: true as const,
+        ownerId: OWNER_ID,
+        ownerEmail: "owner@shaaproduction.local",
+      }),
+      checkRateLimit: () => ({ allowed: true, limit: 10, remaining: 10, retryAfterSec: 0 }),
+      allowPaidVoiceGeneration: true,
+      resolveApprovedVoice: async () => ({
+        speakerSlug: "neoz",
+        speakerName: "Neoz",
+        isNpc: false,
+        voiceProfileId: "00000000-0000-4000-8000-0000000000bb",
+        voiceProfileVersion: 2,
+        voiceId: "leo" as const,
+        modelId: "xai/grok-tts" as const,
+        approvedAt: "2026-12-13T12:50:00Z",
+        approvedSpeed: 0.94,
+        baselineSpeed: 0.94,
+      }),
+      createStore: () => new InMemoryAudioTakeStore(),
+      createAdapter: () =>
+        new FreshKiosApiIdAdapter({
+          apiKey: "kios_live_secret_prod_tts_key",
+          fetchImpl,
+        }),
+      recordLog: logSpy,
+      shouldPersistLogs: () => true,
+    });
+
+    // 502 upstream_unavailable
+    const fetch502 = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error: {
+            message: "Layanan model sedang bermasalah. Coba lagi nanti.",
+            code: "upstream_unavailable",
+          },
+        }),
+        {
+          status: 502,
+          headers: {
+            "x-request-id": "req-prod-502",
+            "cf-ray": "ray-prod-502-IAD",
+            "X-Kiosapi-Balance-IDR": "398000",
+          },
+        }
+      )
+    );
+    const res502 = await handleProductionVoiceSynthesize(makeReq("line-502"), makeDeps(fetch502));
+    expect(res502.status).toBe(502);
+    expect(fetch502).toHaveBeenCalledTimes(1);
+    const body502 = (await res502.json()) as {
+      errorCategory: string;
+      diagnostics: Record<string, unknown>;
+    };
+    expect(body502.errorCategory).toBe("provider_unavailable");
+    expect(body502.diagnostics).toMatchObject({
+      modelId: "xai/grok-tts",
+      httpStatus: 502,
+      upstreamCode: "upstream_unavailable",
+      requestId: "req-prod-502",
+      cfRay: "ray-prod-502-IAD",
+      responseOrigin: "provider_gateway",
+      remainingBalanceIdrHeader: 398000,
+    });
+    expect(logSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        provider: "kiosapi_id",
+        httpStatus: 502,
+        modelId: "xai/grok-tts",
+        success: false,
+        metadata: expect.objectContaining({
+          event: "production_voice_tts_failed",
+          errorCategory: "provider_unavailable",
+          requestId: "req-prod-502",
+          cfRay: "ray-prod-502-IAD",
+          responseOrigin: "provider_gateway",
+        }),
+      })
+    );
+
+    // 504 timeout
+    const fetch504 = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({ error: { message: "Timeout", code: "generation_timeout" } }),
+        { status: 504, headers: { "cf-ray": "ray-prod-504-IAD" } }
+      )
+    );
+    const res504 = await handleProductionVoiceSynthesize(makeReq("line-504"), makeDeps(fetch504));
+    expect(res504.status).toBe(504);
+    expect(fetch504).toHaveBeenCalledTimes(1);
+    expect(((await res504.json()) as { errorCategory: string }).errorCategory).toBe("timeout");
+
+    // 402 insufficient balance
+    const fetch402 = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({ error: { message: "Saldo tidak cukup", code: "insufficient_balance" } }),
+        { status: 402 }
+      )
+    );
+    const res402 = await handleProductionVoiceSynthesize(makeReq("line-402"), makeDeps(fetch402));
+    expect(res402.status).toBe(402);
+    expect(((await res402.json()) as { errorCategory: string }).errorCategory).toBe(
+      "insufficient_balance"
+    );
+
+    // 400 invalid request
+    const fetch400 = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({ error: { message: "Bad parameter", code: "invalid_request_error" } }),
+        { status: 400 }
+      )
+    );
+    const res400 = await handleProductionVoiceSynthesize(makeReq("line-400"), makeDeps(fetch400));
+    expect(res400.status).toBe(400);
+    expect(((await res400.json()) as { errorCategory: string }).errorCategory).toBe(
+      "invalid_request_payload"
+    );
+
+    // 500 internal application error (non-ProviderError thrown by store)
+    const res500 = await handleProductionVoiceSynthesize(makeReq("line-500"), {
+      ...makeDeps(fetch502),
+      createStore: () => {
+        throw new Error("Simulated unexpected internal error");
+      },
+    });
+    expect(res500.status).toBe(500);
+    const body500 = (await res500.json()) as {
+      errorCategory: string;
+      diagnostics: { responseOrigin: string };
+    };
+    expect(body500.errorCategory).toBe("internal_application_error");
+    expect(body500.diagnostics.responseOrigin).toBe("shaa_application");
   });
 });

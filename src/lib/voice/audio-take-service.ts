@@ -217,6 +217,8 @@ export interface SynthesizeAudioTakeResult {
   remainingBalanceIdr: number | null;
   costHeaderVerified: boolean;
   billingRecorded: boolean;
+  requestId?: string | null;
+  cfRay?: string | null;
 }
 
 export function gainDbToLinearVolume(gainDb: number): number {
@@ -376,6 +378,8 @@ export async function synthesizeOrReuseAudioTake(
   let remainingBalanceIdr: number | null = null;
   let costHeaderVerified = false;
   let isMockPreview = true;
+  let providerRequestId: string | null = null;
+  let providerCfRay: string | null = null;
 
   if (executionMode === "live_paid") {
     if (!deps.kiosApiIdAdapter) {
@@ -400,6 +404,8 @@ export async function synthesizeOrReuseAudioTake(
     );
     audioBytes = ttsRes.bytes;
     contentType = ttsRes.contentType || (responseFormat === "wav" ? "audio/wav" : "audio/mpeg");
+    providerRequestId = ttsRes.requestId ?? null;
+    providerCfRay = ttsRes.cfRay ?? null;
 
     const hasValidActualHeader =
       typeof ttsRes.actualCostIdr === "number" &&
@@ -440,9 +446,16 @@ export async function synthesizeOrReuseAudioTake(
   ) {
     throw new ProviderError({
       provider: "kiosapi_id",
-      code: "UPSTREAM_UNAVAILABLE",
+      code: "INVALID_AUDIO_RESPONSE",
+      httpStatus: 502,
       retryable: false,
+      endpoint: "https://api.kiosapi.id/v1/audio/speech",
       modelId,
+      requestId: providerRequestId ?? undefined,
+      cfRay: providerCfRay ?? undefined,
+      billedCostIdrHeader: costHeaderVerified ? actualCostIdr : null,
+      remainingBalanceIdrHeader: remainingBalanceIdr,
+      responseOrigin: "shaa_validation",
       message: `Kiosapi.id returned invalid or unreadable ${responseFormat.toUpperCase()} audio payload (${probe.error ?? "duration probe failed"}). Upload aborted.`,
     });
   }
@@ -548,5 +561,7 @@ export async function synthesizeOrReuseAudioTake(
     remainingBalanceIdr,
     costHeaderVerified,
     billingRecorded,
+    requestId: providerRequestId,
+    cfRay: providerCfRay,
   };
 }

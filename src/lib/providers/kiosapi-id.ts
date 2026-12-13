@@ -168,6 +168,8 @@ export interface SynthesizeKiosApiIdSpeechResult {
   durationMs: number;
   /** Sanitized upstream trace / request ID if supplied by Kiosapi.id headers (`x-request-id`, `cf-ray`, etc.). */
   requestId?: string | null;
+  /** Cloudflare Ray ID (`cf-ray`) preserved separately even when `x-request-id` is also present. */
+  cfRay?: string | null;
 }
 
 /**
@@ -305,6 +307,11 @@ function extractUpstreamRequestId(headers: Headers): string | null {
   return null;
 }
 
+function extractCfRay(headers: Headers): string | null {
+  const cfRay = headers.get("cf-ray");
+  return cfRay && cfRay.trim().length > 0 ? cfRay.trim().slice(0, 128) : null;
+}
+
 function validateSynthesizedAudioPayload(params: {
   bytes: Uint8Array;
   contentType: string;
@@ -312,10 +319,34 @@ function validateSynthesizedAudioPayload(params: {
   endpoint: string;
   modelId: string;
   requestId: string | null;
+  cfRay: string | null;
+  billedCostIdrHeader: number | null;
+  remainingBalanceIdrHeader: number | null;
   durationMs: number;
 }): void {
-  const { bytes, contentType, responseFormat, endpoint, modelId, requestId, durationMs } = params;
+  const {
+    bytes,
+    contentType,
+    responseFormat,
+    endpoint,
+    modelId,
+    requestId,
+    cfRay,
+    billedCostIdrHeader,
+    remainingBalanceIdrHeader,
+    durationMs,
+  } = params;
   const normalizedType = contentType.toLowerCase();
+  const diagFields = {
+    endpoint,
+    modelId,
+    requestId: requestId ?? undefined,
+    cfRay: cfRay ?? undefined,
+    billedCostIdrHeader,
+    remainingBalanceIdrHeader,
+    responseOrigin: "shaa_validation" as const,
+    durationMs,
+  };
 
   if (bytes.byteLength === 0) {
     throw new ProviderError({
@@ -323,10 +354,7 @@ function validateSynthesizedAudioPayload(params: {
       code: "INVALID_AUDIO_RESPONSE",
       retryable: false,
       httpStatus: 502,
-      endpoint,
-      modelId,
-      requestId: requestId ?? undefined,
-      durationMs,
+      ...diagFields,
       message: "Kiosapi.id TTS returned an empty audio stream.",
     });
   }
@@ -359,10 +387,8 @@ function validateSynthesizedAudioPayload(params: {
       code: "INVALID_AUDIO_RESPONSE",
       retryable: false,
       httpStatus: 502,
-      endpoint,
-      modelId,
-      requestId: requestId ?? undefined,
-      durationMs,
+      ...diagFields,
+      upstreamBodySnippet: textPreview || undefined,
       message: `Kiosapi.id TTS returned non-audio payload (${contentType || "unknown"}): ${textPreview || "unreadable body"}`,
     });
   }
@@ -384,10 +410,7 @@ function validateSynthesizedAudioPayload(params: {
         code: "INVALID_AUDIO_RESPONSE",
         retryable: false,
         httpStatus: 502,
-        endpoint,
-        modelId,
-        requestId: requestId ?? undefined,
-        durationMs,
+        ...diagFields,
         message: `Kiosapi.id TTS returned invalid MP3 audio bytes (${bytes.byteLength} bytes, missing ID3/MPEG frame header).`,
       });
     }
@@ -408,10 +431,7 @@ function validateSynthesizedAudioPayload(params: {
         code: "INVALID_AUDIO_RESPONSE",
         retryable: false,
         httpStatus: 502,
-        endpoint,
-        modelId,
-        requestId: requestId ?? undefined,
-        durationMs,
+        ...diagFields,
         message: `Kiosapi.id TTS returned invalid WAV audio bytes (${bytes.byteLength} bytes, missing RIFF/WAVE header).`,
       });
     }
@@ -1071,6 +1091,7 @@ export class KiosApiIdAdapter {
           httpStatus: isTimeout ? 504 : 502,
           endpoint,
           modelId: built.payload.model,
+          responseOrigin: "network_transport",
           durationMs: Date.now() - started,
           retryable: true,
           message:
@@ -1082,6 +1103,13 @@ export class KiosApiIdAdapter {
       }
 
       const requestId = extractUpstreamRequestId(response.headers);
+      const cfRay = extractCfRay(response.headers);
+      const headerCostIdr = parseOptionalHeaderNumber(
+        response.headers.get("x-kiosapi-cost-idr")
+      );
+      const headerBalanceIdr = parseOptionalHeaderNumber(
+        response.headers.get("x-kiosapi-balance-idr")
+      );
       const elapsedMs = Date.now() - started;
 
       if (!response.ok) {
@@ -1094,6 +1122,9 @@ export class KiosApiIdAdapter {
           modelId: built.payload.model,
           retryAfterHeader: response.headers.get("retry-after"),
           requestId,
+          cfRay,
+          billedCostIdrHeader: headerCostIdr,
+          remainingBalanceIdrHeader: headerBalanceIdr,
           durationMs: elapsedMs,
         });
       }
@@ -1108,6 +1139,9 @@ export class KiosApiIdAdapter {
         endpoint,
         modelId: built.payload.model,
         requestId,
+        cfRay,
+        billedCostIdrHeader: headerCostIdr,
+        remainingBalanceIdrHeader: headerBalanceIdr,
         durationMs: elapsedMs,
       });
 
@@ -1118,13 +1152,12 @@ export class KiosApiIdAdapter {
         bytes,
         byteLength: bytes.byteLength,
         inputChars: built.inputChars,
-        actualCostIdr: parseOptionalHeaderNumber(response.headers.get("x-kiosapi-cost-idr")),
-        remainingBalanceIdr: parseOptionalHeaderNumber(
-          response.headers.get("x-kiosapi-balance-idr")
-        ),
+        actualCostIdr: headerCostIdr,
+        remainingBalanceIdr: headerBalanceIdr,
         estimatedCostIdr: built.estimatedCostIdr,
         durationMs: elapsedMs,
         requestId,
+        cfRay,
       };
     }, retryConfig);
   }

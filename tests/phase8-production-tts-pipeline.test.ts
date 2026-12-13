@@ -863,7 +863,7 @@ describe("Prioritas P0 — Production TTS Pipeline (KiosAPI.id MiniMax Speech 2.
     expect(overControl.status).toBe(400);
     expect(capSpy).not.toHaveBeenCalled();
 
-    // 5c. Provider 504 timeout -> strictly 1 attempt (maxAttempts=1, zero retry double-billing), HTTP 502, 0 uploads/DB rows
+    // 5c. Provider 504 timeout -> strictly 1 attempt (maxAttempts=1, zero retry double-billing), HTTP 504, 0 uploads/DB rows
     const timeoutFetch = vi.fn<typeof fetch>(
       async () => new Response("gateway timeout", { status: 504 })
     );
@@ -877,7 +877,7 @@ describe("Prioritas P0 — Production TTS Pipeline (KiosAPI.id MiniMax Speech 2.
       }),
       verifiedDeps(timeoutFetch)
     );
-    expect(timeoutRes.status).toBe(502);
+    expect(timeoutRes.status).toBe(504);
     expect(timeoutFetch).toHaveBeenCalledTimes(1);
 
     // 5d. Provider 402 insufficient_balance -> strictly 1 attempt, HTTP 402
