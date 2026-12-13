@@ -1427,6 +1427,76 @@ describe("Phase 4 — Orchestrator Integration, Fallback Archival, Resume/Idempo
     expect(secondaryCreateCalls).toBe(0);
   });
 
+  it("polls every submitted clip asynchronously via pollInFlightClips(), archives all MP4s, is idempotent, never submits new tasks, and unlocks assembly only when ALL clips are archived", async () => {
+    const orch = makeOrchestrator(true);
+    await orch.recordStage5Approval(OWNER_UUID, {
+      projectId: PROJECT_UUID,
+      creativeApproved: true,
+      characterDesignApproved: true,
+      voiceAssignmentApproved: true,
+      productionPlanApproved: true,
+      costEstimateApproved: true,
+      estimatedCostUsd: 3.744,
+      estimatedCostIdr: 0,
+      feedbackNotes: "Go",
+    });
+    const { run, clips } = await orch.createPlannedRun(OWNER_UUID, {
+      projectId: PROJECT_UUID,
+      runKey: "poll-batch-1",
+      title: "Bayangan Neon",
+      storySummary: "Ringkasan",
+      targetDurationSeconds: 24,
+      exportResolution: "1080p",
+      aspectRatio: "16:9",
+      dialogueLanguage: "id",
+      audioMode: "minimax_h3_native",
+      scenes: makeSampleScenes(),
+    });
+
+    // Nothing submitted yet -> nothing to poll, assembly stays locked, zero upstream calls.
+    const idle = await orch.pollInFlightClips(OWNER_UUID, run.id);
+    expect(idle.polled).toBe(0);
+    expect(idle.allClipsCompleted).toBe(false);
+    expect(idle.readyForAssembly).toBe(false);
+    await expect(
+      orch.prepareSubtitlesAndEnqueueAssembly(OWNER_UUID, run.id)
+    ).rejects.toMatchObject({ code: "TASK_NOT_READY" });
+
+    // Submit all clips (mock KiosAPI.com primary).
+    await orch.dispatchClips(OWNER_UUID, run.id, {
+      characterRegistry: makeCharacterRegistry(),
+    });
+    const submittedCalls = primaryCreateCalls;
+    expect(submittedCalls).toBe(clips.length);
+
+    // One poll cycle finishes + archives every clip in a single batch.
+    const cycle = await orch.pollInFlightClips(OWNER_UUID, run.id);
+    expect(cycle.polled).toBe(clips.length);
+    expect(cycle.completed).toBe(clips.length);
+    expect(cycle.failed).toBe(0);
+    expect(cycle.stillRunning).toBe(0);
+    expect(cycle.allClipsCompleted).toBe(true);
+    expect(cycle.readyForAssembly).toBe(true);
+    expect(cycle.clips.every((c) => c.archived && c.pollError === null)).toBe(true);
+    for (const c of await prodStore.listClipsForRun(OWNER_UUID, run.id)) {
+      expect(
+        await storage.exists({ ownerId: OWNER_UUID, bucket: "clips", path: c.storagePath! })
+      ).toBe(true);
+    }
+
+    // Polling again is idempotent: zero clips polled and ZERO new provider submissions (no double billing).
+    const again = await orch.pollInFlightClips(OWNER_UUID, run.id);
+    expect(again.polled).toBe(0);
+    expect(again.allClipsCompleted).toBe(true);
+    expect(primaryCreateCalls).toBe(submittedCalls);
+    expect(secondaryCreateCalls).toBe(0);
+
+    // Assembly is now unlocked for the local FFmpeg worker.
+    const prep = await orch.prepareSubtitlesAndEnqueueAssembly(OWNER_UUID, run.id);
+    expect(prep.created).toBe(true);
+    expect(prep.assemblyJob.jobType).toBe("video_assembly");
+  });
+
   it("6, 7, 8, 9, 10, 14 & 15. orchestrates fallback + immediate Kiosapi.id archival, skips completed clips on resume, blocks duplicate timeout submits, and keeps USD/IDR separated", async () => {
     const orch = makeOrchestrator(true);
     await orch.recordStage5Approval(OWNER_UUID, {

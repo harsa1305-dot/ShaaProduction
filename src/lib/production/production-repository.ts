@@ -47,8 +47,8 @@ import { buildPublishingPackage } from "./publishing-package";
 import { SupabaseProductionStorage } from "./storage-service";
 import { buildDefaultProductionTimeline } from "./timeline-service";
 import {
-  PAID_VIDEO_GENERATION_ENABLED,
-  PAID_VOICE_GENERATION_ENABLED,
+  isPaidVideoGenerationEnabled,
+  isPaidVoiceGenerationEnabled,
   PHASE4_DEFAULT_AUDIO_LUFS,
   PHASE4_DEFAULT_FPS,
   type CharacterReferenceSummary,
@@ -502,8 +502,8 @@ export class SupabaseProductionStore implements ProductionStore {
           maxConsecutiveFailures: input.maxConsecutiveFailures ?? null,
           stopOnCapExceeded: input.stopOnCapExceeded ?? true,
           stopOnReconciliation: input.stopOnReconciliation ?? false,
-          paidVideoGenerationEnabled: PAID_VIDEO_GENERATION_ENABLED,
-          paidVoiceGenerationEnabled: PAID_VOICE_GENERATION_ENABLED,
+          paidVideoGenerationEnabled: isPaidVideoGenerationEnabled(),
+          paidVoiceGenerationEnabled: isPaidVoiceGenerationEnabled(),
         },
         decided_at: decidedAtIso,
       })
@@ -1110,8 +1110,8 @@ export function createServerProductionOrchestrator(): ProductionOrchestrator {
     store: new SupabaseProductionStore(),
     videoRouter: createServerVideoProviderRouter(),
     storage: new SupabaseProductionStorage(),
-    allowPaidVideoGeneration: PAID_VIDEO_GENERATION_ENABLED,
-    allowPaidVoiceGeneration: PAID_VOICE_GENERATION_ENABLED,
+    allowPaidVideoGeneration: isPaidVideoGenerationEnabled(),
+    allowPaidVoiceGeneration: isPaidVoiceGenerationEnabled(),
   });
 }
 
@@ -1252,8 +1252,8 @@ export async function loadProductionRoomSnapshot(
   };
 
   const baseEmpty: ProductionRoomSnapshot = {
-    paidVideoGenerationEnabled: PAID_VIDEO_GENERATION_ENABLED,
-    paidVoiceGenerationEnabled: PAID_VOICE_GENERATION_ENABLED,
+    paidVideoGenerationEnabled: isPaidVideoGenerationEnabled(),
+    paidVoiceGenerationEnabled: isPaidVoiceGenerationEnabled(),
     phase4TablesReady: false,
     activeVideoProvider: "kiosapi",
     activeVideoProviderStatus: "primary_active",
@@ -2066,8 +2066,8 @@ export async function loadProductionRoomSnapshot(
       : null;
 
   return {
-    paidVideoGenerationEnabled: PAID_VIDEO_GENERATION_ENABLED,
-    paidVoiceGenerationEnabled: PAID_VOICE_GENERATION_ENABLED,
+    paidVideoGenerationEnabled: isPaidVideoGenerationEnabled(),
+    paidVoiceGenerationEnabled: isPaidVoiceGenerationEnabled(),
     phase4TablesReady,
     activeVideoProvider,
     activeVideoProviderStatus,

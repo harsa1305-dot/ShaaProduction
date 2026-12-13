@@ -7,10 +7,23 @@ export const FALLBACK_VIDEO_PROVIDER: VideoProviderId = "kiosapi_id";
 
 /**
  * HARD SAFETY GUARD (Phase 3):
- * Paid video generation stays strictly OFF until explicit owner approval in production workflow.
+ * Paid video generation defaults strictly OFF (`false`) until explicit owner opt-in AND
+ * Stage 5 server approval.
  * All Phase 3 tests use mock providers; manual reactivation calls ONLY free `GET /v1/models`.
  */
 export const PAID_VIDEO_GENERATION_ENABLED = false as const;
+
+/**
+ * Runtime fail-closed server gate for paid video generation (`KiosAPI.com` / `Kiosapi.id`).
+ * Returns `true` ONLY when `SHAA_ENABLE_PAID_VIDEO_GENERATION` is explicitly set to `"true"`.
+ * Even when enabled, `POST /api/production/start` STILL enforces owner authentication,
+ * persistent Stage 5 cost-estimate approval, spending guardrails, and per-clip idempotency.
+ */
+export function isPaidVideoGenerationEnabled(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  return env.SHAA_ENABLE_PAID_VIDEO_GENERATION?.trim() === "true";
+}
 
 export type MediaProviderStatus = "primary_active" | "fallback_active" | "degraded";
 

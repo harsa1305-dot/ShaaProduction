@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import {
-  PAID_VIDEO_GENERATION_ENABLED,
-  PAID_VOICE_GENERATION_ENABLED,
+  isPaidVideoGenerationEnabled,
+  isPaidVoiceGenerationEnabled,
   productionApprovalGateSchema,
 } from "@/lib/production/types";
 import { createServerProductionOrchestrator } from "@/lib/production/production-repository";
@@ -63,8 +63,8 @@ export async function POST(request: NextRequest) {
       {
         approved: true,
         approval,
-        paidVideoGenerationEnabled: PAID_VIDEO_GENERATION_ENABLED,
-        paidVoiceGenerationEnabled: PAID_VOICE_GENERATION_ENABLED,
+        paidVideoGenerationEnabled: isPaidVideoGenerationEnabled(),
+        paidVoiceGenerationEnabled: isPaidVoiceGenerationEnabled(),
       },
       { status: 200, headers: SECURITY_HEADERS }
     );

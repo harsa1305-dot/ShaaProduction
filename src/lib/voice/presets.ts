@@ -15,10 +15,20 @@ import { MASCOT_BASELINE_SPEEDS } from "./expressive-cues";
 
 /**
  * HARD SAFETY GATE (Phase 2 Rule #9):
- * Paid live audio generation via Kiosapi.id MUST remain strictly disabled
- * until the studio owner gives explicit approval to run live paid auditions.
+ * Paid live audio generation via Kiosapi.id defaults strictly OFF (`false`)
+ * until explicit owner opt-in AND approved locked Voice Identity Bible.
  */
 export const PAID_VOICE_GENERATION_ENABLED = false as const;
+
+/**
+ * Runtime fail-closed server gate for paid voice TTS (`Kiosapi.id` MiniMax Speech 2.8).
+ * Returns `true` ONLY when `SHAA_ENABLE_PAID_VOICE_GENERATION` is explicitly set to `"true"`.
+ */
+export function isPaidVoiceGenerationEnabled(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  return env.SHAA_ENABLE_PAID_VOICE_GENERATION?.trim() === "true";
+}
 
 export const VOICE_TTS_MODELS: readonly {
   id: KiosApiIdTtsModelId;

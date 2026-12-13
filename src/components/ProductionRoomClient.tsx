@@ -227,8 +227,47 @@ export function ProductionRoomClient({
       (snapshot.activeRun.status === "queued" ||
         snapshot.activeRun.status === "processing" ||
         snapshot.activeRun.status === "retrying" ||
-        snapshot.activeRun.stage === "assembling")
+        snapshot.activeRun.stage === "assembling" ||
+        snapshot.clips.some(
+          (c) =>
+            (c.status === "processing" || c.status === "retrying") &&
+            Boolean(c.videoProviderJobId)
+        ))
   );
+
+  // Auto-load private signed URL for the final rendered video once FFmpeg worker completes
+  const autoLoadedFinalAssetIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const finalAssetId = snapshot.finalVideoAsset?.id ?? null;
+    if (!finalAssetId || autoLoadedFinalAssetIdRef.current === finalAssetId) return;
+    autoLoadedFinalAssetIdRef.current = finalAssetId;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch(
+          `/api/production/assets/${encodeURIComponent(finalAssetId)}/url?ttl=300`,
+          { headers: { Accept: "application/json" } }
+        );
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as { signedUrl?: string; expiresAt?: string };
+        if (!cancelled && data.signedUrl) {
+          setSignedVideoUrl(data.signedUrl);
+          setSignedExpiresAt(data.expiresAt ?? null);
+        }
+      } catch {
+        // Non-fatal; owner can still click Load Video manually
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [snapshot.finalVideoAsset?.id]);
+
+  // Always-current snapshot for the polling loop (avoids stale closure without re-creating the timer).
+  const latestSnapshotRef = useRef(snapshot);
+  useEffect(() => {
+    latestSnapshotRef.current = snapshot;
+  }, [snapshot]);
 
   useEffect(() => {
     const projectId = snapshot.project?.id;
@@ -236,12 +275,48 @@ export function ProductionRoomClient({
 
     let cancelled = false;
     let activeController: AbortController | null = null;
+    let clipPollBusy = false;
+    let lastClipPollAt = 0;
+    const CLIP_POLL_MIN_INTERVAL_MS = 10_000;
+
+    /**
+     * Asynchronous task polling for already-submitted video clips (free: never submits new tasks).
+     * Completed MP4s are archived to private Storage by the server before temporary URLs expire.
+     */
+    const pollInFlightVideoClips = async () => {
+      const current = latestSnapshotRef.current;
+      const runId = current.activeRun?.id;
+      if (!runId || clipPollBusy) return;
+      const hasInFlight = current.clips.some(
+        (c) =>
+          (c.status === "processing" || c.status === "retrying") &&
+          Boolean(c.videoProviderJobId)
+      );
+      if (!hasInFlight) return;
+      if (Date.now() - lastClipPollAt < CLIP_POLL_MIN_INTERVAL_MS) return;
+      clipPollBusy = true;
+      lastClipPollAt = Date.now();
+      try {
+        await fetch("/api/production/poll", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({ productionRunId: runId, autoEnqueueAssembly: true }),
+          cache: "no-store",
+        });
+      } catch {
+        // Transient network error; next tick retries safely (polling is idempotent).
+      } finally {
+        clipPollBusy = false;
+      }
+    };
 
     const pollSnapshot = async () => {
       if (cancelled) return;
       if (typeof document !== "undefined" && document.visibilityState !== "visible") {
         return;
       }
+      await pollInFlightVideoClips();
+      if (cancelled) return;
       activeController?.abort();
       activeController = new AbortController();
       try {
@@ -636,9 +711,147 @@ export function ProductionRoomClient({
       } else {
         setActionBanner({
           tone: "ok",
-          text: isId ? "Permintaan dispatch klip berhasil." : "Clip dispatch completed.",
+          text: isId
+            ? "Klip MiniMax H3 dikirim secara asynchronous. Polling otomatis & auto-assembly FFmpeg aktif."
+            : "MiniMax H3 clips submitted asynchronously. Automatic polling & FFmpeg auto-assembly active.",
         });
+        await refreshProductionSnapshot();
       }
+    } catch (err) {
+      setActionBanner({
+        tone: "err",
+        text: err instanceof Error ? err.message : "Network error.",
+      });
+    } finally {
+      setDispatchingMode(null);
+    }
+  };
+
+  /**
+   * Single-flow owner-approved production launcher:
+   * 1) Persists Stage 5 approval (explicitly requires all 5 checkboxes including cost estimate)
+   * 2) Initializes or reuses the persistent 4–12s clip plan
+   * 3) Submits MiniMax H3 async video tasks (`dispatch_live`)
+   * 4) Transitions to Stage 6 where auto-poll -> archive -> auto-subtitles/FFmpeg assembly -> final player run automatically.
+   */
+  const handleApproveAndGenerateAnime = async () => {
+    if (!snapshot.project || !allFiveChecked) return;
+    setDispatchingMode("dispatch_live");
+    setActionBanner(null);
+    try {
+      // 1) Persist Stage 5 approval if not yet saved
+      if (!isApprovedPersisted) {
+        const approveRes = await fetch("/api/production/approve", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({
+            projectId: snapshot.project.id,
+            productionRunId: snapshot.activeRun?.id ?? null,
+            creativeApproved: gateCreative,
+            characterDesignApproved: gateCharacter,
+            voiceAssignmentApproved: gateVoice,
+            productionPlanApproved: gatePlan,
+            costEstimateApproved: gateCost,
+            estimatedCostUsd: snapshot.estimate?.usd.subtotalUsd ?? 0,
+            estimatedCostIdr:
+              snapshot.activeVideoProvider === "kiosapi_id"
+                ? (snapshot.estimate?.idr.subtotalWhenFallbackActiveIdr ?? 0)
+                : (snapshot.estimate?.idr.subtotalWhenPrimaryActiveIdr ?? 0),
+            feedbackNotes,
+          }),
+        });
+        const approveData = (await approveRes.json()) as {
+          approved?: boolean;
+          approval?: ProductionApprovalRecord;
+          error?: string;
+        };
+        if (!approveRes.ok || !approveData.approved) {
+          setActionBanner({
+            tone: "err",
+            text: approveData.error ?? "Failed to save Stage 5 owner approval.",
+          });
+          return;
+        }
+        if (approveData.approval) {
+          setSnapshot((prev) => ({ ...prev, approval: approveData.approval! }));
+        }
+      }
+
+      // 2) Ensure persistent run & 4–12s clip plan exist
+      let targetRunId = snapshot.activeRun?.id ?? null;
+      if (!targetRunId) {
+        const planRes = await fetch("/api/production/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({
+            projectId: snapshot.project.id,
+            mode: "plan_only",
+            audioMode: "minimax_h3_native",
+          }),
+        });
+        const planData = (await planRes.json()) as {
+          run?: ProductionRoomSnapshot["activeRun"];
+          clips?: ProductionRoomSnapshot["clips"];
+          timeline?: ProductionTimelineRecord;
+          error?: string;
+        };
+        if (!planRes.ok || !planData.run) {
+          setActionBanner({
+            tone: "err",
+            text: planData.error ?? "Unable to initialize production plan.",
+          });
+          return;
+        }
+        targetRunId = planData.run.id;
+        setSnapshot((prev) => ({
+          ...prev,
+          activeRun: planData.run!,
+          clips: planData.clips ?? prev.clips,
+          timeline: planData.timeline ?? prev.timeline,
+        }));
+      }
+
+      // 3) Dispatch asynchronous MiniMax H3 video generation (server enforces paid gate & spending caps)
+      const dispatchRes = await fetch("/api/production/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          projectId: snapshot.project.id,
+          productionRunId: targetRunId,
+          mode: "dispatch_live",
+          audioMode: snapshot.activeRun?.audioMode ?? "minimax_h3_native",
+        }),
+      });
+      const dispatchData = (await dispatchRes.json()) as {
+        code?: string;
+        error?: string;
+      };
+      if (dispatchRes.status === 409 && dispatchData.code === "PAID_GENERATION_DISABLED") {
+        setActionBanner({
+          tone: "warn",
+          text: isId
+            ? "Stage 5 & rencana klip tersimpan ($0.00), tetapi paid video gate server masih OFF (`SHAA_ENABLE_PAID_VIDEO_GENERATION=false`). Aktifkan flag server saat siap menjalankan generasi MiniMax H3 nyata."
+            : "Stage 5 & clip plan saved ($0.00), while the server paid video gate is still OFF (`SHAA_ENABLE_PAID_VIDEO_GENERATION=false`). Enable the server flag when ready for live MiniMax H3 generation.",
+        });
+        startTransition(() => setActiveTab("orchestrator"));
+        return;
+      }
+      if (!dispatchRes.ok) {
+        setActionBanner({
+          tone: "err",
+          text: dispatchData.error ?? `Dispatch rejected (HTTP ${dispatchRes.status}).`,
+        });
+        return;
+      }
+
+      setActionBanner({
+        tone: "ok",
+        text: isId
+          ? "Produksi anime MiniMax H3 dimulai otomatis! Sistem melakukan polling klip, pengarsipan Storage, subtitle .ass, dan auto-enqueue FFmpeg worker."
+          : "Automated MiniMax H3 anime production started! Polling, Storage archival, .ass subtitles, and FFmpeg assembly enqueue are now running.",
+      });
+      await refreshProductionSnapshot();
+      startTransition(() => setActiveTab("orchestrator"));
     } catch (err) {
       setActionBanner({
         tone: "err",
@@ -1667,11 +1880,42 @@ export function ProductionRoomClient({
                       : "Initialize Run & 4–12s Plan ($0.00)"}
                 </span>
               </button>
+              <button
+                type="button"
+                disabled={
+                  !snapshot.project ||
+                  !snapshot.phase4TablesReady ||
+                  !allFiveChecked ||
+                  snapshot.scenes.length === 0 ||
+                  dispatchingMode !== null
+                }
+                onClick={() => void handleApproveAndGenerateAnime()}
+                className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed px-4 py-2.5 text-xs font-bold text-white cursor-pointer"
+              >
+                <Play className="h-4 w-4" />
+                <span>
+                  {dispatchingMode === "dispatch_live"
+                    ? isId
+                      ? "Memulai Produksi Anime..."
+                      : "Starting Anime Production..."
+                    : snapshot.paidVideoGenerationEnabled
+                      ? isId
+                        ? "Setujui & Generate Video Anime Otomatis"
+                        : "Approve & Auto-Generate Anime Video"
+                      : isId
+                        ? "Setujui & Uji Gate Generate (Server OFF)"
+                        : "Approve & Test Generate Gate (Server OFF)"}
+                </span>
+              </button>
             </div>
             <p className="text-[11px] text-gray-400">
-              {isId
-                ? "Menyetujui Stage 5 TIDAK otomatis mengaktifkan paid generation. `PAID_VIDEO_GENERATION_ENABLED` dan `PAID_VOICE_GENERATION_ENABLED` tetap terkunci OFF di server."
-                : "Approving Stage 5 NEVER automatically enables paid generation. Both `PAID_VIDEO_GENERATION_ENABLED` and `PAID_VOICE_GENERATION_ENABLED` stay locked OFF on the server."}
+              {snapshot.paidVideoGenerationEnabled
+                ? isId
+                  ? "Server Paid Video Gate: AKTIF (`SHAA_ENABLE_PAID_VIDEO_GENERATION=true`). Generasi MiniMax H3 hanya berjalan setelah Anda mencentang seluruh 5 persetujuan biaya di atas dan menekan tombol Generate."
+                  : "Server Paid Video Gate: ENABLED (`SHAA_ENABLE_PAID_VIDEO_GENERATION=true`). MiniMax H3 runs ONLY after checking all 5 cost-approval gates above and clicking Generate."
+                : isId
+                  ? "Menyetujui Stage 5 TIDAK otomatis mengaktifkan paid generation. Gate server masih terkunci OFF (`SHAA_ENABLE_PAID_VIDEO_GENERATION=false`)."
+                  : "Approving Stage 5 NEVER automatically enables paid generation. Server gate remains locked OFF (`SHAA_ENABLE_PAID_VIDEO_GENERATION=false`)."}
             </p>
           </section>
         </div>
@@ -1758,23 +2002,35 @@ export function ProductionRoomClient({
                   </div>
                 </div>
 
-                {/* Stage 6 Server-Gated Dispatch Controls (honestly reflects PAID_VIDEO_GENERATION_ENABLED=false) */}
+                {/* Stage 6 Server-Gated Dispatch Controls (honestly reflects server paid video gate) */}
                 <div className="pt-3 border-t border-white/8 flex flex-wrap items-center gap-2.5 text-xs">
                   <button
                     type="button"
                     disabled={dispatchingMode !== null}
                     onClick={() => void handleDispatchLiveAttempt("dispatch_live")}
-                    className="inline-flex items-center gap-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-[#F59E0B]/40 px-3.5 py-2 text-xs font-bold text-[#FBBF24] cursor-pointer"
+                    className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-bold cursor-pointer ${
+                      snapshot.paidVideoGenerationEnabled
+                        ? "bg-emerald-600/20 hover:bg-emerald-600/30 border-emerald-500/50 text-emerald-200"
+                        : "bg-white/[0.06] hover:bg-white/[0.12] border-[#F59E0B]/40 text-[#FBBF24]"
+                    }`}
                   >
-                    <Lock className="h-3.5 w-3.5" />
+                    {snapshot.paidVideoGenerationEnabled ? (
+                      <Play className="h-3.5 w-3.5" />
+                    ) : (
+                      <Lock className="h-3.5 w-3.5" />
+                    )}
                     <span>
                       {dispatchingMode === "dispatch_live"
                         ? isId
-                          ? "Memeriksa Gate Server..."
-                          : "Checking Server Gate..."
-                        : isId
-                          ? "Dispatch Live Clips (Locked OFF)"
-                          : "Dispatch Live Clips (Locked OFF)"}
+                          ? "Mengirim Klip MiniMax H3..."
+                          : "Dispatching MiniMax H3 Clips..."
+                        : snapshot.paidVideoGenerationEnabled
+                          ? isId
+                            ? "Dispatch Live Clips (MiniMax H3)"
+                            : "Dispatch Live Clips (MiniMax H3)"
+                          : isId
+                            ? "Dispatch Live Clips (Locked OFF)"
+                            : "Dispatch Live Clips (Locked OFF)"}
                     </span>
                   </button>
                   <button
@@ -1789,15 +2045,23 @@ export function ProductionRoomClient({
                       }`}
                     />
                     <span>
-                      {isId
-                        ? "Retry Failed Clips Only (Locked OFF)"
-                        : "Retry Failed Clips Only (Locked OFF)"}
+                      {snapshot.paidVideoGenerationEnabled
+                        ? isId
+                          ? "Retry Klip Gagal Saja (Aman)"
+                          : "Retry Failed Clips Only (Safe)"
+                        : isId
+                          ? "Retry Failed Clips Only (Locked OFF)"
+                          : "Retry Failed Clips Only (Locked OFF)"}
                     </span>
                   </button>
                   <span className="text-[11px] text-gray-500">
-                    {isId
-                      ? "Tombol terhubung langsung ke POST /api/production/start; server menolak dengan HTTP 409 saat PAID_VIDEO_GENERATION_ENABLED=false."
-                      : "Wired directly to POST /api/production/start; server enforces HTTP 409 while PAID_VIDEO_GENERATION_ENABLED=false."}
+                    {snapshot.paidVideoGenerationEnabled
+                      ? isId
+                        ? "Gate server aktif: terhubung ke POST /api/production/start (wajib Stage 5 approval + spending cap) lalu auto-poll & auto-assembly FFmpeg."
+                        : "Server gate active: wired to POST /api/production/start (requires Stage 5 approval + spending cap) followed by auto-poll & FFmpeg auto-assembly."
+                      : isId
+                        ? "Tombol terhubung langsung ke POST /api/production/start; server menolak dengan HTTP 409 saat PAID_VIDEO_GENERATION_ENABLED=false."
+                        : "Wired directly to POST /api/production/start; server enforces HTTP 409 while PAID_VIDEO_GENERATION_ENABLED=false."}
                   </span>
                 </div>
               </>

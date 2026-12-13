@@ -8,8 +8,8 @@ import {
   shouldPersistOperationalWrites,
 } from "@/lib/env";
 import {
-  PAID_VIDEO_GENERATION_ENABLED,
-  PAID_VOICE_GENERATION_ENABLED,
+  isPaidVideoGenerationEnabled,
+  isPaidVoiceGenerationEnabled,
 } from "@/lib/production/types";
 import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
@@ -65,9 +65,9 @@ export async function GET() {
         .from("voice_profiles")
         .select("id", { count: "exact", head: true })
         .eq("user_id", auth.ownerId)
-        .eq("approval_status", "approved")
+        .eq("approved_status", "approved")
         .eq("is_locked", true)
-        .in("character_slug", ["neoz", "vara", "yuji"]),
+        .eq("is_recurring_npc", false),
     ]);
 
     if (!jobsRes.error) {
@@ -95,8 +95,8 @@ export async function GET() {
       runtimeEnvironment: envStatus.runtimeEnvironment,
       operationalWritesAllowed: shouldPersistOperationalWrites(),
       paidGates: {
-        paidVideoGenerationEnabled: PAID_VIDEO_GENERATION_ENABLED,
-        paidVoiceGenerationEnabled: PAID_VOICE_GENERATION_ENABLED,
+        paidVideoGenerationEnabled: isPaidVideoGenerationEnabled(),
+        paidVoiceGenerationEnabled: isPaidVoiceGenerationEnabled(),
       },
       configReadiness: {
         allReady: envStatus.allReady,

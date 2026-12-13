@@ -14,7 +14,7 @@ import {
 } from "@/lib/supabase/owner-auth";
 import {
   assertNoClientUserIdOverride,
-  PAID_VOICE_GENERATION_ENABLED,
+  isPaidVoiceGenerationEnabled,
   synthesizeOrReuseAudioTake,
   type AudioTakeStore,
 } from "@/lib/voice";
@@ -192,7 +192,8 @@ export async function handleProductionVoiceSynthesize(
   }
 
   // HARD FAIL-CLOSED PAID VOICE GATE — strictly blocks BEFORE any DB lookup, Storage write, or Kiosapi.id call
-  const paidVoiceEnabled = deps.allowPaidVoiceGeneration ?? PAID_VOICE_GENERATION_ENABLED;
+  const paidVoiceEnabled =
+    deps.allowPaidVoiceGeneration ?? isPaidVoiceGenerationEnabled();
   if (!paidVoiceEnabled) {
     return NextResponse.json(
       {

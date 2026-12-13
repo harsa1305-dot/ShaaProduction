@@ -4,7 +4,7 @@ import { checkApiRouteRateLimit, STUDIO_RATE_LIMITS } from "@/lib/security/rate-
 import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
 import {
   assertNoClientUserIdOverride,
-  PAID_VOICE_GENERATION_ENABLED,
+  isPaidVoiceGenerationEnabled,
   type RunAuditionInput,
 } from "@/lib/voice";
 import {
@@ -70,7 +70,7 @@ export async function POST(request: NextRequest) {
   }
 
   // Extra top-level guard guaranteeing ZERO accidental paid voice charges
-  if (body?.executionMode === "live_paid" && !PAID_VOICE_GENERATION_ENABLED) {
+  if (body?.executionMode === "live_paid" && !isPaidVoiceGenerationEnabled()) {
     return NextResponse.json(
       {
         error:

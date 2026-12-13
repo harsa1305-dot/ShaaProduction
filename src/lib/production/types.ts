@@ -16,15 +16,25 @@ import type {
   VideoConversionType,
   VideoGenerationResolution,
 } from "@/lib/providers/cost-calculator";
-import { PAID_VIDEO_GENERATION_ENABLED, type VideoProviderId } from "@/lib/video/types";
+import {
+  isPaidVideoGenerationEnabled,
+  PAID_VIDEO_GENERATION_ENABLED,
+  type VideoProviderId,
+} from "@/lib/video/types";
 import type { MascotBilingualAuditionStatus } from "@/lib/voice/expressive-cues";
 import {
+  isPaidVoiceGenerationEnabled,
   PAID_VOICE_GENERATION_ENABLED,
   type VoicePresetConflictItem,
 } from "@/lib/voice/presets";
 import type { VoiceIdentityVersionHistoryItem } from "@/lib/voice/voice-service";
 
-export { PAID_VIDEO_GENERATION_ENABLED, PAID_VOICE_GENERATION_ENABLED };
+export {
+  isPaidVideoGenerationEnabled,
+  isPaidVoiceGenerationEnabled,
+  PAID_VIDEO_GENERATION_ENABLED,
+  PAID_VOICE_GENERATION_ENABLED,
+};
 
 /** Dual-provider compatible clip duration range (KiosAPI.com 4..15s, Kiosapi.id 4..12s). */
 export const PHASE4_MIN_CLIP_SECONDS = 4 as const;
@@ -578,8 +588,8 @@ export interface ProductionVoiceBudgetControlSummary {
 }
 
 export interface ProductionRoomSnapshot {
-  paidVideoGenerationEnabled: false;
-  paidVoiceGenerationEnabled: false;
+  paidVideoGenerationEnabled: boolean;
+  paidVoiceGenerationEnabled: boolean;
   phase4TablesReady: boolean;
   activeVideoProvider: VideoProviderId;
   activeVideoProviderStatus: "primary_active" | "fallback_active" | "degraded";

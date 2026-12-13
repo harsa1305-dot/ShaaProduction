@@ -4,13 +4,16 @@ import {
   evaluateSpendingGuardrail,
   loadOwnerSpendingControls,
 } from "@/lib/billing";
+import { loadOwnerCurrentMonthSpend } from "@/lib/production/assembly-context";
+import { buildClipReferenceResolver } from "@/lib/production/character-continuity";
 import {
   createServerProductionOrchestrator,
   loadProductionRoomSnapshot,
 } from "@/lib/production/production-repository";
+import { SupabaseProductionStorage } from "@/lib/production/storage-service";
 import {
-  PAID_VIDEO_GENERATION_ENABLED,
-  PAID_VOICE_GENERATION_ENABLED,
+  isPaidVideoGenerationEnabled,
+  isPaidVoiceGenerationEnabled,
 } from "@/lib/production/types";
 import { ProviderError } from "@/lib/providers/errors";
 import { checkApiRouteRateLimit, STUDIO_RATE_LIMITS } from "@/lib/security/rate-limit";
@@ -96,15 +99,18 @@ export async function POST(request: NextRequest) {
 
   const { projectId, productionRunId, mode, audioMode, runKey } = parsed.data;
 
+  const paidVideoEnabled = isPaidVideoGenerationEnabled();
+  const paidVoiceEnabled = isPaidVoiceGenerationEnabled();
+
   // Hard server-side execution boundary before dispatching any paid provider job
-  if (mode !== "plan_only" && !PAID_VIDEO_GENERATION_ENABLED) {
+  if (mode !== "plan_only" && !paidVideoEnabled) {
     return NextResponse.json(
       {
         error:
-          "Paid video generation is locked OFF at the server execution boundary (PAID_VIDEO_GENERATION_ENABLED=false). No KiosAPI.com or Kiosapi.id call was made.",
+          "Paid video generation is locked OFF at the server execution boundary (PAID_VIDEO_GENERATION_ENABLED=false; set SHAA_ENABLE_PAID_VIDEO_GENERATION=true after owner approval to enable). No KiosAPI.com or Kiosapi.id call was made.",
         code: "PAID_GENERATION_DISABLED",
-        paidVideoGenerationEnabled: PAID_VIDEO_GENERATION_ENABLED,
-        paidVoiceGenerationEnabled: PAID_VOICE_GENERATION_ENABLED,
+        paidVideoGenerationEnabled: paidVideoEnabled,
+        paidVoiceGenerationEnabled: paidVoiceEnabled,
       },
       { status: 409, headers: SECURITY_HEADERS }
     );
@@ -113,15 +119,15 @@ export async function POST(request: NextRequest) {
   if (
     mode !== "plan_only" &&
     audioMode === "voice_bible_tts_mix" &&
-    !PAID_VOICE_GENERATION_ENABLED
+    !paidVoiceEnabled
   ) {
     return NextResponse.json(
       {
         error:
-          "Paid voice TTS generation is locked OFF at the server execution boundary (PAID_VOICE_GENERATION_ENABLED=false).",
+          "Paid voice TTS generation is locked OFF at the server execution boundary (PAID_VOICE_GENERATION_ENABLED=false; set SHAA_ENABLE_PAID_VOICE_GENERATION=true after owner approval to enable).",
         code: "PAID_GENERATION_DISABLED",
-        paidVideoGenerationEnabled: PAID_VIDEO_GENERATION_ENABLED,
-        paidVoiceGenerationEnabled: PAID_VOICE_GENERATION_ENABLED,
+        paidVideoGenerationEnabled: paidVideoEnabled,
+        paidVoiceGenerationEnabled: paidVoiceEnabled,
       },
       { status: 409, headers: SECURITY_HEADERS }
     );
@@ -129,9 +135,10 @@ export async function POST(request: NextRequest) {
 
   // Server-side persistent spending guardrail pre-check before any paid dispatch (zero effect on $0.00 plan_only)
   if (mode !== "plan_only") {
-    const [controls, snapshotForBudget] = await Promise.all([
+    const [controls, snapshotForBudget, monthSpend] = await Promise.all([
       loadOwnerSpendingControls(auth.ownerId),
       loadProductionRoomSnapshot(auth.ownerId, projectId),
+      loadOwnerCurrentMonthSpend(auth.ownerId),
     ]);
     if (controls.persistenceStatus === "unavailable") {
       return NextResponse.json(
@@ -152,7 +159,7 @@ export async function POST(request: NextRequest) {
       config: controls,
       currency: isIdrActive ? "IDR" : "USD",
       projectedJobCost: projectedCost,
-      currentMonthSpend: 0,
+      currentMonthSpend: isIdrActive ? monthSpend.monthIdr : monthSpend.monthUsd,
     });
     if (guard.decision === "block") {
       return NextResponse.json(
@@ -213,8 +220,8 @@ export async function POST(request: NextRequest) {
         {
           ...planned,
           mode: "plan_only",
-          paidVideoGenerationEnabled: PAID_VIDEO_GENERATION_ENABLED,
-          paidVoiceGenerationEnabled: PAID_VOICE_GENERATION_ENABLED,
+          paidVideoGenerationEnabled: paidVideoEnabled,
+          paidVoiceGenerationEnabled: paidVoiceEnabled,
           billedCostUsd: 0,
           billedCostIdr: 0,
         },
@@ -234,6 +241,11 @@ export async function POST(request: NextRequest) {
       onlyFailed: mode === "retry_failed",
       visualProfile: snapshot.project.visualProfileConfig ?? null,
       motionMode: snapshot.project.motionMode ?? null,
+      // Attach owner-approved Neoz/Vara/Yuji reference images (KiosAPI.com `images` + Kiosapi.id fallback I2V).
+      resolveReferenceSignedUrls: buildClipReferenceResolver(snapshot.characters, {
+        ownerId: auth.ownerId,
+        storage: new SupabaseProductionStorage(),
+      }),
     });
 
     return NextResponse.json(result, { status: 200, headers: SECURITY_HEADERS });

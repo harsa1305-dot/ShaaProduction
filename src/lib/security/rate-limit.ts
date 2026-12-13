@@ -107,5 +107,7 @@ export const STUDIO_RATE_LIMITS = {
   balanceRefresh: { limit: 30, windowMs: 60_000 } as const,
   creativeGenerate: { limit: 20, windowMs: 60_000 } as const,
   productionStart: { limit: 20, windowMs: 60_000 } as const,
+  /** Free read-only task polling; sized for ~8s UI cadence with headroom. */
+  productionPoll: { limit: 40, windowMs: 60_000 } as const,
   voiceAudition: { limit: 30, windowMs: 60_000 } as const,
 } as const;

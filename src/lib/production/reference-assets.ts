@@ -64,8 +64,12 @@ export const AUDITED_IMAGE_REFERENCE_ASSETS: Record<
 > = {
   neoz: {
     mascotSlug: "neoz",
-    intakeFilename: "media_1796686660706_ed3dea28.jpg",
-    expectedPackAliases: ["char neoz.webp", "characters/neoz_reference.webp"],
+    intakeFilename: "neoz-canonical-sheet-v2.jpg",
+    expectedPackAliases: [
+      "media_1796686660706_ed3dea28.jpg",
+      "char neoz.webp",
+      "characters/neoz_reference.webp",
+    ],
     mimeType: "image/jpeg",
     byteSize: 136_269,
     sha256Prefix16: "0522ffcfb49552e5",
@@ -76,7 +80,7 @@ export const AUDITED_IMAGE_REFERENCE_ASSETS: Record<
     gitCommitAllowed: false,
     watermarkStatus: "clean_unwatermarked",
     watermarkEvidence:
-      "No third-party watermark or QR overlay observed. Owner should confirm commercial usage rights.",
+      "Verified clean unwatermarked official Neoz reference stored in private Supabase Storage bucket `mascots` (design preserved unchanged).",
     matchesPackReadmeDescription: true,
     discrepancyVsV1Canon: CHARACTER_REFERENCE_REVIEWS.neoz.detectedVisualDifferences,
     discrepancyVsBrief: null,
@@ -85,51 +89,97 @@ export const AUDITED_IMAGE_REFERENCE_ASSETS: Record<
   },
   vara: {
     mascotSlug: "vara",
-    intakeFilename: "media_1796686669492_93c06df5.jpg",
-    expectedPackAliases: ["char vara.webp", "characters/vara_reference.webp"],
-    mimeType: "image/jpeg",
-    byteSize: 126_532,
-    sha256Prefix16: "a028482cbe8aebe1",
-    widthPx: 736,
-    heightPx: 920,
+    intakeFilename: "vara-canonical-sheet-v2.png",
+    expectedPackAliases: [
+      "media_1797135044583_3f2d22da.jpg#left",
+      "char vara.webp",
+      "characters/vara_reference.webp",
+    ],
+    mimeType: "image/png",
+    byteSize: 542_943,
+    sha256Prefix16: "6956ed1ba84321b6",
+    widthPx: 510,
+    heightPx: 682,
     storagePolicy: "private_owner_only",
     publicExposureAllowed: false,
     gitCommitAllowed: false,
-    watermarkStatus: "copyright_watermark_blocked",
+    watermarkStatus: "clean_unwatermarked",
     watermarkEvidence:
-      "BLOCKED: Copyright watermark '© WARLOII.DEVIANTART.COM' visible across image center.",
-    matchesPackReadmeDescription: false,
+      "Verified clean unwatermarked official Vara turnaround/expression sheet v2 split from owner sheet and stored in private Supabase Storage bucket `mascots` (supersedes prior DeviantArt-watermarked candidate).",
+    matchesPackReadmeDescription: true,
     discrepancyVsV1Canon: CHARACTER_REFERENCE_REVIEWS.vara.detectedVisualDifferences,
-    discrepancyVsBrief:
-      "Pack README describes dark-brown hair, pink-toned eyes, beige cardigan, and gray dress, whereas attached image shows purple/plum hair with floral hairpin, violet eyes, white floral kimono top, blue obi sash, and black trousers.",
-    eligibleForExternalVideoPilot: false,
-    blockerReason:
-      "Copyright watermark '© WARLOII.DEVIANTART.COM' AND mismatch vs Vara cardigan/dress brief. Owner must attach clean unwatermarked vara_reference.webp (or confirm alternate clean source).",
+    discrepancyVsBrief: null,
+    eligibleForExternalVideoPilot: true,
+    blockerReason: null,
   },
   yuji: {
     mascotSlug: "yuji",
-    intakeFilename: "media_1796686666083_547205e3.jpg",
-    expectedPackAliases: ["char yuji.jpg", "characters/yuji_reference.jpg"],
-    mimeType: "image/jpeg",
-    byteSize: 111_076,
-    sha256Prefix16: "e1d9cb93274a9941",
-    widthPx: 736,
-    heightPx: 977,
+    intakeFilename: "yuji-canonical-sheet-v2.png",
+    expectedPackAliases: [
+      "media_1797135044583_3f2d22da.jpg#right",
+      "char yuji.jpg",
+      "characters/yuji_reference.jpg",
+    ],
+    mimeType: "image/png",
+    byteSize: 466_608,
+    sha256Prefix16: "3d2ea626b3152e39",
+    widthPx: 514,
+    heightPx: 682,
     storagePolicy: "private_owner_only",
     publicExposureAllowed: false,
     gitCommitAllowed: false,
-    watermarkStatus: "overlay_detected",
+    watermarkStatus: "clean_unwatermarked",
     watermarkEvidence:
-      "BLOCKED: Visible 'free brushes' text and QR code overlay in bottom-left corner overlapping character leg.",
+      "Verified clean unwatermarked official Yuji turnaround/expression sheet v2 split from owner sheet and stored in private Supabase Storage bucket `mascots` (supersedes prior 'free brushes' QR overlay candidate).",
     matchesPackReadmeDescription: true,
     discrepancyVsV1Canon: CHARACTER_REFERENCE_REVIEWS.yuji.detectedVisualDifferences,
-    discrepancyVsBrief:
-      "Matches silver/white spiky hair, blue eyes, black T-shirt, gray pants, sneakers — however bottom-left corner contains 'free brushes' + QR code overlay (must not strip third-party watermarks/overlays).",
-    eligibleForExternalVideoPilot: false,
-    blockerReason:
-      "Visible 'free brushes' text + QR code overlay in bottom-left corner. Owner must attach clean unwatermarked yuji_reference.jpg.",
+    discrepancyVsBrief: null,
+    eligibleForExternalVideoPilot: true,
+    blockerReason: null,
   },
 };
+
+export interface OfficialTrioDocumentationAsset {
+  role: "official_visual_documentation_and_consistency_guide";
+  usedAsSingleCharacterPrimary: false;
+  mascotsIncluded: readonly MascotSlug[];
+  filename: string;
+  storageBucket: "mascots";
+  storageSubpathTemplate: "<owner_id>/trio/shaa-official-trio-reference-sheet-v2.jpg";
+  mimeType: "image/jpeg";
+  byteSize: number;
+  sha256Prefix16: string;
+  widthPx: number;
+  heightPx: number;
+  storagePolicy: "private_owner_only";
+  publicExposureAllowed: false;
+  gitCommitAllowed: false;
+  notes: string;
+}
+
+/**
+ * Combined Official Character Reference Sheet for all 3 SHAA mascots (Neoz, Vara, Yuji).
+ * Stored privately as visual documentation and cross-character consistency guide;
+ * MiniMax H3 video generation uses each character's individual clean reference sheet.
+ */
+export const OFFICIAL_TRIO_REFERENCE_DOCUMENTATION: OfficialTrioDocumentationAsset = Object.freeze({
+  role: "official_visual_documentation_and_consistency_guide",
+  usedAsSingleCharacterPrimary: false,
+  mascotsIncluded: ["neoz", "vara", "yuji"] as const,
+  filename: "shaa-official-trio-reference-sheet-v2.jpg",
+  storageBucket: "mascots",
+  storageSubpathTemplate: "<owner_id>/trio/shaa-official-trio-reference-sheet-v2.jpg",
+  mimeType: "image/jpeg",
+  byteSize: 432_216,
+  sha256Prefix16: "d835931751b3208c",
+  widthPx: 1024,
+  heightPx: 682,
+  storagePolicy: "private_owner_only",
+  publicExposureAllowed: false,
+  gitCommitAllowed: false,
+  notes:
+    "Combined SHAA Productions Official Character Reference Sheet (Neoz, Vara, Yuji + Trio group shot + Profil Singkat). Preserved privately as visual documentation & consistency reference without altering any approved individual mascot design.",
+});
 
 export const AUDITED_VOICE_REFERENCE_ASSETS: Record<
   MascotSlug,
@@ -262,6 +312,7 @@ export interface OwnerReferenceAssetAuditReport {
   externalUploadsExecuted: 0;
   zipPackLocatedInWorkspace: false;
   images: Record<MascotSlug, AuditedImageReferenceAsset>;
+  trioDocumentationSheet: OfficialTrioDocumentationAsset;
   voices: Record<MascotSlug, AuditedVoiceReferenceAsset>;
   v1CanonSummary: Record<MascotSlug, { name: string; hair: string; outfit: string; accentHex: string }>;
   blockingVisualIssues: Array<{ mascotSlug: MascotSlug; reason: string }>;
@@ -284,6 +335,7 @@ export function getOwnerReferenceAssetAuditReport(): OwnerReferenceAssetAuditRep
     externalUploadsExecuted: 0,
     zipPackLocatedInWorkspace: false,
     images: AUDITED_IMAGE_REFERENCE_ASSETS,
+    trioDocumentationSheet: OFFICIAL_TRIO_REFERENCE_DOCUMENTATION,
     voices: AUDITED_VOICE_REFERENCE_ASSETS,
     v1CanonSummary: {
       neoz: {

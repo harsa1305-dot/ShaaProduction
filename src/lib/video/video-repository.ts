@@ -14,7 +14,7 @@ import {
 } from "@/lib/supabase/studio-service";
 import {
   buildDefaultMediaProviderState,
-  PAID_VIDEO_GENERATION_ENABLED,
+  isPaidVideoGenerationEnabled,
   type MediaProviderStateRecord,
   type MediaProviderStatus,
   type VideoCurrency,
@@ -506,7 +506,7 @@ export function createServerVideoProviderRouter(): VideoProviderRouter {
     store: new SupabaseVideoRouterStore(),
     primaryAdapter: () => createKiosApiAdapter(),
     secondaryAdapter: () => createKiosApiIdAdapter(),
-    allowPaidVideoGeneration: PAID_VIDEO_GENERATION_ENABLED,
+    allowPaidVideoGeneration: isPaidVideoGenerationEnabled(),
   });
 }
 
@@ -637,7 +637,7 @@ export async function loadVideoProviderDashboardSnapshot(
   const supabase = await createSupabaseServerClient();
   if (!supabase) {
     return {
-      paidVideoGenerationEnabled: PAID_VIDEO_GENERATION_ENABLED,
+      paidVideoGenerationEnabled: isPaidVideoGenerationEnabled(),
       providerStateTableReady: false,
       videoJobsTableReady: false,
       state: defaultState,
@@ -716,7 +716,7 @@ export async function loadVideoProviderDashboardSnapshot(
   });
 
   return {
-    paidVideoGenerationEnabled: PAID_VIDEO_GENERATION_ENABLED,
+    paidVideoGenerationEnabled: isPaidVideoGenerationEnabled(),
     providerStateTableReady,
     videoJobsTableReady,
     state,

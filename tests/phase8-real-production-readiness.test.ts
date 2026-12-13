@@ -11,6 +11,7 @@ import {
   assertPrivateReferenceAssetSafety,
   AUDITED_IMAGE_REFERENCE_ASSETS,
   AUDITED_VOICE_REFERENCE_ASSETS,
+  OFFICIAL_TRIO_REFERENCE_DOCUMENTATION,
   getOwnerReferenceAssetAuditReport,
 } from "@/lib/production/reference-assets";
 import {
@@ -161,13 +162,22 @@ describe("Real Production Readiness — 2D TV Anime Style Lock, Reference Govern
       "uploaded_media_2_1796686682997.mp3"
     );
 
-    // Watermarked Vara & Yuji images are blocked from external video upload
+    // All 3 official mascots (Neoz, Vara, Yuji) now have verified clean unwatermarked individual sheets
     expect(AUDITED_IMAGE_REFERENCE_ASSETS.neoz.eligibleForExternalVideoPilot).toBe(true);
-    expect(AUDITED_IMAGE_REFERENCE_ASSETS.vara.eligibleForExternalVideoPilot).toBe(false);
-    expect(AUDITED_IMAGE_REFERENCE_ASSETS.yuji.eligibleForExternalVideoPilot).toBe(false);
-    expect(audit.blockingVisualIssues.map((b) => b.mascotSlug).sort()).toEqual(["vara", "yuji"]);
+    expect(AUDITED_IMAGE_REFERENCE_ASSETS.vara.eligibleForExternalVideoPilot).toBe(true);
+    expect(AUDITED_IMAGE_REFERENCE_ASSETS.yuji.eligibleForExternalVideoPilot).toBe(true);
+    expect(AUDITED_IMAGE_REFERENCE_ASSETS.neoz.watermarkStatus).toBe("clean_unwatermarked");
+    expect(AUDITED_IMAGE_REFERENCE_ASSETS.vara.watermarkStatus).toBe("clean_unwatermarked");
+    expect(AUDITED_IMAGE_REFERENCE_ASSETS.yuji.watermarkStatus).toBe("clean_unwatermarked");
+    expect(audit.blockingVisualIssues).toEqual([]);
 
-    // Security policy rejects public/ paths and watermarked uploads
+    // Combined Trio sheet is registered strictly as private documentation & consistency reference
+    expect(OFFICIAL_TRIO_REFERENCE_DOCUMENTATION.usedAsSingleCharacterPrimary).toBe(false);
+    expect(OFFICIAL_TRIO_REFERENCE_DOCUMENTATION.publicExposureAllowed).toBe(false);
+    expect(OFFICIAL_TRIO_REFERENCE_DOCUMENTATION.gitCommitAllowed).toBe(false);
+    expect(OFFICIAL_TRIO_REFERENCE_DOCUMENTATION.mascotsIncluded).toEqual(["neoz", "vara", "yuji"]);
+
+    // Security policy STILL rejects public/ paths and permanent public URLs
     expect(() =>
       assertPrivateReferenceAssetSafety({
         storagePath: "public/voices/neoz.mp3",
@@ -182,12 +192,12 @@ describe("Real Production Readiness — 2D TV Anime Style Lock, Reference Govern
     ).toThrow();
     expect(() =>
       assertPrivateReferenceAssetSafety({
-        storagePath: "owner-1/references/vara.jpg",
+        storagePath: "owner-1/vara/vara-canonical-sheet-v2.png",
         role: "visual_reference",
         mascotSlug: "vara",
         forExternalProviderUpload: true,
       })
-    ).toThrow(/WARLOII/i);
+    ).not.toThrow();
 
     // No private MP3 reference files exist inside repo public/ folder
     const publicDir = path.join(process.cwd(), "public");
@@ -279,7 +289,8 @@ describe("Real Production Readiness — 2D TV Anime Style Lock, Reference Govern
       pkg.recommendedConsolidatedCap.estimatedTotalUsd
     );
     expect(pkg.recommendedConsolidatedCap.stopConditions.length).toBeGreaterThanOrEqual(4);
-    expect(pkg.prerequisitesAndBlockers.visualAssetBlockers).toHaveLength(2);
+    expect(pkg.prerequisitesAndBlockers.visualAssetBlockers).toHaveLength(0);
+    expect(pkg.pilotSpec.shots.every((s) => s.referenceImageEligibleNow)).toBe(true);
     expect(pkg.prerequisitesAndBlockers.localFfmpegRequiredNote).toContain("NOT yet installed");
   });
 });

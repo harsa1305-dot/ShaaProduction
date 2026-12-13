@@ -1258,6 +1258,97 @@ export class ProductionOrchestrator {
   }
 
   /**
+   * Polls every in-flight clip of a run (asynchronous task polling) and archives completed MP4s.
+   *
+   * - Only touches clips that already have a bound `video_provider_job_id` (i.e. already submitted
+   *   and already billed/reserved); it NEVER submits a new task, so it cannot create a new charge.
+   * - `needs_reconciliation` clips are skipped (they require the explicit reconcile flow).
+   * - Completed + archived clips are skipped with ZERO upstream calls.
+   * - A failure on one clip is isolated and reported; the rest of the batch still proceeds.
+   */
+  async pollInFlightClips(
+    ownerId: string,
+    runId: string,
+    options?: { maxClips?: number }
+  ): Promise<{
+    runId: string;
+    polled: number;
+    completed: number;
+    stillRunning: number;
+    failed: number;
+    allClipsCompleted: boolean;
+    readyForAssembly: boolean;
+    clips: Array<{
+      clipId: string;
+      clipOrder: number;
+      status: ProductionClipRecord["status"];
+      archived: boolean;
+      errorCode: string | null;
+      pollError: string | null;
+    }>;
+  }> {
+    const run = await this.store.getRunById(ownerId, runId);
+    if (!run) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: `Production run '${runId}' not found.`,
+      });
+    }
+
+    const maxClips = Math.max(1, Math.min(options?.maxClips ?? 12, 24));
+    const before = await this.store.listClipsForRun(ownerId, run.id);
+    const targets = before
+      .filter(
+        (c) =>
+          Boolean(c.videoProviderJobId) &&
+          (c.status === "processing" || c.status === "retrying")
+      )
+      .sort((a, b) => a.clipOrder - b.clipOrder)
+      .slice(0, maxClips);
+
+    const pollErrors = new Map<string, string>();
+    for (const target of targets) {
+      try {
+        await this.pollAndArchiveClip(ownerId, run.id, target.id);
+      } catch (err) {
+        pollErrors.set(
+          target.id,
+          err instanceof Error ? err.message.slice(0, 240) : "Polling failed."
+        );
+      }
+    }
+
+    const after = await this.store.listClipsForRun(ownerId, run.id);
+    const sorted = [...after].sort((a, b) => a.clipOrder - b.clipOrder);
+    const completed = sorted.filter((c) => c.status === "completed" && Boolean(c.storagePath));
+    const failed = sorted.filter((c) => c.status === "failed");
+    const stillRunning = sorted.filter(
+      (c) => c.status === "processing" || c.status === "retrying" || c.status === "queued"
+    );
+    const allClipsCompleted = sorted.length > 0 && completed.length === sorted.length;
+
+    return {
+      runId: run.id,
+      polled: targets.length,
+      completed: completed.length,
+      stillRunning: stillRunning.length,
+      failed: failed.length,
+      allClipsCompleted,
+      readyForAssembly: allClipsCompleted,
+      clips: sorted.map((c) => ({
+        clipId: c.id,
+        clipOrder: c.clipOrder,
+        status: c.status,
+        archived: c.status === "completed" && Boolean(c.storagePath),
+        errorCode: c.errorCode ?? null,
+        pollError: pollErrors.get(c.id) ?? null,
+      })),
+    };
+  }
+
+  /**
    * Generates the episode `.ass` subtitle file, uploads it to private `subtitles` bucket,
    * persists `public.subtitles` metadata, and enqueues the `video_assembly` job for the
    * separate local modular FFmpeg worker (never runs FFmpeg inside Vercel HTTP handlers!).

@@ -255,6 +255,95 @@ export interface BuildProviderAwareVideoInputParams {
 }
 
 /**
+ * Builds the per-clip reference resolver used by `ProductionOrchestrator.dispatchClips()`.
+ *
+ * Maps each clip's cast (`characterSlugs`) to the owner-approved, identity-locked reference
+ * images (private-Storage signed HTTPS URLs, 1h TTL, issued by the same request that loads the
+ * Production Room snapshot) so KiosAPI.com MiniMax-H3 receives `images` (max 9) and keeps
+ * Neoz / Vara / Yuji visually consistent. Without this resolver every submission is text-only.
+ *
+ * When optional `{ storage, ownerId }` is supplied, it also lazily downloads and caches the
+ * primary cast member's approved reference bytes (non-fatal) so Kiosapi.id fallback
+ * (`minimax/h3-i2v`) keeps visual consistency too.
+ *
+ * - Only `https://` signed URLs are forwarded (never raw storage paths or local files).
+ * - Characters that are not identity-locked are skipped (owner approval is required for visuals).
+ * - Order follows the clip's cast order; duplicates are removed; capped at 9.
+ */
+export function buildClipReferenceResolver(
+  registry: ReadonlyArray<CharacterReferenceSummary>,
+  options?: {
+    ownerId?: string;
+    storage?: {
+      download: (params: {
+        ownerId: string;
+        bucket: "mascots" | "references";
+        path: string;
+      }) => Promise<Uint8Array | { bytes: Uint8Array }>;
+    };
+  }
+): (clip: { characterSlugs: readonly string[] }) => Promise<{
+  characterReferenceSignedUrls: string[];
+  singleFallbackImageBytes?: Uint8Array | null;
+}> {
+  const bySlug = new Map(registry.map((c) => [c.slug.toLowerCase(), c] as const));
+  const fallbackBytesCache = new Map<string, Uint8Array | null>();
+
+  return async (clip) => {
+    const urls: string[] = [];
+    let primaryRefEntry: CharacterReferenceSummary | null = null;
+
+    for (const rawSlug of clip.characterSlugs) {
+      const entry = bySlug.get(rawSlug.trim().toLowerCase());
+      if (!entry || !entry.identityLocked) continue;
+      if (!primaryRefEntry && entry.referenceStoragePath) {
+        primaryRefEntry = entry;
+      }
+      const url = entry.referenceSignedUrl?.trim() ?? "";
+      if (url.startsWith("https://") && !urls.includes(url)) urls.push(url);
+      if (urls.length >= 9) break;
+    }
+
+    let singleFallbackImageBytes: Uint8Array | null | undefined;
+    if (
+      options?.storage &&
+      options.ownerId &&
+      primaryRefEntry?.referenceStoragePath
+    ) {
+      const refPath = primaryRefEntry.referenceStoragePath.trim();
+      const bucket: "mascots" | "references" = primaryRefEntry.isOfficialMascot
+        ? "mascots"
+        : "references";
+      const cacheKey = `${bucket}:${refPath}`;
+      if (fallbackBytesCache.has(cacheKey)) {
+        singleFallbackImageBytes = fallbackBytesCache.get(cacheKey) ?? null;
+      } else {
+        try {
+          const downloaded = await options.storage.download({
+            ownerId: options.ownerId,
+            bucket,
+            path: refPath,
+          });
+          const bytes =
+            downloaded instanceof Uint8Array ? downloaded : downloaded.bytes;
+          singleFallbackImageBytes =
+            bytes.byteLength > 0 && bytes.byteLength <= MAX_I2V_IMAGE_BYTES && detectSafeImageMime(bytes)
+              ? bytes
+              : null;
+        } catch {
+          singleFallbackImageBytes = null;
+        }
+        fallbackBytesCache.set(cacheKey, singleFallbackImageBytes);
+      }
+    }
+
+    return singleFallbackImageBytes
+      ? { characterReferenceSignedUrls: urls, singleFallbackImageBytes }
+      : { characterReferenceSignedUrls: urls };
+  };
+}
+
+/**
  * Builds a provider-aware `UnifiedVideoJobInput` honoring the REAL API contracts:
  *   - KiosAPI.com (`kiosapi`): supports `inputReference` OR `images` (max 9), STRICTLY mutually exclusive!
  *   - Kiosapi.id (`kiosapi_id`): supports a SINGLE base64 image (`minimax/h3-i2v`) OR text-to-video (`minimax/h3`).
