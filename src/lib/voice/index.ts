@@ -6,3 +6,4 @@ export * from "./expressive-cues";
 export * from "./audio-take-service";
 export * from "./localization";
 export * from "./reference-voice-strategy";
+export * from "./approval-workflow";

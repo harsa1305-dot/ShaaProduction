@@ -44,18 +44,23 @@ const VoiceAuditionStudioDynamic = dynamic(
 interface VoiceAuditionStudioLazyProps {
   lang: UiLanguage;
   initialSnapshot: VoiceStudioSnapshot;
+  projectId?: string | null;
 }
 
 /**
- * Defers downloading and hydrating the ~105 KB VoiceAuditionStudio chunk on `/review`
- * until the owner scrolls near this section (IntersectionObserver) or clicks to open it.
- * All Voice Engine, Voice Identity Bible, and NPC features remain 100% intact.
+ * Defers downloading and hydrating the VoiceAuditionStudio chunk on `/review` ONLY when all
+ * official mascots are already Approved & Locked. Whenever any mascot still requires owner
+ * Voice Identity approval, loads immediately so the Approval & Lock controls are directly visible.
  */
 export function VoiceAuditionStudioLazy({
   lang,
   initialSnapshot,
+  projectId = null,
 }: VoiceAuditionStudioLazyProps) {
-  const [shouldLoad, setShouldLoad] = useState(false);
+  const hasUnapprovedMascot = initialSnapshot.mascotBible.some(
+    (entry) => !(entry.isLocked && entry.approvedStatus === "approved" && entry.approvedVoiceId)
+  );
+  const [shouldLoad, setShouldLoad] = useState(hasUnapprovedMascot);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -81,10 +86,13 @@ export function VoiceAuditionStudioLazy({
 
   if (shouldLoad) {
     return (
-      <VoiceAuditionStudioDynamic
-        lang={lang}
-        initialSnapshot={initialSnapshot}
-      />
+      <div id="voice-audition-studio" className="scroll-mt-6">
+        <VoiceAuditionStudioDynamic
+          lang={lang}
+          initialSnapshot={initialSnapshot}
+          projectId={projectId}
+        />
+      </div>
     );
   }
 
@@ -97,7 +105,7 @@ export function VoiceAuditionStudioLazy({
   ).length;
 
   return (
-    <div ref={sentinelRef}>
+    <div id="voice-audition-studio" ref={sentinelRef} className="scroll-mt-6">
       <section className="studio-card rounded-2xl p-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div className="flex items-start gap-3">
           <div className="h-10 w-10 rounded-xl bg-[#F59E0B]/15 border border-[#F59E0B]/35 flex items-center justify-center text-[#F59E0B] shrink-0">

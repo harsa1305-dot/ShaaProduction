@@ -385,8 +385,8 @@ export function ProductionVoiceTtsPanel({
   const isAnyProcessing =
     busySceneId !== null || cues.some((c) => c.status === "processing");
   const reviewHref = snapshot.project
-    ? `/review?project=${encodeURIComponent(snapshot.project.id)}`
-    : "/review";
+    ? `/review?project=${encodeURIComponent(snapshot.project.id)}#voice-audition-studio`
+    : "/review#voice-audition-studio";
 
   return (
     <section

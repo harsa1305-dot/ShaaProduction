@@ -218,6 +218,8 @@ export interface VoiceIdentityVersionHistoryItem {
 export interface VoiceIdentityBibleEntry {
   characterSlug: MascotSlug;
   characterName: string;
+  /** Primary key of the active `public.voice_profiles` row in Supabase (null before first DB row). */
+  voiceProfileId?: string | null;
   provider: "kiosapi_id";
   modelId: KiosApiIdTtsModelId;
   approvedVoiceId: KiosApiIdIndonesianVoiceId | null;
@@ -225,6 +227,14 @@ export interface VoiceIdentityBibleEntry {
   approvedStatus: "draft" | "auditioning" | "approved" | "rejected";
   isLocked: boolean;
   approvedAt: string | null;
+  /** Authenticated owner UUID who approved and locked this Voice ID. */
+  approvedBy?: string | null;
+  /** Optional project UUID bound to the explicit approval action. */
+  approvedProjectId?: string | null;
+  /** True when owner explicitly unlocked a previously locked mascot to assign a new version. */
+  unlockedForChange?: boolean;
+  /** Previously locked Voice ID kept for transparency while an explicit change unlock is active. */
+  previousApprovedVoiceId?: KiosApiIdIndonesianVoiceId | null;
   /** Owner-approved speaking speed stored in `voice_profiles.personality_profile.approvedSpeed`. */
   approvedSpeed?: number | null;
   /** Effective baseline speed (`approvedSpeed` when set, otherwise canonical mascot baseline). */
@@ -239,6 +249,14 @@ export interface VoiceIdentityBibleEntry {
     desiredVoice: string;
     avoid: string;
     approvedSpeed?: number | null;
+    approvedBy?: string | null;
+    approvedProjectId?: string | null;
+    approvedAuditionId?: string | null;
+    unlockedBy?: string | null;
+    unlockedAt?: string | null;
+    unlockReason?: string | null;
+    previousLockedVersion?: number | null;
+    previousLockedVoiceId?: string | null;
   };
 }
 

@@ -164,7 +164,7 @@ export async function verifyPrivateAudioObjectExists(
 }
 
 const VOICE_PROFILE_SELECT =
-  "character_id, version, model_id, provider_voice_id, is_locked, approved_status, approved_at, personality_profile, language";
+  "id, character_id, version, model_id, provider_voice_id, is_locked, approved_status, approved_at, personality_profile, language";
 const NPC_VOICE_ASSIGNMENT_SELECT =
   "id, series_id, npc_name, npc_role, is_recurring, model_id, voice_id, language, emotion_notes, first_episode_number, last_episode_number, is_active";
 const VOICE_AUDITION_SELECT =
@@ -179,6 +179,12 @@ function extractApprovedSpeedFromPersonalityProfile(raw: unknown): number | null
     return clampExpressiveSpeed(candidate);
   }
   return null;
+}
+
+function extractStringFromPersonalityProfile(raw: unknown, key: string): string | null {
+  if (!raw || typeof raw !== "object") return null;
+  const val = (raw as Record<string, unknown>)[key];
+  return typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
 }
 
 function asApprovedStatus(
@@ -242,7 +248,9 @@ function hydrateMascotVoiceBible(
     });
     entry.versionHistory = versionHistory;
 
-    // Prefer latest explicitly locked & approved row across all languages (same Voice ID invariant)
+    // Prefer latest explicitly locked & approved row UNLESS the owner explicitly created a newer
+    // unlocked `auditioning` row via the authorized unlock/change flow (`unlockedAt` stamped).
+    const newestRow = charProfiles[0] ?? null;
     const latestApproved = charProfiles.find((p) => {
       const rawVid = typeof p.provider_voice_id === "string" ? p.provider_voice_id : null;
       return (
@@ -252,7 +260,16 @@ function hydrateMascotVoiceBible(
         Boolean(rawVid && isVerifiedIndonesianVoiceId(rawVid))
       );
     });
-    const latestProfile = latestApproved ?? charProfiles[0];
+    const newestExplicitlyUnlockedForChange = Boolean(
+      newestRow &&
+        !newestRow.is_locked &&
+        newestRow.approved_status === "auditioning" &&
+        extractStringFromPersonalityProfile(newestRow.personality_profile, "unlockedAt") &&
+        (!latestApproved || toNumber(newestRow.version, 0) > toNumber(latestApproved.version, 0))
+    );
+    const latestProfile = newestExplicitlyUnlockedForChange
+      ? newestRow
+      : (latestApproved ?? newestRow);
     if (!latestProfile) continue;
 
     const rawVoiceId =
@@ -264,6 +281,7 @@ function hydrateMascotVoiceBible(
     );
     const approvedStatusRaw = latestProfile.approved_status;
     const explicitlyLockedAndApproved =
+      !newestExplicitlyUnlockedForChange &&
       Boolean(latestProfile.is_locked) &&
       hasVerifiedVoice &&
       approvedStatusRaw === "approved" &&
@@ -272,7 +290,20 @@ function hydrateMascotVoiceBible(
     const savedApprovedSpeed = extractApprovedSpeedFromPersonalityProfile(
       latestProfile.personality_profile
     );
+    const savedApprovedBy = extractStringFromPersonalityProfile(
+      latestProfile.personality_profile,
+      "approvedBy"
+    );
+    const savedApprovedProjectId = extractStringFromPersonalityProfile(
+      latestProfile.personality_profile,
+      "approvedProjectId"
+    );
+    const previousApprovedRaw =
+      latestApproved && typeof latestApproved.provider_voice_id === "string"
+        ? latestApproved.provider_voice_id
+        : null;
 
+    entry.voiceProfileId = typeof latestProfile.id === "string" ? latestProfile.id : null;
     entry.voiceVersion = Math.max(
       1,
       toNumber(charProfiles[0]?.version, toNumber(latestProfile.version, 1))
@@ -283,9 +314,18 @@ function hydrateMascotVoiceBible(
       entry.characterSlug,
       savedApprovedSpeed
     );
+    entry.unlockedForChange = newestExplicitlyUnlockedForChange;
+    entry.previousApprovedVoiceId =
+      newestExplicitlyUnlockedForChange &&
+      previousApprovedRaw &&
+      isVerifiedIndonesianVoiceId(previousApprovedRaw)
+        ? previousApprovedRaw
+        : null;
     entry.personalityProfile = {
       ...entry.personalityProfile,
       approvedSpeed: savedApprovedSpeed,
+      ...(savedApprovedBy ? { approvedBy: savedApprovedBy } : {}),
+      ...(savedApprovedProjectId ? { approvedProjectId: savedApprovedProjectId } : {}),
     };
 
     if (
@@ -300,12 +340,16 @@ function hydrateMascotVoiceBible(
         typeof latestProfile.approved_at === "string"
           ? latestProfile.approved_at
           : null;
+      entry.approvedBy = savedApprovedBy;
+      entry.approvedProjectId = savedApprovedProjectId;
     } else {
       entry.approvedVoiceId = null;
       entry.approvedStatus =
         approvedStatusRaw === "auditioning" ? "auditioning" : "draft";
       entry.isLocked = false;
       entry.approvedAt = null;
+      entry.approvedBy = null;
+      entry.approvedProjectId = null;
     }
   }
 
@@ -1272,9 +1316,17 @@ export async function approveMascotVoiceInBible(
     candidateModelId: KiosApiIdTtsModelId;
     ownerExplicitlyApproved: boolean;
     approvedSpeed?: number | null;
+    projectId?: string | null;
+    voiceProfileId?: string | null;
+    /** When true, rejects direct changes to an already-locked profile until owner executes explicit unlock first. */
+    requireUnlocked?: boolean;
   }
 ): Promise<{
   entry: VoiceIdentityBibleEntry;
+  voiceProfileId: string;
+  approvedBy: string;
+  projectId: string | null;
+  verifiedFromDb: true;
   persistedToDb: boolean;
 }> {
   if (!params.ownerExplicitlyApproved) {
@@ -1295,6 +1347,25 @@ export async function approveMascotVoiceInBible(
       retryable: false,
       message: "Supabase server admin client is not configured.",
     });
+  }
+
+  // Optional project ownership verification when approval is initiated from /review?project=...
+  if (params.projectId) {
+    const { data: projectRow, error: projErr } = await admin
+      .from("projects")
+      .select("id")
+      .eq("id", params.projectId)
+      .eq("user_id", verifiedOwnerId)
+      .maybeSingle();
+
+    if (projErr || !projectRow?.id) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: "Project not found or not owned by authenticated studio owner.",
+      });
+    }
   }
 
   const { data: auditionRow, error: auditionErr } = await admin
@@ -1471,29 +1542,85 @@ export async function approveMascotVoiceInBible(
     (e) => e.characterSlug === params.targetMascot
   )!;
 
-  // Full-Row Voice Version Protection across all languages (never hardcode language='id'):
-  // Never overwrite or delete an existing locked/approved row; always insert a brand-new monotonic version.
-  const { data: latestExisting } = await admin
+  // Query ALL existing voice_profiles rows for this mascot across languages so we NEVER
+  // collide on `UNIQUE (character_id, version, language)` when updating a v1 draft row,
+  // and always enforce Full-Row Voice Version Protection & explicit unlock-before-change.
+  const { data: allCharProfilesRaw, error: charProfilesErr } = await admin
     .from("voice_profiles")
-    .select("id, version, is_locked, approved_status, language")
+    .select("id, version, is_locked, approved_status, language, personality_profile")
     .eq("user_id", verifiedOwnerId)
     .eq("character_id", dbChar.id)
-    .order("version", { ascending: false })
-    .limit(1)
-    .maybeSingle();
+    .order("version", { ascending: false });
 
-  const existingIsImmutable = Boolean(
-    latestExisting &&
-      (latestExisting.is_locked || latestExisting.approved_status === "approved")
+  if (charProfilesErr) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "UNKNOWN_ERROR",
+      retryable: false,
+      message: `Failed to inspect existing voice_profiles rows: ${charProfilesErr.message}`,
+    });
+  }
+
+  const allCharProfiles = (allCharProfilesRaw ?? []) as Array<Record<string, unknown>>;
+
+  // Optional profile ownership verification when caller provides voiceProfileId
+  if (params.voiceProfileId) {
+    const ownedProfile = allCharProfiles.find((r) => r.id === params.voiceProfileId);
+    if (!ownedProfile) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: "Requested voice_profile_id does not belong to this mascot/owner.",
+      });
+    }
+  }
+
+  const highestVersion = allCharProfiles.reduce(
+    (max, r) => Math.max(max, toNumber(r.version, 0)),
+    0
   );
-  const targetVersion = existingIsImmutable
-    ? Math.max(validation.nextVersion, toNumber(latestExisting?.version, 1) + 1)
-    : Math.max(1, toNumber(latestExisting?.version, 1));
+  const highestVersionRows = allCharProfiles.filter(
+    (r) => toNumber(r.version, 0) === highestVersion
+  );
+  const highestHasAnyLockedRow = highestVersionRows.some(
+    (r) => r.is_locked === true || r.approved_status === "approved"
+  );
+
+  // Enforce authorized unlock before modifying an already-locked profile when requested by UI
+  if (params.requireUnlocked && highestHasAnyLockedRow) {
+    throw new ProviderError({
+      provider: "kiosapi_id",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: `Voice profile ${mascotSpec.name} sudah terkunci (LOCKED). Gunakan proses Buka Kunci / Ganti Suara terlebih dahulu sebelum mengganti Voice ID.`,
+    });
+  }
 
   const auditionLanguage: "id" | "en" = auditionRow.language === "en" ? "en" : "id";
+  const reusableDraftSameLanguage =
+    !highestHasAnyLockedRow && highestVersion >= 1
+      ? highestVersionRows.find(
+          (r) =>
+            r.language === auditionLanguage &&
+            r.is_locked !== true &&
+            r.approved_status !== "approved"
+        ) ?? null
+      : null;
+
+  const targetVersion = reusableDraftSameLanguage
+    ? highestVersion
+    : highestVersion >= 1
+      ? Math.max(validation.nextVersion, highestVersion + 1)
+      : 1;
+
   const persistedPersonalityProfile = {
     ...baseEntry.personalityProfile,
     approvedSpeed: validation.approvedSpeed,
+    approvedBy: verifiedOwnerId,
+    approvedProjectId: params.projectId ?? null,
+    approvedAuditionId: params.auditionId,
+    unlockedAt: null,
   };
 
   const profilePayload = {
@@ -1523,15 +1650,14 @@ export async function approveMascotVoiceInBible(
     approved_at: nowIso,
   };
 
-  const writeRes =
-    latestExisting && !existingIsImmutable
-      ? await admin
-          .from("voice_profiles")
-          .update(profilePayload)
-          .eq("id", latestExisting.id)
-          .eq("user_id", verifiedOwnerId)
-          .eq("is_locked", false)
-      : await admin.from("voice_profiles").insert(profilePayload);
+  const writeRes = reusableDraftSameLanguage
+    ? await admin
+        .from("voice_profiles")
+        .update(profilePayload)
+        .eq("id", reusableDraftSameLanguage.id)
+        .eq("user_id", verifiedOwnerId)
+        .eq("is_locked", false)
+    : await admin.from("voice_profiles").insert(profilePayload);
 
   if (writeRes.error) {
     throw new ProviderError({
@@ -1539,6 +1665,37 @@ export async function approveMascotVoiceInBible(
       code: "UNKNOWN_ERROR",
       retryable: false,
       message: `Failed to lock Voice Identity Bible entry: ${writeRes.error.message}`,
+    });
+  }
+
+  // Mandatory Post-Write DB Re-Read Verification:
+  // NEVER claim HTTP 200 / Approved unless the saved record is re-read and verified in Supabase.
+  const { data: verifiedRow, error: verifyErr } = await admin
+    .from("voice_profiles")
+    .select(
+      "id, user_id, character_id, character_name, version, provider, model_id, provider_voice_id, approved_status, is_locked, approved_at, language, personality_profile"
+    )
+    .eq("user_id", verifiedOwnerId)
+    .eq("character_id", dbChar.id)
+    .eq("version", targetVersion)
+    .eq("language", auditionLanguage)
+    .maybeSingle();
+
+  if (
+    verifyErr ||
+    !verifiedRow ||
+    verifiedRow.is_locked !== true ||
+    verifiedRow.approved_status !== "approved" ||
+    verifiedRow.provider !== "kiosapi_id" ||
+    verifiedRow.provider_voice_id !== validation.voiceId ||
+    !verifiedRow.approved_at
+  ) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "UNKNOWN_ERROR",
+      retryable: false,
+      message:
+        "Approval write could not be verified when re-reading public.voice_profiles from Supabase.",
     });
   }
 
@@ -1551,30 +1708,43 @@ export async function approveMascotVoiceInBible(
     .eq("id", params.auditionId)
     .eq("user_id", verifiedOwnerId);
 
+  const verifiedProfileId = String(verifiedRow.id);
+  const verifiedApprovedAt = String(verifiedRow.approved_at);
+  const verifiedVersion = toNumber(verifiedRow.version, targetVersion);
+
   const newHistoryItem: VoiceIdentityVersionHistoryItem = {
-    version: targetVersion,
+    version: verifiedVersion,
     voiceId: validation.voiceId,
     modelId: validation.modelId,
     language: auditionLanguage,
     approvedSpeed: validation.approvedSpeed,
     approvedStatus: "approved",
     isLocked: true,
-    approvedAt: nowIso,
+    approvedAt: verifiedApprovedAt,
   };
   const updatedHistory = [
     newHistoryItem,
-    ...(baseEntry.versionHistory ?? []).filter((h) => h.version !== targetVersion),
+    ...(baseEntry.versionHistory ?? []).filter((h) => h.version !== verifiedVersion),
   ];
 
   return {
+    voiceProfileId: verifiedProfileId,
+    approvedBy: verifiedOwnerId,
+    projectId: params.projectId ?? null,
+    verifiedFromDb: true,
     entry: {
       ...baseEntry,
+      voiceProfileId: verifiedProfileId,
       modelId: validation.modelId,
       approvedVoiceId: validation.voiceId,
-      voiceVersion: targetVersion,
+      voiceVersion: verifiedVersion,
       approvedStatus: "approved",
       isLocked: true,
-      approvedAt: nowIso,
+      approvedAt: verifiedApprovedAt,
+      approvedBy: verifiedOwnerId,
+      approvedProjectId: params.projectId ?? null,
+      unlockedForChange: false,
+      previousApprovedVoiceId: null,
       approvedSpeed: validation.approvedSpeed,
       baselineSpeed: validation.approvedSpeed,
       versionHistory: updatedHistory,
@@ -1587,6 +1757,228 @@ export async function approveMascotVoiceInBible(
       personalityProfile: persistedPersonalityProfile,
     },
     persistedToDb: true,
+  };
+}
+
+/**
+ * Explicit Owner-Authorized Unlock for Change (`POST /api/voice/bible/unlock`).
+ * Preserves full-row immutability of the previously locked version (`vN`) by appending
+ * a brand-new unlocked `auditioning` version (`vN + 1`) in `public.voice_profiles`,
+ * then re-reading the persisted row from Supabase to confirm.
+ */
+export async function unlockMascotVoiceForChange(
+  verifiedOwnerId: string,
+  params: {
+    targetMascot: MascotSlug;
+    reason: string;
+    projectId?: string | null;
+    ownerExplicitlyRequestedUnlock: boolean;
+  }
+): Promise<{
+  entry: VoiceIdentityBibleEntry;
+  unlockedVersion: number;
+  previousLockedVersion: number;
+  previousLockedVoiceId: KiosApiIdIndonesianVoiceId | null;
+  verifiedFromDb: true;
+}> {
+  if (!params.ownerExplicitlyRequestedUnlock) {
+    throw new ProviderError({
+      provider: "kiosapi_id",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: "Explicit owner confirmation is required to unlock a locked Voice ID.",
+    });
+  }
+
+  const admin = createSupabaseAdminClient();
+  if (!admin) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "CONFIG_ERROR",
+      retryable: false,
+      message: "Supabase server admin client is not configured.",
+    });
+  }
+
+  if (params.projectId) {
+    const { data: projectRow, error: projErr } = await admin
+      .from("projects")
+      .select("id")
+      .eq("id", params.projectId)
+      .eq("user_id", verifiedOwnerId)
+      .maybeSingle();
+    if (projErr || !projectRow?.id) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: "Project not found or not owned by authenticated studio owner.",
+      });
+    }
+  }
+
+  const mascotSpec = OFFICIAL_MASCOTS.find((m) => m.slug === params.targetMascot);
+  if (!mascotSpec) {
+    throw new ProviderError({
+      provider: "kiosapi_id",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: `Unknown official mascot '${params.targetMascot}'.`,
+    });
+  }
+
+  const { data: dbChar, error: charErr } = await admin
+    .from("characters")
+    .select("id")
+    .eq("user_id", verifiedOwnerId)
+    .eq("slug", params.targetMascot)
+    .eq("is_official_mascot", true)
+    .maybeSingle();
+
+  if (charErr || !dbChar?.id) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "CONFIG_ERROR",
+      retryable: false,
+      message: "Official mascot character record is missing in Supabase.",
+    });
+  }
+
+  const { data: existingRowsRaw, error: fetchErr } = await admin
+    .from("voice_profiles")
+    .select("id, version, is_locked, approved_status, provider_voice_id, model_id, language, personality_profile")
+    .eq("user_id", verifiedOwnerId)
+    .eq("character_id", dbChar.id)
+    .order("version", { ascending: false });
+
+  if (fetchErr) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "UNKNOWN_ERROR",
+      retryable: false,
+      message: `Failed to read voice_profiles: ${fetchErr.message}`,
+    });
+  }
+
+  const rows = (existingRowsRaw ?? []) as Array<Record<string, unknown>>;
+  const highestVersion = rows.reduce((max, r) => Math.max(max, toNumber(r.version, 0)), 0);
+  const highestRows = rows.filter((r) => toNumber(r.version, 0) === highestVersion);
+  const lockedRowAtHighest = highestRows.find((r) => r.is_locked === true) ?? null;
+
+  if (!lockedRowAtHighest) {
+    throw new ProviderError({
+      provider: "kiosapi_id",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: `Voice profile ${mascotSpec.name} saat ini tidak dalam status terkunci.`,
+    });
+  }
+
+  const previousLockedVersion = Math.max(1, toNumber(lockedRowAtHighest.version, 1));
+  const nextVersion = previousLockedVersion + 1;
+  const unlockLanguage: "id" | "en" = lockedRowAtHighest.language === "en" ? "en" : "id";
+  const previousVoiceRaw =
+    typeof lockedRowAtHighest.provider_voice_id === "string"
+      ? lockedRowAtHighest.provider_voice_id
+      : null;
+  const previousLockedVoiceId =
+    previousVoiceRaw && isVerifiedIndonesianVoiceId(previousVoiceRaw)
+      ? previousVoiceRaw
+      : null;
+
+  const snapshot = await loadVoiceStudioState(verifiedOwnerId);
+  const baseEntry = snapshot.mascotBible.find(
+    (e) => e.characterSlug === params.targetMascot
+  )!;
+  const nowIso = new Date().toISOString();
+
+  const unlockPersonalityProfile = {
+    ...baseEntry.personalityProfile,
+    unlockedBy: verifiedOwnerId,
+    unlockedAt: nowIso,
+    unlockReason: params.reason.trim().slice(0, 300),
+    previousLockedVersion,
+    previousLockedVoiceId,
+  };
+
+  const { error: insErr } = await admin.from("voice_profiles").insert({
+    user_id: verifiedOwnerId,
+    character_id: dbChar.id,
+    character_name: mascotSpec.name,
+    version: nextVersion,
+    is_locked: false,
+    provider: "kiosapi_id",
+    model_id: asModelId(lockedRowAtHighest.model_id),
+    provider_voice_id: null,
+    approved_status: "auditioning",
+    personality_profile: unlockPersonalityProfile,
+    is_recurring_npc: false,
+    language: unlockLanguage,
+    pitch: mascotSpec.voiceBaseline.pitch,
+    timbre: mascotSpec.voiceBaseline.timbre,
+    resonance: mascotSpec.voiceBaseline.resonance,
+    articulation: mascotSpec.voiceBaseline.articulation,
+    tempo: mascotSpec.voiceBaseline.tempo,
+    intonation: mascotSpec.voiceBaseline.intonation,
+    characteristics: mascotSpec.voiceBaseline.characteristics,
+    laugh_style: mascotSpec.voiceBaseline.laughStyle,
+    cry_style: mascotSpec.voiceBaseline.cryStyle,
+    shout_style: mascotSpec.voiceBaseline.shoutStyle,
+    whisper_style: mascotSpec.voiceBaseline.whisperStyle,
+    approved_at: null,
+  });
+
+  if (insErr) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "UNKNOWN_ERROR",
+      retryable: false,
+      message: `Failed to create unlocked version row: ${insErr.message}`,
+    });
+  }
+
+  // Mandatory DB re-read verification
+  const { data: verifiedUnlock, error: verifyErr } = await admin
+    .from("voice_profiles")
+    .select("id, version, is_locked, approved_status, language")
+    .eq("user_id", verifiedOwnerId)
+    .eq("character_id", dbChar.id)
+    .eq("version", nextVersion)
+    .eq("language", unlockLanguage)
+    .maybeSingle();
+
+  if (
+    verifyErr ||
+    !verifiedUnlock ||
+    verifiedUnlock.is_locked !== false ||
+    verifiedUnlock.approved_status !== "auditioning"
+  ) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "UNKNOWN_ERROR",
+      retryable: false,
+      message: "Unlock version could not be verified when re-reading public.voice_profiles.",
+    });
+  }
+
+  return {
+    unlockedVersion: nextVersion,
+    previousLockedVersion,
+    previousLockedVoiceId,
+    verifiedFromDb: true,
+    entry: {
+      ...baseEntry,
+      voiceProfileId: String(verifiedUnlock.id),
+      voiceVersion: nextVersion,
+      approvedVoiceId: null,
+      approvedStatus: "auditioning",
+      isLocked: false,
+      approvedAt: null,
+      approvedBy: null,
+      unlockedForChange: true,
+      previousApprovedVoiceId: previousLockedVoiceId,
+      personalityProfile: unlockPersonalityProfile,
+    },
   };
 }
 
@@ -1607,7 +1999,7 @@ export async function createAndPersistNpcVoiceAssignment(
   const validated = validateNpcVoiceAssignment(input, lockedMainVoiceIds);
   const admin = createSupabaseAdminClient();
 
-  let persistedId = crypto.randomUUID();
+  let persistedId: string = crypto.randomUUID();
   let persistedToDb = false;
 
   if (admin) {
@@ -1631,10 +2023,34 @@ export async function createAndPersistNpcVoiceAssignment(
       .select("id")
       .single();
 
-    if (!error && data?.id) {
-      persistedId = data.id;
-      persistedToDb = true;
+    if (error || !data?.id) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to persist NPC voice assignment: ${error?.message ?? "No row returned"}`,
+      });
     }
+
+    // Re-read saved NPC assignment from Supabase to confirm persistence
+    const { data: verifiedNpc, error: verifyNpcErr } = await admin
+      .from("npc_voice_assignments")
+      .select("id, npc_name, voice_id, is_active")
+      .eq("id", data.id)
+      .eq("user_id", verifiedOwnerId)
+      .maybeSingle();
+
+    if (verifyNpcErr || !verifiedNpc || verifiedNpc.voice_id !== validated.voiceId) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: "NPC voice assignment could not be verified after saving to Supabase.",
+      });
+    }
+
+    persistedId = String(verifiedNpc.id);
+    persistedToDb = true;
   }
 
   return {

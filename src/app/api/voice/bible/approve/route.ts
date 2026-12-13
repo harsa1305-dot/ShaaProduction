@@ -18,6 +18,9 @@ const approveRequestSchema = z
     candidateModelId: z.enum(["minimax/speech-2.8-turbo", "minimax/speech-2.8-hd"]),
     ownerExplicitlyApproved: z.boolean(),
     approvedSpeed: z.number().min(0.75).max(1.35).optional(),
+    projectId: z.string().uuid().nullable().optional(),
+    voiceProfileId: z.string().uuid().nullable().optional(),
+    requireUnlocked: z.boolean().optional(),
   })
   .strict();
 
@@ -63,17 +66,25 @@ export async function POST(request: NextRequest) {
       const isDistinctVoiceConflict =
         err.code === "VALIDATION_ERROR" &&
         /already locked to|already assigned to active npc|conflicts with/i.test(err.message);
-      const status = isDistinctVoiceConflict
-        ? 409
-        : err.code === "VALIDATION_ERROR"
-          ? 400
-          : err.code === "CONFIG_ERROR"
-            ? 503
-            : 500;
+      const isProfileLockedConflict =
+        err.code === "VALIDATION_ERROR" &&
+        /sudah terkunci \(LOCKED\)/i.test(err.message);
+      const status =
+        isDistinctVoiceConflict || isProfileLockedConflict
+          ? 409
+          : err.code === "VALIDATION_ERROR"
+            ? 400
+            : err.code === "CONFIG_ERROR"
+              ? 503
+              : 500;
       return NextResponse.json(
         {
           error: err.message,
-          code: isDistinctVoiceConflict ? "VOICE_ID_CONFLICT" : err.code,
+          code: isProfileLockedConflict
+            ? "VOICE_PROFILE_LOCKED"
+            : isDistinctVoiceConflict
+              ? "VOICE_ID_CONFLICT"
+              : err.code,
         },
         { status, headers: SECURITY_HEADERS }
       );

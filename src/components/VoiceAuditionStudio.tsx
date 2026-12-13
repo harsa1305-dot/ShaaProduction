@@ -1,6 +1,7 @@
 "use client";
 
 import { startTransition, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
   AudioLines,
@@ -64,10 +65,12 @@ import type {
   AuditionSampleWithUrl,
   VoiceStudioSnapshot,
 } from "@/lib/voice/voice-repository";
+import { VoiceApprovalWorkflowBoard } from "./VoiceApprovalWorkflowBoard";
 
 interface VoiceAuditionStudioProps {
   lang: UiLanguage;
   initialSnapshot: VoiceStudioSnapshot;
+  projectId?: string | null;
 }
 
 type StudioTab = "audition" | "bible" | "npcs";
@@ -82,8 +85,10 @@ function formatIdr(amount: number): string {
 export function VoiceAuditionStudio({
   lang,
   initialSnapshot,
+  projectId = null,
 }: VoiceAuditionStudioProps) {
   const isId = lang === "id";
+  const router = useRouter();
   const [activeTab, setActiveTab] = useState<StudioTab>("audition");
 
   // Studio persisted / session state
@@ -159,20 +164,45 @@ export function VoiceAuditionStudio({
     };
   }, []);
 
-  // NPC Assignment Form state
+  // NPC Assignment Form state (NEVER auto-select a preset!)
   const [npcName, setNpcName] = useState("");
   const [npcRole, setNpcRole] = useState("supporting");
   const [npcRecurring, setNpcRecurring] = useState(true);
   const [npcModelId, setNpcModelId] = useState<KiosApiIdTtsModelId>(
     "minimax/speech-2.8-turbo"
   );
-  const [npcVoiceId, setNpcVoiceId] = useState<KiosApiIdIndonesianVoiceId>(
-    "Indonesian_SweetGirl"
-  );
+  const [npcVoiceId, setNpcVoiceId] = useState<KiosApiIdIndonesianVoiceId | "">("");
   const [npcFirstEp, setNpcFirstEp] = useState<number>(1);
   const [npcLastEp, setNpcLastEp] = useState<string>("");
   const [npcEmotionNotes, setNpcEmotionNotes] = useState("");
   const [savingNpc, setSavingNpc] = useState(false);
+
+  const refreshFromDatabase = async (): Promise<VoiceStudioSnapshot | null> => {
+    try {
+      const res = await fetch("/api/voice/auditions", {
+        method: "GET",
+        cache: "no-store",
+        headers: { Accept: "application/json" },
+      });
+      if (!res.ok) return null;
+      const fresh = (await res.json()) as VoiceStudioSnapshot;
+      if (Array.isArray(fresh.mascotBible)) {
+        setMascotBible(fresh.mascotBible);
+      }
+      if (Array.isArray(fresh.auditions)) {
+        setAuditions(fresh.auditions);
+      }
+      if (Array.isArray(fresh.npcAssignments)) {
+        setNpcAssignments(fresh.npcAssignments);
+      }
+      startTransition(() => {
+        router.refresh();
+      });
+      return fresh;
+    } catch {
+      return null;
+    }
+  };
 
   // Episode voice resolver test state
   const [lookupSpeaker, setLookupSpeaker] = useState("Neoz");
@@ -737,37 +767,50 @@ export function VoiceAuditionStudio({
           candidateModelId: item.modelId,
           ownerExplicitlyApproved: true,
           approvedSpeed: clampedApprovedSpeed,
+          ...(projectId ? { projectId } : {}),
+          requireUnlocked: true,
         }),
       });
       const data = (await res.json()) as {
         entry?: VoiceIdentityBibleEntry;
+        verifiedFromDb?: boolean;
         error?: string;
       };
-      if (!res.ok || !data.entry) {
+      if (!res.ok || !data.entry || !data.verifiedFromDb) {
         throw new Error(data.error ?? `HTTP ${res.status}`);
       }
 
-      setMascotBible((prev) =>
-        prev.map((b) =>
-          b.characterSlug === data.entry!.characterSlug ? data.entry! : b
-        )
-      );
-      setAuditions((prev) =>
-        prev.map((a) =>
-          a.id === item.id ? { ...a, ownerDecision: "approved" } : a
-        )
-      );
+      // Mandatory DB re-read instead of trusting click/local state alone
+      const fresh = await refreshFromDatabase();
+      const verifiedEntry =
+        fresh?.mascotBible.find((b) => b.characterSlug === data.entry!.characterSlug) ??
+        null;
+      if (!verifiedEntry?.isLocked || verifiedEntry.approvedStatus !== "approved") {
+        throw new Error(
+          isId
+            ? "Verifikasi ulang dari Supabase gagal mengonfirmasi status Approved & Locked."
+            : "Re-reading Supabase did not confirm Approved & Locked state."
+        );
+      }
+
       setApprovalConfirmId(null);
       setStatusMessage({
         tone: "success",
         text: isId
-          ? `Voice ID ${data.entry.approvedVoiceId} resmi dikunci untuk ${data.entry.characterName} (v${data.entry.voiceVersion}).`
-          : `Voice ID ${data.entry.approvedVoiceId} officially locked for ${data.entry.characterName} (v${data.entry.voiceVersion}).`,
+          ? `Voice ID berhasil disetujui dan dikunci (${verifiedEntry.approvedVoiceId} · ${verifiedEntry.characterName} · v${verifiedEntry.voiceVersion}).`
+          : `Voice ID approved and locked (${verifiedEntry.approvedVoiceId} · ${verifiedEntry.characterName} · v${verifiedEntry.voiceVersion}).`,
       });
     } catch (err) {
       setStatusMessage({
         tone: "error",
-        text: err instanceof Error ? err.message : "Approval failed",
+        text:
+          err instanceof Error
+            ? isId
+              ? `Gagal menyimpan persetujuan. Silakan coba lagi. (${err.message})`
+              : `Failed to save approval. Please try again. (${err.message})`
+            : isId
+              ? "Gagal menyimpan persetujuan. Silakan coba lagi."
+              : "Failed to save approval. Please try again.",
       });
     } finally {
       setApprovingId(null);
@@ -780,6 +823,15 @@ export function VoiceAuditionStudio({
       setStatusMessage({
         tone: "error",
         text: isId ? "Nama NPC minimal 2 karakter." : "NPC name must be at least 2 characters.",
+      });
+      return;
+    }
+    if (!npcVoiceId) {
+      setStatusMessage({
+        tone: "error",
+        text: isId
+          ? "Pilih preset suara NPC secara eksplisit (tidak ada preset otomatis)."
+          : "Explicitly select a voice preset for this NPC (no automatic preset).",
       });
       return;
     }
@@ -817,8 +869,10 @@ export function VoiceAuditionStudio({
 
       setNpcAssignments((prev) => [data.assignment!, ...prev]);
       setNpcName("");
+      setNpcVoiceId("");
       setNpcEmotionNotes("");
       setNpcLastEp("");
+      await refreshFromDatabase();
       setStatusMessage({
         tone: data.persistedToDb ? "success" : "warning",
         text: data.persistedToDb
@@ -866,11 +920,25 @@ export function VoiceAuditionStudio({
                 <Mic className="h-3.5 w-3.5" />
                 Kiosapi.id · MiniMax Speech 2.8 (Turbo & HD)
               </span>
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-500/15 text-[#FBBF24] border border-amber-500/40">
-                <Lock className="h-3.5 w-3.5" />
-                {isId
-                  ? "Audio Berbayar: TERKUNCI (Rp 0 terpakai)"
-                  : "Paid Audio: LOCKED (Rp 0 spent)"}
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold border ${
+                  initialSnapshot.paidVoiceGenerationEnabled
+                    ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
+                    : "bg-amber-500/15 text-[#FBBF24] border-amber-500/40"
+                }`}
+              >
+                {initialSnapshot.paidVoiceGenerationEnabled ? (
+                  <Sparkles className="h-3.5 w-3.5" />
+                ) : (
+                  <Lock className="h-3.5 w-3.5" />
+                )}
+                {initialSnapshot.paidVoiceGenerationEnabled
+                  ? isId
+                    ? "Live MP3 Kiosapi.id: AKTIF"
+                    : "Live Kiosapi.id MP3: ENABLED"
+                  : isId
+                    ? "Audio Berbayar: TERKUNCI (Rp 0 terpakai)"
+                    : "Paid Audio: LOCKED (Rp 0 spent)"}
               </span>
               <span
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
@@ -979,6 +1047,21 @@ export function VoiceAuditionStudio({
           </div>
         </div>
       </section>
+
+      {/* Dedicated Per-Character Approval & Lock Workflow Board (Neoz, Vara, Yuji, NPC) */}
+      <VoiceApprovalWorkflowBoard
+        lang={lang}
+        projectId={projectId}
+        paidVoiceGenerationEnabled={initialSnapshot.paidVoiceGenerationEnabled}
+        mascotBible={mascotBible}
+        auditions={auditions}
+        npcAssignments={npcAssignments}
+        playbackSessions={playbackSessions}
+        onStartVerifiedPlayback={handleStartVerifiedPlayback}
+        onPlaybackEnded={handlePlaybackEnded}
+        onRefreshFromDb={refreshFromDatabase}
+        onDeleteNpc={handleDeleteNpc}
+      />
 
       {/* Studio Sub-Navigation Tabs */}
       <div
@@ -2578,10 +2661,15 @@ export function VoiceAuditionStudio({
                 <select
                   value={npcVoiceId}
                   onChange={(e) =>
-                    setNpcVoiceId(e.target.value as KiosApiIdIndonesianVoiceId)
+                    setNpcVoiceId(e.target.value as KiosApiIdIndonesianVoiceId | "")
                   }
                   className="w-full rounded-xl bg-[#090A0F] border border-white/15 px-3 py-2.5 text-xs font-mono text-white"
                 >
+                  <option value="">
+                    {isId
+                      ? "-- Pilih preset NPC secara eksplisit --"
+                      : "-- Explicitly select NPC preset --"}
+                  </option>
                   {availableNpcPresets.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.id} ({p.gender})
