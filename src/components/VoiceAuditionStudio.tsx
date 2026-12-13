@@ -65,6 +65,10 @@ import type {
   AuditionSampleWithUrl,
   VoiceStudioSnapshot,
 } from "@/lib/voice/voice-repository";
+import {
+  formatVoiceAuditionErrorMessage,
+  type VoiceAuditionErrorPayload,
+} from "@/lib/voice/approval-workflow";
 import { VoiceApprovalWorkflowBoard } from "./VoiceApprovalWorkflowBoard";
 
 interface VoiceAuditionStudioProps {
@@ -390,15 +394,14 @@ export function VoiceAuditionStudio({
       }),
     });
 
-    const data = (await res.json()) as {
+    const data = (await res.json()) as VoiceAuditionErrorPayload & {
       audition?: AuditionSampleWithUrl;
       persistedToDb?: boolean;
       uploadedToPrivateStorage?: boolean;
-      error?: string;
     };
 
     if (!res.ok || !data.audition) {
-      throw new Error(data.error ?? `HTTP ${res.status}`);
+      throw new Error(formatVoiceAuditionErrorMessage(data, res.status, lang));
     }
 
     return data;

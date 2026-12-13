@@ -323,6 +323,14 @@ export async function executeVoiceAudition(
 ): Promise<{
   record: AuditionSampleRecord;
   audioBytes: Uint8Array;
+  diagnostics?: {
+    durationMs: number;
+    requestId: string | null;
+    costHeaderVerified: boolean;
+    remainingBalanceIdr: number | null;
+    byteLength: number;
+    mp3Probed: boolean;
+  };
 }> {
   const parsed = runAuditionSchema.safeParse(input);
   if (!parsed.success) {
@@ -342,7 +350,10 @@ export async function executeVoiceAudition(
     throw new ProviderError({
       provider: "kiosapi_id",
       code: "VALIDATION_ERROR",
+      upstreamCode: "invalid_voice_id",
       retryable: false,
+      endpoint: "https://api.kiosapi.id/v1/audio/speech",
+      modelId: v.modelId,
       message: `Unverified voice_id '${v.voiceId}'. Only the 9 verified Kiosapi.id Indonesian presets are permitted.`,
     });
   }
@@ -452,7 +463,18 @@ export async function executeVoiceAudition(
       createdAt: new Date().toISOString(),
     };
 
-    return { record, audioBytes: synthesized.bytes };
+    return {
+      record,
+      audioBytes: synthesized.bytes,
+      diagnostics: {
+        durationMs: synthesized.durationMs,
+        requestId: synthesized.requestId ?? null,
+        costHeaderVerified: synthesized.actualCostIdr !== null,
+        remainingBalanceIdr: synthesized.remainingBalanceIdr,
+        byteLength: synthesized.byteLength,
+        mp3Probed: Boolean(probed.probed),
+      },
+    };
   }
 
   // Zero-cost mock preview mode (default during Phase 2!)

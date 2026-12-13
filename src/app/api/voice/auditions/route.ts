@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { ProviderError } from "@/lib/providers";
+import { classifyVoiceProviderError, ProviderError } from "@/lib/providers";
 import { checkApiRouteRateLimit, STUDIO_RATE_LIMITS } from "@/lib/security/rate-limit";
 import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
 import {
@@ -81,26 +81,66 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  const startedAt = Date.now();
   try {
     const result = await runAndPersistVoiceAudition(auth.ownerId, body);
     return NextResponse.json(result, { status: 201, headers: SECURITY_HEADERS });
   } catch (err) {
     if (err instanceof ProviderError) {
+      const classified = classifyVoiceProviderError(err);
       const status =
-        err.code === "UNSUPPORTED_CAPABILITY"
-          ? 403
-          : err.code === "VALIDATION_ERROR"
-            ? 400
-            : err.code === "CONFIG_ERROR"
-              ? 503
-              : 500;
+        err.code === "AUTH_ERROR"
+          ? 401
+          : err.code === "INSUFFICIENT_BALANCE" ||
+              err.code === "PAYMENT_REQUIRED" ||
+              err.code === "SPEND_CAP_REACHED"
+            ? 402
+            : err.code === "UNSUPPORTED_CAPABILITY" ||
+                err.code === "TOKEN_GROUP_MISMATCH"
+              ? 403
+              : err.code === "MODEL_NOT_FOUND"
+                ? 404
+                : err.code === "VALIDATION_ERROR" || err.code === "INVALID_VOICE_ID"
+                  ? 400
+                  : err.code === "MODERATION_BLOCKED"
+                    ? 422
+                    : err.code === "RATE_LIMITED"
+                      ? 429
+                      : err.code === "TIMEOUT"
+                        ? 504
+                        : err.code === "UPSTREAM_UNAVAILABLE" ||
+                            err.code === "INVALID_AUDIO_RESPONSE" ||
+                            err.code === "NETWORK_ERROR"
+                          ? 502
+                          : err.code === "CONFIG_ERROR"
+                            ? 503
+                            : 500;
       return NextResponse.json(
-        { error: err.message, code: err.code },
+        {
+          error: err.message,
+          code: err.code,
+          errorCategory: classified.category,
+          diagnostics: {
+            provider: err.provider,
+            endpoint: err.endpoint ?? "https://api.kiosapi.id/v1/audio/speech",
+            modelId: err.modelId ?? body?.modelId ?? "minimax/speech-2.8-turbo",
+            httpStatus: err.httpStatus ?? status,
+            upstreamCode: err.upstreamCode ?? null,
+            requestId: err.requestId ?? null,
+            durationMs: err.durationMs ?? Date.now() - startedAt,
+            characterSlug: body?.characterSlug ?? null,
+            voiceId: body?.voiceId ?? null,
+            labelId: classified.labelId,
+            labelEn: classified.labelEn,
+            hintId: classified.hintId,
+            hintEn: classified.hintEn,
+          },
+        },
         { status, headers: SECURITY_HEADERS }
       );
     }
     return NextResponse.json(
-      { error: "Failed to run voice audition sample." },
+      { error: "Failed to run voice audition sample.", code: "UNKNOWN_ERROR" },
       { status: 500, headers: SECURITY_HEADERS }
     );
   }

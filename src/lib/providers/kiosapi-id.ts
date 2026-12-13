@@ -138,6 +138,8 @@ export interface SynthesizeKiosApiIdSpeechResult {
   remainingBalanceIdr: number | null;
   estimatedCostIdr: number;
   durationMs: number;
+  /** Sanitized upstream trace / request ID if supplied by Kiosapi.id headers (`x-request-id`, `cf-ray`, etc.). */
+  requestId?: string | null;
 }
 
 /**
@@ -260,6 +262,132 @@ function parseOptionalHeaderNumber(value: string | null): number | null {
   if (!value) return null;
   const parsed = Number(value.trim());
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+function extractUpstreamRequestId(headers: Headers): string | null {
+  const candidates = [
+    headers.get("x-kiosapi-request-id"),
+    headers.get("x-request-id"),
+    headers.get("request-id"),
+    headers.get("cf-ray"),
+  ];
+  for (const c of candidates) {
+    if (c && c.trim().length > 0) return c.trim().slice(0, 128);
+  }
+  return null;
+}
+
+function validateSynthesizedAudioPayload(params: {
+  bytes: Uint8Array;
+  contentType: string;
+  responseFormat: "mp3" | "wav" | "opus" | "aac" | "flac";
+  endpoint: string;
+  modelId: string;
+  requestId: string | null;
+  durationMs: number;
+}): void {
+  const { bytes, contentType, responseFormat, endpoint, modelId, requestId, durationMs } = params;
+  const normalizedType = contentType.toLowerCase();
+
+  if (bytes.byteLength === 0) {
+    throw new ProviderError({
+      provider: "kiosapi_id",
+      code: "INVALID_AUDIO_RESPONSE",
+      retryable: false,
+      httpStatus: 502,
+      endpoint,
+      modelId,
+      requestId: requestId ?? undefined,
+      durationMs,
+      message: "Kiosapi.id TTS returned an empty audio stream.",
+    });
+  }
+
+  // Reject JSON/HTML/text upstream responses accidentally served with HTTP 200
+  const looksNonAudioContentType =
+    normalizedType.includes("application/json") ||
+    normalizedType.includes("text/html") ||
+    normalizedType.includes("text/plain") ||
+    normalizedType.includes("application/xml");
+
+  let firstNonSpace = -1;
+  for (let i = 0; i < Math.min(32, bytes.byteLength); i += 1) {
+    const ch = bytes[i]!;
+    if (ch !== 0x20 && ch !== 0x09 && ch !== 0x0a && ch !== 0x0d) {
+      firstNonSpace = ch;
+      break;
+    }
+  }
+  const looksTextBody =
+    firstNonSpace === 0x7b || firstNonSpace === 0x5b || firstNonSpace === 0x3c;
+
+  if (looksNonAudioContentType || looksTextBody) {
+    const textPreview = Buffer.from(bytes.subarray(0, Math.min(240, bytes.byteLength)))
+      .toString("utf8")
+      .replace(/\s+/g, " ")
+      .trim();
+    throw new ProviderError({
+      provider: "kiosapi_id",
+      code: "INVALID_AUDIO_RESPONSE",
+      retryable: false,
+      httpStatus: 502,
+      endpoint,
+      modelId,
+      requestId: requestId ?? undefined,
+      durationMs,
+      message: `Kiosapi.id TTS returned non-audio payload (${contentType || "unknown"}): ${textPreview || "unreadable body"}`,
+    });
+  }
+
+  if (responseFormat === "mp3") {
+    const hasId3 =
+      bytes.byteLength >= 3 &&
+      bytes[0] === 0x49 &&
+      bytes[1] === 0x44 &&
+      bytes[2] === 0x33;
+    const hasMpegSync =
+      bytes.byteLength >= 2 &&
+      bytes[0] === 0xff &&
+      (bytes[1]! & 0xe0) === 0xe0;
+
+    if (!hasId3 && !hasMpegSync) {
+      throw new ProviderError({
+        provider: "kiosapi_id",
+        code: "INVALID_AUDIO_RESPONSE",
+        retryable: false,
+        httpStatus: 502,
+        endpoint,
+        modelId,
+        requestId: requestId ?? undefined,
+        durationMs,
+        message: `Kiosapi.id TTS returned invalid MP3 audio bytes (${bytes.byteLength} bytes, missing ID3/MPEG frame header).`,
+      });
+    }
+  } else if (responseFormat === "wav") {
+    const isRiffWave =
+      bytes.byteLength >= 12 &&
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46 &&
+      bytes[8] === 0x57 &&
+      bytes[9] === 0x41 &&
+      bytes[10] === 0x56 &&
+      bytes[11] === 0x45;
+    if (!isRiffWave) {
+      throw new ProviderError({
+        provider: "kiosapi_id",
+        code: "INVALID_AUDIO_RESPONSE",
+        retryable: false,
+        httpStatus: 502,
+        endpoint,
+        modelId,
+        requestId: requestId ?? undefined,
+        durationMs,
+        message: `Kiosapi.id TTS returned invalid WAV audio bytes (${bytes.byteLength} bytes, missing RIFF/WAVE header).`,
+      });
+    }
+  }
 }
 
 function stripDataUrlPrefix(input: string): string {
@@ -866,20 +994,26 @@ export class KiosApiIdAdapter {
           signal: AbortSignal.timeout(timeoutMs),
         });
       } catch (err) {
-        const isTimeout = err instanceof Error && err.name === "TimeoutError";
+        const isTimeout =
+          err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
         throw new ProviderError({
           provider: "kiosapi_id",
           code: isTimeout ? "TIMEOUT" : "NETWORK_ERROR",
+          httpStatus: isTimeout ? 504 : 502,
           endpoint,
           modelId: built.payload.model,
+          durationMs: Date.now() - started,
           retryable: true,
           message:
             err instanceof Error
-              ? `Kiosapi.id TTS network failure: ${err.message}`
+              ? `Kiosapi.id TTS ${isTimeout ? "timeout" : "network failure"}: ${err.message}`
               : "Kiosapi.id TTS network failure",
           cause: err,
         });
       }
+
+      const requestId = extractUpstreamRequestId(response.headers);
+      const elapsedMs = Date.now() - started;
 
       if (!response.ok) {
         const bodyText = await response.text();
@@ -890,26 +1024,28 @@ export class KiosApiIdAdapter {
           endpoint,
           modelId: built.payload.model,
           retryAfterHeader: response.headers.get("retry-after"),
+          requestId,
+          durationMs: elapsedMs,
         });
       }
 
+      const contentType = response.headers.get("content-type") ?? expectedMime;
       const buffer = await response.arrayBuffer();
       const bytes = new Uint8Array(buffer);
-      if (bytes.byteLength === 0) {
-        throw new ProviderError({
-          provider: "kiosapi_id",
-          code: "UPSTREAM_UNAVAILABLE",
-          retryable: true,
-          endpoint,
-          modelId: built.payload.model,
-          message: "Kiosapi.id TTS returned an empty audio stream.",
-        });
-      }
+      validateSynthesizedAudioPayload({
+        bytes,
+        contentType,
+        responseFormat: built.payload.response_format,
+        endpoint,
+        modelId: built.payload.model,
+        requestId,
+        durationMs: elapsedMs,
+      });
 
       return {
         model: built.payload.model,
         voice: built.payload.voice,
-        contentType: response.headers.get("content-type") ?? expectedMime,
+        contentType,
         bytes,
         byteLength: bytes.byteLength,
         inputChars: built.inputChars,
@@ -918,7 +1054,8 @@ export class KiosApiIdAdapter {
           response.headers.get("x-kiosapi-balance-idr")
         ),
         estimatedCostIdr: built.estimatedCostIdr,
-        durationMs: Date.now() - started,
+        durationMs: elapsedMs,
+        requestId,
       };
     }, retryConfig);
   }

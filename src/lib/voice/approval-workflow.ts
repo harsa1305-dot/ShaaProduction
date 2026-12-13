@@ -180,3 +180,57 @@ export function evaluateCharacterApprovalWorkflow(params: {
     showUnlockButton: false,
   };
 }
+
+export interface VoiceAuditionErrorDiagnostics {
+  provider?: string | null;
+  endpoint?: string | null;
+  modelId?: string | null;
+  httpStatus?: number | null;
+  upstreamCode?: string | null;
+  requestId?: string | null;
+  durationMs?: number | null;
+  characterSlug?: string | null;
+  voiceId?: string | null;
+  labelId?: string | null;
+  labelEn?: string | null;
+  hintId?: string | null;
+  hintEn?: string | null;
+}
+
+export interface VoiceAuditionErrorPayload {
+  error?: string;
+  code?: string;
+  errorCategory?: string;
+  diagnostics?: VoiceAuditionErrorDiagnostics;
+}
+
+/**
+ * Formats a credential-safe, actionable error banner message for failed Live MP3
+ * auditions using structured server diagnostics (`httpStatus`, `upstreamCode`, `requestId`,
+ * `modelId`, `durationMs`, category label, and hint).
+ */
+export function formatVoiceAuditionErrorMessage(
+  payload: VoiceAuditionErrorPayload | null | undefined,
+  httpStatus: number,
+  lang: "id" | "en"
+): string {
+  const isId = lang === "id";
+  const diag = payload?.diagnostics;
+  const categoryLabel = isId ? diag?.labelId : diag?.labelEn;
+  const hint = isId ? diag?.hintId : diag?.hintEn;
+  const detail = payload?.error || `HTTP ${httpStatus}`;
+
+  const metaParts: string[] = [];
+  if (diag?.modelId) metaParts.push(diag.modelId);
+  if (diag?.httpStatus) metaParts.push(`HTTP ${diag.httpStatus}`);
+  if (diag?.upstreamCode) metaParts.push(`code: ${diag.upstreamCode}`);
+  if (diag?.requestId) metaParts.push(`reqId: ${diag.requestId}`);
+  if (typeof diag?.durationMs === "number" && diag.durationMs > 0) {
+    metaParts.push(`${diag.durationMs}ms`);
+  }
+
+  const head = categoryLabel ? `[${categoryLabel}] ` : "";
+  const meta = metaParts.length > 0 ? ` (${metaParts.join(" · ")})` : "";
+  const tail = hint ? ` — ${hint}` : "";
+  return `${head}${detail}${meta}${tail}`;
+}

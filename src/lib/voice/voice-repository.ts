@@ -3,6 +3,7 @@ import { cache } from "react";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
 import {
+  classifyVoiceProviderError,
   createKiosApiIdAdapter,
   KIOSAPI_ID_TTS_IDR_PER_1K_CHARS,
   ProviderError,
@@ -662,31 +663,115 @@ export async function runAndPersistVoiceAudition(
   audition: AuditionSampleWithUrl;
   persistedToDb: boolean;
   uploadedToPrivateStorage: boolean;
+  diagnostics?: {
+    provider: "kiosapi_id" | "mock_preview";
+    endpoint: string | null;
+    modelId: string;
+    durationMs: number;
+    requestId: string | null;
+    costHeaderVerified: boolean;
+    remainingBalanceIdr: number | null;
+    byteLength: number;
+    mp3Probed: boolean;
+  };
 }> {
   assertNoClientUserIdOverride(input);
 
+  const startedAt = Date.now();
   const supabase = await createSupabaseServerClient();
   const admin = createSupabaseAdminClient();
+  const storageClient = admin ?? supabase;
   let uploadedToPrivateStorage = false;
-
+  const isLivePaid = input.executionMode === "live_paid";
   const paidVoiceAllowed = isPaidVoiceGenerationEnabled();
-  const { record, audioBytes } = await executeVoiceAudition(verifiedOwnerId, input, {
-    allowPaidLiveGeneration: paidVoiceAllowed,
-    kiosApiIdAdapter:
-      input.executionMode === "live_paid" && paidVoiceAllowed
-        ? createKiosApiIdAdapter()
-        : undefined,
-    uploadToPrivateAudioStorage: supabase
-      ? async ({ bucket, path, bytes, contentType }) => {
-          const { error } = await supabase.storage
-            .from(bucket)
-            .upload(path, bytes, { contentType, upsert: false });
-          if (!error) {
+
+  let execResult: Awaited<ReturnType<typeof executeVoiceAudition>>;
+  try {
+    execResult = await executeVoiceAudition(verifiedOwnerId, input, {
+      allowPaidLiveGeneration: paidVoiceAllowed,
+      kiosApiIdAdapter:
+        isLivePaid && paidVoiceAllowed ? createKiosApiIdAdapter() : undefined,
+      uploadToPrivateAudioStorage: storageClient
+        ? async ({ bucket, path, bytes, contentType }) => {
+            const { error } = await storageClient.storage
+              .from(bucket)
+              .upload(path, bytes, { contentType, upsert: false });
+            if (error) {
+              if (isLivePaid) {
+                throw new ProviderError({
+                  provider: "supabase",
+                  code: "UNKNOWN_ERROR",
+                  retryable: false,
+                  endpoint: `storage://${bucket}/${path}`,
+                  modelId: input.modelId ?? "minimax/speech-2.8-turbo",
+                  durationMs: Date.now() - startedAt,
+                  message: `Generated Live MP3 could not be uploaded to private Supabase Storage bucket '${bucket}': ${error.message}`,
+                });
+              }
+              return;
+            }
             uploadedToPrivateStorage = true;
           }
-        }
-      : undefined,
-  });
+        : undefined,
+    });
+  } catch (err) {
+    if (isLivePaid) {
+      const providerErr =
+        err instanceof ProviderError
+          ? err
+          : new ProviderError({
+              provider: "kiosapi_id",
+              code: "UNKNOWN_ERROR",
+              retryable: false,
+              endpoint: "https://api.kiosapi.id/v1/audio/speech",
+              modelId: input.modelId ?? "minimax/speech-2.8-turbo",
+              durationMs: Date.now() - startedAt,
+              message: err instanceof Error ? err.message : "Live voice audition failed.",
+              cause: err,
+            });
+      const classified = classifyVoiceProviderError(providerErr);
+      await recordProviderLog({
+        userId: verifiedOwnerId,
+        provider: providerErr.provider === "supabase" ? "supabase" : "kiosapi_id",
+        endpoint: providerErr.endpoint ?? "https://api.kiosapi.id/v1/audio/speech",
+        httpMethod: "POST",
+        httpStatus: providerErr.httpStatus ?? null,
+        modelId: providerErr.modelId ?? input.modelId ?? "minimax/speech-2.8-turbo",
+        durationMs: providerErr.durationMs ?? Date.now() - startedAt,
+        success: false,
+        errorMessage: providerErr.message,
+        metadata: {
+          event: "voice_audition_live_failed",
+          errorCode: providerErr.code,
+          errorCategory: classified.category,
+          upstreamCode: providerErr.upstreamCode ?? null,
+          requestId: providerErr.requestId ?? null,
+          characterSlug: input.characterSlug,
+          characterName: input.characterName,
+          voiceId: input.voiceId,
+          language: input.language ?? "id",
+          speed: input.speed ?? 1.0,
+          inputChars: typeof input.scriptText === "string" ? input.scriptText.trim().length : 0,
+        },
+      });
+    }
+    throw err;
+  }
+
+  const { record, audioBytes, diagnostics } = execResult;
+
+  if (isLivePaid && !uploadedToPrivateStorage) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "CONFIG_ERROR",
+      retryable: false,
+      endpoint: "storage://audio",
+      modelId: record.modelId,
+      durationMs: Date.now() - startedAt,
+      message:
+        "Live MP3 audition cannot be saved because private Supabase Storage client is unavailable.",
+    });
+  }
 
   let persistedToDb = false;
   let persistedId = record.id;
@@ -740,6 +825,16 @@ export async function runAndPersistVoiceAudition(
     if (!insertErr && inserted?.id) {
       persistedToDb = true;
       persistedId = inserted.id;
+    } else if (isLivePaid) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        endpoint: "voice_auditions.insert",
+        modelId: record.modelId,
+        durationMs: Date.now() - startedAt,
+        message: `Live MP3 generated and uploaded, but saving audition metadata to Supabase failed: ${insertErr?.message ?? "no row returned"}`,
+      });
     }
 
     await recordCostEntry({
@@ -761,6 +856,7 @@ export async function runAndPersistVoiceAudition(
         voiceId: record.voiceId,
         estimatedCostIdr: record.estimatedCostIdr,
         actualCostIdr: record.actualCostIdr,
+        costHeaderVerified: diagnostics?.costHeaderVerified ?? false,
         isMockPreview: record.isMockPreview,
       },
     });
@@ -773,17 +869,37 @@ export async function runAndPersistVoiceAudition(
         httpMethod: "POST",
         httpStatus: 200,
         modelId: record.modelId,
-        durationMs: 0,
+        durationMs: diagnostics?.durationMs ?? Date.now() - startedAt,
         success: true,
         metadata: {
+          event: "voice_audition_live_succeeded",
           auditionId: persistedId,
           characterSlug: record.characterSlug,
+          characterName: record.characterName,
           voiceId: record.voiceId,
+          language: record.language,
+          speed: record.speed,
           inputChars: record.inputChars,
           actualCostIdr: record.actualCostIdr,
+          costHeaderVerified: diagnostics?.costHeaderVerified ?? false,
+          remainingBalanceIdr: diagnostics?.remainingBalanceIdr ?? null,
+          requestId: diagnostics?.requestId ?? null,
+          byteLength: diagnostics?.byteLength ?? audioBytes.byteLength,
+          durationSeconds: record.durationSeconds,
+          mp3Probed: diagnostics?.mp3Probed ?? false,
         },
       });
     }
+  } else if (isLivePaid) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "CONFIG_ERROR",
+      retryable: false,
+      endpoint: "voice_auditions.insert",
+      modelId: record.modelId,
+      durationMs: Date.now() - startedAt,
+      message: "Supabase server admin client is required to persist Live MP3 auditions.",
+    });
   }
 
   const hasPrivateAudio = persistedToDb && uploadedToPrivateStorage;
@@ -801,6 +917,17 @@ export async function runAndPersistVoiceAudition(
     },
     persistedToDb,
     uploadedToPrivateStorage,
+    diagnostics: diagnostics
+      ? {
+          provider: record.provider,
+          endpoint:
+            record.provider === "kiosapi_id"
+              ? "https://api.kiosapi.id/v1/audio/speech"
+              : null,
+          modelId: record.modelId,
+          ...diagnostics,
+        }
+      : undefined,
   };
 }
 

@@ -26,6 +26,7 @@ import {
 import type { KiosApiIdIndonesianVoiceId } from "@/lib/providers/voice-presets";
 import {
   evaluateCharacterApprovalWorkflow,
+  formatVoiceAuditionErrorMessage,
   isAuditionEligibleForSelection,
   isAuditionPlaybackVerified,
   isLiveKiosApiIdAudition,
@@ -33,6 +34,7 @@ import {
   VOICE_APPROVAL_MESSAGES,
   type SelectedVoiceCandidate,
   type VoiceApprovalWorkflowStage,
+  type VoiceAuditionErrorPayload,
 } from "@/lib/voice/approval-workflow";
 import {
   clampExpressiveSpeed,
@@ -273,13 +275,12 @@ export function VoiceApprovalWorkflowBoard({
         }),
       });
 
-      const data = (await res.json()) as {
+      const data = (await res.json()) as VoiceAuditionErrorPayload & {
         audition?: AuditionSampleWithUrl;
-        error?: string;
       };
 
       if (!res.ok || !data.audition) {
-        throw new Error(data.error ?? `HTTP ${res.status}`);
+        throw new Error(formatVoiceAuditionErrorMessage(data, res.status, lang));
       }
 
       // Sync fresh snapshot from Supabase, then immediately open verified audio player
@@ -583,12 +584,11 @@ export function VoiceApprovalWorkflowBoard({
           executionMode: "live_paid",
         }),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json()) as VoiceAuditionErrorPayload & {
         audition?: AuditionSampleWithUrl;
-        error?: string;
       };
       if (!res.ok || !data.audition) {
-        throw new Error(data.error ?? `HTTP ${res.status}`);
+        throw new Error(formatVoiceAuditionErrorMessage(data, res.status, lang));
       }
       await onRefreshFromDb();
       if (data.audition.hasPrivateAudio) {
