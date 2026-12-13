@@ -20,17 +20,63 @@ import type {
   CatalogProviderId,
   DynamicProviderCatalogSnapshot,
 } from "@/lib/providers/catalog-service";
+import {
+  resolveDefaultTtsModelForProvider,
+  type OwnerProviderSelectionRecord,
+  type TtsProviderId,
+} from "@/lib/providers/owner-selection-types";
 import type {
-  OwnerProviderSelectionRecord,
-  TtsProviderId,
-} from "@/lib/providers/owner-selection-repository";
-import type { KiosApiIdTtsModelId } from "@/lib/providers/cost-calculator";
+  DataFreshnessKind,
+  ModelVerificationStatus,
+} from "@/lib/providers/capability-registry";
 import type { VideoProviderId } from "@/lib/video/types";
 
 interface ProviderIntelligenceCenterProps {
   lang: UiLanguage;
   initialSelection: OwnerProviderSelectionRecord;
   initialCatalog?: DynamicProviderCatalogSnapshot | null;
+  initialView?: "all" | "selection" | "catalog";
+}
+
+const VERIFICATION_BADGE: Record<ModelVerificationStatus, string> = {
+  verified: "bg-emerald-500/15 text-emerald-300 border-emerald-500/35",
+  partially_verified: "bg-sky-500/15 text-sky-300 border-sky-500/35",
+  documentation_pending: "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/35",
+  credentials_required: "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/35",
+  temporarily_unavailable: "bg-rose-500/15 text-rose-300 border-rose-500/35",
+  unsupported: "bg-rose-500/15 text-rose-300 border-rose-500/35",
+};
+
+const FRESHNESS_BADGE: Record<DataFreshnessKind, string> = {
+  live: "bg-emerald-500/10 text-emerald-300 border-emerald-500/30",
+  synced: "bg-sky-500/10 text-sky-300 border-sky-500/30",
+  cached: "bg-white/[0.05] text-gray-300 border-white/15",
+  unavailable: "bg-rose-500/10 text-rose-300 border-rose-500/30",
+  not_verified: "bg-[#F59E0B]/10 text-[#FBBF24] border-[#F59E0B]/30",
+};
+
+function StatusBadge({
+  status,
+}: {
+  status: ModelVerificationStatus;
+}) {
+  return (
+    <span
+      className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-semibold border ${VERIFICATION_BADGE[status]}`}
+    >
+      {status}
+    </span>
+  );
+}
+
+function FreshnessBadge({ freshness }: { freshness: DataFreshnessKind }) {
+  return (
+    <span
+      className={`inline-flex px-1.5 py-0.5 rounded text-[10px] font-mono border ${FRESHNESS_BADGE[freshness]}`}
+    >
+      {freshness}
+    </span>
+  );
 }
 
 const VIDEO_MODELS_BY_PROVIDER: Record<
@@ -60,8 +106,25 @@ const VIDEO_MODELS_BY_PROVIDER: Record<
 
 const TTS_MODELS_BY_PROVIDER: Record<
   TtsProviderId,
-  ReadonlyArray<{ id: KiosApiIdTtsModelId; label: string; rateNote: string }>
+  ReadonlyArray<{ id: string; label: string; rateNote: string }>
 > = {
+  kiosapi: [
+    {
+      id: "grok-tts",
+      label: "grok-tts (KiosAPI.com · Audio group · schema unverified)",
+      rateNote: "USD · documentation_pending · fail-closed",
+    },
+    {
+      id: "minimax-speech-2.8-hd-tts",
+      label: "minimax-speech-2.8-hd-tts (KiosAPI.com · schema unverified)",
+      rateNote: "USD · documentation_pending · fail-closed",
+    },
+    {
+      id: "elevenlabs-v4-tts",
+      label: "elevenlabs-v4-tts (KiosAPI.com · schema unverified)",
+      rateNote: "USD · documentation_pending · fail-closed",
+    },
+  ],
   kiosapi_id: [
     {
       id: "xai/grok-tts",
@@ -85,7 +148,10 @@ export function ProviderIntelligenceCenter({
   lang,
   initialSelection,
   initialCatalog = null,
+  initialView = "all",
 }: ProviderIntelligenceCenterProps) {
+  const showSelection = initialView === "all" || initialView === "selection";
+  const showCatalog = initialView === "all" || initialView === "catalog";
   const isId = lang === "id";
   const [selection, setSelection] =
     useState<OwnerProviderSelectionRecord>(initialSelection);
@@ -93,8 +159,8 @@ export function ProviderIntelligenceCenter({
     initialSelection.videoProvider
   );
   const [videoModel, setVideoModel] = useState<string>(initialSelection.videoModel);
-  const [ttsProvider] = useState<TtsProviderId>(initialSelection.ttsProvider);
-  const [ttsModel, setTtsModel] = useState<KiosApiIdTtsModelId>(initialSelection.ttsModel);
+  const [ttsProvider, setTtsProvider] = useState<TtsProviderId>(initialSelection.ttsProvider);
+  const [ttsModel, setTtsModel] = useState<string>(initialSelection.ttsModel);
   const [verifyBeforeSave, setVerifyBeforeSave] = useState(false);
 
   const [catalog, setCatalog] = useState<DynamicProviderCatalogSnapshot | null>(
@@ -113,6 +179,14 @@ export function ProviderIntelligenceCenter({
     setVideoProvider(nextProvider);
     const defaultModel = VIDEO_MODELS_BY_PROVIDER[nextProvider][0]?.id ?? "MiniMax-H3";
     setVideoModel(defaultModel);
+  };
+
+  const handleTtsProviderChange = (nextProvider: TtsProviderId) => {
+    setTtsProvider(nextProvider);
+    setTtsModel(
+      TTS_MODELS_BY_PROVIDER[nextProvider][0]?.id ??
+        resolveDefaultTtsModelForProvider(nextProvider)
+    );
   };
 
   const handleFetchCatalog = async (forceRefresh: boolean) => {
@@ -190,6 +264,7 @@ export function ProviderIntelligenceCenter({
       setSelection(data.selection);
       setVideoProvider(data.selection.videoProvider);
       setVideoModel(data.selection.videoModel);
+      setTtsProvider(data.selection.ttsProvider);
       setTtsModel(data.selection.ttsModel);
       setFeedback({
         tone: data.selection.preferencesTableReady ? "ok" : "warn",
@@ -281,6 +356,7 @@ export function ProviderIntelligenceCenter({
       </div>
 
       {/* Independent Owner-Controlled Selection Grid */}
+      {showSelection && (
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {/* Video Provider + Model */}
         <div className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-3">
@@ -348,31 +424,51 @@ export function ProviderIntelligenceCenter({
               <Mic className="h-4 w-4 text-[#F59E0B]" />
               <span>{isId ? "Pilihan TTS Suara" : "Voice TTS Selection"}</span>
             </div>
-            <span className="text-[11px] font-mono text-[#FBBF24]">IDR</span>
+            <span className="text-[11px] font-mono text-[#FBBF24]">
+              {ttsProvider === "kiosapi" ? "USD" : "IDR"}
+            </span>
           </div>
 
           <div className="grid grid-cols-2 gap-2">
-            <div className="rounded-lg px-3 py-2.5 border bg-[#E11D48]/18 border-[#E11D48]/60 text-white text-xs">
-              <p className="font-bold">Kiosapi.id</p>
-              <p className="text-[11px] text-gray-300">
-                POST /v1/audio/speech · Verified
-              </p>
-            </div>
-            <div className="rounded-lg px-3 py-2.5 border bg-[#17181F]/60 border-white/10 text-gray-400 text-xs">
-              <p className="font-bold">KiosAPI.com (Audio)</p>
-              <p className="text-[11px] text-amber-300">
-                {isId ? "Skema belum terverifikasi" : "Schema unverified"}
-              </p>
-            </div>
+            {(["kiosapi_id", "kiosapi"] as const).map((pid) => {
+              const active = ttsProvider === pid;
+              return (
+                <button
+                  key={pid}
+                  type="button"
+                  onClick={() => handleTtsProviderChange(pid)}
+                  className={`rounded-lg px-3 py-2.5 text-left border text-xs transition-colors cursor-pointer ${
+                    active
+                      ? "bg-[#E11D48]/18 border-[#E11D48]/60 text-white"
+                      : "bg-[#17181F] border-white/10 text-gray-300 hover:border-white/25"
+                  }`}
+                >
+                  <p className="font-bold">
+                    {pid === "kiosapi" ? "KiosAPI.com (Audio)" : "Kiosapi.id"}
+                  </p>
+                  <p
+                    className={`text-[11px] ${
+                      pid === "kiosapi" ? "text-amber-300" : "text-gray-300"
+                    }`}
+                  >
+                    {pid === "kiosapi"
+                      ? isId
+                        ? "Skema belum terverifikasi (fail-closed)"
+                        : "Schema unverified (fail-closed)"
+                      : "POST /v1/audio/speech · Verified"}
+                  </p>
+                </button>
+              );
+            })}
           </div>
 
           <div className="space-y-1.5">
             <label className="block text-[11px] font-semibold text-gray-400">
-              {isId ? "Model TTS Terverifikasi (Kiosapi.id)" : "Verified TTS Model (Kiosapi.id)"}
+              {isId ? "Model TTS" : "TTS Model"}
             </label>
             <select
               value={ttsModel}
-              onChange={(e) => setTtsModel(e.target.value as KiosApiIdTtsModelId)}
+              onChange={(e) => setTtsModel(e.target.value)}
               className="w-full rounded-lg bg-[#17181F] border border-white/15 px-3 py-2 text-xs text-white focus:outline-none focus:border-[#E11D48]"
             >
               {TTS_MODELS_BY_PROVIDER[ttsProvider].map((m) => (
@@ -385,11 +481,23 @@ export function ProviderIntelligenceCenter({
               {TTS_MODELS_BY_PROVIDER[ttsProvider].find((m) => m.id === ttsModel)?.rateNote ??
                 ""}
             </p>
+            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+              <StatusBadge
+                status={
+                  ttsProvider === "kiosapi_id" ? "verified" : "documentation_pending"
+                }
+              />
+              <span className="text-[10px] font-mono text-gray-400">
+                {ttsProvider}:{ttsModel}
+              </span>
+            </div>
           </div>
         </div>
       </div>
+      )}
 
       {/* Save bar */}
+      {showSelection && (
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-1">
         <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
           <input
@@ -423,6 +531,7 @@ export function ProviderIntelligenceCenter({
           </span>
         </button>
       </div>
+      )}
 
       {/* Persisted summary strip */}
       <div className="rounded-xl bg-[#090A0F] border border-white/8 px-4 py-3 flex flex-wrap items-center gap-x-6 gap-y-2 text-[11px] text-gray-300">
@@ -500,8 +609,16 @@ export function ProviderIntelligenceCenter({
         </p>
       </div>
 
+      {showCatalog && !catalog && (
+        <div className="rounded-xl bg-[#090A0F] border border-white/8 p-4 text-xs text-gray-400">
+          {isId
+            ? "Katalog belum dimuat. Tekan “Muat Katalog Model Dinamis ($0)” untuk sinkronisasi gratis (data diberi label live/synced/cached)."
+            : "Catalog not loaded yet. Press “Load Dynamic Model Catalog ($0)” for a free sync (data is labelled live/synced/cached)."}
+        </div>
+      )}
+
       {/* Live Dynamic Model Catalog Explorer */}
-      {catalog && (
+      {showCatalog && catalog && (
         <div className="space-y-3 pt-2 border-t border-white/8">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
             <div className="flex items-center gap-2 text-xs font-bold text-white">
@@ -566,6 +683,10 @@ export function ProviderIntelligenceCenter({
                 <p className="text-[11px] font-mono text-gray-400">
                   Key models: {p.keyAccessibleModelCount} · Catalog: {p.publicCatalogModelCount} · {p.currency}
                 </p>
+                <p className="text-[10px] text-gray-500 font-mono">
+                  <FreshnessBadge freshness={p.statusFreshness} /> · synced{" "}
+                  {p.lastSyncedAt}
+                </p>
                 {p.balanceSummary && (
                   <p className="text-[11px] text-gray-300 truncate" title={p.balanceSummary}>
                     {p.balanceSummary}
@@ -583,7 +704,8 @@ export function ProviderIntelligenceCenter({
                   <th className="px-3.5 py-2.5">Model</th>
                   <th className="px-3.5 py-2.5">Provider</th>
                   <th className="px-3.5 py-2.5">Modality</th>
-                  <th className="px-3.5 py-2.5">Status</th>
+                  <th className="px-3.5 py-2.5">Verification</th>
+                  <th className="px-3.5 py-2.5">Data</th>
                   <th className="px-3.5 py-2.5">Pricing</th>
                 </tr>
               </thead>
@@ -609,20 +731,18 @@ export function ProviderIntelligenceCenter({
                     <td className="px-3.5 py-2.5 font-mono uppercase text-[10px] text-gray-300">
                       {m.modality}
                     </td>
-                    <td className="px-3.5 py-2.5">
-                      <span
-                        className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
-                          m.verifiedExecutionAdapter && m.callableWithCurrentKey
-                            ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
-                            : "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/35"
-                        }`}
-                      >
+                    <td className="px-3.5 py-2.5 space-y-1">
+                      <StatusBadge status={m.verificationStatus} />
+                      <p className="text-[10px] text-gray-400">
                         {m.verifiedExecutionAdapter && m.callableWithCurrentKey
                           ? "Verified Ready"
                           : m.callableWithCurrentKey
                             ? "Catalog Only"
                             : "Key Group Needed"}
-                      </span>
+                      </p>
+                    </td>
+                    <td className="px-3.5 py-2.5">
+                      <FreshnessBadge freshness={m.dataFreshness} />
                     </td>
                     <td className="px-3.5 py-2.5 text-[11px] font-mono text-gray-300">
                       {m.pricingSummary}

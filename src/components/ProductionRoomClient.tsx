@@ -53,7 +53,10 @@ import {
   type VisualIntensityId,
 } from "@/lib/production/visual-profiles";
 import { resolveVideoResolutionPlan } from "@/lib/providers/cost-calculator";
-import type { OwnerProviderSelectionRecord } from "@/lib/providers/owner-selection-repository";
+import {
+  buildClientSafeDefaultSelection,
+  type OwnerProviderSelectionRecord,
+} from "@/lib/providers/owner-selection-types";
 import { resolveVideoProviderLabels } from "@/lib/video/provider-labels";
 import { ProductionRunLifecycleControls } from "./ProductionRunLifecycleControls";
 const TimelineEditor = dynamic(
@@ -127,21 +130,11 @@ export function ProductionRoomClient({
   const [snapshot, setSnapshot] = useState<ProductionRoomSnapshot>(initialSnapshot);
   const resolvedProviderSelection = useMemo<OwnerProviderSelectionRecord>(() => {
     if (initialProviderSelection) return initialProviderSelection;
-    const videoProvider = initialSnapshot.activeVideoProvider;
-    return {
-      userId: "studio-owner",
-      videoProvider,
-      videoModel: videoProvider === "kiosapi_id" ? "minimax/h3" : "MiniMax-H3",
-      ttsProvider: "kiosapi_id",
-      ttsModel: "xai/grok-tts",
-      llmProvider: "sumopod",
-      llmModel: "deepseek-flash",
-      autoFallbackEnabled: false,
-      primaryBackupHierarchy: "none",
-      preferencesTableReady: false,
-      persistenceSource: "media_provider_state_fallback",
-      updatedAt: "",
-    };
+    return buildClientSafeDefaultSelection(
+      "studio-owner",
+      initialSnapshot.activeVideoProvider,
+      "kiosapi_id"
+    );
   }, [initialProviderSelection, initialSnapshot.activeVideoProvider]);
   const [activeTab, setActiveTab] = useState<ActiveTab>("plan");
 

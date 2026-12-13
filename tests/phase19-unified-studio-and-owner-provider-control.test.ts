@@ -142,6 +142,9 @@ function makeInMemoryLifecycleStore(seed: {
 
 describe("Phase 19 — Unified Studio & Owner-Controlled Independent Provider Selection", () => {
   beforeEach(() => {
+    vi.stubEnv("KIOS_ID_API_KEY", "test-kios-id-key");
+    vi.stubEnv("MINIMAX_API_KEY", "test-minimax-key");
+    vi.stubEnv("MINIMAX_MODEL", "MiniMax-H3");
     clearDynamicCatalogCache();
     vi.restoreAllMocks();
   });
@@ -200,7 +203,7 @@ describe("Phase 19 — Unified Studio & Owner-Controlled Independent Provider Se
           ttsProvider: "kiosapi_id",
           ttsModel: "xai/grok-tts",
         })
-      ).toThrow(/not verified for provider/i);
+      ).toThrow(/identity mismatch/i);
 
       const def = buildDefaultOwnerProviderSelection(OWNER_ID, "kiosapi");
       expect(def.autoFallbackEnabled).toBe(false);
@@ -563,7 +566,7 @@ describe("Phase 19 — Unified Studio & Owner-Controlled Independent Provider Se
       ).toBe(true);
     });
 
-    it("enforces fail-closed verification on Custom Voice Library entries (KiosAPI.com voice-clone-tts NEVER verified_executable)", () => {
+    it("enforces fail-closed verification on Custom Voice Library entries (KiosAPI.com voice-clone-tts NEVER verified)", () => {
       expect(
         resolveCustomVoiceVerificationStatus({
           provider: "kiosapi",
@@ -571,7 +574,7 @@ describe("Phase 19 — Unified Studio & Owner-Controlled Independent Provider Se
           providerVoiceId: "hypothetical-clone-id",
           sourceType: "owner_custom_voice_id",
         })
-      ).toBe("pending_provider_docs_verification");
+      ).toBe("documentation_pending");
 
       expect(
         resolveCustomVoiceVerificationStatus({
@@ -580,7 +583,7 @@ describe("Phase 19 — Unified Studio & Owner-Controlled Independent Provider Se
           providerVoiceId: "leo",
           sourceType: "verified_preset",
         })
-      ).toBe("verified_executable");
+      ).toBe("verified");
 
       expect(
         resolveCustomVoiceVerificationStatus({

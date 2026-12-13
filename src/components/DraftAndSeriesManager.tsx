@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   Archive,
@@ -13,31 +13,78 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
+  Trash2,
   XCircle,
 } from "lucide-react";
 import type { UiLanguage } from "@/lib/i18n/types";
 import type {
   OwnerDraftSummary,
+  ProjectManagementCategory,
   StudioSeriesWithEpisodes,
 } from "@/lib/studio/draft-series-repository";
+
+export type ProjectManagerInitialView = "projects" | "drafts" | "series" | "completed";
 
 interface DraftAndSeriesManagerProps {
   lang: UiLanguage;
   initialDrafts: OwnerDraftSummary[];
   initialSeries: StudioSeriesWithEpisodes[];
+  initialView?: ProjectManagerInitialView;
 }
+
+type CategoryFilter = "all" | ProjectManagementCategory;
+type SortKey = "updated" | "created" | "title";
+
+type AutosaveStatus =
+  | { kind: "idle" }
+  | { kind: "saving" }
+  | { kind: "saved"; version: number }
+  | { kind: "failed"; message: string };
+
+const AUTOSAVE_DEBOUNCE_MS = 1200;
 
 export function DraftAndSeriesManager({
   lang,
   initialDrafts,
   initialSeries,
+  initialView = "projects",
 }: DraftAndSeriesManagerProps) {
   const isId = lang === "id";
-  const [tab, setTab] = useState<"drafts" | "series">("drafts");
+  const [tab, setTab] = useState<"drafts" | "series">(
+    initialView === "series" ? "series" : "drafts"
+  );
   const [drafts, setDrafts] = useState<OwnerDraftSummary[]>(initialDrafts);
   const [seriesList, setSeriesList] = useState<StudioSeriesWithEpisodes[]>(initialSeries);
-  const [includeArchived, setIncludeArchived] = useState(false);
+  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>(
+    initialView === "completed" ? "completed" : initialView === "drafts" ? "draft" : "all"
+  );
+  const [searchQuery, setSearchQuery] = useState("");
+  const [contentFilter, setContentFilter] = useState<
+    "all" | "entertainment" | "informational"
+  >("all");
+  const [providerFilter, setProviderFilter] = useState<"all" | "kiosapi" | "kiosapi_id">(
+    "all"
+  );
+  const [sortKey, setSortKey] = useState<SortKey>("updated");
   const [refreshing, setRefreshing] = useState(false);
+
+  // Persistent draft autosave panel
+  const [autoTitle, setAutoTitle] = useState("");
+  const [autoIdea, setAutoIdea] = useState("");
+  const [autoNotes, setAutoNotes] = useState("");
+  const [autosaveStatus, setAutosaveStatus] = useState<AutosaveStatus>({ kind: "idle" });
+  const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autosaveRef = useRef<{
+    id: string | null;
+    version: number;
+    inFlight: boolean;
+    pending: { title: string; ideaPrompt: string; draftNotes: string } | null;
+  }>({ id: null, version: 0, inFlight: false, pending: null });
+
+  // Permanent delete confirmation
+  const [deleteTarget, setDeleteTarget] = useState<OwnerDraftSummary | null>(null);
+  const [deleteConfirmTitle, setDeleteConfirmTitle] = useState("");
   const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
   const [draftTitleInput, setDraftTitleInput] = useState("");
   const [draftNotesInput, setDraftNotesInput] = useState("");
@@ -66,14 +113,200 @@ export function DraftAndSeriesManager({
     text: string;
   } | null>(null);
 
-  const refreshAll = async (nextIncludeArchived = includeArchived) => {
+  useEffect(() => {
+    return () => {
+      if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
+    };
+  }, []);
+
+  const visibleDrafts = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = drafts.filter((d) => {
+      if (categoryFilter === "all") {
+        if (d.category === "trash") return false;
+      } else if (d.category !== categoryFilter) {
+        return false;
+      }
+      if (contentFilter !== "all" && d.contentType !== contentFilter) return false;
+      if (providerFilter !== "all" && d.providerSnapshot?.videoProvider !== providerFilter) {
+        return false;
+      }
+      if (q) {
+        const hay = `${d.title} ${d.seriesTitle ?? ""} ${d.ideaPrompt}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    return [...filtered].sort((a, b) => {
+      if (sortKey === "title") return a.title.localeCompare(b.title);
+      if (sortKey === "created") return b.createdAt.localeCompare(a.createdAt);
+      return b.updatedAt.localeCompare(a.updatedAt);
+    });
+  }, [drafts, categoryFilter, contentFilter, providerFilter, searchQuery, sortKey]);
+
+  const categoryCounts = useMemo(() => {
+    const counts: Record<ProjectManagementCategory, number> = {
+      draft: 0,
+      in_production: 0,
+      completed: 0,
+      cancelled_archive: 0,
+      trash: 0,
+    };
+    for (const d of drafts) counts[d.category] += 1;
+    return counts;
+  }, [drafts]);
+
+  async function runAutosave(values: {
+    title: string;
+    ideaPrompt: string;
+    draftNotes: string;
+  }): Promise<void> {
+    const st = autosaveRef.current;
+    if (st.inFlight) {
+      st.pending = values;
+      return;
+    }
+    if (values.title.trim().length < 2 || values.ideaPrompt.trim().length < 3) {
+      setAutosaveStatus({ kind: "idle" });
+      return;
+    }
+    st.inFlight = true;
+    setAutosaveStatus({ kind: "saving" });
+    try {
+      const res = await fetch("/api/creative/projects", {
+        method: st.id ? "PATCH" : "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify(
+          st.id
+            ? {
+                projectId: st.id,
+                title: values.title.trim(),
+                ideaPrompt: values.ideaPrompt.trim(),
+                draftNotes: values.draftNotes,
+                expectedDraftVersion: st.version,
+              }
+            : {
+                saveAsDraftOnly: true,
+                title: values.title.trim(),
+                ideaPrompt: values.ideaPrompt.trim(),
+                draftNotes: values.draftNotes,
+              }
+        ),
+      });
+      const data = (await res.json()) as { draft?: OwnerDraftSummary; error?: string };
+      if (!res.ok || !data.draft) {
+        throw new Error(data.error ?? "Autosave failed.");
+      }
+      st.id = data.draft.id;
+      st.version = data.draft.draftVersion;
+      setAutosaveStatus({ kind: "saved", version: data.draft.draftVersion });
+    } catch (err) {
+      setAutosaveStatus({
+        kind: "failed",
+        message: err instanceof Error ? err.message : "Autosave failed.",
+      });
+    } finally {
+      st.inFlight = false;
+      const next = st.pending;
+      st.pending = null;
+      if (next) {
+        void runAutosave(next);
+      } else {
+        void refreshAll();
+      }
+    }
+  }
+
+  function scheduleAutosave(next: { title: string; ideaPrompt: string; draftNotes: string }) {
+    if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
+    autosaveTimerRef.current = setTimeout(() => {
+      void runAutosave(next);
+    }, AUTOSAVE_DEBOUNCE_MS);
+  }
+
+  function resetAutosavePanel() {
+    if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
+    autosaveRef.current = { id: null, version: 0, inFlight: false, pending: null };
+    setAutoTitle("");
+    setAutoIdea("");
+    setAutoNotes("");
+    setAutosaveStatus({ kind: "idle" });
+  }
+
+  const handleTrashToggle = async (draft: OwnerDraftSummary, trashed: boolean) => {
+    setSavingId(draft.id);
+    setFeedback(null);
+    try {
+      const res = await fetch("/api/creative/projects", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ projectId: draft.id, trashed }),
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) throw new Error(data.error ?? "Gagal memindahkan ke Trash.");
+      setFeedback({
+        tone: "ok",
+        text: trashed
+          ? isId
+            ? `"${draft.title}" dipindahkan ke Trash (dapat dipulihkan).`
+            : `"${draft.title}" moved to Trash (restorable).`
+          : isId
+            ? `"${draft.title}" dipulihkan dari Trash.`
+            : `"${draft.title}" restored from Trash.`,
+      });
+      await refreshAll();
+    } catch (err) {
+      setFeedback({
+        tone: "err",
+        text: err instanceof Error ? err.message : "Gagal memperbarui Trash.",
+      });
+    } finally {
+      setSavingId(null);
+    }
+  };
+
+  const handlePermanentDelete = async () => {
+    if (!deleteTarget) return;
+    setSavingId(deleteTarget.id);
+    setFeedback(null);
+    try {
+      const res = await fetch("/api/creative/projects", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          projectId: deleteTarget.id,
+          confirmPermanentDelete: true,
+          confirmTitle: deleteConfirmTitle.trim(),
+        }),
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) throw new Error(data.error ?? "Gagal menghapus permanen.");
+      setFeedback({
+        tone: "ok",
+        text: isId
+          ? `"${deleteTarget.title}" dihapus permanen.`
+          : `"${deleteTarget.title}" permanently deleted.`,
+      });
+      setDeleteTarget(null);
+      setDeleteConfirmTitle("");
+      await refreshAll();
+    } catch (err) {
+      setFeedback({
+        tone: "err",
+        text: err instanceof Error ? err.message : "Gagal menghapus permanen.",
+      });
+    } finally {
+      setSavingId(null);
+    }
+  };
+
+  const refreshAll = async () => {
     setRefreshing(true);
     try {
       const [dRes, sRes] = await Promise.all([
-        fetch(
-          `/api/creative/projects?includeArchived=${nextIncludeArchived ? "true" : "false"}`,
-          { headers: { Accept: "application/json" } }
-        ),
+        fetch(`/api/creative/projects?includeArchived=true&includeTrashed=true`, {
+          headers: { Accept: "application/json" },
+        }),
         fetch("/api/studio/series", { headers: { Accept: "application/json" } }),
       ]);
       const dData = (await dRes.json()) as { drafts?: OwnerDraftSummary[] };
@@ -85,7 +318,8 @@ export function DraftAndSeriesManager({
     }
   };
 
-  const handleSaveDraft = async (draftId: string) => {
+  const handleSaveDraft = async (target: OwnerDraftSummary) => {
+    const draftId = target.id;
     setSavingId(draftId);
     setFeedback(null);
     try {
@@ -96,6 +330,7 @@ export function DraftAndSeriesManager({
           projectId: draftId,
           title: draftTitleInput.trim(),
           draftNotes: draftNotesInput,
+          expectedDraftVersion: target.draftVersion,
         }),
       });
       const data = (await res.json()) as { draft?: OwnerDraftSummary; error?: string };
@@ -351,28 +586,230 @@ export function DraftAndSeriesManager({
 
       {tab === "drafts" && (
         <div className="space-y-3">
-          <div className="flex items-center justify-between text-xs text-gray-400">
-            <span>
-              {isId
-                ? "Lanjutkan proyek yang sudah ada atau simpan catatan draft tanpa kehilangan progres."
-                : "Resume any saved workspace or update draft notes without losing progress."}
-            </span>
-            <label className="inline-flex items-center gap-2 cursor-pointer text-gray-300">
-              <input
-                type="checkbox"
-                checked={includeArchived}
-                onChange={(e) => {
-                  const next = e.target.checked;
-                  setIncludeArchived(next);
-                  void refreshAll(next);
-                }}
-                className="accent-[#E11D48]"
-              />
-              <span>{isId ? "Tampilkan arsip" : "Show archived"}</span>
-            </label>
+          {/* Persistent draft autosave panel */}
+          <div className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="font-bold text-white flex items-center gap-2">
+                <Plus className="h-3.5 w-3.5 text-[#F59E0B]" />
+                <span>{isId ? "Draft Baru (Autosave)" : "New Draft (Autosave)"}</span>
+              </p>
+              <span
+                role="status"
+                aria-live="polite"
+                className={`px-2.5 py-0.5 rounded-full text-[10px] font-mono border ${
+                  autosaveStatus.kind === "saved"
+                    ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+                    : autosaveStatus.kind === "failed"
+                      ? "bg-rose-500/15 text-rose-300 border-rose-500/40"
+                      : autosaveStatus.kind === "saving"
+                        ? "bg-sky-500/15 text-sky-300 border-sky-500/35"
+                        : "bg-white/[0.05] text-gray-400 border-white/12"
+                }`}
+                title={autosaveStatus.kind === "failed" ? autosaveStatus.message : undefined}
+              >
+                {autosaveStatus.kind === "saving"
+                  ? "Saving..."
+                  : autosaveStatus.kind === "saved"
+                    ? `Saved (v${autosaveStatus.version})`
+                    : autosaveStatus.kind === "failed"
+                      ? "Save Failed"
+                      : isId
+                        ? "Belum disimpan"
+                        : "Not saved yet"}
+              </span>
+            </div>
+            <input
+              type="text"
+              value={autoTitle}
+              onChange={(e) => {
+                setAutoTitle(e.target.value);
+                scheduleAutosave({
+                  title: e.target.value,
+                  ideaPrompt: autoIdea,
+                  draftNotes: autoNotes,
+                });
+              }}
+              placeholder={isId ? "Judul draft..." : "Draft title..."}
+              className="w-full rounded-lg bg-[#17181F] border border-white/15 px-3 py-2 text-white"
+            />
+            <textarea
+              rows={2}
+              value={autoIdea}
+              onChange={(e) => {
+                setAutoIdea(e.target.value);
+                scheduleAutosave({
+                  title: autoTitle,
+                  ideaPrompt: e.target.value,
+                  draftNotes: autoNotes,
+                });
+              }}
+              placeholder={isId ? "Ide / premis cerita..." : "Story idea / premise..."}
+              className="w-full rounded-lg bg-[#17181F] border border-white/15 px-3 py-2 text-white"
+            />
+            <textarea
+              rows={2}
+              value={autoNotes}
+              onChange={(e) => {
+                setAutoNotes(e.target.value);
+                scheduleAutosave({
+                  title: autoTitle,
+                  ideaPrompt: autoIdea,
+                  draftNotes: e.target.value,
+                });
+              }}
+              placeholder={isId ? "Catatan draft..." : "Draft notes..."}
+              className="w-full rounded-lg bg-[#17181F] border border-white/15 px-3 py-2 text-white"
+            />
+            <div className="flex items-center justify-between gap-2 text-[11px] text-gray-400">
+              <span>
+                {isId
+                  ? "Tersimpan otomatis ke Supabase ($0). Tidak memulai produksi."
+                  : "Autosaved to Supabase ($0). Does not start production."}
+              </span>
+              <button
+                type="button"
+                onClick={resetAutosavePanel}
+                className="rounded-lg bg-white/[0.06] hover:bg-white/[0.12] px-2.5 py-1 font-semibold text-gray-200 cursor-pointer"
+              >
+                {isId ? "Draft Baru Lagi" : "Start Another"}
+              </button>
+            </div>
           </div>
 
-          {drafts.length === 0 ? (
+          {/* Category tabs */}
+          <div className="flex flex-wrap gap-1.5 text-[11px]">
+            {(
+              [
+                ["all", isId ? "Semua" : "All"],
+                ["draft", isId ? "Draft Proyek" : "Draft Projects"],
+                ["in_production", isId ? "Dalam Produksi" : "In Production"],
+                ["completed", isId ? "Selesai" : "Completed"],
+                ["cancelled_archive", isId ? "Dibatalkan / Arsip" : "Cancelled / Archive"],
+                ["trash", "Trash"],
+              ] as Array<[CategoryFilter, string]>
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setCategoryFilter(key)}
+                className={`px-3 py-1.5 rounded-lg font-semibold border cursor-pointer ${
+                  categoryFilter === key
+                    ? "bg-[#E11D48] border-[#E11D48] text-white"
+                    : "bg-[#090A0F] border-white/10 text-gray-300 hover:border-white/25"
+                }`}
+              >
+                {label}
+                {key !== "all" ? ` (${categoryCounts[key]})` : ""}
+              </button>
+            ))}
+          </div>
+
+          {/* Search / filter / sort */}
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-2 text-xs">
+            <div className="relative md:col-span-2">
+              <Search className="h-3.5 w-3.5 text-gray-500 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={isId ? "Cari judul, series, ide..." : "Search title, series, idea..."}
+                className="w-full rounded-lg bg-[#090A0F] border border-white/15 pl-9 pr-3 py-2 text-white"
+              />
+            </div>
+            <select
+              value={contentFilter}
+              onChange={(e) =>
+                setContentFilter(e.target.value as "all" | "entertainment" | "informational")
+              }
+              aria-label="Content type filter"
+              className="rounded-lg bg-[#090A0F] border border-white/15 px-2.5 py-2 text-white"
+            >
+              <option value="all">{isId ? "Semua Konten" : "All Content"}</option>
+              <option value="entertainment">Entertainment</option>
+              <option value="informational">Informational</option>
+            </select>
+            <div className="flex gap-2">
+              <select
+                value={providerFilter}
+                onChange={(e) =>
+                  setProviderFilter(e.target.value as "all" | "kiosapi" | "kiosapi_id")
+                }
+                aria-label="Video provider filter"
+                className="flex-1 rounded-lg bg-[#090A0F] border border-white/15 px-2.5 py-2 text-white"
+              >
+                <option value="all">{isId ? "Semua Provider" : "All Providers"}</option>
+                <option value="kiosapi">KiosAPI.com</option>
+                <option value="kiosapi_id">Kiosapi.id</option>
+              </select>
+              <select
+                value={sortKey}
+                onChange={(e) => setSortKey(e.target.value as SortKey)}
+                aria-label="Sort"
+                className="flex-1 rounded-lg bg-[#090A0F] border border-white/15 px-2.5 py-2 text-white"
+              >
+                <option value="updated">{isId ? "Terbaru Diubah" : "Recently Updated"}</option>
+                <option value="created">{isId ? "Terbaru Dibuat" : "Recently Created"}</option>
+                <option value="title">{isId ? "Judul A–Z" : "Title A–Z"}</option>
+              </select>
+            </div>
+          </div>
+
+          {deleteTarget && (
+            <div
+              role="alertdialog"
+              aria-label="Permanent delete confirmation"
+              className="rounded-xl bg-rose-500/10 border border-rose-500/40 p-4 space-y-2.5 text-xs"
+            >
+              <p className="font-bold text-rose-200">
+                {isId ? "Hapus Permanen — tidak dapat dibatalkan" : "Permanent Delete — cannot be undone"}
+              </p>
+              <p className="text-rose-100/90">
+                {isId
+                  ? `Ketik judul persis "${deleteTarget.title}" untuk mengonfirmasi.`
+                  : `Type the exact title "${deleteTarget.title}" to confirm.`}
+              </p>
+              <input
+                type="text"
+                value={deleteConfirmTitle}
+                onChange={(e) => setDeleteConfirmTitle(e.target.value)}
+                className="w-full rounded-lg bg-[#17181F] border border-rose-500/40 px-3 py-2 text-white"
+              />
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={
+                    savingId === deleteTarget.id ||
+                    deleteTarget.hasCompletedRun ||
+                    deleteConfirmTitle.trim() !== deleteTarget.title.trim()
+                  }
+                  onClick={handlePermanentDelete}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-40 px-3.5 py-1.5 font-bold text-white cursor-pointer"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>{isId ? "Hapus Permanen" : "Delete Permanently"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeleteTarget(null);
+                    setDeleteConfirmTitle("");
+                  }}
+                  className="rounded-lg bg-white/[0.06] hover:bg-white/[0.12] px-3 py-1.5 font-semibold text-gray-200 cursor-pointer"
+                >
+                  {isId ? "Batal" : "Cancel"}
+                </button>
+              </div>
+              {deleteTarget.hasCompletedRun && (
+                <p className="text-amber-300">
+                  {isId
+                    ? "Proyek memiliki run/video selesai — penghapusan permanen diblokir."
+                    : "This project has a completed run/video — permanent delete is blocked."}
+                </p>
+              )}
+            </div>
+          )}
+
+          {visibleDrafts.length === 0 ? (
             <div className="rounded-xl bg-[#090A0F] border border-white/8 p-5 text-xs text-gray-400">
               {isId
                 ? "Belum ada draft proyek tersimpan. Buat proyek baru menggunakan formulir di bawah."
@@ -380,7 +817,7 @@ export function DraftAndSeriesManager({
             </div>
           ) : (
             <div className="space-y-2.5">
-              {drafts.map((d) => {
+              {visibleDrafts.map((d) => {
                 const isEditing = editingDraftId === d.id;
                 return (
                   <div
@@ -397,6 +834,9 @@ export function DraftAndSeriesManager({
                           </span>
                           <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-sky-500/12 text-sky-300 border border-sky-500/30">
                             {d.platform.toUpperCase()} · {d.targetDurationSeconds}s · {d.aspectRatio}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-violet-500/12 text-violet-300 border border-violet-500/30">
+                            {d.category} · v{d.draftVersion}
                           </span>
                           {d.draftArchived && (
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/35">
@@ -460,6 +900,41 @@ export function DraftAndSeriesManager({
                                 : "Archive"}
                           </span>
                         </button>
+                        {d.category === "trash" ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={savingId === d.id}
+                              onClick={() => handleTrashToggle(d, false)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] px-2.5 py-1.5 font-semibold text-gray-300 cursor-pointer disabled:opacity-50"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              <span>{isId ? "Pulihkan dari Trash" : "Restore from Trash"}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingId === d.id}
+                              onClick={() => {
+                                setDeleteTarget(d);
+                                setDeleteConfirmTitle("");
+                              }}
+                              className="inline-flex items-center gap-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 px-2.5 py-1.5 font-semibold text-rose-200 cursor-pointer disabled:opacity-50"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              <span>{isId ? "Hapus Permanen" : "Delete Permanently"}</span>
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={savingId === d.id}
+                            onClick={() => handleTrashToggle(d, true)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] px-2.5 py-1.5 font-semibold text-gray-300 cursor-pointer disabled:opacity-50"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            <span>{isId ? "Pindah ke Trash" : "Move to Trash"}</span>
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -482,7 +957,7 @@ export function DraftAndSeriesManager({
                         <button
                           type="button"
                           disabled={savingId === d.id || draftTitleInput.trim().length < 2}
-                          onClick={() => handleSaveDraft(d.id)}
+                          onClick={() => handleSaveDraft(d)}
                           className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3.5 py-1.5 font-bold text-white cursor-pointer disabled:opacity-50"
                         >
                           <Save className="h-3.5 w-3.5" />

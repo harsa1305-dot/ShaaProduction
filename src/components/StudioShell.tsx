@@ -4,16 +4,24 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useState, type ReactNode } from "react";
 import {
+  CheckCircle2,
   Clapperboard,
   Coins,
+  Cpu,
   Film,
+  FolderOpen,
+  Layers,
   LayoutDashboard,
+  Library,
   LogOut,
   Menu,
+  Mic,
   Settings,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   X,
+  type LucideIcon,
 } from "lucide-react";
 import type { RuntimeEnvironmentKind } from "@/lib/env";
 import type { StudioDictionary } from "@/lib/i18n/dictionaries";
@@ -65,18 +73,65 @@ export function StudioShell({
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const envPill = getEnvPillMeta(runtimeEnvironment);
 
-  // Strictly the exact 6 navigation items defined in Bagian 6
-  const navItems = [
-    { href: "/", label: nav.dashboard, icon: LayoutDashboard },
-    { href: "/create", label: nav.create, icon: Sparkles },
-    { href: "/review", label: nav.review, icon: Clapperboard },
-    { href: "/production", label: nav.production, icon: Film },
-    { href: "/usage", label: nav.usage, icon: Coins },
-    { href: "/settings", label: nav.settings, icon: Settings },
-  ];
+  const isId = lang === "id";
 
-  const isActive = (href: string) =>
-    href === "/" ? pathname === "/" : pathname === href || pathname.startsWith(`${href}/`);
+  // Unified Studio navigation (13 items). `primary` items keep the original 6 routes and
+  // drive the compact mobile bottom bar; query/hash variants never claim the active state.
+  const navItems: Array<{
+    href: string;
+    label: string;
+    icon: LucideIcon;
+    primary?: boolean;
+    exactOnly?: boolean;
+  }> = [
+    { href: "/", label: nav.dashboard, icon: LayoutDashboard, primary: true },
+    { href: "/projects", label: isId ? "Proyek" : "Projects", icon: FolderOpen },
+    {
+      href: "/projects?view=series",
+      label: isId ? "Pustaka Series" : "Series Library",
+      icon: Library,
+      exactOnly: true,
+    },
+    { href: "/create", label: nav.create, icon: Sparkles, primary: true },
+    { href: "/production", label: nav.production, icon: Film, primary: true },
+    {
+      href: "/projects?view=completed",
+      label: isId ? "Video Selesai" : "Completed Videos",
+      icon: CheckCircle2,
+      exactOnly: true,
+    },
+    { href: "/providers", label: "Provider Center", icon: Cpu },
+    {
+      href: "/providers?tab=catalog",
+      label: isId ? "Katalog Model" : "Model Catalog",
+      icon: Layers,
+      exactOnly: true,
+    },
+    {
+      href: "/providers?tab=selection",
+      label: isId ? "Pemilihan Provider" : "Provider Selection",
+      icon: SlidersHorizontal,
+      exactOnly: true,
+    },
+    { href: "/review", label: nav.review, icon: Clapperboard, primary: true },
+    {
+      href: "/review#custom-voice-library",
+      label: isId ? "Pustaka Suara Kustom" : "Custom Voice Library",
+      icon: Mic,
+      exactOnly: true,
+    },
+    { href: "/usage", label: nav.usage, icon: Coins, primary: true },
+    { href: "/settings", label: nav.settings, icon: Settings, primary: true },
+  ];
+  const primaryNavItems = navItems.filter((item) => item.primary);
+
+  const isActive = (item: { href: string; exactOnly?: boolean }) => {
+    if (item.exactOnly) return false;
+    const href = item.href;
+    return href === "/"
+      ? pathname === "/"
+      : pathname === href || pathname.startsWith(`${href}/`);
+  };
 
   return (
     <div className="min-h-screen flex flex-col lg:flex-row">
@@ -106,13 +161,13 @@ export function StudioShell({
         <nav className="flex-1 px-4 py-5 space-y-1.5 overflow-y-auto" aria-label="Studio Navigation">
           {navItems.map((item) => {
             const Icon = item.icon;
-            const active = isActive(item.href);
+            const active = isActive(item);
             return (
               <Link
                 key={item.href}
                 href={item.href}
                 prefetch={false}
-                className={`flex items-center gap-3.5 px-4 py-3 rounded-xl text-sm font-medium transition-colors ${
+                className={`flex items-center gap-3.5 px-4 py-2.5 rounded-xl text-sm font-medium transition-colors ${
                   active
                     ? "bg-[#E11D48]/15 text-white border border-[#E11D48]/45 shadow-sm shadow-[#E11D48]/15"
                     : "text-gray-400 hover:text-white hover:bg-white/[0.04] border border-transparent"
@@ -193,7 +248,7 @@ export function StudioShell({
           <nav className="space-y-2" aria-label="Mobile Studio Navigation">
             {navItems.map((item) => {
               const Icon = item.icon;
-              const active = isActive(item.href);
+              const active = isActive(item);
               return (
                 <Link
                   key={item.href}
@@ -243,9 +298,9 @@ export function StudioShell({
         aria-label="Mobile Quick Navigation"
         className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-white/10 bg-[#0D0E15] px-1 py-1.5 grid grid-cols-6 gap-0.5"
       >
-        {navItems.map((item) => {
+        {primaryNavItems.map((item) => {
           const Icon = item.icon;
-          const active = isActive(item.href);
+          const active = isActive(item);
           return (
             <Link
               key={item.href}

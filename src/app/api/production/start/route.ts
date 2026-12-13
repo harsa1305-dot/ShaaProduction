@@ -11,6 +11,8 @@ import {
   isPaidVoiceGenerationEnabled,
 } from "@/lib/production/types";
 import { ProviderError } from "@/lib/providers/errors";
+import { loadOwnerProviderSelection } from "@/lib/providers/owner-selection-repository";
+import { toImmutableProjectProviderSnapshot } from "@/lib/providers/owner-selection-types";
 import { checkApiRouteRateLimit, STUDIO_RATE_LIMITS } from "@/lib/security/rate-limit";
 import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
 import { assertNoClientUserIdOverride } from "@/lib/voice";
@@ -175,6 +177,9 @@ export async function POST(request: NextRequest) {
         return `${prefix}-v${nextVersion}-${suffix}`;
       };
 
+      const currentSelection = await loadOwnerProviderSelection(auth.ownerId);
+      const runProviderSnapshot = toImmutableProjectProviderSnapshot(currentSelection);
+
       const planned = await orchestrator.createPlannedRun(auth.ownerId, {
         projectId,
         runKey: resolvePlanRunKey(),
@@ -188,6 +193,7 @@ export async function POST(request: NextRequest) {
         audioMode,
         scenes: snapshot.scenes,
         informationalSelection: snapshot.project.informationalSelection ?? null,
+        providerSnapshot: runProviderSnapshot,
         isMockRun: false,
       });
 

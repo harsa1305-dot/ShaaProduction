@@ -16,9 +16,13 @@ export type CustomVoiceSourceType =
   | "owner_custom_voice_id"
   | "reference_audio_unverified";
 export type CustomVoiceVerificationStatus =
-  | "verified_executable"
-  | "pending_provider_docs_verification"
+  | "verified"
+  | "partially_verified"
+  | "documentation_pending"
+  | "credentials_required"
+  | "unsupported"
   | "archived";
+export type CustomVoiceApprovalStatus = "draft" | "approved" | "rejected" | "archived";
 
 export interface CustomVoiceLibraryEntry {
   id: string;
@@ -28,12 +32,15 @@ export interface CustomVoiceLibraryEntry {
   characterSlug: string | null;
   provider: CustomVoiceProviderId;
   modelId: string;
+  compositeModelId: string;
   providerVoiceId: string | null;
   sourceType: CustomVoiceSourceType;
   language: "id" | "en";
   referenceStorageBucket: "audio" | "references" | null;
   referenceStoragePath: string | null;
+  version: number;
   verificationStatus: CustomVoiceVerificationStatus;
+  approvalStatus: CustomVoiceApprovalStatus;
   notes: string;
   isActive: boolean;
   createdAt: string;
@@ -64,8 +71,10 @@ export interface CustomVoiceLibrarySnapshot {
   voiceCloningStatus: {
     modelId: "voice-clone-tts";
     provider: "kiosapi";
+    compositeModelId: "kiosapi:voice-clone-tts";
+    verificationStatus: "documentation_pending";
     executableNow: false;
-    persistentVoiceIdSupported: "unverified";
+    persistentVoiceIdSupported: "not_verified";
     summary: string;
   };
 }
@@ -78,7 +87,10 @@ export const createCustomVoiceEntrySchema = z
       .string()
       .trim()
       .toLowerCase()
-      .regex(SLUG_REGEX, "Slug must be lowercase alphanumeric with hyphens/underscores (2-63 chars)."),
+      .regex(
+        SLUG_REGEX,
+        "Slug must be lowercase alphanumeric with hyphens/underscores (2-63 chars)."
+      ),
     displayName: z.string().trim().min(2).max(120),
     characterSlug: z
       .string()
@@ -112,6 +124,7 @@ export const updateCustomVoiceEntrySchema = z
       .nullable()
       .optional(),
     providerVoiceId: z.string().trim().min(1).max(160).nullable().optional(),
+    approvalStatus: z.enum(["draft", "approved", "rejected", "archived"]).optional(),
     notes: z.string().max(1500).optional(),
     isActive: z.boolean().optional(),
   })
@@ -130,7 +143,7 @@ function isMissingTableError(err: { code?: unknown; message?: unknown } | null):
 
 /**
  * Pure policy classifier: determines whether a Custom Voice Library entry may be
- * marked `verified_executable` or MUST stay fail-closed (`pending_provider_docs_verification`).
+ * marked `verified` or MUST stay fail-closed (`documentation_pending`, `credentials_required`, etc.).
  *
  * Guarantees unverified `kiosapi` / `voice-clone-tts` entries can NEVER falsely be
  * treated as live-executable cloning voices before official provider docs & verification!
@@ -144,20 +157,21 @@ export function resolveCustomVoiceVerificationStatus(input: {
 }): CustomVoiceVerificationStatus {
   if (input.isActive === false) return "archived";
 
-  // KiosAPI.com Audio group (`voice-clone-tts`, etc.) has unverified endpoint/parameter docs
+  // KiosAPI.com Audio group (`voice-clone-tts`, `grok-tts`, `minimax-speech-2.8-hd-tts`, etc.)
+  // currently lacks verified official endpoint/parameter documentation on docs.kiosapi.com.
   if (input.provider === "kiosapi") {
-    return "pending_provider_docs_verification";
+    return "documentation_pending";
   }
 
   if (input.sourceType === "reference_audio_unverified" || !input.providerVoiceId) {
-    return "pending_provider_docs_verification";
+    return "documentation_pending";
   }
 
   if (
     input.modelId === "xai/grok-tts" &&
     KIOSAPI_ID_GROK_VOICE_PRESETS.some((p) => p.id === input.providerVoiceId)
   ) {
-    return "verified_executable";
+    return "verified";
   }
 
   if (
@@ -165,24 +179,36 @@ export function resolveCustomVoiceVerificationStatus(input: {
       input.modelId === "minimax/speech-2.8-hd") &&
     KIOSAPI_ID_INDONESIAN_VOICE_PRESETS.some((p) => p.id === input.providerVoiceId)
   ) {
-    return "verified_executable";
+    return "verified";
   }
 
-  return "pending_provider_docs_verification";
+  return "documentation_pending";
+}
+
+function normalizeStoredVerificationStatus(raw: unknown): CustomVoiceVerificationStatus {
+  if (raw === "verified" || raw === "verified_executable") return "verified";
+  if (raw === "partially_verified") return "partially_verified";
+  if (raw === "credentials_required") return "credentials_required";
+  if (raw === "unsupported") return "unsupported";
+  if (raw === "archived") return "archived";
+  return "documentation_pending";
 }
 
 function mapCustomVoiceRow(r: Record<string, unknown>): CustomVoiceLibraryEntry {
   const provider: CustomVoiceProviderId =
     r.provider === "kiosapi" ? "kiosapi" : "kiosapi_id";
+  const modelId = String(r.model_id ?? (provider === "kiosapi" ? "grok-tts" : "xai/grok-tts"));
   const sourceType: CustomVoiceSourceType =
     r.source_type === "verified_preset" || r.source_type === "owner_custom_voice_id"
       ? r.source_type
       : "reference_audio_unverified";
-  const verificationStatus: CustomVoiceVerificationStatus =
-    r.verification_status === "verified_executable" ||
-    r.verification_status === "archived"
-      ? r.verification_status
-      : "pending_provider_docs_verification";
+  const verificationStatus = normalizeStoredVerificationStatus(r.verification_status);
+  const approvalStatus: CustomVoiceApprovalStatus =
+    r.approval_status === "approved" ||
+    r.approval_status === "rejected" ||
+    r.approval_status === "archived"
+      ? r.approval_status
+      : "draft";
   return {
     id: String(r.id ?? ""),
     userId: String(r.user_id ?? ""),
@@ -190,7 +216,8 @@ function mapCustomVoiceRow(r: Record<string, unknown>): CustomVoiceLibraryEntry 
     displayName: String(r.display_name ?? ""),
     characterSlug: typeof r.character_slug === "string" ? r.character_slug : null,
     provider,
-    modelId: String(r.model_id ?? "xai/grok-tts"),
+    modelId,
+    compositeModelId: `${provider}:${modelId}`,
     providerVoiceId:
       typeof r.provider_voice_id === "string" ? r.provider_voice_id : null,
     sourceType,
@@ -201,7 +228,9 @@ function mapCustomVoiceRow(r: Record<string, unknown>): CustomVoiceLibraryEntry 
         : null,
     referenceStoragePath:
       typeof r.reference_storage_path === "string" ? r.reference_storage_path : null,
+    version: Math.max(1, Number(r.version ?? 1)),
     verificationStatus,
+    approvalStatus,
     notes: typeof r.notes === "string" ? r.notes : "",
     isActive: r.is_active !== false,
     createdAt: String(r.created_at ?? ""),
@@ -237,10 +266,12 @@ export async function loadCustomVoiceLibrarySnapshot(
   const baseVoiceCloningStatus: CustomVoiceLibrarySnapshot["voiceCloningStatus"] = {
     modelId: "voice-clone-tts",
     provider: "kiosapi",
+    compositeModelId: "kiosapi:voice-clone-tts",
+    verificationStatus: "documentation_pending",
     executableNow: false,
-    persistentVoiceIdSupported: "unverified",
+    persistentVoiceIdSupported: "not_verified",
     summary:
-      "Model `voice-clone-tts` terdeteksi pada katalog publik KiosAPI.com (grup `Audio`), tetapi dokumentasi endpoint/parameter resmi, persistent Voice ID, dan API key grup `Audio` belum tersedia. Eksekusi cloning tetap dikunci fail-closed tanpa asumsi.",
+      "Model `kiosapi:voice-clone-tts` terdeteksi pada katalog publik KiosAPI.com (grup `Audio`), tetapi dokumentasi endpoint/parameter resmi, persistent Voice ID, satuan harga, dan API key grup `Audio` belum tersedia. Eksekusi cloning dikunci fail-closed tanpa asumsi.",
   };
 
   const supabase = await createSupabaseServerClient();
@@ -308,6 +339,18 @@ export async function createCustomVoiceLibraryEntry(
   }
 
   if (
+    (input.provider === "kiosapi" && input.modelId.includes("/")) ||
+    (input.provider === "kiosapi_id" && !input.modelId.includes("/"))
+  ) {
+    throw new ProviderError({
+      provider: input.provider,
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: `Provider/model identity mismatch: '${input.modelId}' is not a valid model ID format for '${input.provider}'.`,
+    });
+  }
+
+  if (
     input.referenceStoragePath &&
     (input.referenceStoragePath.includes("..") ||
       !input.referenceStoragePath.startsWith(`${verifiedOwnerId}/`))
@@ -316,7 +359,8 @@ export async function createCustomVoiceLibraryEntry(
       provider: "supabase",
       code: "VALIDATION_ERROR",
       retryable: false,
-      message: "referenceStoragePath must stay inside the verified owner's private storage prefix.",
+      message:
+        "referenceStoragePath must stay inside the verified owner's private storage prefix.",
     });
   }
 
@@ -342,7 +386,9 @@ export async function createCustomVoiceLibraryEntry(
       language: input.language,
       reference_storage_bucket: input.referenceStorageBucket ?? null,
       reference_storage_path: input.referenceStoragePath ?? null,
+      version: 1,
       verification_status: verificationStatus,
+      approval_status: "draft",
       notes: input.notes,
       is_active: true,
     })
@@ -356,7 +402,7 @@ export async function createCustomVoiceLibraryEntry(
         code: "CONFIG_ERROR",
         retryable: false,
         message:
-          "Tabel `public.custom_voice_library` belum tersedia di Supabase. Jalankan migrasi `20261214000013_unified_studio_controls_and_voice_library.sql` setelah persetujuan owner.",
+          "Tabel `public.custom_voice_library` belum tersedia di Supabase. Jalankan migrasi `20261214000013_unified_studio_controls_and_voice_library.sql` setelah persetujuan eksplisit owner.",
       });
     }
     if (String(error.code ?? "") === "23505") {
@@ -426,15 +472,18 @@ export async function updateCustomVoiceLibraryEntry(
   }
 
   const row = existing as Record<string, unknown>;
+  const provider: CustomVoiceProviderId =
+    row.provider === "kiosapi" ? "kiosapi" : "kiosapi_id";
   const nextProviderVoiceId =
     input.providerVoiceId !== undefined
       ? input.providerVoiceId
       : typeof row.provider_voice_id === "string"
         ? row.provider_voice_id
         : null;
-  const nextIsActive = input.isActive !== undefined ? input.isActive : row.is_active !== false;
+  const nextIsActive =
+    input.isActive !== undefined ? input.isActive : row.is_active !== false;
   const verificationStatus = resolveCustomVoiceVerificationStatus({
-    provider: row.provider === "kiosapi" ? "kiosapi" : "kiosapi_id",
+    provider,
     modelId: String(row.model_id ?? "xai/grok-tts"),
     providerVoiceId: nextProviderVoiceId,
     sourceType:
@@ -444,12 +493,23 @@ export async function updateCustomVoiceLibraryEntry(
     isActive: nextIsActive,
   });
 
+  if (input.approvalStatus === "approved" && verificationStatus !== "verified") {
+    throw new ProviderError({
+      provider,
+      code: "UNSUPPORTED_CAPABILITY",
+      retryable: false,
+      message: `Cannot approve Custom Voice Library entry while verification_status is '${verificationStatus}'. Only 'verified' entries with a confirmed provider_voice_id can be approved.`,
+    });
+  }
+
   const patch: Record<string, unknown> = {
     verification_status: verificationStatus,
+    version: Math.max(1, Number(row.version ?? 1)) + 1,
   };
   if (input.displayName !== undefined) patch.display_name = input.displayName;
   if (input.characterSlug !== undefined) patch.character_slug = input.characterSlug;
   if (input.providerVoiceId !== undefined) patch.provider_voice_id = input.providerVoiceId;
+  if (input.approvalStatus !== undefined) patch.approval_status = input.approvalStatus;
   if (input.notes !== undefined) patch.notes = input.notes;
   if (input.isActive !== undefined) patch.is_active = input.isActive;
 

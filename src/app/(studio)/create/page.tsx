@@ -18,7 +18,7 @@ export default async function CreateNewAnimePage() {
   const [settings, createSnapshot, drafts, seriesWithEpisodes] = await Promise.all([
     getOwnerStudioSettings(owner.id),
     loadCreatePageSnapshot(owner.id),
-    listOwnerProjectDrafts(owner.id, { includeArchived: false }),
+    listOwnerProjectDrafts(owner.id, { includeArchived: true, includeTrashed: true }),
     listOwnerSeriesWithEpisodes(owner.id),
   ]);
   const { lang, t } = await getServerI18n(settings.uiLanguage);
@@ -39,6 +39,7 @@ export default async function CreateNewAnimePage() {
         lang={lang}
         initialDrafts={drafts}
         initialSeries={seriesWithEpisodes}
+        initialView="drafts"
       />
 
       <CreateProjectWizard

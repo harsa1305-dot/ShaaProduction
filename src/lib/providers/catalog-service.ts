@@ -6,6 +6,14 @@ import {
   PROVIDER_ENDPOINTS,
   sanitizeSecrets,
 } from "@/lib/env";
+import { createSupabaseAdminClient } from "@/lib/supabase/server";
+import {
+  formatCompositeModelId,
+  getBaselineCapabilityRegistry,
+  lookupModelCapability,
+  type DataFreshnessKind,
+  type ModelVerificationStatus,
+} from "./capability-registry";
 import {
   CENTRALIZED_VIDEO_PRICING,
   KIOSAPI_ID_TTS_IDR_PER_1K_CHARS,
@@ -16,11 +24,18 @@ import { createKiosApiAdapter } from "./kiosapi-minimax";
 import { SumopodDeepSeekAdapter } from "./sumopod-deepseek";
 
 export type CatalogProviderId = "kiosapi" | "kiosapi_id" | "sumopod";
-export type CatalogModality = "video" | "tts" | "voice_cloning" | "llm" | "image" | "audio_other";
+export type CatalogModality =
+  | "video"
+  | "tts"
+  | "voice_cloning"
+  | "llm"
+  | "image"
+  | "audio_other";
 export type CatalogCurrency = "USD" | "IDR";
 
 export interface DynamicCatalogModelItem {
   id: string;
+  compositeId: string;
   provider: CatalogProviderId;
   providerLabel: string;
   modality: CatalogModality;
@@ -28,15 +43,24 @@ export interface DynamicCatalogModelItem {
   currency: CatalogCurrency;
   /** True when the currently configured API key can directly invoke this model. */
   callableWithCurrentKey: boolean;
-  /** True when SHAA Productions has a verified, documented execution adapter for this model. */
+  /** True ONLY when `verificationStatus === "verified"` AND SHAA has a verified execution adapter. */
   verifiedExecutionAdapter: boolean;
-  /** Token group on KiosAPI.com (e.g. `Video`, `Audio`, `Image`) or `null` when flat. */
+  /** Explicit 6-state verification status (Master Prompt 3.2 & Consolidated Section 4). */
+  verificationStatus: ModelVerificationStatus;
+  /** Freshness of this model entry (`live`, `cached`, `not_verified`, `unavailable`). */
+  dataFreshness: DataFreshnessKind;
   tokenGroups: string[];
   health: string | null;
   options: string[];
+  inputFormats: string[];
+  outputFormats: string[];
+  supportedParameters: string[];
+  endpoint: string | null;
   pricingSummary: string;
+  pricingFreshness: DataFreshnessKind;
   description: string | null;
   restrictionReason: string | null;
+   newlyDiscovered: boolean;
 }
 
 export interface ProviderHealthSummary {
@@ -48,13 +72,20 @@ export interface ProviderHealthSummary {
   keyAccessibleModelCount: number;
   publicCatalogModelCount: number;
   endpointBaseUrl: string;
+  docsUrl: string;
   balanceSummary: string | null;
+  balanceFreshness: DataFreshnessKind;
+  usageSummary: string | null;
+  usageFreshness: DataFreshnessKind;
+  statusFreshness: DataFreshnessKind;
+  lastSyncedAt: string;
   errorMessage: string | null;
   durationMs: number;
 }
 
 export interface VoiceCloningAuditStatus {
   modelName: "voice-clone-tts";
+  compositeId: "kiosapi:voice-clone-tts";
   provider: "kiosapi";
   foundInPublicPricingCatalog: boolean;
   kiosapiTokenGroup: "Audio";
@@ -65,6 +96,7 @@ export interface VoiceCloningAuditStatus {
   persistentVoiceIdVerified: false;
   currentApiKeyHasAudioGroupAccess: boolean;
   kiosapiIdCloningSupported: false;
+  verificationStatus: "documentation_pending";
   status: "unverified_provider_schema";
   blockers: readonly string[];
   recommendedNextStep: string;
@@ -72,7 +104,10 @@ export interface VoiceCloningAuditStatus {
 
 export interface DynamicProviderCatalogSnapshot {
   fetchedAt: string;
+  lastSyncedAt: string;
   cached: boolean;
+  dataFreshness: DataFreshnessKind;
+  catalogPersistedToDb: boolean;
   autoFallbackEnabled: false;
   primaryBackupHierarchy: "none";
   billedCostUsd: 0;
@@ -104,14 +139,6 @@ interface KiosApiComPricingResponse {
   group_ratio?: Record<string, number>;
 }
 
-const VERIFIED_KIOSAPI_VIDEO_ADAPTER_MODELS = new Set(["MiniMax-H3"]);
-const VERIFIED_KIOSAPI_ID_VIDEO_ADAPTER_MODELS = new Set(["minimax/h3", "minimax/h3-i2v"]);
-const VERIFIED_KIOSAPI_ID_TTS_ADAPTER_MODELS = new Set([
-  "xai/grok-tts",
-  "minimax/speech-2.8-turbo",
-  "minimax/speech-2.8-hd",
-]);
-
 function classifyKiosApiComModality(row: KiosApiComPricingRow): CatalogModality | null {
   const name = String(row.model_name ?? "").trim();
   const lower = name.toLowerCase();
@@ -129,55 +156,131 @@ function classifyKiosApiComModality(row: KiosApiComPricingRow): CatalogModality 
   return null;
 }
 
-function describeKiosApiComPrice(row: KiosApiComPricingRow, groupRatio?: number): string {
+function describeKiosApiComPrice(row: KiosApiComPricingRow, groupRatio?: number): {
+  summary: string;
+  freshness: DataFreshnessKind;
+} {
   const name = String(row.model_name ?? "");
   if (name === "MiniMax-H3") {
     const r768 = CENTRALIZED_VIDEO_PRICING.kiosapi.perSecond["768P"];
     const r2k = CENTRALIZED_VIDEO_PRICING.kiosapi.perSecond["2K"];
-    return `Verified: $${r768}/s (768P) · $${r2k}/s (2K) · USD`;
+    return {
+      summary: `Verified: $${r768}/s (768P) · $${r2k}/s (2K) · USD`,
+      freshness: "live",
+    };
   }
   if (row.billing_expr) {
     const ratioNote =
       typeof groupRatio === "number" ? ` · group_ratio=${groupRatio}` : "";
-    return `Catalog expr: ${row.billing_expr}${ratioNote} (unit not documented in public docs)`;
+    return {
+      summary: `Catalog expr: ${row.billing_expr}${ratioNote} (unit not verified in docs)`,
+      freshness: "not_verified",
+    };
   }
-  return "USD billing (see kiosapi.com/pricing)";
+  return {
+    summary: "USD billing (unit not verified in docs)",
+    freshness: "not_verified",
+  };
 }
 
-function describeKiosApiIdPrice(modelId: string, kind: string, unit?: string): string {
+function describeKiosApiIdPrice(
+  modelId: string,
+  kind: string,
+  unit?: string
+): { summary: string; freshness: DataFreshnessKind } {
   if (modelId === "xai/grok-tts") {
-    return `Verified: Rp ${KIOSAPI_ID_TTS_IDR_PER_1K_CHARS["xai/grok-tts"].toLocaleString("id-ID")} / 1.000 chars (IDR)`;
+    return {
+      summary: `Verified: Rp ${KIOSAPI_ID_TTS_IDR_PER_1K_CHARS["xai/grok-tts"].toLocaleString("id-ID")} / 1.000 chars (IDR)`,
+      freshness: "live",
+    };
   }
   if (modelId === "minimax/speech-2.8-turbo") {
-    return `Verified: Rp ${KIOSAPI_ID_TTS_IDR_PER_1K_CHARS["minimax/speech-2.8-turbo"].toLocaleString("id-ID")} / 1.000 chars (IDR)`;
+    return {
+      summary: `Verified (Legacy): Rp ${KIOSAPI_ID_TTS_IDR_PER_1K_CHARS["minimax/speech-2.8-turbo"].toLocaleString("id-ID")} / 1.000 chars (IDR)`,
+      freshness: "live",
+    };
   }
   if (modelId === "minimax/speech-2.8-hd") {
-    return `Verified: Rp ${KIOSAPI_ID_TTS_IDR_PER_1K_CHARS["minimax/speech-2.8-hd"].toLocaleString("id-ID")} / 1.000 chars (IDR)`;
+    return {
+      summary: `Verified (Legacy): Rp ${KIOSAPI_ID_TTS_IDR_PER_1K_CHARS["minimax/speech-2.8-hd"].toLocaleString("id-ID")} / 1.000 chars (IDR)`,
+      freshness: "live",
+    };
   }
   if (modelId === "minimax/h3" || modelId === "minimax/h3-i2v") {
-    return `Verified: Rp ${KIOSAPI_ID_VIDEO_IDR_PER_SECOND["768p"].toLocaleString("id-ID")}/s (768p) · Rp ${KIOSAPI_ID_VIDEO_IDR_PER_SECOND["2k"].toLocaleString("id-ID")}/s (2k) · IDR`;
+    return {
+      summary: `Verified: Rp ${KIOSAPI_ID_VIDEO_IDR_PER_SECOND["768p"].toLocaleString("id-ID")}/s (768p) · Rp ${KIOSAPI_ID_VIDEO_IDR_PER_SECOND["2k"].toLocaleString("id-ID")}/s (2k) · IDR`,
+      freshness: "live",
+    };
   }
   if (kind === "audio") {
-    return "IDR billing per 1.000 chars (reported via X-Kiosapi-Cost-IDR header)";
+    return {
+      summary:
+        "IDR per 1.000 chars via X-Kiosapi-Cost-IDR header (exact per-model rate not yet verified in SHAA table)",
+      freshness: "not_verified",
+    };
   }
   if (kind === "video") {
-    return `IDR billing per ${unit ?? "unit"} (reported via /v1/jobs estimate & cost_rupiah)`;
+    return {
+      summary: `IDR per ${unit ?? "unit"} via /v1/jobs estimate (exact SHAA rate not yet verified)`,
+      freshness: "not_verified",
+    };
   }
-  return "IDR billing (Kiosapi.id)";
+  return { summary: "IDR billing (not verified)", freshness: "not_verified" };
 }
 
 export interface FetchDynamicCatalogOptions {
   forceRefresh?: boolean;
+  ownerIdForPersistence?: string | null;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+}
+
+async function tryPersistDiscoveredCatalog(
+  ownerId: string,
+  items: DynamicCatalogModelItem[],
+  syncedAtIso: string
+): Promise<boolean> {
+  const admin = createSupabaseAdminClient();
+  if (!admin || items.length === 0) return false;
+  try {
+    const rows = items.slice(0, 120).map((item) => ({
+      user_id: ownerId,
+      provider: item.provider,
+      model_id: item.id,
+      capability_category: item.modality,
+      verification_status: item.verificationStatus,
+      is_executable: item.verifiedExecutionAdapter,
+      currency: item.currency,
+      token_groups: item.tokenGroups,
+      pricing_summary: item.pricingSummary,
+      pricing_metadata: { pricingFreshness: item.pricingFreshness },
+      capability_metadata: {
+        options: item.options,
+        inputFormats: item.inputFormats,
+        outputFormats: item.outputFormats,
+        supportedParameters: item.supportedParameters,
+        endpoint: item.endpoint,
+        newlyDiscovered: item.newlyDiscovered,
+      },
+      last_synced_at: syncedAtIso,
+    }));
+
+    const { error } = await admin
+      .from("provider_model_catalog")
+      .upsert(rows, { onConflict: "user_id,provider,model_id" });
+    return !error;
+  } catch {
+    return false;
+  }
 }
 
 /**
  * Fetches live, read-only, ZERO-COST ($0.00 / Rp 0) model catalogs across
  * KiosAPI.com (`GET /v1/models` + `GET /api/pricing`), Kiosapi.id (`GET /v1/models` +
- * `GET /v1/saldo`), and Sumopod (`GET /v1/models`).
+ * `GET /v1/saldo` + `GET /v1/pemakaian`), and Sumopod (`GET /v1/models`).
  *
- * Strictly read-only: NEVER sends paid generation requests, NEVER exposes API keys.
+ * Explicitly tags `live` vs `cached` vs `unavailable` vs `not_verified` so cached or
+ * unverified data is NEVER presented as live data.
  */
 export async function fetchDynamicProviderCatalog(
   options: FetchDynamicCatalogOptions = {}
@@ -187,15 +290,59 @@ export async function fetchDynamicProviderCatalog(
     return {
       ...cachedCatalog.snapshot,
       cached: true,
+      dataFreshness: "cached",
+      providers: cachedCatalog.snapshot.providers.map((p) => ({
+        ...p,
+        statusFreshness: p.statusFreshness === "live" ? "cached" : p.statusFreshness,
+        balanceFreshness: p.balanceFreshness === "live" ? "cached" : p.balanceFreshness,
+        usageFreshness: p.usageFreshness === "live" ? "cached" : p.usageFreshness,
+      })),
+      models: cachedCatalog.snapshot.models.map((m) => ({
+        ...m,
+        dataFreshness: m.dataFreshness === "live" ? "cached" : m.dataFreshness,
+      })),
     };
   }
 
+  const syncedAtIso = new Date().toISOString();
   const fetchFn = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? 8_000;
-  const models: DynamicCatalogModelItem[] = [];
+  const modelsMap = new Map<string, DynamicCatalogModelItem>();
   const providers: ProviderHealthSummary[] = [];
+  const baseline = getBaselineCapabilityRegistry();
+  const baselineIds = new Set(baseline.map((b) => b.compositeId));
 
-  // 1. KiosAPI.com (authenticated key models + public /api/pricing catalog)
+  // Seed baseline capability registry entries first so required models are ALWAYS tracked
+  // with their exact verification states & distinct composite identities.
+  for (const reg of baseline) {
+    modelsMap.set(reg.compositeId, {
+      id: reg.modelId,
+      compositeId: reg.compositeId,
+      provider: reg.provider,
+      providerLabel: reg.providerDisplayName,
+      modality: reg.capability,
+      vendor: null,
+      currency: reg.currency,
+      callableWithCurrentKey: reg.executableForPaidProduction,
+      verifiedExecutionAdapter: reg.executableForPaidProduction,
+      verificationStatus: reg.verificationStatus,
+      dataFreshness: reg.pricingVerified ? "synced" : "not_verified",
+      tokenGroups: reg.requiredTokenGroup ? [reg.requiredTokenGroup] : [],
+      health: reg.executableForPaidProduction ? "operational" : "unverified",
+      options: [],
+      inputFormats: [...reg.inputFormats],
+      outputFormats: [...reg.outputFormats],
+      supportedParameters: [...reg.supportedParameters],
+      endpoint: reg.endpoint,
+      pricingSummary: reg.pricingSummary,
+      pricingFreshness: reg.pricingVerified ? "synced" : "not_verified",
+      description: null,
+      restrictionReason: reg.executableForPaidProduction ? null : reg.verificationNotes,
+      newlyDiscovered: false,
+    });
+  }
+
+  // 1. KiosAPI.com (authenticated key models + public /api/pricing discovery)
   const kiosApiCfg = getMiniMaxConfig();
   const kiosApiStart = Date.now();
   let kiosApiAccessibleSet = new Set<string>();
@@ -270,29 +417,35 @@ export async function fetchDynamicProviderCatalog(
     const modality = classifyKiosApiComModality(row);
     if (!modality) continue;
 
+    const compositeId = formatCompositeModelId("kiosapi", modelName);
+    const reg = lookupModelCapability("kiosapi", modelName);
     const groups = Array.isArray(row.enable_groups) ? row.enable_groups : [];
     const callableWithCurrentKey = kiosApiAccessibleSet.has(modelName);
-    const verifiedExecutionAdapter =
-      modality === "video" && VERIFIED_KIOSAPI_VIDEO_ADAPTER_MODELS.has(modelName);
     const primaryGroup = groups[0];
     const ratio = primaryGroup ? kiosApiGroupRatios[primaryGroup] : undefined;
+    const priceInfo = describeKiosApiComPrice(row, ratio);
+
+    const verificationStatus: ModelVerificationStatus = reg
+      ? reg.verificationStatus === "verified" && !callableWithCurrentKey && kiosApiReachable
+        ? "credentials_required"
+        : reg.verificationStatus
+      : "documentation_pending";
+
+    const verifiedExecutionAdapter =
+      verificationStatus === "verified" && callableWithCurrentKey;
 
     let restrictionReason: string | null = null;
-    if (modality === "voice_cloning") {
+    if (!verifiedExecutionAdapter) {
       restrictionReason =
-        "Terdaftar di katalog publik grup Audio, tetapi dokumentasi endpoint/parameter & persistent Voice ID BELUM TERVERIFIKASI dan API key saat ini hanya mencakup grup Video.";
-    } else if (modality === "tts" || modality === "audio_other") {
-      restrictionReason =
-        "Membutuhkan API key KiosAPI.com grup Audio terpisah dan verifikasi skema endpoint resmi di docs.kiosapi.com.";
-    } else if (!callableWithCurrentKey) {
-      restrictionReason = `Tidak tersedia pada token group API key saat ini (membutuhkan grup: ${groups.join(", ") || "unknown"}).`;
-    } else if (!verifiedExecutionAdapter) {
-      restrictionReason =
-        "Terdeteksi di katalog, tetapi adapter eksekusi SHAA belum diverifikasi untuk model ini.";
+        reg?.verificationNotes ??
+        (!callableWithCurrentKey
+          ? `Discovered in KiosAPI.com catalog (group: ${groups.join(", ") || "unknown"}), requires matching group token and SHAA adapter verification.`
+          : "Discovered in KiosAPI.com catalog; blocked from paid execution until capability & pricing verification completes.");
     }
 
-    models.push({
+    modelsMap.set(compositeId, {
       id: modelName,
+      compositeId,
       provider: "kiosapi",
       providerLabel: "KiosAPI.com",
       modality,
@@ -300,34 +453,35 @@ export async function fetchDynamicProviderCatalog(
       currency: "USD",
       callableWithCurrentKey,
       verifiedExecutionAdapter,
+      verificationStatus,
+      dataFreshness: "live",
       tokenGroups: groups,
-      health: callableWithCurrentKey ? "accessible" : "catalog_only",
+      health: callableWithCurrentKey ? "accessible" : "catalog_discovered",
       options: Array.isArray(row.supported_endpoint_types)
         ? row.supported_endpoint_types
         : [],
-      pricingSummary: describeKiosApiComPrice(row, ratio),
+      inputFormats: reg ? [...reg.inputFormats] : ["not_verified"],
+      outputFormats: reg ? [...reg.outputFormats] : ["not_verified"],
+      supportedParameters: reg ? [...reg.supportedParameters] : [],
+      endpoint: reg?.endpoint ?? null,
+      pricingSummary: priceInfo.summary,
+      pricingFreshness: priceInfo.freshness,
       description: row.description ? String(row.description).slice(0, 220) : null,
       restrictionReason,
+      newlyDiscovered: !baselineIds.has(compositeId),
     });
   }
 
-  // Ensure MiniMax-H3 appears even if /api/pricing temporarily failed
-  if (!models.some((m) => m.provider === "kiosapi" && m.id === "MiniMax-H3")) {
-    models.push({
-      id: "MiniMax-H3",
-      provider: "kiosapi",
-      providerLabel: "KiosAPI.com",
-      modality: "video",
-      vendor: "MiniMax",
-      currency: "USD",
-      callableWithCurrentKey: kiosApiAccessibleSet.has("MiniMax-H3"),
-      verifiedExecutionAdapter: true,
-      tokenGroups: ["Video"],
-      health: kiosApiAccessibleSet.has("MiniMax-H3") ? "accessible" : "unknown",
-      options: ["openai-video"],
-      pricingSummary: describeKiosApiComPrice({ model_name: "MiniMax-H3" }),
-      description: "MiniMax H3 video generation model on KiosAPI.com (4–15s, 768P/2K, USD).",
-      restrictionReason: null,
+  // Sync MiniMax-H3 key accessibility even when /api/pricing wasn't returned
+  const existingH3 = modelsMap.get("kiosapi:MiniMax-H3");
+  if (existingH3 && kiosApiReachable) {
+    const h3Accessible = kiosApiAccessibleSet.has("MiniMax-H3");
+    modelsMap.set("kiosapi:MiniMax-H3", {
+      ...existingH3,
+      callableWithCurrentKey: h3Accessible,
+      verifiedExecutionAdapter: h3Accessible,
+      verificationStatus: h3Accessible ? "verified" : "credentials_required",
+      dataFreshness: "live",
     });
   }
 
@@ -340,18 +494,27 @@ export async function fetchDynamicProviderCatalog(
     keyAccessibleModelCount: kiosApiAccessibleSet.size,
     publicCatalogModelCount: kiosApiPublicRows.length,
     endpointBaseUrl: PROVIDER_ENDPOINTS.kiosapi.baseUrl,
+    docsUrl: "https://docs.kiosapi.com",
     balanceSummary:
-      "USD balance managed in kiosapi.com console (no public balance API endpoint)",
+      "Data unavailable via API (KiosAPI.com does not expose a programmatic balance endpoint; inspect kiosapi.com console)",
+    balanceFreshness: "unavailable",
+    usageSummary: "Tracked locally via SHAA cost_records & provider_logs (USD)",
+    usageFreshness: "synced",
+    statusFreshness: kiosApiReachable || kiosApiPublicRows.length > 0 ? "live" : "unavailable",
+    lastSyncedAt: syncedAtIso,
     errorMessage: kiosApiError,
     durationMs: Date.now() - kiosApiStart,
   });
 
-  // 2. Kiosapi.id (live /v1/models + /v1/saldo)
+  // 2. Kiosapi.id (live /v1/models + /v1/saldo + /v1/pemakaian)
   const kiosIdCfg = getKiosApiIdConfig();
   const kiosIdStart = Date.now();
   let kiosIdReachable = false;
   let kiosIdError: string | null = null;
   let kiosIdBalanceSummary: string | null = null;
+  let kiosIdBalanceFreshness: DataFreshnessKind = "unavailable";
+  let kiosIdUsageSummary: string | null = null;
+  let kiosIdUsageFreshness: DataFreshnessKind = "unavailable";
   let kiosIdCount = 0;
 
   try {
@@ -359,7 +522,7 @@ export async function fetchDynamicProviderCatalog(
       ? createKiosApiIdAdapter({ apiKey: kiosIdCfg.apiKey, fetchImpl: fetchFn })
       : null;
 
-    const [modelsRes, balanceRes] = await Promise.allSettled([
+    const [modelsRes, balanceRes, usageRes] = await Promise.allSettled([
       (async () => {
         if (adapter) return adapter.listModels(timeoutMs);
         const controller = new AbortController();
@@ -378,10 +541,17 @@ export async function fetchDynamicProviderCatalog(
         }
       })(),
       adapter ? adapter.getBalance(timeoutMs) : Promise.resolve(null),
+      adapter ? adapter.getUsageHistory(7, timeoutMs) : Promise.resolve(null),
     ]);
 
     if (balanceRes.status === "fulfilled" && balanceRes.value) {
       kiosIdBalanceSummary = `Rp ${Math.round(balanceRes.value.balanceRupiah).toLocaleString("id-ID")} (Month spend: Rp ${Math.round(balanceRes.value.monthSpendRupiah).toLocaleString("id-ID")})`;
+      kiosIdBalanceFreshness = "live";
+    }
+
+    if (usageRes.status === "fulfilled" && usageRes.value) {
+      kiosIdUsageSummary = `7d: ${usageRes.value.totalRequests} requests · Rp ${Math.round(usageRes.value.totalRupiah).toLocaleString("id-ID")}`;
+      kiosIdUsageFreshness = "live";
     }
 
     if (modelsRes.status === "fulfilled" && Array.isArray(modelsRes.value)) {
@@ -407,20 +577,40 @@ export async function fetchDynamicProviderCatalog(
         else if (kind === "text" && id.toLowerCase().includes("deepseek")) modality = "llm";
         if (!modality) continue;
 
-        const verifiedExecutionAdapter =
-          (modality === "video" && VERIFIED_KIOSAPI_ID_VIDEO_ADAPTER_MODELS.has(id)) ||
-          (modality === "tts" && VERIFIED_KIOSAPI_ID_TTS_ADAPTER_MODELS.has(id));
+        const compositeId = formatCompositeModelId("kiosapi_id", id);
+        const reg = lookupModelCapability("kiosapi_id", id);
+        const priceInfo = describeKiosApiIdPrice(id, kind, item.media?.unit);
+        const isDegraded =
+          item.health && item.health !== "operational" && item.health !== "healthy";
 
-        let restrictionReason: string | null = null;
+        let verificationStatus: ModelVerificationStatus;
         if (!kiosIdCfg) {
-          restrictionReason = "KIOS_ID_API_KEY belum dikonfigurasi pada environment ini.";
-        } else if (!verifiedExecutionAdapter) {
-          restrictionReason =
-            "Terdeteksi di katalog live Kiosapi.id, tetapi adapter parameter & preset suara/video SHAA baru diverifikasi untuk model yang bertanda Verified.";
+          verificationStatus = "credentials_required";
+        } else if (isDegraded) {
+          verificationStatus = "temporarily_unavailable";
+        } else if (reg) {
+          verificationStatus = reg.verificationStatus;
+        } else if (kind === "audio" && (id === "openai/tts-1" || id === "openai/tts-1-hd")) {
+          verificationStatus = "partially_verified";
+        } else {
+          verificationStatus = "documentation_pending";
         }
 
-        models.push({
+        const verifiedExecutionAdapter =
+          verificationStatus === "verified" && Boolean(kiosIdCfg);
+
+        let restrictionReason: string | null = null;
+        if (!verifiedExecutionAdapter) {
+          restrictionReason =
+            reg?.verificationNotes ??
+            (verificationStatus === "partially_verified"
+              ? "Endpoint OpenAPI terverifikasi, namun pemetaan preset suara maskot & tabel tarif SHAA belum dikunci untuk produksi berbayar."
+              : "Terdeteksi otomatis dari katalog live Kiosapi.id; dikunci dari produksi berbayar sampai kompatibilitas parameter & tarif diverifikasi.");
+        }
+
+        modelsMap.set(compositeId, {
           id,
+          compositeId,
           provider: "kiosapi_id",
           providerLabel: "Kiosapi.id",
           modality,
@@ -428,12 +618,20 @@ export async function fetchDynamicProviderCatalog(
           currency: "IDR",
           callableWithCurrentKey: Boolean(kiosIdCfg),
           verifiedExecutionAdapter,
+          verificationStatus,
+          dataFreshness: "live",
           tokenGroups: [],
           health: item.health ?? null,
           options: Array.isArray(item.media?.options) ? item.media.options : [],
-          pricingSummary: describeKiosApiIdPrice(id, kind, item.media?.unit),
+          inputFormats: reg ? [...reg.inputFormats] : ["not_verified"],
+          outputFormats: reg ? [...reg.outputFormats] : ["not_verified"],
+          supportedParameters: reg ? [...reg.supportedParameters] : [],
+          endpoint: reg?.endpoint ?? null,
+          pricingSummary: priceInfo.summary,
+          pricingFreshness: priceInfo.freshness,
           description: null,
           restrictionReason,
+          newlyDiscovered: !baselineIds.has(compositeId),
         });
       }
     } else if (modelsRes.status === "rejected") {
@@ -458,12 +656,18 @@ export async function fetchDynamicProviderCatalog(
     keyAccessibleModelCount: kiosIdCfg ? kiosIdCount : 0,
     publicCatalogModelCount: kiosIdCount,
     endpointBaseUrl: KIOSAPI_ID_DEFAULTS.baseUrl,
+    docsUrl: "https://api.kiosapi.id/openapi.json",
     balanceSummary: kiosIdBalanceSummary,
+    balanceFreshness: kiosIdBalanceFreshness,
+    usageSummary: kiosIdUsageSummary,
+    usageFreshness: kiosIdUsageFreshness,
+    statusFreshness: kiosIdReachable ? "live" : "unavailable",
+    lastSyncedAt: syncedAtIso,
     errorMessage: kiosIdError,
     durationMs: Date.now() - kiosIdStart,
   });
 
-  // 3. Sumopod DeepSeek (LLM)
+  // 3. Sumopod DeepSeek (existing production LLM integration preserved)
   const deepseekCfg = getDeepSeekConfig();
   const sumopodStart = Date.now();
   let sumopodReachable = false;
@@ -488,24 +692,34 @@ export async function fetchDynamicProviderCatalog(
           ? v.matchingDeepSeekModels
           : [deepseekCfg.model];
       for (const m of deepseekModels) {
-        models.push({
+        const compositeId = formatCompositeModelId("sumopod", m);
+        modelsMap.set(compositeId, {
           id: m,
+          compositeId,
           provider: "sumopod",
           providerLabel: "Sumopod (DeepSeek)",
           modality: "llm",
           vendor: "DeepSeek",
           currency: "USD",
           callableWithCurrentKey: v.ok,
-          verifiedExecutionAdapter: true,
+          verifiedExecutionAdapter: v.ok,
+          verificationStatus: v.ok ? "verified" : "temporarily_unavailable",
+          dataFreshness: "live",
           tokenGroups: [],
           health: v.ok ? "accessible" : "error",
           options: ["chat-completions"],
+          inputFormats: ["application/json (messages[], tools[])"],
+          outputFormats: ["application/json"],
+          supportedParameters: ["model", "messages", "temperature", "max_tokens", "tools"],
+          endpoint: "POST https://ai.sumopod.com/v1/chat/completions",
           pricingSummary: "Sumopod DeepSeek token billing (USD)",
+          pricingFreshness: "synced",
           description:
             m === deepseekCfg.model
               ? "Active DeepSeek reasoning/scriptwriting model configured for this environment."
               : null,
           restrictionReason: null,
+          newlyDiscovered: false,
         });
       }
     } catch (err) {
@@ -524,13 +738,29 @@ export async function fetchDynamicProviderCatalog(
     keyAccessibleModelCount: sumopodCount,
     publicCatalogModelCount: sumopodCount,
     endpointBaseUrl: PROVIDER_ENDPOINTS.sumopod.baseUrl,
-    balanceSummary: "Managed in Sumopod dashboard",
+    docsUrl: "https://ai.sumopod.com",
+    balanceSummary: "Data unavailable via API (managed in Sumopod console)",
+    balanceFreshness: "unavailable",
+    usageSummary: "Tracked locally via SHAA cost_records & provider_logs",
+    usageFreshness: "synced",
+    statusFreshness: sumopodReachable ? "live" : "unavailable",
+    lastSyncedAt: syncedAtIso,
     errorMessage: sumopodError,
     durationMs: Date.now() - sumopodStart,
   });
 
+  const models = Array.from(modelsMap.values());
+  const catalogPersistedToDb = options.ownerIdForPersistence
+    ? await tryPersistDiscoveredCatalog(
+        options.ownerIdForPersistence,
+        models,
+        syncedAtIso
+      )
+    : false;
+
   const voiceCloningInvestigation: VoiceCloningAuditStatus = {
     modelName: "voice-clone-tts",
+    compositeId: "kiosapi:voice-clone-tts",
     provider: "kiosapi",
     foundInPublicPricingCatalog: Boolean(voiceCloneRow),
     kiosapiTokenGroup: "Audio",
@@ -542,20 +772,24 @@ export async function fetchDynamicProviderCatalog(
     persistentVoiceIdVerified: false,
     currentApiKeyHasAudioGroupAccess: kiosApiAccessibleSet.has("voice-clone-tts"),
     kiosapiIdCloningSupported: false,
+    verificationStatus: "documentation_pending",
     status: "unverified_provider_schema",
     blockers: [
-      "Model `voice-clone-tts` terdeteksi di katalog publik `GET https://kiosapi.com/api/pricing` (grup `Audio`), tetapi `docs.kiosapi.com` belum menyediakan dokumentasi endpoint, schema payload upload sampel suara, maupun format respons.",
-      "API key KiosAPI.com saat ini (`MINIMAX_API_KEY`) terikat ke grup `Video` (hanya mengembalikan `MiniMax-H3`), sehingga tidak dapat mengakses model grup `Audio` tanpa key grup `Audio` terpisah.",
+      "Model `kiosapi:voice-clone-tts` terdeteksi di katalog publik `GET https://kiosapi.com/api/pricing` (grup `Audio`), tetapi `docs.kiosapi.com` belum menyediakan dokumentasi endpoint, schema payload upload sampel suara, maupun format respons.",
+      "API key KiosAPI.com saat ini (`MINIMAX_API_KEY`) terikat ke grup `Video` (hanya mengembalikan `MiniMax-H3`), sehingga membutuhkan API key grup `Audio` terpisah (`KIOSAPI_AUDIO_API_KEY`).",
       "Belum ada bukti dokumentasi apakah `voice-clone-tts` menghasilkan persistent `voice_id` atau hanya one-shot audio per request, serta satuan billing `p` pada `tier(\"base\", p * 1)` belum terdokumentasi.",
       "Kiosapi.id (`api.kiosapi.id/openapi.json`) tidak menyediakan endpoint voice cloning (`/v1/voice_clone` atau `/v1/files/upload`).",
     ],
     recommendedNextStep:
-      "Minta dokumentasi resmi endpoint & schema payload `voice-clone-tts` (serta konfirmasi persistent `voice_id` & satuan harga) dari KiosAPI.com, lalu siapkan API key grup `Audio` sebelum melakukan 1 eksperimen berbayar dengan persetujuan owner.",
+      "Minta dokumentasi resmi endpoint & schema payload `voice-clone-tts` (serta konfirmasi persistent `voice_id` & satuan harga) dari KiosAPI.com, lalu siapkan API key grup `Audio` sebelum melakukan 1 eksperimen berbayar dengan persetujuan eksplisit owner.",
   };
 
   const snapshot: DynamicProviderCatalogSnapshot = {
-    fetchedAt: new Date().toISOString(),
+    fetchedAt: syncedAtIso,
+    lastSyncedAt: syncedAtIso,
     cached: false,
+    dataFreshness: "live",
+    catalogPersistedToDb,
     autoFallbackEnabled: false,
     primaryBackupHierarchy: "none",
     billedCostUsd: 0,

@@ -128,7 +128,7 @@ export function CustomVoiceLibraryPanel({
   };
 
   return (
-    <section className="studio-card rounded-2xl p-6 space-y-5">
+    <section id="custom-voice-library" className="studio-card rounded-2xl p-6 space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div className="flex items-start gap-3">
           <div className="h-9 w-9 rounded-xl bg-[#F59E0B]/15 border border-[#F59E0B]/35 flex items-center justify-center text-[#F59E0B] shrink-0">
@@ -342,16 +342,19 @@ export function CustomVoiceLibraryPanel({
                   <span className="font-mono text-[10px] text-gray-400">({entry.slug})</span>
                   <span
                     className={`px-2 py-0.5 rounded-full text-[10px] font-mono border ${
-                      entry.verificationStatus === "verified_executable"
+                      entry.verificationStatus === "verified"
                         ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
                         : "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/35"
                     }`}
                   >
                     {entry.verificationStatus}
                   </span>
+                  <span className="font-mono text-[10px] text-gray-400">
+                    v{entry.version} · {entry.approvalStatus}
+                  </span>
                 </div>
                 <p className="font-mono text-[11px] text-gray-400">
-                  {entry.provider} · {entry.modelId} · voice={entry.providerVoiceId ?? "—"} ·{" "}
+                  {entry.compositeModelId} · voice={entry.providerVoiceId ?? "—"} ·{" "}
                   {entry.language.toUpperCase()}
                 </p>
               </div>

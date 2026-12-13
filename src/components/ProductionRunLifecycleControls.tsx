@@ -10,8 +10,11 @@ import {
   XCircle,
 } from "lucide-react";
 import type { UiLanguage } from "@/lib/i18n/types";
-import type { OwnerProviderSelectionRecord } from "@/lib/providers/owner-selection-repository";
-import type { KiosApiIdTtsModelId } from "@/lib/providers/cost-calculator";
+import {
+  resolveDefaultTtsModelForProvider,
+  type OwnerProviderSelectionRecord,
+  type TtsProviderId,
+} from "@/lib/providers/owner-selection-types";
 import type { VideoProviderId } from "@/lib/video/types";
 
 interface ProductionRunLifecycleControlsProps {
@@ -44,7 +47,8 @@ export function ProductionRunLifecycleControls({
     initialSelection.videoProvider
   );
   const [videoModel, setVideoModel] = useState<string>(initialSelection.videoModel);
-  const [ttsModel, setTtsModel] = useState<KiosApiIdTtsModelId>(initialSelection.ttsModel);
+  const [ttsProvider, setTtsProvider] = useState<TtsProviderId>(initialSelection.ttsProvider);
+  const [ttsModel, setTtsModel] = useState<string>(initialSelection.ttsModel);
   const [savingProvider, setSavingProvider] = useState(false);
 
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
@@ -78,7 +82,7 @@ export function ProductionRunLifecycleControls({
         body: JSON.stringify({
           videoProvider,
           videoModel,
-          ttsProvider: "kiosapi_id",
+          ttsProvider,
           ttsModel,
           verifyVideoProviderFirst: false,
           ownerConfirmed: true,
@@ -226,7 +230,7 @@ export function ProductionRunLifecycleControls({
       </div>
 
       {/* Inline Independent Provider & Model Selector */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5 text-xs">
+      <div className="grid grid-cols-1 md:grid-cols-5 gap-2.5 text-xs">
         <div className="space-y-1">
           <label className="text-[10px] uppercase tracking-wider text-gray-400 font-semibold">
             Video Provider
@@ -267,20 +271,52 @@ export function ProductionRunLifecycleControls({
 
         <div className="space-y-1">
           <label className="text-[10px] uppercase tracking-wider text-gray-400 font-semibold">
-            TTS Model (Kiosapi.id)
+            Audio / TTS Provider
+          </label>
+          <select
+            value={ttsProvider}
+            onChange={(e) => {
+              const p = e.target.value as TtsProviderId;
+              setTtsProvider(p);
+              setTtsModel(resolveDefaultTtsModelForProvider(p));
+            }}
+            className="w-full rounded-lg bg-[#090A0F] border border-white/15 px-3 py-2 text-white"
+          >
+            <option value="kiosapi_id">Kiosapi.id (IDR)</option>
+            <option value="kiosapi">KiosAPI.com (USD)</option>
+          </select>
+        </div>
+
+        <div className="space-y-1">
+          <label className="text-[10px] uppercase tracking-wider text-gray-400 font-semibold">
+            TTS Model
           </label>
           <select
             value={ttsModel}
-            onChange={(e) => setTtsModel(e.target.value as KiosApiIdTtsModelId)}
+            onChange={(e) => setTtsModel(e.target.value)}
             className="w-full rounded-lg bg-[#090A0F] border border-white/15 px-3 py-2 text-white font-mono"
           >
-            <option value="xai/grok-tts">xai/grok-tts (Rp 500/1k)</option>
-            <option value="minimax/speech-2.8-turbo">
-              minimax/speech-2.8-turbo (Rp 2.500/1k)
-            </option>
-            <option value="minimax/speech-2.8-hd">
-              minimax/speech-2.8-hd (Rp 4.000/1k)
-            </option>
+            {ttsProvider === "kiosapi_id" ? (
+              <>
+                <option value="xai/grok-tts">xai/grok-tts (Rp 500/1k)</option>
+                <option value="minimax/speech-2.8-turbo">
+                  minimax/speech-2.8-turbo (Rp 2.500/1k)
+                </option>
+                <option value="minimax/speech-2.8-hd">
+                  minimax/speech-2.8-hd (Rp 4.000/1k)
+                </option>
+              </>
+            ) : (
+              <>
+                <option value="grok-tts">grok-tts (schema unverified)</option>
+                <option value="minimax-speech-2.8-hd-tts">
+                  minimax-speech-2.8-hd-tts (schema unverified)
+                </option>
+                <option value="elevenlabs-v4-tts">
+                  elevenlabs-v4-tts (schema unverified)
+                </option>
+              </>
+            )}
           </select>
         </div>
 

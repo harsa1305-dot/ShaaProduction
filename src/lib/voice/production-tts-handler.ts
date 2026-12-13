@@ -57,9 +57,9 @@ export const productionVoiceSynthesizeSchema = z
     npcAssignmentId: z.string().uuid().nullable().optional(),
     text: z.string().trim().min(1).max(8000),
     language: z.enum(["id", "en"]).default("id"),
-    modelId: z
-      .enum(["xai/grok-tts", "minimax/speech-2.8-turbo", "minimax/speech-2.8-hd"])
-      .optional(),
+    /** Independent TTS provider selection (`kiosapi_id` or `kiosapi`); never auto-switches. */
+    provider: z.enum(["kiosapi_id", "kiosapi"]).optional(),
+    modelId: z.string().trim().min(1).max(120).optional(),
     /** Optional verification voiceId: must match the already-locked Voice Identity Bible entry. */
     voiceId: z.string().trim().min(1).optional(),
     /** Locked to `"mp3"` matching actual Kiosapi.id TTS gateway output. */
@@ -213,6 +213,57 @@ export async function handleProductionVoiceSynthesize(
   const logProvider = deps.recordLog ?? recordProviderLog;
   const persistLogs = deps.shouldPersistLogs ?? shouldPersistOperationalWrites;
 
+  // Fail-closed Multi-Provider Guard: NEVER route an explicit KiosAPI.com TTS request to Kiosapi.id!
+  if (
+    data.provider === "kiosapi" ||
+    (data.modelId &&
+      data.modelId !== "xai/grok-tts" &&
+      data.modelId !== "minimax/speech-2.8-turbo" &&
+      data.modelId !== "minimax/speech-2.8-hd")
+  ) {
+    const requestedProvider = data.provider ?? (data.modelId?.includes("/") ? "kiosapi_id" : "kiosapi");
+    const requestedModel = data.modelId ?? (requestedProvider === "kiosapi" ? "grok-tts" : PRIMARY_TTS_MODEL_ID);
+    return NextResponse.json(
+      {
+        error: `Execution blocked (fail-closed, no automatic fallback): '${requestedProvider}:${requestedModel}' is not yet verified for live paid synthesis. Official endpoint/schema documentation and verified pricing are required before live execution.`,
+        code: "UNSUPPORTED_CAPABILITY",
+        errorCategory: "shaa_validation",
+        diagnostics: {
+          provider: requestedProvider,
+          endpoint:
+            requestedProvider === "kiosapi"
+              ? "https://kiosapi.com/v1/audio/speech"
+              : "https://api.kiosapi.id/v1/audio/speech",
+          modelId: requestedModel,
+          httpStatus: 403,
+          upstreamCode: null,
+          requestId: null,
+          cfRay: null,
+          responseOrigin: "shaa_validation",
+          billedCostIdrHeader: null,
+          remainingBalanceIdrHeader: null,
+          durationMs: Date.now() - startedAt,
+          characterSlug: data.characterSlug,
+          voiceId: data.voiceId ?? null,
+          labelId: "Model TTS Belum Terverifikasi (Fail-Closed)",
+          labelEn: "Unverified TTS Model (Fail-Closed)",
+          hintId:
+            "SHAA tidak pernah berpindah otomatis ke provider lain. Pilih model terverifikasi (kiosapi_id:xai/grok-tts) atau tunggu verifikasi dokumentasi resmi model ini.",
+          hintEn:
+            "SHAA never silently falls back to another provider. Choose a verified model (kiosapi_id:xai/grok-tts) or wait until official schema verification completes.",
+        },
+      },
+      { status: 403, headers: SECURITY_HEADERS }
+    );
+  }
+
+  const typedRequestedModelId: KiosApiIdTtsModelId | null =
+    data.modelId === "xai/grok-tts" ||
+    data.modelId === "minimax/speech-2.8-turbo" ||
+    data.modelId === "minimax/speech-2.8-hd"
+      ? data.modelId
+      : null;
+
   try {
     const resolveVoice =
       deps.resolveApprovedVoice ?? resolveApprovedVoiceForProductionSynthesis;
@@ -224,7 +275,7 @@ export async function handleProductionVoiceSynthesize(
       characterSlug: data.characterSlug,
       npcAssignmentId: data.npcAssignmentId ?? null,
       requestedVoiceId: data.voiceId ?? null,
-      requestedModelId: data.modelId ?? null,
+      requestedModelId: typedRequestedModelId,
     });
 
     // Owner spending caps are removed by default (`null` = unlimited).

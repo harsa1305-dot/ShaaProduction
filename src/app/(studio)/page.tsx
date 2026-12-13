@@ -20,13 +20,15 @@ import {
   requireOwnerSession,
 } from "@/lib/supabase/studio-service";
 import { MascotShowcaseCard } from "@/components/MascotShowcaseCard";
+import { loadOwnerProviderSelection } from "@/lib/providers/owner-selection-repository";
 
 export default async function DashboardPage() {
   const owner = await requireOwnerSession();
-  const [settings, summary, mascots] = await Promise.all([
+  const [settings, summary, mascots, providerSelection] = await Promise.all([
     getOwnerStudioSettings(owner.id),
     getStudioDashboardSummary(owner.id, { includeCostTotal: false }),
     getOfficialMascotsWithReferences(owner.id),
+    loadOwnerProviderSelection(owner.id),
   ]);
 
   const { lang, t } = await getServerI18n(
@@ -101,6 +103,69 @@ export default async function DashboardPage() {
             </Link>
           </div>
         </div>
+      </section>
+
+      {/* Active Multi-Provider Configuration */}
+      <section className="studio-card rounded-2xl p-6 space-y-3">
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="text-base font-bold text-white">
+            {lang === "id"
+              ? "Konfigurasi Multi-Provider Aktif"
+              : "Active Multi-Provider Configuration"}
+          </h2>
+          <Link
+            href="/providers"
+            prefetch={false}
+            className="text-xs font-semibold text-[#F59E0B] hover:text-[#FBBF24] transition-colors"
+          >
+            Provider Center →
+          </Link>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+          {[
+            {
+              label: "Audio / TTS",
+              id: providerSelection.ttsCompositeId,
+              status: providerSelection.ttsVerificationStatus,
+            },
+            {
+              label: "Video Generation",
+              id: providerSelection.videoCompositeId,
+              status: providerSelection.videoVerificationStatus,
+            },
+            {
+              label: "Voice Cloning",
+              id: providerSelection.voiceCloningProvider
+                ? `${providerSelection.voiceCloningProvider}:${providerSelection.voiceCloningModel ?? "—"}`
+                : "—",
+              status: providerSelection.voiceCloningVerificationStatus ?? "documentation_pending",
+            },
+          ].map((row) => (
+            <div
+              key={row.label}
+              className="rounded-xl bg-[#090A0F] border border-white/8 p-4 space-y-1.5"
+            >
+              <p className="text-[10px] uppercase tracking-wider text-gray-400 font-semibold">
+                {row.label}
+              </p>
+              <p className="font-mono text-white break-all">{row.id}</p>
+              <span
+                className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                  row.status === "verified"
+                    ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+                    : "bg-[#F59E0B]/15 text-[#FBBF24] border-[#F59E0B]/35"
+                }`}
+              >
+                {row.status}
+              </span>
+            </div>
+          ))}
+        </div>
+        <p className="text-[11px] text-gray-400">
+          {lang === "id"
+            ? "Audio dan Video dipilih independen. Tanpa provider utama/cadangan dan tanpa perpindahan otomatis."
+            : "Audio and Video are chosen independently. No primary/backup hierarchy and no automatic switching."}
+        </p>
       </section>
 
       {/* Studio KPI Strip */}

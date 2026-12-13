@@ -19,7 +19,10 @@ export async function GET(request: NextRequest) {
 
   const forceRefresh = request.nextUrl.searchParams.get("refresh") === "true";
   const [catalog, selection] = await Promise.all([
-    fetchDynamicProviderCatalog({ forceRefresh }),
+    fetchDynamicProviderCatalog({
+      forceRefresh,
+      ownerIdForPersistence: auth.ownerId,
+    }),
     loadOwnerProviderSelection(auth.ownerId),
   ]);
 

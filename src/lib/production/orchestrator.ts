@@ -25,6 +25,10 @@ import {
 import { buildDefaultProductionTimeline } from "./timeline-service";
 import { buildPublishingPackage } from "./publishing-package";
 import type { InformationalContentSelection } from "@/lib/creative/informational-selection";
+import {
+  parsePersistedProviderSnapshot,
+  type ProjectProviderSnapshot,
+} from "@/lib/providers/owner-selection-types";
 import type { AnimeMotionConfig, AnimeMotionMode } from "./anime-motion";
 import type { ResolvedVisualProfileConfig } from "./visual-profiles";
 import type { AssemblyAudioPathPayload } from "@/lib/worker/types";
@@ -279,6 +283,8 @@ export interface CreatePlannedRunInput {
   preferredClipSeconds?: number;
   scenes: CreativeSceneInput[];
   informationalSelection?: InformationalContentSelection | null;
+  /** Immutable multi-provider snapshot locked onto this production run at creation time. */
+  providerSnapshot?: ProjectProviderSnapshot | null;
   isMockRun?: boolean;
 }
 
@@ -621,6 +627,25 @@ export class ProductionOrchestrator {
       finalRun = await this.store.updateRun(ownerId, run.id, {
         parentJobId: parent.job.id,
         stage: approvalValid ? "approved" : "planning",
+        ...(input.providerSnapshot && !run.diagnostics?.providerSnapshot
+          ? {
+              diagnostics: {
+                ...(run.diagnostics ?? {}),
+                providerSnapshot: input.providerSnapshot,
+              },
+            }
+          : {}),
+      });
+    } else if (
+      input.providerSnapshot &&
+      finalRun.status !== "completed" &&
+      !finalRun.diagnostics?.providerSnapshot
+    ) {
+      finalRun = await this.store.updateRun(ownerId, run.id, {
+        diagnostics: {
+          ...(finalRun.diagnostics ?? {}),
+          providerSnapshot: input.providerSnapshot,
+        },
       });
     }
 
@@ -857,8 +882,17 @@ export class ProductionOrchestrator {
       }
 
       const providerState = await this.videoRouter.getProviderState(ownerId);
+      const runProviderSnapshot = parsePersistedProviderSnapshot(
+        run.diagnostics?.providerSnapshot
+      );
       const targetProvider: VideoProviderId =
-        clip.boundProvider ?? providerState.activeProvider;
+        clip.boundProvider ??
+        runProviderSnapshot?.videoProvider ??
+        providerState.activeProvider;
+      const targetModelId =
+        runProviderSnapshot && runProviderSnapshot.videoProvider === targetProvider
+          ? runProviderSnapshot.videoModel
+          : undefined;
 
       // Owner spending is unlimited (no per-job, monthly, or per-run spending cap halts).
       // Cost tracking, idempotency, bounded retries, and reconciliation remain active.
@@ -938,7 +972,11 @@ export class ProductionOrchestrator {
       });
 
       try {
-        const submitted = await this.videoRouter.submitVideoJob(ownerId, unifiedInput);
+        const submitted = await this.videoRouter.submitVideoJob(ownerId, {
+          ...unifiedInput,
+          selectedProvider: targetProvider,
+          ...(targetModelId ? { selectedModelId: targetModelId } : {}),
+        });
 
         if (submitted.reconciliationRequired) {
           await this.store.updateClip(ownerId, clip.id, {
