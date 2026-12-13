@@ -1328,6 +1328,16 @@ export function CreateProjectWizard({
                     ? "Pisahkan fakta terverifikasi dari interpretasi & ketidakpastian. AI dilarang mengarang statistik, tanggal, kutipan, atau sumber palsu."
                     : "Separate verified facts from interpretation and uncertainty. AI is strictly forbidden from fabricating stats, dates, quotes, or citations."}
                 </p>
+                <div className="rounded-xl bg-sky-500/10 border border-sky-500/30 px-3.5 py-2.5 text-[11px] text-sky-200 leading-relaxed">
+                  <strong>
+                    {isId
+                      ? "Riset Internet Otonom DeepSeek Aktif (URL Tidak Wajib): "
+                      : "Autonomous DeepSeek Internet Research Active (No URL Required): "}
+                  </strong>
+                  {isId
+                    ? "Anda cukup menuliskan topik/ide cerita di atas. Saat generate dengan DeepSeek di Creative Review, AI akan menyusun kata kunci sendiri, mencari ke internet secara otomatis, membuka & membaca halaman sumber, membandingkan fakta, dan melampirkan sitasi nyata. Sumber manual di bawah bersifat opsional."
+                    : "Just enter your topic/idea above. When generating with DeepSeek in Creative Review, the AI autonomously formulates search queries, searches the web, opens & reads pages, cross-checks facts, and attaches real citations. Manual sources below are completely optional."}
+                </div>
 
                 {/* Structured Research Record (Addendum #4) */}
                 <div className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-2.5 text-xs">

@@ -4,11 +4,35 @@ import { calculateDeepSeekTokenCostUsd } from "./cost-calculator";
 import { mapHttpErrorToProviderError, ProviderError } from "./errors";
 import { executeWithRetry, type RetryPolicyOptions } from "./retry";
 
-export type ChatRole = "system" | "user" | "assistant";
+export type ChatRole = "system" | "user" | "assistant" | "tool";
+
+export interface DeepSeekToolFunctionSpec {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface DeepSeekToolDefinition {
+  type: "function";
+  function: DeepSeekToolFunctionSpec;
+}
+
+export interface DeepSeekToolCall {
+  id: string;
+  type: "function";
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
 
 export interface DeepSeekChatMessage {
   role: ChatRole;
-  content: string;
+  content: string | null;
+  tool_calls?: DeepSeekToolCall[];
+  tool_call_id?: string;
+  name?: string;
+  reasoning_content?: string | null;
 }
 
 export interface DeepSeekCompletionRequest {
@@ -19,6 +43,10 @@ export interface DeepSeekCompletionRequest {
   maxTokens?: number;
   /** Request JSON object output from OpenAI-compatible chat completions endpoint. */
   responseFormatJson?: boolean;
+  /** Optional OpenAI-compatible function calling tool definitions. */
+  tools?: DeepSeekToolDefinition[];
+  /** Tool selection policy when `tools` is supplied. */
+  toolChoice?: "auto" | "none" | { type: "function"; function: { name: string } };
   /** Request timeout in ms (default 60_000). */
   timeoutMs?: number;
   retry?: RetryPolicyOptions;
@@ -37,6 +65,7 @@ export interface DeepSeekCompletionResult {
   model: string;
   content: string;
   reasoningContent: string | null;
+  toolCalls: DeepSeekToolCall[];
   finishReason: string | null;
   usage: DeepSeekTokenUsage;
   durationMs: number;
@@ -73,6 +102,14 @@ interface RawOpenAIChatResponse {
     message?: {
       content?: string | null;
       reasoning_content?: string | null;
+      tool_calls?: Array<{
+        id?: string;
+        type?: string;
+        function?: {
+          name?: string;
+          arguments?: string;
+        };
+      }>;
     };
   }>;
   usage?: {
@@ -328,6 +365,10 @@ export class SumopodDeepSeekAdapter {
     if (request.responseFormatJson) {
       payload.response_format = { type: "json_object" };
     }
+    if (request.tools && request.tools.length > 0) {
+      payload.tools = request.tools;
+      payload.tool_choice = request.toolChoice ?? "auto";
+    }
 
     return executeWithRetry(async () => {
       let response: Response;
@@ -389,6 +430,24 @@ export class SumopodDeepSeekAdapter {
       const choice = raw.choices?.[0];
       const content = choice?.message?.content ?? "";
       const reasoningContent = choice?.message?.reasoning_content ?? null;
+      const toolCalls: DeepSeekToolCall[] = Array.isArray(choice?.message?.tool_calls)
+        ? choice.message.tool_calls
+            .filter(
+              (tc) =>
+                typeof tc?.id === "string" &&
+                typeof tc?.function?.name === "string" &&
+                tc.function.name.trim().length > 0
+            )
+            .map((tc) => ({
+              id: tc.id!,
+              type: "function" as const,
+              function: {
+                name: tc.function!.name!.trim(),
+                arguments:
+                  typeof tc.function?.arguments === "string" ? tc.function.arguments : "{}",
+              },
+            }))
+        : [];
 
       const promptTokens = raw.usage?.prompt_tokens ?? 0;
       const cachedPromptTokens =
@@ -409,6 +468,7 @@ export class SumopodDeepSeekAdapter {
         model: raw.model ?? model,
         content,
         reasoningContent,
+        toolCalls,
         finishReason: choice?.finish_reason ?? null,
         usage: {
           promptTokens,

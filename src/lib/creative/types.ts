@@ -572,6 +572,11 @@ export const generateStoryRequestSchema = z
      */
     executionMode: z.enum(["draft_template", "live_deepseek"]).default("draft_template"),
     confirmDeepSeekCall: z.boolean().optional().default(false),
+    /**
+     * Enables Autonomous DeepSeek Internet Research before story writing when `executionMode === "live_deepseek"`.
+     * Defaults automatically to `true` for Informational content and `false` for Entertainment content.
+     */
+    enableAutonomousResearch: z.boolean().optional(),
     revisionFeedback: z.string().trim().max(1500).optional().default(""),
     informationalSources: z
       .array(informationalSourceInputSchema)

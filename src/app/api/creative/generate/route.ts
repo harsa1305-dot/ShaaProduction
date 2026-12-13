@@ -5,10 +5,16 @@ import {
   SupabaseCreativeStore,
 } from "@/lib/creative";
 import { createSumopodAdapter, ProviderError } from "@/lib/providers";
+import {
+  runAutonomousDeepSeekResearch,
+  type AutonomousResearchOutput,
+} from "@/lib/research";
 import { checkApiRouteRateLimit, STUDIO_RATE_LIMITS } from "@/lib/security/rate-limit";
 import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { assertNoClientUserIdOverride } from "@/lib/voice";
+
+export const maxDuration = 60;
 
 const SECURITY_HEADERS = {
   "Cache-Control": "private, no-store",
@@ -129,37 +135,108 @@ export async function POST(request: NextRequest) {
         publisher?: string;
         summary?: string;
         keyFacts?: string[];
+        verified?: boolean;
       }
     >();
     for (const src of [...persistedSources, ...(parsed.data.informationalSources ?? [])]) {
       mergedSourceMap.set(src.sourceUrl.trim().toLowerCase(), src);
     }
+
+    // Autonomous DeepSeek Internet Research:
+    // - Informational + live_deepseek: runs automatically (unless owner explicitly passed enableAutonomousResearch: false)
+    // - Entertainment + live_deepseek: stays purely creative unless owner explicitly passes enableAutonomousResearch: true
+    let autonomousResearch: AutonomousResearchOutput | null = null;
+    let projectForStory = project;
+    const shouldRunAutonomousResearch =
+      parsed.data.executionMode === "live_deepseek" &&
+      parsed.data.confirmDeepSeekCall === true &&
+      ((project.contentType === "informational" &&
+        parsed.data.enableAutonomousResearch !== false) ||
+        parsed.data.enableAutonomousResearch === true);
+
+    if (shouldRunAutonomousResearch && adapter) {
+      autonomousResearch = await runAutonomousDeepSeekResearch(
+        {
+          topic: project.title,
+          ideaPrompt: project.ideaPrompt,
+          contentType: project.contentType,
+          language: project.dialogueLanguage,
+          informationalSelection: project.informationalSelection ?? null,
+          forceResearch: parsed.data.enableAutonomousResearch === true,
+        },
+        { adapter }
+      );
+
+      if (autonomousResearch.researchPerformed) {
+        for (const src of autonomousResearch.sources) {
+          mergedSourceMap.set(src.sourceUrl.trim().toLowerCase(), {
+            title: src.title,
+            sourceUrl: src.sourceUrl,
+            publisher: src.publisher,
+            summary: src.summary,
+            keyFacts: src.keyFacts,
+            verified: src.verified,
+          });
+        }
+        await store.persistAutonomousResearchResult({
+          ownerId: auth.ownerId,
+          project,
+          research: autonomousResearch,
+        });
+        projectForStory = {
+          ...project,
+          researchRecord: autonomousResearch.researchRecord,
+        };
+      }
+    }
+
     const mergedSources = [...mergedSourceMap.values()];
 
     const generated = await generateStructuredStoryBundle({
-      project,
+      project: projectForStory,
       executionMode: parsed.data.executionMode,
       confirmDeepSeekCall: parsed.data.confirmDeepSeekCall,
       revisionFeedback: parsed.data.revisionFeedback,
       verifiedSources: mergedSources.length > 0 ? mergedSources : undefined,
+      autonomousResearch,
       deepseekAdapter: adapter,
     });
 
     const saved = await store.persistGeneratedStoryBundle({
       ownerId: auth.ownerId,
-      project,
+      project: projectForStory,
       story: generated.story,
       generationSource: generated.generationSource,
       deepseekMeta: generated.deepseekMeta,
     });
+
+    const totalBilledCostUsd =
+      Math.round(
+        (generated.billedCostUsd +
+          (autonomousResearch?.llmUsage.estimatedCostUsd ?? 0)) *
+          1_000_000
+      ) / 1_000_000;
 
     return NextResponse.json(
       {
         generated: true,
         generationSource: generated.generationSource,
         strippedOfficialSlugs: generated.strippedOfficialSlugs,
-        billedCostUsd: generated.billedCostUsd,
+        billedCostUsd: totalBilledCostUsd,
         billedCostIdr: 0,
+        autonomousResearch: autonomousResearch
+          ? {
+              researchPerformed: autonomousResearch.researchPerformed,
+              usedSearxng: autonomousResearch.usedSearxng,
+              searchBackendUsed: autonomousResearch.searchBackendUsed,
+              queriesExecuted: autonomousResearch.queriesExecuted,
+              pagesReadOk: autonomousResearch.pagesRead.filter((p) => p.ok).length,
+              verifiedFactsCount: autonomousResearch.verifiedFacts.length,
+              sourcesCount: autonomousResearch.sources.length,
+              executiveSummary: autonomousResearch.executiveSummary,
+              llmCostUsd: autonomousResearch.llmUsage.estimatedCostUsd,
+            }
+          : null,
         saved,
         story: generated.story,
       },

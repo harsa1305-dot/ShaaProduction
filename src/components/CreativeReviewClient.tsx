@@ -13,10 +13,12 @@ import {
   Cpu,
   ExternalLink,
   Film,
+  Globe,
   Layers,
   Lock,
   MapPin,
   RefreshCw,
+  Search,
   ShieldCheck,
   Sparkles,
   UserCheck,
@@ -42,6 +44,7 @@ import {
 } from "@/lib/creative/informational-selection";
 import type { CreativeReviewSnapshot } from "@/lib/creative/types";
 import type { UiLanguage } from "@/lib/i18n/types";
+import type { AutonomousResearchOutput } from "@/lib/research/types";
 import { OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
 import {
   normalizeGenerationResolution,
@@ -89,8 +92,14 @@ export function CreativeReviewClient({
     "draft_template"
   );
   const [confirmDeepSeekCall, setConfirmDeepSeekCall] = useState(false);
+  const [enableAutonomousResearch, setEnableAutonomousResearch] = useState<boolean>(
+    project?.contentType === "informational"
+  );
   const [revisionFeedback, setRevisionFeedback] = useState("");
   const [generating, setGenerating] = useState(false);
+  const [runningAutonomousResearch, setRunningAutonomousResearch] = useState(false);
+  const [latestAutonomousResearch, setLatestAutonomousResearch] =
+    useState<AutonomousResearchOutput | null>(null);
 
   // Stage 3 Creative Review Approval controls
   const [approvalNotes, setApprovalNotes] = useState(
@@ -449,6 +458,57 @@ export function CreativeReviewClient({
     text: string;
   } | null>(null);
 
+  const handleRunAutonomousResearch = async () => {
+    if (!project) return;
+    setRunningAutonomousResearch(true);
+    setBanner(null);
+    try {
+      const res = await fetch("/api/research/autonomous", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          projectId: project.id,
+          forceResearch: true,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        research?: AutonomousResearchOutput;
+        persisted?: { sourcesSaved: number; researchRecordUpdated: boolean } | null;
+        error?: string;
+      };
+      if (!res.ok || !data.ok || !data.research) {
+        setBanner({
+          tone: "err",
+          text:
+            data.error ??
+            (isId
+              ? "Gagal menjalankan riset internet otonom DeepSeek."
+              : "Failed to run autonomous DeepSeek internet research."),
+        });
+        return;
+      }
+      setLatestAutonomousResearch(data.research);
+      const readOk = data.research.pagesRead.filter((p) => p.ok).length;
+      setBanner({
+        tone: "ok",
+        text: isId
+          ? `Riset Otonom DeepSeek selesai tanpa URL pengguna: ${data.research.queriesExecuted.length} pencarian mandiri, ${readOk} halaman dibuka & dibaca, ${data.research.verifiedFacts.length} fakta terverifikasi, ${data.research.sources.length} sumber nyata (${formatUsd(data.research.llmUsage.estimatedCostUsd)}).`
+          : `Autonomous DeepSeek Research completed with zero user URLs: ${data.research.queriesExecuted.length} self-generated queries, ${readOk} webpages opened & read, ${data.research.verifiedFacts.length} verified facts, ${data.research.sources.length} real sources (${formatUsd(data.research.llmUsage.estimatedCostUsd)}).`,
+      });
+      startTransition(() => {
+        router.refresh();
+      });
+    } catch (err) {
+      setBanner({
+        tone: "err",
+        text: err instanceof Error ? err.message : "Network error.",
+      });
+    } finally {
+      setRunningAutonomousResearch(false);
+    }
+  };
+
   const handleGenerateStory = async () => {
     if (!project) return;
     if (executionMode === "live_deepseek" && !confirmDeepSeekCall) {
@@ -472,6 +532,9 @@ export function CreativeReviewClient({
           executionMode,
           confirmDeepSeekCall:
             executionMode === "live_deepseek" ? confirmDeepSeekCall : false,
+          ...(executionMode === "live_deepseek"
+            ? { enableAutonomousResearch }
+            : {}),
           revisionFeedback: revisionFeedback.trim(),
           informationalSources: [],
         }),
@@ -482,6 +545,13 @@ export function CreativeReviewClient({
         generationSource?: "deepseek" | "draft_template";
         strippedOfficialSlugs?: string[];
         billedCostUsd?: number;
+        autonomousResearch?: {
+          researchPerformed: boolean;
+          queriesExecuted: string[];
+          pagesReadOk: number;
+          verifiedFactsCount: number;
+          sourcesCount: number;
+        } | null;
         saved?: {
           scriptVersion: number;
           scenesSaved: number;
@@ -516,11 +586,18 @@ export function CreativeReviewClient({
           ? `DeepSeek V4.1 Flash (${formatUsd(data.billedCostUsd ?? 0)})`
           : "Draft Template ($0.00 / Rp 0)";
 
+      const researchNote =
+        data.autonomousResearch?.researchPerformed
+          ? isId
+            ? ` · Riset Otonom: ${data.autonomousResearch.queriesExecuted.length} pencarian, ${data.autonomousResearch.pagesReadOk} halaman dibaca, ${data.autonomousResearch.verifiedFactsCount} fakta terverifikasi`
+            : ` · Autonomous Research: ${data.autonomousResearch.queriesExecuted.length} queries, ${data.autonomousResearch.pagesReadOk} pages read, ${data.autonomousResearch.verifiedFactsCount} verified facts`
+          : "";
+
       setBanner({
         tone: "ok",
         text: isId
-          ? `Script v${data.saved.scriptVersion} tersimpan via ${sourceLabel}: ${data.saved.scenesSaved} scene (4–12s), ${data.saved.storyboardsSaved} panel storyboard, ${data.saved.environmentsSaved} environment, ${data.saved.newCharactersSaved} karakter baru.${strippedNote}`
-          : `Script v${data.saved.scriptVersion} saved via ${sourceLabel}: ${data.saved.scenesSaved} scenes (4–12s), ${data.saved.storyboardsSaved} storyboard panels, ${data.saved.environmentsSaved} environments, ${data.saved.newCharactersSaved} new characters.${strippedNote}`,
+          ? `Script v${data.saved.scriptVersion} tersimpan via ${sourceLabel}: ${data.saved.scenesSaved} scene (4–12s), ${data.saved.storyboardsSaved} panel storyboard, ${data.saved.environmentsSaved} environment, ${data.saved.newCharactersSaved} karakter baru${researchNote}.${strippedNote}`
+          : `Script v${data.saved.scriptVersion} saved via ${sourceLabel}: ${data.saved.scenesSaved} scenes (4–12s), ${data.saved.storyboardsSaved} storyboard panels, ${data.saved.environmentsSaved} environments, ${data.saved.newCharactersSaved} new characters${researchNote}.${strippedNote}`,
       });
       setRevisionFeedback("");
       setConfirmDeepSeekCall(false);
@@ -1244,19 +1321,45 @@ export function CreativeReviewClient({
             </div>
 
             {executionMode === "live_deepseek" && (
-              <label className="flex items-start gap-2.5 rounded-xl bg-[#090A0F] border border-[#F59E0B]/40 px-4 py-3 text-xs text-[#FBBF24] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={confirmDeepSeekCall}
-                  onChange={(e) => setConfirmDeepSeekCall(e.target.checked)}
-                  className="mt-0.5 accent-[#E11D48]"
-                />
-                <span>
-                  {isId
-                    ? "Saya menyetujui 1 panggilan live Sumopod DeepSeek V4.1 Flash (biaya token USD aktual akan dicatat ke tabel cost_records). Video & Voice berbayar tetap OFF."
-                    : "I explicitly authorize 1 live Sumopod DeepSeek V4.1 Flash request (actual USD token cost will be recorded in cost_records). Paid video & voice stay OFF."}
-                </span>
-              </label>
+              <div className="space-y-2.5">
+                <label className="flex items-start gap-2.5 rounded-xl bg-[#090A0F] border border-sky-500/35 px-4 py-3 text-xs text-sky-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={enableAutonomousResearch}
+                    onChange={(e) => setEnableAutonomousResearch(e.target.checked)}
+                    className="mt-0.5 accent-sky-400"
+                  />
+                  <span>
+                    <strong className="text-white">
+                      {isId
+                        ? "Riset Internet Otonom DeepSeek (Tanpa URL Pengguna)"
+                        : "Autonomous DeepSeek Internet Research (Zero User URLs)"}
+                    </strong>{" "}
+                    —{" "}
+                    {project.contentType === "informational"
+                      ? isId
+                        ? "Aktif otomatis untuk konten Informational: DeepSeek menyusun kueri sendiri, mencari ke web (SearXNG / sumber terbuka), membuka & membaca halaman, memverifikasi fakta lintas sumber, lalu menulis naskah anime berbasis bukti."
+                        : "Auto-enabled for Informational content: DeepSeek formulates its own queries, searches the web, opens & reads pages, cross-checks facts, and grounds the anime script in real evidence."
+                      : isId
+                        ? "Opsional untuk Entertainment (nonaktif default agar bebas berkreasi penuh tanpa pencarian wajib; aktifkan jika cerita memerlukan riset faktual)."
+                        : "Optional for Entertainment (off by default to keep pure creative freedom; enable only if your story needs factual research)."}
+                  </span>
+                </label>
+
+                <label className="flex items-start gap-2.5 rounded-xl bg-[#090A0F] border border-[#F59E0B]/40 px-4 py-3 text-xs text-[#FBBF24] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={confirmDeepSeekCall}
+                    onChange={(e) => setConfirmDeepSeekCall(e.target.checked)}
+                    className="mt-0.5 accent-[#E11D48]"
+                  />
+                  <span>
+                    {isId
+                      ? "Saya menyetujui panggilan live Sumopod DeepSeek V4.1 Flash (biaya token USD aktual akan dicatat ke tabel cost_records). Pembuatan video & suara hanya berjalan di Production Room."
+                      : "I explicitly authorize live Sumopod DeepSeek V4.1 Flash calls (actual USD token cost will be recorded in cost_records). Video & voice synthesis run only from Production Room."}
+                  </span>
+                </label>
+              </div>
             )}
 
             <div className="space-y-1.5 text-xs">
@@ -1317,11 +1420,98 @@ export function CreativeReviewClient({
                           : "Generate Draft Template ($0.00)"}
                 </span>
               </button>
+              <button
+                type="button"
+                disabled={runningAutonomousResearch || !initialSnapshot.deepseekConfigured}
+                onClick={() => void handleRunAutonomousResearch()}
+                className="inline-flex items-center gap-2 rounded-xl bg-sky-600/20 hover:bg-sky-600/35 border border-sky-500/45 disabled:opacity-45 disabled:cursor-not-allowed px-4 py-2.5 text-xs font-bold text-sky-200 transition-colors cursor-pointer"
+              >
+                <Globe
+                  className={`h-3.5 w-3.5 ${runningAutonomousResearch ? "animate-spin" : ""}`}
+                />
+                <span>
+                  {runningAutonomousResearch
+                    ? isId
+                      ? "DeepSeek Sedang Riset Internet..."
+                      : "DeepSeek Researching the Web..."
+                    : isId
+                      ? "Riset Internet Otonom DeepSeek (Tanpa URL)"
+                      : "Run Autonomous DeepSeek Research (No URL)"}
+                </span>
+              </button>
               <span className="text-[11px] font-mono text-gray-500">
                 {initialSnapshot.scriptVersionsCount}{" "}
                 {isId ? "versi script tersimpan" : "saved script version(s)"}
               </span>
             </div>
+
+            {latestAutonomousResearch && latestAutonomousResearch.researchPerformed && (
+              <div className="rounded-xl bg-[#090A0F] border border-sky-500/35 p-4 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-sky-300 inline-flex items-center gap-1.5">
+                    <Search className="h-3.5 w-3.5" />
+                    {isId
+                      ? "Hasil Riset Internet Otonom DeepSeek (Live)"
+                      : "Autonomous DeepSeek Internet Research Results (Live)"}
+                  </span>
+                  <span className="font-mono text-[10px] text-gray-400">
+                    {latestAutonomousResearch.queriesExecuted.length}{" "}
+                    {isId ? "kueri" : "queries"} ·{" "}
+                    {latestAutonomousResearch.pagesRead.filter((p) => p.ok).length}{" "}
+                    {isId ? "halaman dibaca" : "pages read"} · [
+                    {latestAutonomousResearch.searchBackendUsed.join(", ") || "open"}] ·{" "}
+                    {formatUsd(latestAutonomousResearch.llmUsage.estimatedCostUsd)}
+                  </span>
+                </div>
+                <p className="text-gray-200 leading-relaxed">
+                  {latestAutonomousResearch.executiveSummary}
+                </p>
+                {latestAutonomousResearch.queriesExecuted.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {latestAutonomousResearch.queriesExecuted.map((q, i) => (
+                      <span
+                        key={`q-${i}`}
+                        className="px-2 py-0.5 rounded-md bg-sky-500/15 border border-sky-500/30 font-mono text-[10px] text-sky-200"
+                      >
+                        Q{i + 1}: {q}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {latestAutonomousResearch.pagesRead.length > 0 && (
+                  <div className="space-y-1">
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                      {isId ? "Halaman Dibuka & Dibaca Otomatis" : "Pages Opened & Read Autonomously"}
+                    </p>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+                      {latestAutonomousResearch.pagesRead.map((p, idx) => (
+                        <div
+                          key={`page-${idx}`}
+                          className="rounded-lg bg-[#14161D] border border-white/8 px-2.5 py-1.5 text-[11px] flex items-center justify-between gap-2"
+                        >
+                          <a
+                            href={p.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-sky-200 hover:text-[#FBBF24] truncate inline-flex items-center gap-1"
+                          >
+                            <span className="truncate">{p.title || p.domain}</span>
+                            <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+                          </a>
+                          <span
+                            className={`font-mono text-[10px] shrink-0 ${
+                              p.ok ? "text-emerald-300" : "text-amber-300"
+                            }`}
+                          >
+                            {p.ok ? `${p.wordCount}w` : "skipped"}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </section>
 
           {/* STAGE 3 — CREATIVE REVIEW & APPROVAL 1 */}

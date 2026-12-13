@@ -33,6 +33,11 @@ export async function GET() {
         spendingCapsEnforced: false,
         primaryVideoProvider: "kiosapi",
         fallbackVideoProviderConfigured: status.kiosapiIdReady,
+        autonomousResearch: {
+          enabled: status.deepseekReady,
+          searxngConfigured: Boolean(process.env.SEARXNG_BASE_URL?.trim()),
+          fallbackOpenSearchReady: true,
+        },
         endpoints: status.endpoints,
       },
       timestamp: new Date().toISOString(),

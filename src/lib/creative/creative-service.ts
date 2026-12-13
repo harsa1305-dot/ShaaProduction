@@ -33,6 +33,7 @@ import {
   type DeepSeekCompletionResult,
   type SumopodDeepSeekAdapter,
 } from "@/lib/providers/sumopod-deepseek";
+import type { AutonomousResearchOutput } from "@/lib/research/types";
 import {
   CANONICAL_DIALOGUE_EMOTIONS,
   normalizeDialogueEmotion,
@@ -201,6 +202,7 @@ export function buildCreativeStoryMessages(params: {
     summary?: string;
     keyFacts?: string[];
   }>;
+  autonomousResearch?: AutonomousResearchOutput | null;
 }): Array<{ role: "system" | "user"; content: string }> {
   const targetClips = splitDurationIntoDualProviderClips(
     params.project.targetDurationSeconds,
@@ -375,6 +377,20 @@ export function buildCreativeStoryMessages(params: {
         )}`
       : "";
 
+  const autonomousResearchText =
+    params.autonomousResearch && params.autonomousResearch.researchPerformed
+      ? `\nAutonomous Live Internet Research Synthesis (executed by DeepSeek across [${params.autonomousResearch.searchBackendUsed.join(", ")}], ${params.autonomousResearch.queriesExecuted.length} queries, ${params.autonomousResearch.pagesRead.filter((p) => p.ok).length} webpages opened & read):\n${JSON.stringify(
+          {
+            executiveSummary: params.autonomousResearch.executiveSummary,
+            verifiedFacts: params.autonomousResearch.verifiedFacts.slice(0, 12),
+            conflictingOrUncertainPoints:
+              params.autonomousResearch.conflictingOrUncertainPoints.slice(0, 6),
+          },
+          null,
+          2
+        )}`
+      : "";
+
   const userPrompt = [
     continuity,
     `Project Title: ${params.project.title}`,
@@ -416,6 +432,7 @@ export function buildCreativeStoryMessages(params: {
       : "",
     `Owner Idea Prompt:\n${params.project.ideaPrompt}`,
     researchRecordText,
+    autonomousResearchText,
     sourcesText,
     revisionText,
     "",
@@ -883,6 +900,7 @@ export async function generateStructuredStoryBundle(params: {
     keyFacts?: string[];
     verified?: boolean;
   }>;
+  autonomousResearch?: AutonomousResearchOutput | null;
   deepseekAdapter?: Pick<SumopodDeepSeekAdapter, "createStructuredJsonCompletion"> | null;
 }): Promise<GenerateStoryBundleResult> {
   if (params.executionMode === "draft_template") {
@@ -945,6 +963,7 @@ export async function generateStructuredStoryBundle(params: {
     previousEpisodeSummaries: params.previousEpisodeSummaries,
     revisionFeedback: params.revisionFeedback,
     verifiedSources: params.verifiedSources,
+    autonomousResearch: params.autonomousResearch,
   });
 
   const { data, meta } = await params.deepseekAdapter.createStructuredJsonCompletion(

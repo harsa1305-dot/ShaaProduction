@@ -34,6 +34,7 @@ import {
 } from "@/lib/supabase/server";
 import { getOfficialMascotsWithReferences } from "@/lib/supabase/studio-service";
 import type { DeepSeekCompletionResult } from "@/lib/providers/sumopod-deepseek";
+import type { AutonomousResearchOutput } from "@/lib/research/types";
 import type { MediaProviderStatus, VideoProviderId } from "@/lib/video/types";
 import { loadMascotVoiceBibleSummary } from "@/lib/voice/voice-repository";
 import {
@@ -1235,7 +1236,7 @@ export class SupabaseCreativeStore implements CreativeStore {
       }
     }
 
-    return {
+      return {
       scriptId: String(scriptRow.id),
       scriptVersion: nextVersion,
       scenesSaved,
@@ -1243,6 +1244,184 @@ export class SupabaseCreativeStore implements CreativeStore {
       researchSourcesSaved,
       environmentsSaved: envIdByName.size,
       newCharactersSaved,
+    };
+  }
+
+  /**
+   * Persists Autonomous DeepSeek Internet Research results for a project:
+   * - Inserts newly discovered verified sources into `public.research_sources` (deduplicated per project).
+   * - Merges `researchRecord`, `sourceMetadataByUrl`, and compact `autonomousResearchSummary` into `projects.packaging`.
+   * - Records actual DeepSeek LLM research token cost to `public.cost_records` & `public.provider_logs`.
+   */
+  async persistAutonomousResearchResult(params: {
+    ownerId: string;
+    project: ProjectSummaryRecord;
+    research: AutonomousResearchOutput;
+    isMockTest?: boolean;
+  }): Promise<{
+    sourcesSaved: number;
+    researchRecordUpdated: boolean;
+  }> {
+    const admin = this.requireAdmin();
+    const { ownerId, project, research } = params;
+
+    let sourcesSaved = 0;
+    if (research.sources.length > 0) {
+      const { data: existingSrc } = await admin
+        .from("research_sources")
+        .select("source_url")
+        .eq("user_id", ownerId)
+        .eq("project_id", project.id);
+      const existingUrls = new Set(
+        (existingSrc ?? []).map((r) => String(r.source_url).toLowerCase())
+      );
+      const toInsert = research.sources.filter(
+        (s) => !existingUrls.has(s.sourceUrl.toLowerCase())
+      );
+      if (toInsert.length > 0) {
+        const { error: rErr } = await admin.from("research_sources").insert(
+          toInsert.map((src) => ({
+            user_id: ownerId,
+            project_id: project.id,
+            title: src.title.slice(0, 200),
+            source_url: src.sourceUrl.slice(0, 600),
+            publisher: src.publisher.slice(0, 120),
+            summary: src.summary.slice(0, 1000),
+            key_facts: src.keyFacts.slice(0, 10),
+            verified: src.verified,
+          }))
+        );
+        if (rErr) {
+          throw new ProviderError({
+            provider: "supabase",
+            code: "UNKNOWN_ERROR",
+            retryable: false,
+            message: `Failed to save autonomous research sources: ${sanitizeSecrets(rErr.message)}`,
+          });
+        }
+        sourcesSaved = toInsert.length;
+      }
+    }
+
+    const { data: projRow } = await admin
+      .from("projects")
+      .select("packaging")
+      .eq("user_id", ownerId)
+      .eq("id", project.id)
+      .maybeSingle();
+    const currentPkg = asPackaging(projRow?.packaging);
+    const existingMeta =
+      currentPkg.sourceMetadataByUrl &&
+      typeof currentPkg.sourceMetadataByUrl === "object" &&
+      !Array.isArray(currentPkg.sourceMetadataByUrl)
+        ? (currentPkg.sourceMetadataByUrl as Record<
+            string,
+            { publishedDate?: string; accessedDate?: string; reliabilityNotes?: string }
+          >)
+        : {};
+    const mergedMeta: Record<
+      string,
+      { publishedDate?: string; accessedDate?: string; reliabilityNotes?: string }
+    > = { ...existingMeta };
+    for (const src of research.sources) {
+      mergedMeta[src.sourceUrl.toLowerCase()] = {
+        ...(src.publishedDate ? { publishedDate: src.publishedDate } : {}),
+        ...(src.accessedDate ? { accessedDate: src.accessedDate } : {}),
+        reliabilityNotes: src.openedAndRead
+          ? `Opened & read autonomously via [${src.engines.join(", ")}]`
+          : `Discovered via [${src.engines.join(", ")}]`,
+      };
+    }
+
+    const { error: pkgErr } = await admin
+      .from("projects")
+      .update({
+        packaging: {
+          ...currentPkg,
+          researchRecord: research.researchRecord,
+          sourceMetadataByUrl: mergedMeta,
+          autonomousResearchSummary: {
+            queriesExecuted: research.queriesExecuted,
+            pagesReadCount: research.pagesRead.filter((p) => p.ok).length,
+            searchBackendUsed: research.searchBackendUsed,
+            usedSearxng: research.usedSearxng,
+            verifiedFactsCount: research.verifiedFacts.length,
+            sourcesCount: research.sources.length,
+            executiveSummary: research.executiveSummary.slice(0, 1200),
+            updatedAt: new Date().toISOString(),
+          },
+        },
+      })
+      .eq("user_id", ownerId)
+      .eq("id", project.id);
+
+    if (pkgErr) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "UNKNOWN_ERROR",
+        retryable: false,
+        message: `Failed to update project packaging with autonomous research: ${sanitizeSecrets(pkgErr.message)}`,
+      });
+    }
+
+    if (research.llmUsage.totalTokens > 0 && !params.isMockTest) {
+      const modelId = getDeepSeekConfig()?.model ?? "deepseek-v4-flash";
+      await admin.from("provider_logs").insert({
+        user_id: ownerId,
+        project_id: project.id,
+        provider: "sumopod",
+        endpoint: "https://ai.sumopod.com/v1/chat/completions",
+        http_method: "POST",
+        http_status: 200,
+        model_id: modelId,
+        duration_ms: Math.max(0, Math.round(research.totalDurationMs)),
+        success: true,
+        sanitized_metadata: {
+          operation: "autonomous_internet_research",
+          queriesExecuted: research.queriesExecuted.length,
+          pagesReadOk: research.pagesRead.filter((p) => p.ok).length,
+          usedSearxng: research.usedSearxng,
+          totalTokens: research.llmUsage.totalTokens,
+        },
+      });
+
+      const billingKey = `llm_research:${project.id}:${Date.now()}`;
+      await admin.from("cost_records").insert({
+        user_id: ownerId,
+        project_id: project.id,
+        episode_id: project.episodeId,
+        category: "llm_brain",
+        record_type: "actual",
+        provider: "sumopod",
+        model_id: modelId,
+        units: research.llmUsage.totalTokens,
+        unit_type: "tokens",
+        currency: "USD",
+        unit_price_usd:
+          research.llmUsage.totalTokens > 0
+            ? Math.round(
+                (research.llmUsage.estimatedCostUsd / research.llmUsage.totalTokens) *
+                  1_000_000
+              ) / 1_000_000
+            : 0,
+        total_cost_usd: research.llmUsage.estimatedCostUsd,
+        unit_price_idr: 0,
+        total_cost_idr: 0,
+        billing_idempotency_key: billingKey,
+        metadata: {
+          operation: "autonomous_internet_research",
+          queriesCount: research.queriesExecuted.length,
+          pagesReadOk: research.pagesRead.filter((p) => p.ok).length,
+          promptTokens: research.llmUsage.promptTokens,
+          cachedPromptTokens: research.llmUsage.cachedPromptTokens,
+          completionTokens: research.llmUsage.completionTokens,
+        },
+      });
+    }
+
+    return {
+      sourcesSaved,
+      researchRecordUpdated: true,
     };
   }
 
