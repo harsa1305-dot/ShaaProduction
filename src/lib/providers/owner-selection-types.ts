@@ -57,7 +57,34 @@ export const updateOwnerProviderSelectionSchema = z
     verifyVideoProviderFirst: z.boolean().optional().default(false),
     ownerConfirmed: z.boolean().optional().default(true),
   })
-  .strict();
+  .strict()
+  .superRefine((val, ctx) => {
+    const vcProviderExplicitNull = val.voiceCloningProvider === null;
+    const vcModelExplicitNull = val.voiceCloningModel === null;
+    const vcProviderSet = typeof val.voiceCloningProvider === "string";
+    const vcModelSet = typeof val.voiceCloningModel === "string";
+    if ((vcProviderExplicitNull && vcModelSet) || (vcProviderSet && vcModelExplicitNull)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["voiceCloningProvider"],
+        message:
+          "voiceCloningProvider and voiceCloningModel must either both be null or both be populated.",
+      });
+    }
+
+    const imgProviderExplicitNull = val.imageProvider === null;
+    const imgModelExplicitNull = val.imageModel === null;
+    const imgProviderSet = typeof val.imageProvider === "string";
+    const imgModelSet = typeof val.imageModel === "string";
+    if ((imgProviderExplicitNull && imgModelSet) || (imgProviderSet && imgModelExplicitNull)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["imageProvider"],
+        message:
+          "imageProvider and imageModel must either both be null or both be populated.",
+      });
+    }
+  });
 
 export type UpdateOwnerProviderSelectionInput = z.infer<
   typeof updateOwnerProviderSelectionSchema
@@ -186,23 +213,45 @@ export function parsePersistedProviderSnapshot(
     return null;
   }
 
+  const rawVcProvider = obj.voiceCloningProvider;
+  const rawVcModel = obj.voiceCloningModel;
+  const hasVcProvider = rawVcProvider !== null && rawVcProvider !== undefined;
+  const hasVcModel =
+    typeof rawVcModel === "string" && rawVcModel.trim().length > 0;
+  if (hasVcProvider !== hasVcModel) {
+    return null;
+  }
   const voiceCloningProvider: VoiceCloningProviderId | null =
-    obj.voiceCloningProvider === "kiosapi" || obj.voiceCloningProvider === "kiosapi_id"
-      ? obj.voiceCloningProvider
+    rawVcProvider === "kiosapi" || rawVcProvider === "kiosapi_id"
+      ? rawVcProvider
       : null;
   const voiceCloningModel =
-    voiceCloningProvider && typeof obj.voiceCloningModel === "string" && obj.voiceCloningModel.trim()
-      ? obj.voiceCloningModel.trim()
+    voiceCloningProvider && typeof rawVcModel === "string" && rawVcModel.trim()
+      ? rawVcModel.trim()
       : null;
+  if (hasVcProvider && (!voiceCloningProvider || !voiceCloningModel)) {
+    return null;
+  }
 
+  const rawImgProvider = obj.imageProvider;
+  const rawImgModel = obj.imageModel;
+  const hasImgProvider = rawImgProvider !== null && rawImgProvider !== undefined;
+  const hasImgModel =
+    typeof rawImgModel === "string" && rawImgModel.trim().length > 0;
+  if (hasImgProvider !== hasImgModel) {
+    return null;
+  }
   const imageProvider: ImageProviderId | null =
-    obj.imageProvider === "kiosapi" || obj.imageProvider === "kiosapi_id"
-      ? obj.imageProvider
+    rawImgProvider === "kiosapi" || rawImgProvider === "kiosapi_id"
+      ? rawImgProvider
       : null;
   const imageModel =
-    imageProvider && typeof obj.imageModel === "string" && obj.imageModel.trim()
-      ? obj.imageModel.trim()
+    imageProvider && typeof rawImgModel === "string" && rawImgModel.trim()
+      ? rawImgModel.trim()
       : null;
+  if (hasImgProvider && (!imageProvider || !imageModel)) {
+    return null;
+  }
 
   const llmProvider: LlmProviderId =
     obj.llmProvider === "kiosapi" || obj.llmProvider === "kiosapi_id"
@@ -213,15 +262,39 @@ export function parsePersistedProviderSnapshot(
       ? obj.llmModel.trim()
       : "deepseek-flash";
 
+  try {
+    if (voiceCloningProvider && voiceCloningModel) {
+      validateCapabilitySelectionIdentity({
+        capability: "voice_cloning",
+        provider: voiceCloningProvider,
+        modelId: voiceCloningModel,
+      });
+    }
+    if (imageProvider && imageModel) {
+      validateCapabilitySelectionIdentity({
+        capability: "image",
+        provider: imageProvider,
+        modelId: imageModel,
+      });
+    }
+    validateCapabilitySelectionIdentity({
+      capability: "llm",
+      provider: llmProvider,
+      modelId: llmModel,
+    });
+  } catch {
+    return null;
+  }
+
   return toImmutableProjectProviderSnapshot(
     {
       videoProvider,
       videoModel,
       ttsProvider,
       ttsModel,
-      voiceCloningProvider: voiceCloningModel ? voiceCloningProvider : null,
+      voiceCloningProvider,
       voiceCloningModel,
-      imageProvider: imageModel ? imageProvider : null,
+      imageProvider,
       imageModel,
       llmProvider,
       llmModel,

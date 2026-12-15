@@ -243,27 +243,57 @@ async function tryPersistDiscoveredCatalog(
   const admin = createSupabaseAdminClient();
   if (!admin || items.length === 0) return false;
   try {
-    const rows = items.slice(0, 120).map((item) => ({
-      user_id: ownerId,
-      provider: item.provider,
-      model_id: item.id,
-      capability_category: item.modality,
-      verification_status: item.verificationStatus,
-      is_executable: item.verifiedExecutionAdapter,
-      currency: item.currency,
-      token_groups: item.tokenGroups,
-      pricing_summary: item.pricingSummary,
-      pricing_metadata: { pricingFreshness: item.pricingFreshness },
-      capability_metadata: {
-        options: item.options,
-        inputFormats: item.inputFormats,
-        outputFormats: item.outputFormats,
-        supportedParameters: item.supportedParameters,
-        endpoint: item.endpoint,
-        newlyDiscovered: item.newlyDiscovered,
-      },
-      last_synced_at: syncedAtIso,
-    }));
+    const rows = items
+      .filter((item) => {
+        const cleanId = item.id.trim();
+        if (!cleanId) return false;
+        if (item.provider === "kiosapi") return !cleanId.includes("/");
+        if (item.provider === "kiosapi_id") {
+          return (
+            cleanId.includes("/") &&
+            !cleanId.startsWith("/") &&
+            !cleanId.endsWith("/") &&
+            !cleanId.includes("//")
+          );
+        }
+        return true;
+      })
+      .slice(0, 120)
+      .map((item) => {
+        const cleanId = item.id.trim();
+        const isBlockedKiosApiVoiceClone =
+          item.provider === "kiosapi" &&
+          (item.modality === "voice_cloning" || cleanId === "voice-clone-tts");
+        const safeStatus = isBlockedKiosApiVoiceClone
+          ? "documentation_pending"
+          : item.verificationStatus;
+        const safeExecutable =
+          !isBlockedKiosApiVoiceClone &&
+          item.verifiedExecutionAdapter === true &&
+          safeStatus === "verified";
+
+        return {
+          user_id: ownerId,
+          provider: item.provider,
+          model_id: cleanId,
+          capability_category: item.modality,
+          verification_status: safeStatus,
+          is_executable: safeExecutable,
+          currency: item.currency,
+          token_groups: item.tokenGroups,
+          pricing_summary: item.pricingSummary,
+          pricing_metadata: { pricingFreshness: item.pricingFreshness },
+          capability_metadata: {
+            options: item.options,
+            inputFormats: item.inputFormats,
+            outputFormats: item.outputFormats,
+            supportedParameters: item.supportedParameters,
+            endpoint: item.endpoint,
+            newlyDiscovered: item.newlyDiscovered,
+          },
+          last_synced_at: syncedAtIso,
+        };
+      });
 
     const { error } = await admin
       .from("provider_model_catalog")

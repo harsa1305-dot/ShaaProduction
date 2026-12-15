@@ -1,5 +1,9 @@
 import { z } from "zod";
 import { sanitizeSecrets } from "@/lib/env";
+import {
+  getBaselineCapabilityRegistry,
+  validateCapabilitySelectionIdentity,
+} from "@/lib/providers/capability-registry";
 import { ProviderError } from "@/lib/providers/errors";
 import {
   KIOSAPI_ID_GROK_VOICE_PRESETS,
@@ -107,10 +111,22 @@ export const createCustomVoiceEntrySchema = z
       .default("reference_audio_unverified"),
     language: z.enum(["id", "en"]).default("id"),
     referenceStorageBucket: z.enum(["audio", "references"]).nullable().optional(),
-    referenceStoragePath: z.string().trim().max(400).nullable().optional(),
+    referenceStoragePath: z.string().trim().min(1).max(400).nullable().optional(),
     notes: z.string().max(1500).default(""),
   })
-  .strict();
+  .strict()
+  .superRefine((val, ctx) => {
+    const hasBucket = val.referenceStorageBucket !== null && val.referenceStorageBucket !== undefined;
+    const hasPath = val.referenceStoragePath !== null && val.referenceStoragePath !== undefined;
+    if (hasBucket !== hasPath) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["referenceStorageBucket"],
+        message:
+          "referenceStorageBucket and referenceStoragePath must either both be null/omitted or both be populated.",
+      });
+    }
+  });
 
 export const updateCustomVoiceEntrySchema = z
   .object({
@@ -338,15 +354,28 @@ export async function createCustomVoiceLibraryEntry(
     });
   }
 
-  if (
-    (input.provider === "kiosapi" && input.modelId.includes("/")) ||
-    (input.provider === "kiosapi_id" && !input.modelId.includes("/"))
-  ) {
+  const capabilityCategory: "tts" | "voice_cloning" =
+    input.modelId === "voice-clone-tts" ? "voice_cloning" : "tts";
+
+  // Enforce composite identity + capability check (blocks e.g. video models like MiniMax-H3)
+  validateCapabilitySelectionIdentity({
+    capability: capabilityCategory,
+    provider: input.provider,
+    modelId: input.modelId,
+    requireRegisteredOrCatalogMatch: true,
+  });
+
+  const hasBucket =
+    input.referenceStorageBucket !== null && input.referenceStorageBucket !== undefined;
+  const hasPath =
+    input.referenceStoragePath !== null && input.referenceStoragePath !== undefined;
+  if (hasBucket !== hasPath) {
     throw new ProviderError({
-      provider: input.provider,
+      provider: "supabase",
       code: "VALIDATION_ERROR",
       retryable: false,
-      message: `Provider/model identity mismatch: '${input.modelId}' is not a valid model ID format for '${input.provider}'.`,
+      message:
+        "referenceStorageBucket and referenceStoragePath must both be NULL or both be populated.",
     });
   }
 
@@ -372,6 +401,45 @@ export async function createCustomVoiceLibraryEntry(
     isActive: true,
   });
 
+  // Ensure baseline catalog entry exists for composite FK `fk_custom_voice_library_catalog`
+  const baselineMatch = getBaselineCapabilityRegistry().find(
+    (b) =>
+      b.provider === input.provider &&
+      b.modelId === input.modelId &&
+      b.capability === capabilityCategory
+  );
+  if (baselineMatch) {
+    await admin
+      .from("provider_model_catalog")
+      .upsert(
+        {
+          user_id: verifiedOwnerId,
+          provider: baselineMatch.provider,
+          model_id: baselineMatch.modelId,
+          capability_category: baselineMatch.capability,
+          verification_status:
+            baselineMatch.provider === "kiosapi" &&
+            (baselineMatch.capability === "voice_cloning" ||
+              baselineMatch.modelId === "voice-clone-tts")
+              ? "documentation_pending"
+              : baselineMatch.verificationStatus,
+          is_executable:
+            baselineMatch.provider === "kiosapi" &&
+            (baselineMatch.capability === "voice_cloning" ||
+              baselineMatch.modelId === "voice-clone-tts")
+              ? false
+              : baselineMatch.executableForPaidProduction &&
+                baselineMatch.verificationStatus === "verified",
+          currency: baselineMatch.currency,
+          token_groups: baselineMatch.requiredTokenGroup
+            ? [baselineMatch.requiredTokenGroup]
+            : [],
+          pricing_summary: baselineMatch.pricingSummary,
+        },
+        { onConflict: "user_id,provider,model_id", ignoreDuplicates: true }
+      );
+  }
+
   const { data, error } = await admin
     .from("custom_voice_library")
     .insert({
@@ -381,11 +449,12 @@ export async function createCustomVoiceLibraryEntry(
       character_slug: input.characterSlug ?? null,
       provider: input.provider,
       model_id: input.modelId,
+      capability_category: capabilityCategory,
       provider_voice_id: input.providerVoiceId ?? null,
       source_type: input.sourceType,
       language: input.language,
-      reference_storage_bucket: input.referenceStorageBucket ?? null,
-      reference_storage_path: input.referenceStoragePath ?? null,
+      reference_storage_bucket: hasBucket ? input.referenceStorageBucket : null,
+      reference_storage_path: hasPath ? input.referenceStoragePath : null,
       version: 1,
       verification_status: verificationStatus,
       approval_status: "draft",
@@ -509,7 +578,11 @@ export async function updateCustomVoiceLibraryEntry(
   if (input.displayName !== undefined) patch.display_name = input.displayName;
   if (input.characterSlug !== undefined) patch.character_slug = input.characterSlug;
   if (input.providerVoiceId !== undefined) patch.provider_voice_id = input.providerVoiceId;
-  if (input.approvalStatus !== undefined) patch.approval_status = input.approvalStatus;
+  if (input.approvalStatus !== undefined) {
+    patch.approval_status = input.approvalStatus;
+  } else if (!nextIsActive && row.approval_status === "approved") {
+    patch.approval_status = "archived";
+  }
   if (input.notes !== undefined) patch.notes = input.notes;
   if (input.isActive !== undefined) patch.is_active = input.isActive;
 

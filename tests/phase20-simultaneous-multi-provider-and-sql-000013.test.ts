@@ -7,16 +7,21 @@ import {
   formatCompositeModelId,
   isModelNamespaceValidForProvider,
   validateCapabilitySelectionIdentity,
+  validateOptionalProviderModelPair,
+  type CatalogRowForValidation,
 } from "@/lib/providers/capability-registry";
 import { ProviderError } from "@/lib/providers/errors";
+import { KiosApiComTtsAdapter } from "@/lib/providers/kiosapi-com-tts";
 import { validateProviderModelPairing } from "@/lib/providers/owner-selection-repository";
 import {
   buildClientSafeDefaultSelection,
   parsePersistedProviderSnapshot,
   toImmutableProjectProviderSnapshot,
+  updateOwnerProviderSelectionSchema,
   type ProjectProviderSnapshot,
   type TtsProviderId,
 } from "@/lib/providers/owner-selection-types";
+import { createCustomVoiceEntrySchema } from "@/lib/voice/custom-voice-library";
 import {
   classifyProjectManagementCategory,
   permanentDeleteProjectDraftSchema,
@@ -486,22 +491,450 @@ describe("Phase 20 — Revised SQL migration 000013 (static review, never execut
     "utf8"
   );
 
-  it("allows independent Audio/TTS provider with namespace identity checks", () => {
+  // Exact PostgreSQL Three-Valued Logic (3VL) primitives: TRUE | FALSE | NULL (UNKNOWN)
+  type PgTri = true | false | null;
+  const pgNot = (a: PgTri): PgTri => (a === null ? null : !a);
+  const pgAnd = (...xs: PgTri[]): PgTri => {
+    let hasNull = false;
+    for (const x of xs) {
+      if (x === false) return false;
+      if (x === null) hasNull = true;
+    }
+    return hasNull ? null : true;
+  };
+  const pgOr = (...xs: PgTri[]): PgTri => {
+    let hasNull = false;
+    for (const x of xs) {
+      if (x === true) return true;
+      if (x === null) hasNull = true;
+    }
+    return hasNull ? null : false;
+  };
+  const pgEq = (a: string | null, b: string | null): PgTri =>
+    a === null || b === null ? null : a === b;
+  const pgIn = (a: string | null, list: readonly string[]): PgTri =>
+    a === null ? null : list.includes(a);
+  const pgPos = (needle: string, haystack: string | null): number | null =>
+    haystack === null ? null : haystack.indexOf(needle) + 1;
+  const pgLenTrimGt0 = (s: string | null): PgTri =>
+    s === null ? null : s.trim().length > 0;
+  const pgTrimEq = (s: string | null): PgTri =>
+    s === null ? null : s.trim() === s;
+  const pgKiosApiIdNs = (m: string | null): PgTri => {
+    if (m === null) return null;
+    const pos = pgPos("/", m)!;
+    return pos > 1 && !m.endsWith("/") && !m.includes("//");
+  };
+
+  /**
+   * Evaluates the exact fixed PostgreSQL CHECK expression for nullable pairs
+   * (`chk_owner_provider_prefs_voice_cloning` and `chk_owner_provider_prefs_image`).
+   * In PostgreSQL, CHECK rejects ONLY when the result is strictly `false` (accepts `true` AND `null`!).
+   */
+  const evalFixedNullableCapabilityCheck = (
+    provider: string | null,
+    model: string | null,
+    cap: string | null,
+    expectedCap: "voice_cloning" | "image"
+  ): PgTri =>
+    pgOr(
+      pgAnd(provider === null, model === null, cap === null),
+      pgAnd(
+        provider !== null,
+        model !== null,
+        cap !== null,
+        pgEq(cap, expectedCap),
+        pgIn(provider, ["kiosapi", "kiosapi_id"]),
+        pgLenTrimGt0(model),
+        pgTrimEq(model),
+        pgOr(
+          pgAnd(pgEq(provider, "kiosapi"), model === null ? null : pgPos("/", model) === 0),
+          pgAnd(pgEq(provider, "kiosapi_id"), pgKiosApiIdNs(model))
+        )
+      )
+    );
+
+  /** Evaluates the exact fixed 3VL-proof storage pair CHECK (`chk_custom_voice_library_storage_ref`). */
+  const evalFixedStorageRefCheck = (
+    userId: string,
+    bucket: string | null,
+    storagePath: string | null
+  ): PgTri =>
+    pgOr(
+      pgAnd(bucket === null, storagePath === null),
+      pgAnd(
+        bucket !== null,
+        storagePath !== null,
+        pgIn(bucket, ["audio", "references"]),
+        pgLenTrimGt0(storagePath),
+        pgTrimEq(storagePath),
+        storagePath === null ? null : !storagePath.includes(".."),
+        storagePath === null ? null : storagePath.startsWith(`${userId}/`)
+      )
+    );
+
+  it("proves PostgreSQL 3VL nullable CHECK constraints NEVER evaluate to NULL on invalid pairs", () => {
+    for (const expectedCap of ["voice_cloning", "image"] as const) {
+      // 1. Both fields NULL -> TRUE (allowed)
+      expect(evalFixedNullableCapabilityCheck(null, null, null, expectedCap)).toBe(true);
+
+      // 2. Provider NULL, model populated -> strictly FALSE (NOT null!) -> rejected by PostgreSQL
+      expect(
+        evalFixedNullableCapabilityCheck(null, "voice-clone-tts", null, expectedCap)
+      ).toBe(false);
+      expect(
+        evalFixedNullableCapabilityCheck(null, "voice-clone-tts", expectedCap, expectedCap)
+      ).toBe(false);
+
+      // 3. Provider populated, model NULL -> strictly FALSE (NOT null!) -> rejected by PostgreSQL
+      expect(
+        evalFixedNullableCapabilityCheck("kiosapi", null, null, expectedCap)
+      ).toBe(false);
+      expect(
+        evalFixedNullableCapabilityCheck("kiosapi", null, expectedCap, expectedCap)
+      ).toBe(false);
+      expect(
+        evalFixedNullableCapabilityCheck("kiosapi_id", null, expectedCap, expectedCap)
+      ).toBe(false);
+
+      // 4. Both populated with valid provider/model identity -> TRUE (allowed)
+      expect(
+        evalFixedNullableCapabilityCheck("kiosapi", "voice-clone-tts", expectedCap, expectedCap)
+      ).toBe(true);
+      expect(
+        evalFixedNullableCapabilityCheck(
+          "kiosapi_id",
+          "vendor/custom-model",
+          expectedCap,
+          expectedCap
+        )
+      ).toBe(true);
+
+      // 5. Both populated with invalid provider/model identity -> strictly FALSE (rejected)
+      expect(
+        evalFixedNullableCapabilityCheck("kiosapi", "xai/voice-clone", expectedCap, expectedCap)
+      ).toBe(false);
+      expect(
+        evalFixedNullableCapabilityCheck("kiosapi_id", "voice-clone-tts", expectedCap, expectedCap)
+      ).toBe(false);
+      expect(
+        evalFixedNullableCapabilityCheck("kiosapi_id", "vendor/", expectedCap, expectedCap)
+      ).toBe(false);
+      expect(
+        evalFixedNullableCapabilityCheck("kiosapi_id", "vendor//model", expectedCap, expectedCap)
+      ).toBe(false);
+      expect(
+        evalFixedNullableCapabilityCheck("kiosapi", " voice-clone-tts ", expectedCap, expectedCap)
+      ).toBe(false);
+      expect(
+        evalFixedNullableCapabilityCheck("other_provider", "model", expectedCap, expectedCap)
+      ).toBe(false);
+      expect(
+        evalFixedNullableCapabilityCheck("kiosapi", "voice-clone-tts", "tts", expectedCap)
+      ).toBe(false);
+    }
+
+    // Storage pair CHECK 3VL proof
+    expect(evalFixedStorageRefCheck(OWNER_ID, null, null)).toBe(true);
+    expect(evalFixedStorageRefCheck(OWNER_ID, "audio", null)).toBe(false);
+    expect(evalFixedStorageRefCheck(OWNER_ID, null, `${OWNER_ID}/sample.mp3`)).toBe(false);
+    expect(evalFixedStorageRefCheck(OWNER_ID, "audio", `${OWNER_ID}/sample.mp3`)).toBe(true);
+    expect(evalFixedStorageRefCheck(OWNER_ID, "audio", `${OWNER_ID}/../escape.mp3`)).toBe(false);
+    expect(evalFixedStorageRefCheck(OWNER_ID, "audio", "other-user/sample.mp3")).toBe(false);
+    expect(evalFixedStorageRefCheck(OWNER_ID, "exports", `${OWNER_ID}/sample.mp3`)).toBe(false);
+    expect(pgNot(null)).toBe(null);
+  });
+
+  it("rejects incomplete nullable pairs across Zod schemas, snapshot parser, and pairing validator", () => {
+    // Zod schema: both null OK
+    expect(
+      updateOwnerProviderSelectionSchema.safeParse({
+        voiceCloningProvider: null,
+        voiceCloningModel: null,
+        imageProvider: null,
+        imageModel: null,
+      }).success
+    ).toBe(true);
+
+    // Zod schema: provider null + model set -> REJECTED
+    expect(
+      updateOwnerProviderSelectionSchema.safeParse({
+        voiceCloningProvider: null,
+        voiceCloningModel: "voice-clone-tts",
+      }).success
+    ).toBe(false);
+    expect(
+      updateOwnerProviderSelectionSchema.safeParse({
+        imageProvider: null,
+        imageModel: "flux-pro",
+      }).success
+    ).toBe(false);
+
+    // Zod schema: provider set + model null -> REJECTED
+    expect(
+      updateOwnerProviderSelectionSchema.safeParse({
+        voiceCloningProvider: "kiosapi",
+        voiceCloningModel: null,
+      }).success
+    ).toBe(false);
+    expect(
+      updateOwnerProviderSelectionSchema.safeParse({
+        imageProvider: "kiosapi",
+        imageModel: null,
+      }).success
+    ).toBe(false);
+
+    // Server pair validator
+    expect(
+      validateOptionalProviderModelPair({
+        capability: "voice_cloning",
+        provider: null,
+        modelId: null,
+      })
+    ).toBeNull();
+    expect(() =>
+      validateOptionalProviderModelPair({
+        capability: "voice_cloning",
+        provider: null,
+        modelId: "voice-clone-tts",
+      })
+    ).toThrow(/Incomplete voice_cloning/i);
+    expect(() =>
+      validateOptionalProviderModelPair({
+        capability: "image",
+        provider: "kiosapi",
+        modelId: null,
+      })
+    ).toThrow(/Incomplete image/i);
+
+    // Persisted snapshot parser rejects half-null optional pairs
+    const baseSnap = snapshotFor("kiosapi", "kiosapi_id");
+    expect(
+      parsePersistedProviderSnapshot({
+        ...baseSnap,
+        voiceCloningProvider: null,
+        voiceCloningModel: "voice-clone-tts",
+      })
+    ).toBeNull();
+    expect(
+      parsePersistedProviderSnapshot({
+        ...baseSnap,
+        imageProvider: "kiosapi",
+        imageModel: null,
+      })
+    ).toBeNull();
+
+    // Custom Voice Library rejects half-null private storage reference pairs
+    expect(
+      createCustomVoiceEntrySchema.safeParse({
+        slug: "test-voice-a",
+        displayName: "Test Voice A",
+        provider: "kiosapi_id",
+        modelId: "xai/grok-tts",
+        referenceStorageBucket: "audio",
+        referenceStoragePath: null,
+      }).success
+    ).toBe(false);
+    expect(
+      createCustomVoiceEntrySchema.safeParse({
+        slug: "test-voice-b",
+        displayName: "Test Voice B",
+        provider: "kiosapi_id",
+        modelId: "xai/grok-tts",
+        referenceStorageBucket: null,
+        referenceStoragePath: `${OWNER_ID}/sample.mp3`,
+      }).success
+    ).toBe(false);
+  });
+
+  it("enforces catalog existence, capability match, identity collisions, and unverified execution blocks", async () => {
+    const sampleCatalog: CatalogRowForValidation[] = [
+      {
+        provider: "kiosapi",
+        modelId: "MiniMax-H3",
+        capabilityCategory: "video",
+        verificationStatus: "verified",
+        isExecutable: true,
+      },
+      {
+        provider: "kiosapi_id",
+        modelId: "xai/grok-tts",
+        capabilityCategory: "tts",
+        verificationStatus: "verified",
+        isExecutable: true,
+      },
+      {
+        provider: "kiosapi",
+        modelId: "grok-tts",
+        capabilityCategory: "tts",
+        verificationStatus: "documentation_pending",
+        isExecutable: false,
+      },
+      {
+        provider: "kiosapi",
+        modelId: "minimax-speech-2.8-hd-tts",
+        capabilityCategory: "tts",
+        verificationStatus: "documentation_pending",
+        isExecutable: false,
+      },
+      {
+        provider: "kiosapi_id",
+        modelId: "minimax/speech-2.8-hd",
+        capabilityCategory: "tts",
+        verificationStatus: "verified",
+        isExecutable: true,
+      },
+      {
+        provider: "kiosapi",
+        modelId: "voice-clone-tts",
+        capabilityCategory: "voice_cloning",
+        // Even if a tampered row claimed verified+executable, SHAA MUST remain fail-closed!
+        verificationStatus: "verified",
+        isExecutable: true,
+      },
+      {
+        provider: "kiosapi",
+        modelId: "deprecated-video",
+        capabilityCategory: "video",
+        verificationStatus: "unsupported",
+        isExecutable: false,
+      },
+      {
+        provider: "sumopod",
+        modelId: "deepseek-flash",
+        capabilityCategory: "llm",
+        verificationStatus: "verified",
+        isExecutable: true,
+      },
+    ];
+
+    // 1. Provider identity collisions kept strictly distinct
+    expect(formatCompositeModelId("kiosapi", "minimax-speech-2.8-hd-tts")).not.toBe(
+      formatCompositeModelId("kiosapi_id", "minimax/speech-2.8-hd")
+    );
+    expect(isModelNamespaceValidForProvider("kiosapi_id", "xai/")).toBe(false);
+    expect(isModelNamespaceValidForProvider("kiosapi_id", "xai//grok-tts")).toBe(false);
+    expect(isModelNamespaceValidForProvider("kiosapi", " MiniMax-H3")).toBe(false);
+
+    // 2. Unsupported capability selections rejected
+    expect(() =>
+      validateCapabilitySelectionIdentity({
+        capability: "tts",
+        provider: "kiosapi",
+        modelId: "MiniMax-H3",
+        catalogEntries: sampleCatalog,
+      })
+    ).toThrow(/Capability mismatch/i);
+    expect(() =>
+      validateCapabilitySelectionIdentity({
+        capability: "video",
+        provider: "kiosapi",
+        modelId: "grok-tts",
+        catalogEntries: sampleCatalog,
+      })
+    ).toThrow(/Capability mismatch/i);
+    expect(() =>
+      validateCapabilitySelectionIdentity({
+        capability: "video",
+        provider: "kiosapi",
+        modelId: "deprecated-video",
+        catalogEntries: sampleCatalog,
+      })
+    ).toThrow(/unsupported/i);
+
+    // 3. Unregistered model rejected when validated against catalog
+    expect(() =>
+      validateProviderModelPairing(
+        {
+          videoProvider: "kiosapi",
+          videoModel: "unregistered-model-xyz",
+          ttsProvider: "kiosapi_id",
+          ttsModel: "xai/grok-tts",
+          llmProvider: "sumopod",
+          llmModel: "deepseek-flash",
+        },
+        { catalogEntries: sampleCatalog }
+      )
+    ).toThrow(/does not exist in provider_model_catalog/i);
+
+    // 4. voice-clone-tts stays fail-closed even against a tampered catalog row
+    const vcCheck = validateCapabilitySelectionIdentity({
+      capability: "voice_cloning",
+      provider: "kiosapi",
+      modelId: "voice-clone-tts",
+      catalogEntries: sampleCatalog,
+    });
+    expect(vcCheck.verificationStatus).toBe("documentation_pending");
+    expect(vcCheck.executableForPaidProduction).toBe(false);
+    expect(() =>
+      assertCapabilityVerifiedForPaidExecution({
+        capability: "voice_cloning",
+        provider: "kiosapi",
+        modelId: "voice-clone-tts",
+        catalogEntries: sampleCatalog,
+      })
+    ).toThrow(/fail-closed/i);
+
+    // 5. KiosApiComTtsAdapter default fail-closed blocks execution with zero network calls
+    let networkCalled = false;
+    const adapter = new KiosApiComTtsAdapter({
+      apiKey: "dummy-key",
+      fetchImpl: (async () => {
+        networkCalled = true;
+        return new Response();
+      }) as typeof fetch,
+    });
+    await expect(
+      adapter.synthesizeSpeech({
+        model: "grok-tts",
+        input: "Halo",
+        voice: "leo",
+      })
+    ).rejects.toThrow(/fail-closed/i);
+    expect(networkCalled).toBe(false);
+  });
+
+  it("allows independent Audio/TTS provider with 3VL-proof CHECKs, 6 composite catalog FKs, and deep preflight", () => {
     expect(sql).toContain("check (tts_provider in ('kiosapi', 'kiosapi_id'))");
     expect(sql).toContain("chk_owner_provider_prefs_tts_identity");
     expect(sql).toContain("chk_owner_provider_prefs_video_identity");
-    expect(sql).toContain("tts_provider = 'kiosapi' and position('/' in tts_model) = 0");
-    expect(sql).toContain("tts_provider = 'kiosapi_id' and position('/' in tts_model) > 1");
+    expect(sql).toContain("chk_owner_provider_prefs_llm_identity");
+    expect(sql).toContain("voice_cloning_provider is not null");
+    expect(sql).toContain("image_provider is not null");
+    expect(sql).toContain("chk_custom_voice_library_storage_ref");
+    expect(sql).toContain("reference_storage_bucket is not null");
+    expect(sql).toContain("fk_owner_provider_prefs_video_catalog");
+    expect(sql).toContain("fk_owner_provider_prefs_tts_catalog");
+    expect(sql).toContain("fk_owner_provider_prefs_voice_cloning_catalog");
+    expect(sql).toContain("fk_owner_provider_prefs_image_catalog");
+    expect(sql).toContain("fk_owner_provider_prefs_llm_catalog");
+    expect(sql).toContain("fk_custom_voice_library_catalog");
+    expect(sql).toContain("pg_catalog.pg_get_indexdef");
+    expect(sql).toContain("pg_catalog.pg_get_functiondef");
+    expect(sql).toContain("v_3vl_provider_null_model_set is false");
+    expect(sql).toContain("v_3vl_provider_set_model_null is false");
   });
 
   it("keeps catalog + custom voice tables hardened and Voice Bible untouched", () => {
     expect(sql).toContain("public.provider_model_catalog");
     expect(sql).toContain("public.custom_voice_library");
     expect(sql).toContain("chk_custom_voice_library_kiosapi_fail_closed");
+    expect(sql).toContain("chk_provider_model_catalog_voice_clone_fail_closed");
     expect(sql).toContain("force row level security");
     expect(sql).toContain("security invoker");
     expect(sql).toContain("set search_path = ''");
+    expect(sql).toContain(
+      "revoke all on function public.protect_unified_studio_row_owner() from public, anon, authenticated"
+    );
+    expect(sql).toContain(
+      "revoke all on function public.validate_owner_provider_preferences_catalog() from public, anon, authenticated"
+    );
+    expect(sql).toContain(
+      "revoke all on function public.validate_custom_voice_library_catalog() from public, anon, authenticated"
+    );
     expect(sql).toMatch(/auto_fallback_enabled = false/);
-    expect(sql).not.toMatch(/\b(update|delete from|insert into|alter table|drop table|truncate)\s+public\.voice_profiles/i);
+    expect(sql).not.toMatch(
+      /\b(update|delete from|insert into|alter table|drop table|truncate)\s+public\.(voice_profiles|users|projects|production_runs|video_assets|audio_assets|cost_records|provider_logs)\b/i
+    );
   });
 });

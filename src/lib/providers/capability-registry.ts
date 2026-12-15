@@ -87,16 +87,29 @@ export function isModelNamespaceValidForProvider(
   provider: UnifiedProviderId,
   modelId: string
 ): boolean {
-  const clean = modelId.trim();
-  if (!clean) return false;
+  if (typeof modelId !== "string" || modelId.length === 0) return false;
+  if (modelId !== modelId.trim()) return false;
   if (provider === "kiosapi") {
-    return !clean.includes("/");
+    return !modelId.includes("/");
   }
   if (provider === "kiosapi_id") {
-    const slashIdx = clean.indexOf("/");
-    return slashIdx > 0 && slashIdx < clean.length - 1;
+    const slashIdx = modelId.indexOf("/");
+    return (
+      slashIdx > 0 &&
+      slashIdx < modelId.length - 1 &&
+      !modelId.endsWith("/") &&
+      !modelId.includes("//")
+    );
   }
   return true;
+}
+
+export interface CatalogRowForValidation {
+  provider: UnifiedProviderId;
+  modelId: string;
+  capabilityCategory: CapabilitySlot | "audio_other";
+  verificationStatus: ModelVerificationStatus;
+  isExecutable: boolean;
 }
 
 /**
@@ -377,6 +390,46 @@ export function getBaselineCapabilityRegistry(
       verificationNotes:
         "Verified via api.kiosapi.id/openapi.json VideoGenerationRequest (Image-to-Video).",
     },
+
+    // ================= SUMOPOD — LLM (DEEPSEEK) =================
+    {
+      compositeId: "sumopod:deepseek-flash",
+      provider: "sumopod",
+      providerDisplayName: "Sumopod",
+      modelId: "deepseek-flash",
+      capability: "llm",
+      currency: "USD",
+      verificationStatus: env.DEEPSEEK_API_KEY?.trim() ? "verified" : "credentials_required",
+      executableForPaidProduction: Boolean(env.DEEPSEEK_API_KEY?.trim()),
+      legacy: false,
+      requiredTokenGroup: null,
+      endpoint: "POST https://ai.sumopod.com/v1/chat/completions",
+      inputFormats: ["application/json (messages)"],
+      outputFormats: ["application/json (chat completion)"],
+      supportedParameters: ["model", "messages", "temperature", "tools"],
+      pricingSummary: "Production DeepSeek LLM via Sumopod · USD",
+      pricingVerified: true,
+      verificationNotes: "Verified Production Sumopod DeepSeek model.",
+    },
+    {
+      compositeId: "sumopod:deepseek-v4-flash",
+      provider: "sumopod",
+      providerDisplayName: "Sumopod",
+      modelId: "deepseek-v4-flash",
+      capability: "llm",
+      currency: "USD",
+      verificationStatus: env.DEEPSEEK_API_KEY?.trim() ? "verified" : "credentials_required",
+      executableForPaidProduction: Boolean(env.DEEPSEEK_API_KEY?.trim()),
+      legacy: false,
+      requiredTokenGroup: null,
+      endpoint: "POST https://ai.sumopod.com/v1/chat/completions",
+      inputFormats: ["application/json (messages)"],
+      outputFormats: ["application/json (chat completion)"],
+      supportedParameters: ["model", "messages", "temperature", "tools"],
+      pricingSummary: "Preview DeepSeek LLM via Sumopod · USD",
+      pricingVerified: true,
+      verificationNotes: "Verified Preview Sumopod DeepSeek model.",
+    },
   ];
 }
 
@@ -404,14 +457,16 @@ export function validateCapabilitySelectionIdentity(params: {
   provider: UnifiedProviderId;
   modelId: string;
   env?: Record<string, string | undefined>;
+  catalogEntries?: ReadonlyArray<CatalogRowForValidation>;
+  requireRegisteredOrCatalogMatch?: boolean;
 }): {
   compositeId: string;
   verificationStatus: ModelVerificationStatus;
   executableForPaidProduction: boolean;
   notes: string;
 } {
-  const modelId = params.modelId.trim();
-  if (!modelId) {
+  const rawModelId = params.modelId;
+  if (typeof rawModelId !== "string" || rawModelId.trim().length === 0) {
     throw new ProviderError({
       provider: params.provider === "sumopod" ? "sumopod" : params.provider,
       code: "VALIDATION_ERROR",
@@ -420,6 +475,16 @@ export function validateCapabilitySelectionIdentity(params: {
       message: `Model ID is required for capability '${params.capability}'.`,
     });
   }
+  if (rawModelId !== rawModelId.trim()) {
+    throw new ProviderError({
+      provider: params.provider === "sumopod" ? "sumopod" : params.provider,
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      responseOrigin: "shaa_validation",
+      message: `Model ID '${rawModelId}' must not contain leading or trailing whitespace.`,
+    });
+  }
+  const modelId = rawModelId;
 
   if (!isModelNamespaceValidForProvider(params.provider, modelId)) {
     throw new ProviderError({
@@ -442,7 +507,70 @@ export function validateCapabilitySelectionIdentity(params: {
     });
   }
 
+  const compositeId = formatCompositeModelId(params.provider, modelId);
   const registered = lookupModelCapability(params.provider, modelId, params.env);
+
+  // If authoritative catalog entries from `public.provider_model_catalog` are provided,
+  // enforce strict existence, capability match, and non-unsupported status against the catalog!
+  if (params.catalogEntries) {
+    const catalogRow = params.catalogEntries.find(
+      (row) => row.provider === params.provider && row.modelId === modelId
+    );
+    if (!catalogRow) {
+      throw new ProviderError({
+        provider: params.provider === "sumopod" ? "sumopod" : params.provider,
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        responseOrigin: "shaa_validation",
+        message: `Model '${compositeId}' does not exist in provider_model_catalog for capability '${params.capability}'. Sync the dynamic catalog or select a verified catalog model.`,
+      });
+    }
+    if (catalogRow.capabilityCategory !== params.capability) {
+      throw new ProviderError({
+        provider: params.provider === "sumopod" ? "sumopod" : params.provider,
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        responseOrigin: "shaa_validation",
+        message: `Capability mismatch: '${compositeId}' supports '${catalogRow.capabilityCategory}' in provider_model_catalog, not '${params.capability}'.`,
+      });
+    }
+    if (catalogRow.verificationStatus === "unsupported") {
+      throw new ProviderError({
+        provider: params.provider === "sumopod" ? "sumopod" : params.provider,
+        code: "UNSUPPORTED_CAPABILITY",
+        retryable: false,
+        responseOrigin: "shaa_validation",
+        message: `Model '${compositeId}' is marked 'unsupported' in provider_model_catalog and cannot be selected.`,
+      });
+    }
+
+    // Fail-closed invariant: KiosAPI.com voice-clone-tts is NEVER executable, even if a DB row were tampered.
+    const isBlockedVoiceClone =
+      params.provider === "kiosapi" &&
+      (params.capability === "voice_cloning" || modelId === "voice-clone-tts");
+
+    // Never treat a catalog entry as executable merely because its name matches:
+    // requires BOTH catalog `verified` + `isExecutable` AND verified SHAA adapter registry!
+    const executableForPaidProduction =
+      !isBlockedVoiceClone &&
+      catalogRow.verificationStatus === "verified" &&
+      catalogRow.isExecutable === true &&
+      Boolean(registered?.executableForPaidProduction && registered.capability === params.capability);
+
+    const effectiveStatus: ModelVerificationStatus = isBlockedVoiceClone
+      ? "documentation_pending"
+      : catalogRow.verificationStatus;
+
+    return {
+      compositeId,
+      verificationStatus: effectiveStatus,
+      executableForPaidProduction,
+      notes:
+        registered?.verificationNotes ??
+        `Catalog status '${effectiveStatus}' (executable=${executableForPaidProduction}).`,
+    };
+  }
+
   if (registered) {
     if (registered.capability !== params.capability) {
       throw new ProviderError({
@@ -463,20 +591,71 @@ export function validateCapabilitySelectionIdentity(params: {
 
   if (params.capability === "llm" && params.provider === "sumopod") {
     return {
-      compositeId: formatCompositeModelId(params.provider, modelId),
+      compositeId,
       verificationStatus: "verified",
       executableForPaidProduction: true,
       notes: "Configured Sumopod DeepSeek LLM model.",
     };
   }
 
+  if (params.requireRegisteredOrCatalogMatch) {
+    throw new ProviderError({
+      provider: params.provider === "sumopod" ? "sumopod" : params.provider,
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      responseOrigin: "shaa_validation",
+      message: `Model '${compositeId}' is not registered in the verified capability registry or provider_model_catalog for capability '${params.capability}'.`,
+    });
+  }
+
   return {
-    compositeId: formatCompositeModelId(params.provider, modelId),
+    compositeId,
     verificationStatus: "documentation_pending",
     executableForPaidProduction: false,
     notes:
       "Catalog-discovered model has not completed official schema & pricing verification yet; blocked from paid execution.",
   };
+}
+
+/**
+ * Enforces strict two-valued nullable pair validation matching PostgreSQL CHECK semantics:
+ *   - BOTH provider and model are null/undefined -> valid (`null`).
+ *   - ONE is null/undefined while the other is populated -> rejected (`VALIDATION_ERROR`).
+ *   - BOTH are populated -> validated against namespace, capability, and catalog.
+ */
+export function validateOptionalProviderModelPair(params: {
+  capability: "voice_cloning" | "image";
+  provider: MediaProviderId | null | undefined;
+  modelId: string | null | undefined;
+  env?: Record<string, string | undefined>;
+  catalogEntries?: ReadonlyArray<CatalogRowForValidation>;
+  requireRegisteredOrCatalogMatch?: boolean;
+}): ReturnType<typeof validateCapabilitySelectionIdentity> | null {
+  const hasProvider = params.provider !== null && params.provider !== undefined;
+  const hasModel = params.modelId !== null && params.modelId !== undefined;
+
+  if (!hasProvider && !hasModel) {
+    return null;
+  }
+
+  if (!hasProvider || !hasModel) {
+    throw new ProviderError({
+      provider: params.provider ?? "kiosapi",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      responseOrigin: "shaa_validation",
+      message: `Incomplete ${params.capability} provider/model pair: both provider and model must be NULL together or both non-NULL and valid.`,
+    });
+  }
+
+  return validateCapabilitySelectionIdentity({
+    capability: params.capability,
+    provider: params.provider!,
+    modelId: params.modelId!,
+    env: params.env,
+    catalogEntries: params.catalogEntries,
+    requireRegisteredOrCatalogMatch: params.requireRegisteredOrCatalogMatch,
+  });
 }
 
 /**
@@ -490,8 +669,12 @@ export function assertCapabilityVerifiedForPaidExecution(params: {
   provider: UnifiedProviderId;
   modelId: string;
   env?: Record<string, string | undefined>;
+  catalogEntries?: ReadonlyArray<CatalogRowForValidation>;
 }): RegisteredModelCapability {
-  const check = validateCapabilitySelectionIdentity(params);
+  const check = validateCapabilitySelectionIdentity({
+    ...params,
+    requireRegisteredOrCatalogMatch: true,
+  });
   const registered = lookupModelCapability(params.provider, params.modelId, params.env);
 
   if (!registered || !check.executableForPaidProduction || check.verificationStatus !== "verified") {

@@ -7,7 +7,13 @@ import { createServerVideoProviderRouter } from "@/lib/video/video-repository";
 import type { VideoProviderId } from "@/lib/video/types";
 import {
   formatCompositeModelId,
+  getBaselineCapabilityRegistry,
   validateCapabilitySelectionIdentity,
+  validateOptionalProviderModelPair,
+  type CapabilitySlot,
+  type CatalogRowForValidation,
+  type ModelVerificationStatus,
+  type UnifiedProviderId,
 } from "./capability-registry";
 import { PRIMARY_TTS_MODEL_ID } from "./cost-calculator";
 import { ProviderError } from "./errors";
@@ -71,69 +77,177 @@ function isMissingTableError(err: { code?: unknown; message?: unknown } | null):
  * - Strictly rejects cross-provider model mixups (e.g. `kiosapi` + `xai/grok-tts` or
  *   `kiosapi_id` + `MiniMax-H3` or putting `voice-clone-tts` into standard `tts`).
  */
-export function validateProviderModelPairing(input: {
-  videoProvider: VideoProviderId;
-  videoModel: string;
-  ttsProvider: TtsProviderId;
-  ttsModel: string;
-  voiceCloningProvider?: VoiceCloningProviderId | null;
-  voiceCloningModel?: string | null;
-  imageProvider?: ImageProviderId | null;
-  imageModel?: string | null;
-}): {
+export function validateProviderModelPairing(
+  input: {
+    videoProvider: VideoProviderId;
+    videoModel: string;
+    ttsProvider: TtsProviderId;
+    ttsModel: string;
+    voiceCloningProvider?: VoiceCloningProviderId | null;
+    voiceCloningModel?: string | null;
+    imageProvider?: ImageProviderId | null;
+    imageModel?: string | null;
+    llmProvider?: LlmProviderId;
+    llmModel?: string;
+  },
+  options: {
+    catalogEntries?: ReadonlyArray<CatalogRowForValidation>;
+    requireRegisteredOrCatalogMatch?: boolean;
+  } = {}
+): {
   videoCheck: ReturnType<typeof validateCapabilitySelectionIdentity>;
   ttsCheck: ReturnType<typeof validateCapabilitySelectionIdentity>;
   voiceCloningCheck: ReturnType<typeof validateCapabilitySelectionIdentity> | null;
+  imageCheck: ReturnType<typeof validateCapabilitySelectionIdentity> | null;
+  llmCheck: ReturnType<typeof validateCapabilitySelectionIdentity> | null;
 } {
+  const requireMatch = options.requireRegisteredOrCatalogMatch ?? true;
   const videoCheck = validateCapabilitySelectionIdentity({
     capability: "video",
     provider: input.videoProvider,
     modelId: input.videoModel,
+    catalogEntries: options.catalogEntries,
+    requireRegisteredOrCatalogMatch: requireMatch,
   });
 
   const ttsCheck = validateCapabilitySelectionIdentity({
     capability: "tts",
     provider: input.ttsProvider,
     modelId: input.ttsModel,
+    catalogEntries: options.catalogEntries,
+    requireRegisteredOrCatalogMatch: requireMatch,
   });
 
-  let voiceCloningCheck: ReturnType<typeof validateCapabilitySelectionIdentity> | null =
-    null;
-  if (input.voiceCloningProvider || input.voiceCloningModel) {
-    if (!input.voiceCloningProvider || !input.voiceCloningModel) {
-      throw new ProviderError({
-        provider: input.voiceCloningProvider ?? "kiosapi",
-        code: "VALIDATION_ERROR",
-        retryable: false,
-        message:
-          "Voice Cloning configuration requires both voiceCloningProvider and voiceCloningModel (or both null).",
-      });
-    }
-    voiceCloningCheck = validateCapabilitySelectionIdentity({
-      capability: "voice_cloning",
-      provider: input.voiceCloningProvider,
-      modelId: input.voiceCloningModel,
+  const voiceCloningCheck = validateOptionalProviderModelPair({
+    capability: "voice_cloning",
+    provider: input.voiceCloningProvider,
+    modelId: input.voiceCloningModel,
+    catalogEntries: options.catalogEntries,
+    requireRegisteredOrCatalogMatch: requireMatch,
+  });
+
+  const imageCheck = validateOptionalProviderModelPair({
+    capability: "image",
+    provider: input.imageProvider,
+    modelId: input.imageModel,
+    catalogEntries: options.catalogEntries,
+    requireRegisteredOrCatalogMatch: requireMatch,
+  });
+
+  const llmCheck =
+    input.llmProvider || input.llmModel
+      ? validateCapabilitySelectionIdentity({
+          capability: "llm",
+          provider: input.llmProvider ?? "sumopod",
+          modelId: input.llmModel ?? (getDeepSeekConfig()?.model ?? "deepseek-flash"),
+          catalogEntries: options.catalogEntries,
+          requireRegisteredOrCatalogMatch: requireMatch,
+        })
+      : null;
+
+  return { videoCheck, ttsCheck, voiceCloningCheck, imageCheck, llmCheck };
+}
+
+/**
+ * Ensures authoritative baseline registry models (plus the configured Sumopod DeepSeek model)
+ * exist in `public.provider_model_catalog` via `ON CONFLICT DO NOTHING` (never overwrites
+ * live-synced rows and never inserts arbitrary unverified client strings), then loads the
+ * owner's catalog entries for strict server-side integrity validation.
+ */
+async function loadAndEnsureBaselineCatalogForOwner(
+  admin: NonNullable<ReturnType<typeof createSupabaseAdminClient>>,
+  ownerId: string,
+  configuredSumopodModel: string
+): Promise<{
+  catalogTableReady: boolean;
+  entries: CatalogRowForValidation[];
+}> {
+  const baseline = getBaselineCapabilityRegistry();
+  const seedRows = baseline.map((item) => ({
+    user_id: ownerId,
+    provider: item.provider,
+    model_id: item.modelId,
+    capability_category: item.capability,
+    verification_status:
+      item.provider === "kiosapi" &&
+      (item.capability === "voice_cloning" || item.modelId === "voice-clone-tts")
+        ? "documentation_pending"
+        : item.verificationStatus,
+    is_executable:
+      item.provider === "kiosapi" &&
+      (item.capability === "voice_cloning" || item.modelId === "voice-clone-tts")
+        ? false
+        : item.executableForPaidProduction && item.verificationStatus === "verified",
+    currency: item.currency,
+    token_groups: item.requiredTokenGroup ? [item.requiredTokenGroup] : [],
+    pricing_summary: item.pricingSummary,
+  }));
+
+  if (
+    configuredSumopodModel &&
+    !seedRows.some((r) => r.provider === "sumopod" && r.model_id === configuredSumopodModel)
+  ) {
+    seedRows.push({
+      user_id: ownerId,
+      provider: "sumopod",
+      model_id: configuredSumopodModel,
+      capability_category: "llm",
+      verification_status: "verified",
+      is_executable: true,
+      currency: "USD",
+      token_groups: [],
+      pricing_summary: "Configured Sumopod DeepSeek LLM model · USD",
     });
   }
 
-  if (input.imageProvider || input.imageModel) {
-    if (!input.imageProvider || !input.imageModel) {
-      throw new ProviderError({
-        provider: input.imageProvider ?? "kiosapi",
-        code: "VALIDATION_ERROR",
-        retryable: false,
-        message:
-          "Image Generation configuration requires both imageProvider and imageModel (or both null).",
-      });
+  const seedRes = await admin
+    .from("provider_model_catalog")
+    .upsert(seedRows, {
+      onConflict: "user_id,provider,model_id",
+      ignoreDuplicates: true,
+    });
+
+  if (seedRes.error) {
+    if (isMissingTableError(seedRes.error)) {
+      return { catalogTableReady: false, entries: [] };
     }
-    validateCapabilitySelectionIdentity({
-      capability: "image",
-      provider: input.imageProvider,
-      modelId: input.imageModel,
+    throw new ProviderError({
+      provider: "supabase",
+      code: "UNKNOWN_ERROR",
+      retryable: false,
+      message: `Failed to verify provider_model_catalog baseline: ${sanitizeSecrets(seedRes.error.message)}`,
     });
   }
 
-  return { videoCheck, ttsCheck, voiceCloningCheck };
+  const listRes = await admin
+    .from("provider_model_catalog")
+    .select("provider, model_id, capability_category, verification_status, is_executable")
+    .eq("user_id", ownerId);
+
+  if (listRes.error) {
+    if (isMissingTableError(listRes.error)) {
+      return { catalogTableReady: false, entries: [] };
+    }
+    throw new ProviderError({
+      provider: "supabase",
+      code: "UNKNOWN_ERROR",
+      retryable: false,
+      message: `Failed to read provider_model_catalog: ${sanitizeSecrets(listRes.error.message)}`,
+    });
+  }
+
+  const entries: CatalogRowForValidation[] = (listRes.data ?? []).map((r) => {
+    const row = r as Record<string, unknown>;
+    return {
+      provider: String(row.provider) as UnifiedProviderId,
+      modelId: String(row.model_id),
+      capabilityCategory: String(row.capability_category) as CapabilitySlot | "audio_other",
+      verificationStatus: String(row.verification_status) as ModelVerificationStatus,
+      isExecutable: Boolean(row.is_executable),
+    };
+  });
+
+  return { catalogTableReady: true, entries };
 }
 
 export function buildDefaultOwnerProviderSelection(
@@ -373,16 +487,36 @@ export async function saveOwnerProviderSelection(
   const nextLlmProvider: LlmProviderId = input.llmProvider ?? current.llmProvider;
   const nextLlmModel = input.llmModel ?? current.llmModel;
 
-  const { videoCheck, ttsCheck, voiceCloningCheck } = validateProviderModelPairing({
-    videoProvider: nextVideoProvider,
-    videoModel: nextVideoModel,
-    ttsProvider: nextTtsProvider,
-    ttsModel: nextTtsModel,
-    voiceCloningProvider: nextVoiceCloningProvider,
-    voiceCloningModel: nextVoiceCloningModel,
-    imageProvider: nextImageProvider,
-    imageModel: nextImageModel,
-  });
+  const admin = createSupabaseAdminClient();
+  let catalogEntries: CatalogRowForValidation[] | undefined;
+  if (admin) {
+    const catCheck = await loadAndEnsureBaselineCatalogForOwner(
+      admin,
+      verifiedOwnerId,
+      getDeepSeekConfig()?.model ?? "deepseek-flash"
+    );
+    if (catCheck.catalogTableReady) {
+      catalogEntries = catCheck.entries;
+    }
+  }
+
+  // Strictly validate ALL 5 capability slots BEFORE mutating `media_provider_state`
+  // or `owner_provider_preferences` so partial/invalid saves can NEVER leave split state.
+  const { videoCheck, ttsCheck, voiceCloningCheck } = validateProviderModelPairing(
+    {
+      videoProvider: nextVideoProvider,
+      videoModel: nextVideoModel,
+      ttsProvider: nextTtsProvider,
+      ttsModel: nextTtsModel,
+      voiceCloningProvider: nextVoiceCloningProvider,
+      voiceCloningModel: nextVoiceCloningModel,
+      imageProvider: nextImageProvider,
+      imageModel: nextImageModel,
+      llmProvider: nextLlmProvider,
+      llmModel: nextLlmModel,
+    },
+    { catalogEntries, requireRegisteredOrCatalogMatch: true }
+  );
 
   // Only update `media_provider_state` if Video capability was actually changed or verified!
   // Changing Audio/TTS alone leaves Video router state untouched.
@@ -412,26 +546,32 @@ export async function saveOwnerProviderSelection(
     }
   }
 
-  const admin = createSupabaseAdminClient();
   let preferencesTableReady = current.preferencesTableReady;
   let persistenceSource: OwnerProviderSelectionRecord["persistenceSource"] =
     "media_provider_state_fallback";
   const nowIso = new Date().toISOString();
 
   if (admin) {
+    const vcBothSet = Boolean(nextVoiceCloningProvider && nextVoiceCloningModel);
+    const imgBothSet = Boolean(nextImageProvider && nextImageModel);
     const { error } = await admin.from("owner_provider_preferences").upsert(
       {
         user_id: verifiedOwnerId,
         video_provider: nextVideoProvider,
         video_model: nextVideoModel,
+        video_capability: "video",
         tts_provider: nextTtsProvider,
         tts_model: nextTtsModel,
-        voice_cloning_provider: nextVoiceCloningModel ? nextVoiceCloningProvider : null,
-        voice_cloning_model: nextVoiceCloningModel,
-        image_provider: nextImageModel ? nextImageProvider : null,
-        image_model: nextImageModel,
+        tts_capability: "tts",
+        voice_cloning_provider: vcBothSet ? nextVoiceCloningProvider : null,
+        voice_cloning_model: vcBothSet ? nextVoiceCloningModel : null,
+        voice_cloning_capability: vcBothSet ? "voice_cloning" : null,
+        image_provider: imgBothSet ? nextImageProvider : null,
+        image_model: imgBothSet ? nextImageModel : null,
+        image_capability: imgBothSet ? "image" : null,
         llm_provider: nextLlmProvider,
         llm_model: nextLlmModel,
+        llm_capability: "llm",
         auto_fallback_enabled: false,
       },
       { onConflict: "user_id" }
