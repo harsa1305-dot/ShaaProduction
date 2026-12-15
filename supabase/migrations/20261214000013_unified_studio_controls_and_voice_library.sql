@@ -328,9 +328,14 @@ alter table public.provider_model_catalog
 create index if not exists idx_provider_model_catalog_user_provider
   on public.provider_model_catalog (user_id, provider, capability_category);
 
--- Seed authoritative baseline catalog rows for existing single owner (idempotent; DO NOTHING on conflict).
--- Strictly preserves truthful verification states: KiosAPI.com Audio/Voice Cloning rows are `documentation_pending`
--- with `is_executable = false` (fail-closed) and NEVER touch any existing Production tables.
+-- Seed authoritative baseline catalog rows (11 verified/fail-closed catalog entries) for existing single owner.
+-- Strictly preserves empirical verification states:
+--   - `kiosapi:MiniMax-H3` (`video`, USD)            -> `verified`, `is_executable = true`
+--   - `kiosapi_id:xai/grok-tts` (`tts`, IDR)         -> `verified`, `is_executable = true`
+--   - `sumopod:deepseek-v4-flash` (`llm`, USD)       -> `verified`, `is_executable = true` (ONLY verified Sumopod model; `deepseek-flash` excluded)
+--   - `kiosapi_id:minimax/h3` & `minimax/h3-i2v`     -> `partially_verified`, `is_executable = false` (OpenAPI/catalog/adapter ready; no live paid video test yet)
+--   - `kiosapi_id:minimax/speech-2.8-turbo` & `-hd`  -> `temporarily_unavailable`, `is_executable = false` (0/14 live HTTP 502 upstream errors; no verified recovery)
+--   - KiosAPI.com Audio & `voice-clone-tts`          -> `documentation_pending`, `is_executable = false` (fail-closed)
 insert into public.provider_model_catalog (
   user_id,
   provider,
@@ -356,17 +361,16 @@ from public.users u
 cross join (
   values
     ('kiosapi', 'MiniMax-H3', 'video', 'verified', true, 'USD', array['Video']::text[], 'Verified: $0.096/s (768P) · $0.156/s (2K) · USD'),
-    ('kiosapi_id', 'minimax/h3', 'video', 'verified', true, 'IDR', '{}'::text[], 'Verified: Rp 2.500/s (768p) · Rp 4.000/s (2k) · IDR'),
-    ('kiosapi_id', 'minimax/h3-i2v', 'video', 'verified', true, 'IDR', '{}'::text[], 'Verified: Rp 2.500/s (768p) · Rp 4.000/s (2k) · IDR'),
+    ('kiosapi_id', 'minimax/h3', 'video', 'partially_verified', false, 'IDR', '{}'::text[], 'OpenAPI & catalog verified (Rp 2.500/s 768p · Rp 4.000/s 2k · IDR); awaiting live paid test'),
+    ('kiosapi_id', 'minimax/h3-i2v', 'video', 'partially_verified', false, 'IDR', '{}'::text[], 'OpenAPI & catalog verified (Rp 2.500/s 768p · Rp 4.000/s 2k · IDR); awaiting live paid test'),
     ('kiosapi_id', 'xai/grok-tts', 'tts', 'verified', true, 'IDR', '{}'::text[], 'Verified: Rp 500 / 1.000 chars · IDR'),
-    ('kiosapi_id', 'minimax/speech-2.8-turbo', 'tts', 'verified', true, 'IDR', '{}'::text[], 'Verified (Legacy): Rp 2.500 / 1.000 chars · IDR'),
-    ('kiosapi_id', 'minimax/speech-2.8-hd', 'tts', 'verified', true, 'IDR', '{}'::text[], 'Verified (Legacy): Rp 4.000 / 1.000 chars · IDR'),
+    ('kiosapi_id', 'minimax/speech-2.8-turbo', 'tts', 'temporarily_unavailable', false, 'IDR', '{}'::text[], 'Legacy (temporarily unavailable: 12/12 HTTP 502 upstream errors; non-executable until verified recovery)'),
+    ('kiosapi_id', 'minimax/speech-2.8-hd', 'tts', 'temporarily_unavailable', false, 'IDR', '{}'::text[], 'Legacy HD (temporarily unavailable: 2/2 HTTP 502 upstream errors; non-executable until verified recovery)'),
     ('kiosapi', 'grok-tts', 'tts', 'documentation_pending', false, 'USD', array['Audio']::text[], 'Catalog expr: tier("base", p * 15.75 + c * 0) · unit not documented'),
     ('kiosapi', 'minimax-speech-2.8-hd-tts', 'tts', 'documentation_pending', false, 'USD', array['Audio']::text[], 'Catalog expr: tier("base", p * 0.5) · unit not documented'),
     ('kiosapi', 'elevenlabs-v4-tts', 'tts', 'documentation_pending', false, 'USD', array['Audio']::text[], 'Catalog expr: tier("base", p * 0.5) · unit not documented'),
     ('kiosapi', 'voice-clone-tts', 'voice_cloning', 'documentation_pending', false, 'USD', array['Audio']::text[], 'Fail-closed: cloning endpoint, schema & pricing unit not documented'),
-    ('sumopod', 'deepseek-flash', 'llm', 'verified', true, 'USD', '{}'::text[], 'Verified Production Sumopod DeepSeek model'),
-    ('sumopod', 'deepseek-v4-flash', 'llm', 'verified', true, 'USD', '{}'::text[], 'Verified Preview Sumopod DeepSeek model')
+    ('sumopod', 'deepseek-v4-flash', 'llm', 'verified', true, 'USD', '{}'::text[], 'Verified Sumopod DeepSeek LLM model (live GET /v1/models & chat/completions verified)')
 ) as v(
   provider,
   model_id,
@@ -399,7 +403,7 @@ create table if not exists public.owner_provider_preferences (
   image_model text,
   image_capability text,
   llm_provider text not null default 'sumopod',
-  llm_model text not null default 'deepseek-flash',
+  llm_model text not null default 'deepseek-v4-flash',
   llm_capability text not null default 'llm',
   auto_fallback_enabled boolean not null default false,
   created_at timestamptz not null default pg_catalog.now(),
@@ -417,9 +421,12 @@ alter table public.owner_provider_preferences
   add column if not exists image_model text,
   add column if not exists image_capability text,
   add column if not exists llm_provider text not null default 'sumopod',
-  add column if not exists llm_model text not null default 'deepseek-flash',
+  add column if not exists llm_model text not null default 'deepseek-v4-flash',
   add column if not exists llm_capability text not null default 'llm',
   add column if not exists auto_fallback_enabled boolean not null default false;
+
+alter table public.owner_provider_preferences
+  alter column llm_model set default 'deepseek-v4-flash';
 
 -- Explicit catalog-safe CHECK constraints (ALL strictly two-valued: TRUE or FALSE, NEVER NULL!)
 alter table public.owner_provider_preferences
@@ -717,6 +724,7 @@ alter table public.custom_voice_library
         'partially_verified',
         'documentation_pending',
         'credentials_required',
+        'temporarily_unavailable',
         'unsupported',
         'archived'
       )

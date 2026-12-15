@@ -102,7 +102,7 @@ export function buildClientSafeDefaultSelection(
   userId: string,
   videoProvider: VideoProviderId = "kiosapi",
   ttsProvider: TtsProviderId = "kiosapi_id",
-  llmModel = "deepseek-flash",
+  llmModel = "deepseek-v4-flash",
   nowIso = ""
 ): OwnerProviderSelectionRecord {
   const videoModel = resolveDefaultVideoModelForProvider(videoProvider);
@@ -112,8 +112,8 @@ export function buildClientSafeDefaultSelection(
     videoProvider,
     videoModel,
     videoCompositeId: formatCompositeModelId(videoProvider, videoModel),
-    videoVerificationStatus: "verified",
-    videoExecutableNow: true,
+    videoVerificationStatus: videoProvider === "kiosapi" ? "verified" : "partially_verified",
+    videoExecutableNow: videoProvider === "kiosapi",
     ttsProvider,
     ttsModel,
     ttsCompositeId: formatCompositeModelId(ttsProvider, ttsModel),
@@ -260,7 +260,7 @@ export function parsePersistedProviderSnapshot(
   const llmModel =
     typeof obj.llmModel === "string" && obj.llmModel.trim()
       ? obj.llmModel.trim()
-      : "deepseek-flash";
+      : "deepseek-v4-flash";
 
   try {
     if (voiceCloningProvider && voiceCloningModel) {

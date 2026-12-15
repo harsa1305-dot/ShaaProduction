@@ -287,8 +287,8 @@ export function getBaselineCapabilityRegistry(
       modelId: "minimax/speech-2.8-turbo",
       capability: "tts",
       currency: "IDR",
-      verificationStatus: hasKiosApiIdKey ? "verified" : "credentials_required",
-      executableForPaidProduction: hasKiosApiIdKey,
+      verificationStatus: "temporarily_unavailable",
+      executableForPaidProduction: false,
       legacy: true,
       requiredTokenGroup: null,
       endpoint: "POST https://api.kiosapi.id/v1/audio/speech",
@@ -302,10 +302,10 @@ export function getBaselineCapabilityRegistry(
         "response_format (mp3)",
         "speed (0.25..4.0)",
       ],
-      pricingSummary: `Verified (Legacy): Rp ${KIOSAPI_ID_TTS_IDR_PER_1K_CHARS["minimax/speech-2.8-turbo"].toLocaleString("id-ID")} / 1.000 chars · IDR`,
+      pricingSummary: `Legacy (Temporarily Unavailable): Rp ${KIOSAPI_ID_TTS_IDR_PER_1K_CHARS["minimax/speech-2.8-turbo"].toLocaleString("id-ID")} / 1.000 chars · IDR`,
       pricingVerified: true,
       verificationNotes:
-        "Legacy Kiosapi.id TTS option; never used as automatic fallback.",
+        "Temporarily unavailable (non-executable): 12/12 live Production calls failed with HTTP 502 upstream_unavailable; never used as automatic fallback and locked until verified recovery.",
     },
     {
       compositeId: "kiosapi_id:minimax/speech-2.8-hd",
@@ -314,8 +314,8 @@ export function getBaselineCapabilityRegistry(
       modelId: "minimax/speech-2.8-hd",
       capability: "tts",
       currency: "IDR",
-      verificationStatus: hasKiosApiIdKey ? "verified" : "credentials_required",
-      executableForPaidProduction: hasKiosApiIdKey,
+      verificationStatus: "temporarily_unavailable",
+      executableForPaidProduction: false,
       legacy: true,
       requiredTokenGroup: null,
       endpoint: "POST https://api.kiosapi.id/v1/audio/speech",
@@ -329,10 +329,10 @@ export function getBaselineCapabilityRegistry(
         "response_format (mp3)",
         "speed (0.25..4.0)",
       ],
-      pricingSummary: `Verified (Legacy): Rp ${KIOSAPI_ID_TTS_IDR_PER_1K_CHARS["minimax/speech-2.8-hd"].toLocaleString("id-ID")} / 1.000 chars · IDR`,
+      pricingSummary: `Legacy HD (Temporarily Unavailable): Rp ${KIOSAPI_ID_TTS_IDR_PER_1K_CHARS["minimax/speech-2.8-hd"].toLocaleString("id-ID")} / 1.000 chars · IDR`,
       pricingVerified: true,
       verificationNotes:
-        "Legacy Kiosapi.id HD TTS option; distinct from KiosAPI.com minimax-speech-2.8-hd-tts.",
+        "Temporarily unavailable (non-executable): 2/2 live Production calls failed with HTTP 502 upstream_unavailable; distinct from KiosAPI.com minimax-speech-2.8-hd-tts and locked until verified recovery.",
     },
 
     // ================= KIOSAPI.ID — VIDEO =================
@@ -343,8 +343,8 @@ export function getBaselineCapabilityRegistry(
       modelId: "minimax/h3",
       capability: "video",
       currency: "IDR",
-      verificationStatus: hasKiosApiIdKey ? "verified" : "credentials_required",
-      executableForPaidProduction: hasKiosApiIdKey,
+      verificationStatus: hasKiosApiIdKey ? "partially_verified" : "credentials_required",
+      executableForPaidProduction: false,
       legacy: false,
       requiredTokenGroup: null,
       endpoint: "POST https://api.kiosapi.id/v1/videos/generations",
@@ -357,10 +357,10 @@ export function getBaselineCapabilityRegistry(
         "duration (4..12s)",
         "aspect_ratio (16:9|9:16|1:1|4:3|3:4)",
       ],
-      pricingSummary: `Verified: Rp ${r768Idr.toLocaleString("id-ID")}/s (768p) · Rp ${r2kIdr.toLocaleString("id-ID")}/s (2k) · IDR`,
+      pricingSummary: `Partially Verified: Rp ${r768Idr.toLocaleString("id-ID")}/s (768p) · Rp ${r2kIdr.toLocaleString("id-ID")}/s (2k) · IDR`,
       pricingVerified: true,
       verificationNotes:
-        "Verified via api.kiosapi.id/openapi.json VideoGenerationRequest (Text-to-Video).",
+        "Partially verified (non-executable until live paid test): catalog, OpenAPI VideoGenerationRequest, and adapter are verified, but no live paid Production video test has been run yet.",
     },
     {
       compositeId: "kiosapi_id:minimax/h3-i2v",
@@ -369,8 +369,8 @@ export function getBaselineCapabilityRegistry(
       modelId: "minimax/h3-i2v",
       capability: "video",
       currency: "IDR",
-      verificationStatus: hasKiosApiIdKey ? "verified" : "credentials_required",
-      executableForPaidProduction: hasKiosApiIdKey,
+      verificationStatus: hasKiosApiIdKey ? "partially_verified" : "credentials_required",
+      executableForPaidProduction: false,
       legacy: false,
       requiredTokenGroup: null,
       endpoint: "POST https://api.kiosapi.id/v1/videos/generations",
@@ -385,32 +385,15 @@ export function getBaselineCapabilityRegistry(
         "image_base64",
         "image_mime",
       ],
-      pricingSummary: `Verified: Rp ${r768Idr.toLocaleString("id-ID")}/s (768p) · Rp ${r2kIdr.toLocaleString("id-ID")}/s (2k) · IDR`,
+      pricingSummary: `Partially Verified: Rp ${r768Idr.toLocaleString("id-ID")}/s (768p) · Rp ${r2kIdr.toLocaleString("id-ID")}/s (2k) · IDR`,
       pricingVerified: true,
       verificationNotes:
-        "Verified via api.kiosapi.id/openapi.json VideoGenerationRequest (Image-to-Video).",
+        "Partially verified (non-executable until live paid test): catalog, OpenAPI VideoGenerationRequest, and adapter are verified, but no live paid Production I2V test has been run yet.",
     },
 
     // ================= SUMOPOD — LLM (DEEPSEEK) =================
-    {
-      compositeId: "sumopod:deepseek-flash",
-      provider: "sumopod",
-      providerDisplayName: "Sumopod",
-      modelId: "deepseek-flash",
-      capability: "llm",
-      currency: "USD",
-      verificationStatus: env.DEEPSEEK_API_KEY?.trim() ? "verified" : "credentials_required",
-      executableForPaidProduction: Boolean(env.DEEPSEEK_API_KEY?.trim()),
-      legacy: false,
-      requiredTokenGroup: null,
-      endpoint: "POST https://ai.sumopod.com/v1/chat/completions",
-      inputFormats: ["application/json (messages)"],
-      outputFormats: ["application/json (chat completion)"],
-      supportedParameters: ["model", "messages", "temperature", "tools"],
-      pricingSummary: "Production DeepSeek LLM via Sumopod · USD",
-      pricingVerified: true,
-      verificationNotes: "Verified Production Sumopod DeepSeek model.",
-    },
+    // NOTE: Only `deepseek-v4-flash` exists on live `GET https://ai.sumopod.com/v1/models`
+    // and is proven in Production `provider_logs` + `cost_records`. `deepseek-flash` is NOT valid.
     {
       compositeId: "sumopod:deepseek-v4-flash",
       provider: "sumopod",
@@ -426,9 +409,10 @@ export function getBaselineCapabilityRegistry(
       inputFormats: ["application/json (messages)"],
       outputFormats: ["application/json (chat completion)"],
       supportedParameters: ["model", "messages", "temperature", "tools"],
-      pricingSummary: "Preview DeepSeek LLM via Sumopod · USD",
+      pricingSummary: "Verified Sumopod DeepSeek LLM model · USD",
       pricingVerified: true,
-      verificationNotes: "Verified Preview Sumopod DeepSeek model.",
+      verificationNotes:
+        "Verified via live GET https://ai.sumopod.com/v1/models (1/1 available model) and live Production POST /v1/chat/completions.",
     },
   ];
 }
@@ -586,15 +570,6 @@ export function validateCapabilitySelectionIdentity(params: {
       verificationStatus: registered.verificationStatus,
       executableForPaidProduction: registered.executableForPaidProduction,
       notes: registered.verificationNotes,
-    };
-  }
-
-  if (params.capability === "llm" && params.provider === "sumopod") {
-    return {
-      compositeId,
-      verificationStatus: "verified",
-      executableForPaidProduction: true,
-      notes: "Configured Sumopod DeepSeek LLM model.",
     };
   }
 

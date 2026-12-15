@@ -5,6 +5,7 @@ import { executeSimultaneousMultiProviderRun } from "@/lib/production/multi-prov
 import {
   assertCapabilityVerifiedForPaidExecution,
   formatCompositeModelId,
+  getBaselineCapabilityRegistry,
   isModelNamespaceValidForProvider,
   validateCapabilitySelectionIdentity,
   validateOptionalProviderModelPair,
@@ -12,7 +13,10 @@ import {
 } from "@/lib/providers/capability-registry";
 import { ProviderError } from "@/lib/providers/errors";
 import { KiosApiComTtsAdapter } from "@/lib/providers/kiosapi-com-tts";
-import { validateProviderModelPairing } from "@/lib/providers/owner-selection-repository";
+import {
+  buildDefaultOwnerProviderSelection,
+  validateProviderModelPairing,
+} from "@/lib/providers/owner-selection-repository";
 import {
   buildClientSafeDefaultSelection,
   parsePersistedProviderSnapshot,
@@ -21,7 +25,10 @@ import {
   type ProjectProviderSnapshot,
   type TtsProviderId,
 } from "@/lib/providers/owner-selection-types";
-import { createCustomVoiceEntrySchema } from "@/lib/voice/custom-voice-library";
+import {
+  createCustomVoiceEntrySchema,
+  resolveCustomVoiceVerificationStatus,
+} from "@/lib/voice/custom-voice-library";
 import {
   classifyProjectManagementCategory,
   permanentDeleteProjectDraftSchema,
@@ -781,8 +788,8 @@ describe("Phase 20 — Revised SQL migration 000013 (static review, never execut
         provider: "kiosapi_id",
         modelId: "minimax/speech-2.8-hd",
         capabilityCategory: "tts",
-        verificationStatus: "verified",
-        isExecutable: true,
+        verificationStatus: "temporarily_unavailable",
+        isExecutable: false,
       },
       {
         provider: "kiosapi",
@@ -801,7 +808,7 @@ describe("Phase 20 — Revised SQL migration 000013 (static review, never execut
       },
       {
         provider: "sumopod",
-        modelId: "deepseek-flash",
+        modelId: "deepseek-v4-flash",
         capabilityCategory: "llm",
         verificationStatus: "verified",
         isExecutable: true,
@@ -851,7 +858,7 @@ describe("Phase 20 — Revised SQL migration 000013 (static review, never execut
           ttsProvider: "kiosapi_id",
           ttsModel: "xai/grok-tts",
           llmProvider: "sumopod",
-          llmModel: "deepseek-flash",
+          llmModel: "deepseek-v4-flash",
         },
         { catalogEntries: sampleCatalog }
       )
@@ -913,6 +920,136 @@ describe("Phase 20 — Revised SQL migration 000013 (static review, never execut
     expect(sql).toContain("pg_catalog.pg_get_functiondef");
     expect(sql).toContain("v_3vl_provider_null_model_set is false");
     expect(sql).toContain("v_3vl_provider_set_model_null is false");
+  });
+
+  it("enforces empirical baseline truth across SQL 000013 seed, capability registry, and defaults", () => {
+    const fullEnv = {
+      DEEPSEEK_API_KEY: "test-deepseek",
+      DEEPSEEK_MODEL: "deepseek-v4-flash",
+      MINIMAX_API_KEY: "test-minimax",
+      MINIMAX_MODEL: "MiniMax-H3",
+      KIOS_ID_API_KEY: "test-kios-id",
+    };
+    const registry = getBaselineCapabilityRegistry(fullEnv);
+    const byId = new Map(registry.map((r) => [r.compositeId, r]));
+
+    // 1. Sumopod: deepseek-flash is NEVER verified, executable, or default; deepseek-v4-flash IS default & verified
+    expect(byId.has("sumopod:deepseek-flash")).toBe(false);
+    expect(() =>
+      assertCapabilityVerifiedForPaidExecution({
+        capability: "llm",
+        provider: "sumopod",
+        modelId: "deepseek-flash",
+        env: fullEnv,
+      })
+    ).toThrow(/not registered/i);
+
+    const v4 = byId.get("sumopod:deepseek-v4-flash");
+    expect(v4?.verificationStatus).toBe("verified");
+    expect(v4?.executableForPaidProduction).toBe(true);
+    expect(v4?.currency).toBe("USD");
+
+    const clientDefault = buildClientSafeDefaultSelection(OWNER_ID);
+    expect(clientDefault.llmModel).toBe("deepseek-v4-flash");
+    const serverDefault = buildDefaultOwnerProviderSelection(OWNER_ID);
+    expect(serverDefault.llmModel).toBe("deepseek-v4-flash");
+    expect(serverDefault.autoFallbackEnabled).toBe(false);
+    expect(serverDefault.primaryBackupHierarchy).toBe("none");
+
+    const parsedMissingLlm = parsePersistedProviderSnapshot({
+      videoProvider: "kiosapi",
+      videoModel: "MiniMax-H3",
+      ttsProvider: "kiosapi_id",
+      ttsModel: "xai/grok-tts",
+    });
+    expect(parsedMissingLlm?.llmModel).toBe("deepseek-v4-flash");
+
+    // 2. Kiosapi.id MiniMax Speech 2.8 Turbo & HD are temporarily_unavailable & non-executable
+    for (const speechId of ["minimax/speech-2.8-turbo", "minimax/speech-2.8-hd"] as const) {
+      const entry = byId.get(`kiosapi_id:${speechId}`);
+      expect(entry?.verificationStatus).toBe("temporarily_unavailable");
+      expect(entry?.executableForPaidProduction).toBe(false);
+      expect(entry?.currency).toBe("IDR");
+      expect(() =>
+        assertCapabilityVerifiedForPaidExecution({
+          capability: "tts",
+          provider: "kiosapi_id",
+          modelId: speechId,
+          env: fullEnv,
+        })
+      ).toThrow(/temporarily_unavailable/i);
+      expect(
+        resolveCustomVoiceVerificationStatus({
+          provider: "kiosapi_id",
+          modelId: speechId,
+          providerVoiceId: "Indonesian_CalmWoman",
+          sourceType: "verified_preset",
+        })
+      ).toBe("temporarily_unavailable");
+    }
+
+    // 3. Kiosapi.id Video models are partially_verified & non-executable (awaiting live paid test)
+    for (const vidId of ["minimax/h3", "minimax/h3-i2v"] as const) {
+      const entry = byId.get(`kiosapi_id:${vidId}`);
+      expect(entry?.verificationStatus).toBe("partially_verified");
+      expect(entry?.executableForPaidProduction).toBe(false);
+      expect(entry?.currency).toBe("IDR");
+      expect(() =>
+        assertCapabilityVerifiedForPaidExecution({
+          capability: "video",
+          provider: "kiosapi_id",
+          modelId: vidId,
+          env: fullEnv,
+        })
+      ).toThrow(/partially_verified/i);
+    }
+    const kiosIdVideoDefault = buildClientSafeDefaultSelection(OWNER_ID, "kiosapi_id", "kiosapi_id");
+    expect(kiosIdVideoDefault.videoVerificationStatus).toBe("partially_verified");
+    expect(kiosIdVideoDefault.videoExecutableNow).toBe(false);
+
+    // 4. KiosAPI.com MiniMax-H3 & Kiosapi.id xai/grok-tts stay verified & executable
+    expect(byId.get("kiosapi:MiniMax-H3")?.verificationStatus).toBe("verified");
+    expect(byId.get("kiosapi:MiniMax-H3")?.executableForPaidProduction).toBe(true);
+    expect(byId.get("kiosapi_id:xai/grok-tts")?.verificationStatus).toBe("verified");
+    expect(byId.get("kiosapi_id:xai/grok-tts")?.executableForPaidProduction).toBe(true);
+
+    // 5. KiosAPI.com Audio & voice-clone-tts remain documentation_pending & non-executable
+    for (const audioId of [
+      "kiosapi:grok-tts",
+      "kiosapi:minimax-speech-2.8-hd-tts",
+      "kiosapi:elevenlabs-v4-tts",
+      "kiosapi:voice-clone-tts",
+    ]) {
+      expect(byId.get(audioId)?.verificationStatus).toBe("documentation_pending");
+      expect(byId.get(audioId)?.executableForPaidProduction).toBe(false);
+    }
+
+    // 6. Exact 1:1 consistency between SQL 000013 seed VALUES and getBaselineCapabilityRegistry() (11 models)
+    const seedRowRegex =
+      /\('(kiosapi|kiosapi_id|sumopod)',\s*'([^']+)',\s*'([^']+)',\s*'([^']+)',\s*(true|false),\s*'(USD|IDR)'/g;
+    const sqlSeeds = [...sql.matchAll(seedRowRegex)].map((m) => ({
+      compositeId: `${m[1]}:${m[2]}`,
+      capability: m[3],
+      verificationStatus: m[4],
+      isExecutable: m[5] === "true",
+      currency: m[6],
+    }));
+
+    expect(sqlSeeds).toHaveLength(11);
+    expect(registry).toHaveLength(11);
+    expect(sqlSeeds.some((s) => s.compositeId === "sumopod:deepseek-flash")).toBe(false);
+    expect(sql).toContain("llm_model text not null default 'deepseek-v4-flash'");
+    expect(sql).toContain("alter column llm_model set default 'deepseek-v4-flash'");
+    expect(sql).not.toContain("default 'deepseek-flash'");
+
+    for (const row of sqlSeeds) {
+      const reg = byId.get(row.compositeId);
+      expect(reg, `Missing registry entry for SQL seed ${row.compositeId}`).toBeDefined();
+      expect(reg?.capability).toBe(row.capability);
+      expect(reg?.verificationStatus).toBe(row.verificationStatus);
+      expect(reg?.executableForPaidProduction).toBe(row.isExecutable);
+      expect(reg?.currency).toBe(row.currency);
+    }
   });
 
   it("keeps catalog + custom voice tables hardened and Voice Bible untouched", () => {

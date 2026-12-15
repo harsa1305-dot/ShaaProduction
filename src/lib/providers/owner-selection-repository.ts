@@ -139,7 +139,7 @@ export function validateProviderModelPairing(
       ? validateCapabilitySelectionIdentity({
           capability: "llm",
           provider: input.llmProvider ?? "sumopod",
-          modelId: input.llmModel ?? (getDeepSeekConfig()?.model ?? "deepseek-flash"),
+          modelId: input.llmModel ?? (getDeepSeekConfig()?.model ?? "deepseek-v4-flash"),
           catalogEntries: options.catalogEntries,
           requireRegisteredOrCatalogMatch: requireMatch,
         })
@@ -149,15 +149,14 @@ export function validateProviderModelPairing(
 }
 
 /**
- * Ensures authoritative baseline registry models (plus the configured Sumopod DeepSeek model)
- * exist in `public.provider_model_catalog` via `ON CONFLICT DO NOTHING` (never overwrites
- * live-synced rows and never inserts arbitrary unverified client strings), then loads the
- * owner's catalog entries for strict server-side integrity validation.
+ * Ensures authoritative baseline registry models exist in `public.provider_model_catalog`
+ * via `ON CONFLICT DO NOTHING` (never overwrites live-synced rows and never inserts
+ * unverified/arbitrary client or legacy model strings such as `deepseek-flash`), then loads
+ * the owner's catalog entries for strict server-side integrity validation.
  */
 async function loadAndEnsureBaselineCatalogForOwner(
   admin: NonNullable<ReturnType<typeof createSupabaseAdminClient>>,
-  ownerId: string,
-  configuredSumopodModel: string
+  ownerId: string
 ): Promise<{
   catalogTableReady: boolean;
   entries: CatalogRowForValidation[];
@@ -182,23 +181,6 @@ async function loadAndEnsureBaselineCatalogForOwner(
     token_groups: item.requiredTokenGroup ? [item.requiredTokenGroup] : [],
     pricing_summary: item.pricingSummary,
   }));
-
-  if (
-    configuredSumopodModel &&
-    !seedRows.some((r) => r.provider === "sumopod" && r.model_id === configuredSumopodModel)
-  ) {
-    seedRows.push({
-      user_id: ownerId,
-      provider: "sumopod",
-      model_id: configuredSumopodModel,
-      capability_category: "llm",
-      verification_status: "verified",
-      is_executable: true,
-      currency: "USD",
-      token_groups: [],
-      pricing_summary: "Configured Sumopod DeepSeek LLM model · USD",
-    });
-  }
 
   const seedRes = await admin
     .from("provider_model_catalog")
@@ -255,7 +237,11 @@ export function buildDefaultOwnerProviderSelection(
   videoProvider: VideoProviderId = "kiosapi",
   ttsProvider: TtsProviderId = "kiosapi_id"
 ): OwnerProviderSelectionRecord {
-  const deepseekModel = getDeepSeekConfig()?.model ?? "deepseek-flash";
+  const configuredDeepSeek = getDeepSeekConfig()?.model?.trim();
+  const deepseekModel =
+    configuredDeepSeek && configuredDeepSeek !== "deepseek-flash"
+      ? configuredDeepSeek
+      : "deepseek-v4-flash";
   const nowIso = new Date().toISOString();
   const base = buildClientSafeDefaultSelection(
     ownerId,
@@ -291,7 +277,11 @@ export async function loadOwnerProviderSelection(
   verifiedOwnerId: string
 ): Promise<OwnerProviderSelectionRecord> {
   const supabase = await createSupabaseServerClient();
-  const deepseekModel = getDeepSeekConfig()?.model ?? "deepseek-flash";
+  const configuredDeepSeek = getDeepSeekConfig()?.model?.trim();
+  const deepseekModel =
+    configuredDeepSeek && configuredDeepSeek !== "deepseek-flash"
+      ? configuredDeepSeek
+      : "deepseek-v4-flash";
 
   if (!supabase) {
     return buildDefaultOwnerProviderSelection(verifiedOwnerId, "kiosapi", "kiosapi_id");
@@ -490,11 +480,7 @@ export async function saveOwnerProviderSelection(
   const admin = createSupabaseAdminClient();
   let catalogEntries: CatalogRowForValidation[] | undefined;
   if (admin) {
-    const catCheck = await loadAndEnsureBaselineCatalogForOwner(
-      admin,
-      verifiedOwnerId,
-      getDeepSeekConfig()?.model ?? "deepseek-flash"
-    );
+    const catCheck = await loadAndEnsureBaselineCatalogForOwner(admin, verifiedOwnerId);
     if (catCheck.catalogTableReady) {
       catalogEntries = catCheck.entries;
     }

@@ -24,6 +24,7 @@ export type CustomVoiceVerificationStatus =
   | "partially_verified"
   | "documentation_pending"
   | "credentials_required"
+  | "temporarily_unavailable"
   | "unsupported"
   | "archived";
 export type CustomVoiceApprovalStatus = "draft" | "approved" | "rejected" | "archived";
@@ -195,7 +196,9 @@ export function resolveCustomVoiceVerificationStatus(input: {
       input.modelId === "minimax/speech-2.8-hd") &&
     KIOSAPI_ID_INDONESIAN_VOICE_PRESETS.some((p) => p.id === input.providerVoiceId)
   ) {
-    return "verified";
+    // Temporarily unavailable: 14/14 live Production calls failed with HTTP 502 upstream_unavailable.
+    // Never mark verified/executable until verified upstream recovery.
+    return "temporarily_unavailable";
   }
 
   return "documentation_pending";
@@ -205,6 +208,7 @@ function normalizeStoredVerificationStatus(raw: unknown): CustomVoiceVerificatio
   if (raw === "verified" || raw === "verified_executable") return "verified";
   if (raw === "partially_verified") return "partially_verified";
   if (raw === "credentials_required") return "credentials_required";
+  if (raw === "temporarily_unavailable") return "temporarily_unavailable";
   if (raw === "unsupported") return "unsupported";
   if (raw === "archived") return "archived";
   return "documentation_pending";

@@ -93,13 +93,13 @@ const VIDEO_MODELS_BY_PROVIDER: Record<
   kiosapi_id: [
     {
       id: "minimax/h3",
-      label: "minimax/h3 (Text-to-Video)",
-      rateNote: "Rp 2.500/s (768p) · Rp 4.000/s (2k) · 4–12s · IDR",
+      label: "minimax/h3 (Text-to-Video · partially_verified)",
+      rateNote: "Rp 2.500/s (768p) · Rp 4.000/s (2k) · 4–12s · IDR · awaiting live paid test",
     },
     {
       id: "minimax/h3-i2v",
-      label: "minimax/h3-i2v (Image-to-Video Base64)",
-      rateNote: "Rp 2.500/s (768p) · Rp 4.000/s (2k) · 4–12s · IDR",
+      label: "minimax/h3-i2v (Image-to-Video Base64 · partially_verified)",
+      rateNote: "Rp 2.500/s (768p) · Rp 4.000/s (2k) · 4–12s · IDR · awaiting live paid test",
     },
   ],
 };
@@ -133,13 +133,13 @@ const TTS_MODELS_BY_PROVIDER: Record<
     },
     {
       id: "minimax/speech-2.8-turbo",
-      label: "minimax/speech-2.8-turbo (Legacy · 9 preset ID)",
-      rateNote: "Rp 2.500 / 1.000 karakter · IDR",
+      label: "minimax/speech-2.8-turbo (Legacy · temporarily_unavailable)",
+      rateNote: "Rp 2.500 / 1.000 karakter · IDR · non-executable (502 upstream)",
     },
     {
       id: "minimax/speech-2.8-hd",
-      label: "minimax/speech-2.8-hd (Legacy HD · 9 preset ID)",
-      rateNote: "Rp 4.000 / 1.000 karakter · IDR",
+      label: "minimax/speech-2.8-hd (Legacy HD · temporarily_unavailable)",
+      rateNote: "Rp 4.000 / 1.000 karakter · IDR · non-executable (502 upstream)",
     },
   ],
 };
@@ -414,6 +414,18 @@ export function ProviderIntelligenceCenter({
               {VIDEO_MODELS_BY_PROVIDER[videoProvider].find((m) => m.id === videoModel)
                 ?.rateNote ?? ""}
             </p>
+            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+              <StatusBadge
+                status={
+                  videoProvider === "kiosapi" && videoModel === "MiniMax-H3"
+                    ? "verified"
+                    : "partially_verified"
+                }
+              />
+              <span className="text-[10px] font-mono text-gray-400">
+                {videoProvider}:{videoModel}
+              </span>
+            </div>
           </div>
         </div>
 
@@ -484,7 +496,13 @@ export function ProviderIntelligenceCenter({
             <div className="flex flex-wrap items-center gap-1.5 pt-1">
               <StatusBadge
                 status={
-                  ttsProvider === "kiosapi_id" ? "verified" : "documentation_pending"
+                  ttsProvider === "kiosapi_id" && ttsModel === "xai/grok-tts"
+                    ? "verified"
+                    : ttsProvider === "kiosapi_id" &&
+                        (ttsModel === "minimax/speech-2.8-turbo" ||
+                          ttsModel === "minimax/speech-2.8-hd")
+                      ? "temporarily_unavailable"
+                      : "documentation_pending"
                 }
               />
               <span className="text-[10px] font-mono text-gray-400">

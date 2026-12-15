@@ -717,12 +717,10 @@ export async function fetchDynamicProviderCatalog(
       if (!v.ok && v.error) {
         sumopodError = sanitizeSecrets(v.error.message);
       }
-      const deepseekModels =
-        v.matchingDeepSeekModels.length > 0
-          ? v.matchingDeepSeekModels
-          : [deepseekCfg.model];
+      const deepseekModels = v.matchingDeepSeekModels;
       for (const m of deepseekModels) {
         const compositeId = formatCompositeModelId("sumopod", m);
+        const isLiveVerified = v.ok && v.matchingDeepSeekModels.includes(m);
         modelsMap.set(compositeId, {
           id: m,
           compositeId,
@@ -731,9 +729,9 @@ export async function fetchDynamicProviderCatalog(
           modality: "llm",
           vendor: "DeepSeek",
           currency: "USD",
-          callableWithCurrentKey: v.ok,
-          verifiedExecutionAdapter: v.ok,
-          verificationStatus: v.ok ? "verified" : "temporarily_unavailable",
+          callableWithCurrentKey: isLiveVerified,
+          verifiedExecutionAdapter: isLiveVerified,
+          verificationStatus: isLiveVerified ? "verified" : "temporarily_unavailable",
           dataFreshness: "live",
           tokenGroups: [],
           health: v.ok ? "accessible" : "error",

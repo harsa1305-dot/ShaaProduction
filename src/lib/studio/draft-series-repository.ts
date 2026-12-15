@@ -108,7 +108,7 @@ const providerSnapshotInputSchema = z
     imageProvider: z.enum(["kiosapi", "kiosapi_id"]).nullable().optional(),
     imageModel: z.string().trim().min(1).max(120).nullable().optional(),
     llmProvider: z.enum(["sumopod", "kiosapi", "kiosapi_id"]).default("sumopod"),
-    llmModel: z.string().trim().min(1).max(120).default("deepseek-flash"),
+    llmModel: z.string().trim().min(1).max(120).default("deepseek-v4-flash"),
   })
   .strict();
 
