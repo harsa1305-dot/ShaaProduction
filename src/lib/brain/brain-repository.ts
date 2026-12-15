@@ -120,12 +120,21 @@ export class SupabaseBrainRepository {
       })
     );
 
-    const { data: knowRows } = await admin
+    const { data: knowRows, error: knowErr } = await admin
       .from("brain_knowledge_entries")
       .select("*")
       .eq("user_id", ownerId)
       .order("updated_at", { ascending: false })
       .limit(250);
+
+    if (knowErr) {
+      return {
+        schemaApplied: false,
+        memoryStore: new AdaptiveMemoryStore(memories),
+        knowledgeEngine: new KnowledgeEngine(),
+        learningEngine: new HybridLearningEngine(),
+      };
+    }
 
     const knowledgeEntries: KnowledgeEntry[] = [];
     const ragRaw: Array<{
@@ -307,6 +316,52 @@ export class SupabaseBrainRepository {
       };
     }
     return { persisted: true, schemaApplied: true };
+  }
+
+  /**
+   * Persists newly created or modified memories & knowledge entries accumulated during
+   * a SHAA AI Brain run (never re-writes untouched hydrated rows).
+   */
+  async persistDirtyBrainState(params: {
+    ownerId: string;
+    memoryStore: AdaptiveMemoryStore;
+    knowledgeEngine: KnowledgeEngine;
+    contentType?: "entertainment" | "informational" | "shared";
+  }): Promise<{
+    memoriesPersisted: number;
+    knowledgePersisted: number;
+    failedCount: number;
+  }> {
+    let memoriesPersisted = 0;
+    let knowledgePersisted = 0;
+    let failedCount = 0;
+
+    for (const mem of params.memoryStore.getDirtyEntries()) {
+      const res = await this.persistMemoryEntry(params.ownerId, mem);
+      if (res.persisted) {
+        memoriesPersisted += 1;
+      } else {
+        failedCount += 1;
+      }
+    }
+
+    for (const entry of params.knowledgeEngine.getDirtyEntries()) {
+      const res = await this.persistKnowledgeEntry(params.ownerId, entry, {
+        contentType: params.contentType ?? "shared",
+      });
+      if (res.persisted) {
+        knowledgePersisted += 1;
+      } else {
+        failedCount += 1;
+      }
+    }
+
+    if (failedCount === 0) {
+      params.memoryStore.clearDirtyEntries();
+      params.knowledgeEngine.clearDirtyEntries();
+    }
+
+    return { memoriesPersisted, knowledgePersisted, failedCount };
   }
 
   async persistLearningExperiment(

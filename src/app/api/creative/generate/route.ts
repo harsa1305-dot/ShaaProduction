@@ -223,13 +223,21 @@ export async function POST(request: NextRequest) {
       deepseekMeta: generated.deepseekMeta,
     });
 
-    if (hydratedBrain.schemaApplied && generated.multiLayerEvaluation) {
-      await brainRepo.persistEvaluation({
+    if (hydratedBrain.schemaApplied) {
+      if (generated.multiLayerEvaluation) {
+        await brainRepo.persistEvaluation({
+          ownerId: auth.ownerId,
+          projectId: projectForStory.id,
+          fixedModelId: generated.fixedModel.modelId,
+          evaluation: generated.multiLayerEvaluation,
+          resourceSummary: generated.resourceSummary ?? null,
+        });
+      }
+      await brainRepo.persistDirtyBrainState({
         ownerId: auth.ownerId,
-        projectId: projectForStory.id,
-        fixedModelId: generated.fixedModel.modelId,
-        evaluation: generated.multiLayerEvaluation,
-        resourceSummary: generated.resourceSummary ?? null,
+        memoryStore: hydratedBrain.memoryStore,
+        knowledgeEngine: hydratedBrain.knowledgeEngine,
+        contentType: projectForStory.contentType,
       });
     }
 

@@ -151,12 +151,27 @@ function hashKnowledgeClaim(topic: string, claim: string): string {
 
 export class KnowledgeEngine {
   private readonly entries = new Map<string, KnowledgeEntry>();
+  private readonly dirtyEntryIds = new Set<string>();
   private readonly conflicts: KnowledgeConflictRecord[] = [];
 
   constructor(initialEntries: KnowledgeEntry[] = []) {
     for (const e of initialEntries) {
       this.entries.set(e.id, { ...e, sources: [...e.sources], tags: [...e.tags] });
     }
+  }
+
+  /** Returns entries created or updated since hydration so repository persists deltas cleanly. */
+  getDirtyEntries(): KnowledgeEntry[] {
+    const out: KnowledgeEntry[] = [];
+    for (const id of this.dirtyEntryIds) {
+      const entry = this.entries.get(id);
+      if (entry) out.push(entry);
+    }
+    return out;
+  }
+
+  clearDirtyEntries(): void {
+    this.dirtyEntryIds.clear();
   }
 
   /**
@@ -251,6 +266,7 @@ export class KnowledgeEngine {
           updatedAt: now,
         };
         this.entries.set(updated.id, updated);
+        this.dirtyEntryIds.add(updated.id);
         return {
           accepted: true,
           reason: `Updated existing knowledge entry (v${updated.version}) with merged source provenance.`,
@@ -290,11 +306,13 @@ export class KnowledgeEngine {
           other.confidence = Math.min(other.confidence, 0.55);
           other.version += 1;
           other.updatedAt = now;
+          this.dirtyEntryIds.add(other.id);
         }
       }
     }
 
     this.entries.set(newEntry.id, newEntry);
+    this.dirtyEntryIds.add(newEntry.id);
     return {
       accepted: true,
       reason:

@@ -141,18 +141,41 @@ function makeMemoryId(category: BrainMemoryCategory, key: string): string {
   return `mem_${category.slice(0, 4)}_${hash}`;
 }
 
+function makeCompositeSlotKey(category: BrainMemoryCategory, memoryKey: string): string {
+  return `${category}::${normalizeMemoryKey(memoryKey)}`;
+}
+
 export class AdaptiveMemoryStore {
+  /** Keyed canonically by `${category}::${normalizeMemoryKey(memoryKey)}` so PostgreSQL UUIDs and in-memory IDs resolve identically. */
   private readonly memories = new Map<string, BrainMemoryEntry>();
+  private readonly dirtySlotKeys = new Set<string>();
   private readonly conflicts: BrainMemoryConflict[] = [];
 
   constructor(initialEntries: BrainMemoryEntry[] = []) {
     for (const e of initialEntries) {
-      this.memories.set(e.id, {
+      const normKey = normalizeMemoryKey(e.memoryKey);
+      const slotKey = makeCompositeSlotKey(e.category, normKey);
+      this.memories.set(slotKey, {
         ...e,
+        memoryKey: normKey,
         tags: [...e.tags],
         revisionHistory: [...e.revisionHistory],
       });
     }
+  }
+
+  /** Returns entries created or updated since hydration (used by SupabaseBrainRepository to persist deltas cleanly). */
+  getDirtyEntries(): BrainMemoryEntry[] {
+    const out: BrainMemoryEntry[] = [];
+    for (const slotKey of this.dirtySlotKeys) {
+      const entry = this.memories.get(slotKey);
+      if (entry) out.push(entry);
+    }
+    return out;
+  }
+
+  clearDirtyEntries(): void {
+    this.dirtySlotKeys.clear();
   }
 
   /**
@@ -178,10 +201,13 @@ export class AdaptiveMemoryStore {
     }
 
     // Rule 1: AI can NEVER author or silently overwrite `owner_preference` memories!
+    const ownerPrefSlotKey = makeCompositeSlotKey("owner_preference", memoryKey);
+    const existingOwnerPref = this.memories.get(ownerPrefSlotKey);
     if (input.category === "owner_preference" && input.actor !== "verified_owner") {
       const conflict: BrainMemoryConflict = {
         conflictId: `mconf_owner_${Date.now()}`,
-        existingMemoryId: makeMemoryId("owner_preference", memoryKey),
+        existingMemoryId:
+          existingOwnerPref?.id ?? makeMemoryId("owner_preference", memoryKey),
         incomingMemoryKey: memoryKey,
         resolution: "blocked_silent_overwrite",
         summary: `Autonomous AI attempted to write/overwrite owner_preference '${memoryKey}'. Blocked strictly.`,
@@ -218,9 +244,8 @@ export class AdaptiveMemoryStore {
       }
     }
 
-    // Check if an existing `owner_preference` memory conflicts with an incoming AI memory on the same key
-    const ownerPrefId = makeMemoryId("owner_preference", memoryKey);
-    const existingOwnerPref = this.memories.get(ownerPrefId);
+    // Check if an existing `owner_preference` memory (in-memory OR hydrated from PostgreSQL UUID)
+    // conflicts with an incoming AI memory on the same canonical memoryKey
     if (
       existingOwnerPref &&
       input.category !== "owner_preference" &&
@@ -233,7 +258,7 @@ export class AdaptiveMemoryStore {
         content.toLowerCase() !== existingOwnerPref.content.toLowerCase()
       ) {
         const conflict: BrainMemoryConflict = {
-          conflictId: `mconf_pref_${ownerPrefId}_${this.conflicts.length + 1}`,
+          conflictId: `mconf_pref_${existingOwnerPref.id}_${this.conflicts.length + 1}`,
           existingMemoryId: existingOwnerPref.id,
           incomingMemoryKey: memoryKey,
           resolution: "owner_preference_prevailed",
@@ -250,12 +275,12 @@ export class AdaptiveMemoryStore {
       }
     }
 
-    const id = makeMemoryId(input.category, memoryKey);
-    const existing = this.memories.get(id);
+    const slotKey = makeCompositeSlotKey(input.category, memoryKey);
+    const existing = this.memories.get(slotKey);
     const detectedConflicts: BrainMemoryConflict[] = [];
 
     if (existing) {
-      // Preserve full revision history on explicit correction / update
+      // Preserve existing id (including PostgreSQL UUID!) and full revision history on explicit correction / update
       const revision: BrainMemoryRevisionRecord = {
         version: existing.version,
         previousContent: existing.content,
@@ -279,7 +304,8 @@ export class AdaptiveMemoryStore {
         revisionHistory: [...existing.revisionHistory, revision].slice(-20),
         updatedAt: now,
       };
-      this.memories.set(id, updated);
+      this.memories.set(slotKey, updated);
+      this.dirtySlotKeys.add(slotKey);
       return {
         accepted: true,
         reason: `Updated ${input.category} memory '${memoryKey}' cleanly to v${updated.version} (prior version preserved).`,
@@ -288,6 +314,7 @@ export class AdaptiveMemoryStore {
       };
     }
 
+    const id = makeMemoryId(input.category, memoryKey);
     // Detect cross-entry contradiction within Knowledge / Production / Learning categories
     const incomingTokens = new Set(tokenizeMem(`${title} ${content}`));
     const incomingNeg = NEGATION_RE.test(content);
@@ -336,7 +363,8 @@ export class AdaptiveMemoryStore {
       updatedAt: now,
     };
 
-    this.memories.set(id, created);
+    this.memories.set(slotKey, created);
+    this.dirtySlotKeys.add(slotKey);
     return {
       accepted: true,
       reason:

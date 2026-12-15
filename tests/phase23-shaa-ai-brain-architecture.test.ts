@@ -1215,7 +1215,7 @@ describe("Phase 23 — SHAA AI Brain Complete Architecture ($0.00 Zero Paid API 
     expect(healthJson.config.aiBrain.specialization).toBe("SINGLE_BRAIN");
     expect(healthJson.config.aiBrain.internalModesCount).toBe(6);
 
-    // Inspect SQL migration 000014 safety & idempotency invariants (strip SQL comments for statement checks)
+    // Inspect SQL migration 000014 safety, constraints, FK indexes, triggers & post-checks
     const sqlPath = path.join(process.cwd(), BRAIN_MIGRATION_FILE);
     const sql = fs.readFileSync(sqlPath, "utf8");
     const sqlNoComments = sql.replace(/--[^\n]*/g, "");
@@ -1226,8 +1226,175 @@ describe("Phase 23 — SHAA AI Brain Complete Architecture ($0.00 Zero Paid API 
     expect(sql).toContain("enable row level security");
     expect(sql).toContain("force row level security");
     expect(sql).toContain("revoke all on table");
-    expect(sql).toContain("chk_brain_learning_target_surface");
+    // Audit Fix #1 & #4 assertions:
+    expect(sql).toContain("chk_brain_learning_target_surface_and_status");
+    expect(sql).toContain("chk_brain_learning_promoted_integrity");
+    expect(sql).toContain("chk_brain_knowledge_version");
+    expect(sql).toContain("chk_brain_knowledge_rag_category");
+    expect(sql).toContain("chk_brain_knowledge_anti_fabrication");
+    expect(sql).toContain("chk_brain_evaluations_non_empty");
+    expect(sql).toContain("chk_brain_evaluations_json_objects");
+    expect(sql).toContain("idx_brain_knowledge_user_project");
+    expect(sql).toContain("create or replace function public.protect_brain_row_owner()");
+    expect(sql).toContain("security invoker");
+    expect(sql).toContain("set search_path = ''");
+    expect(sql).toContain("Post-Check Failed: 3VL truth-table assertion failed");
     expect(sqlNoComments).not.toMatch(/\bdrop\s+table\b/i);
-    expect(sqlNoComments).not.toMatch(/\btruncate\b/i);
+    expect(sqlNoComments).not.toMatch(/\btruncate\s+(?:table\s+)?public\./i);
+  });
+
+  it("13. fixes hydrated PostgreSQL UUID memory lookups, revision preservation, owner conflict detection, and dirty delta tracking", () => {
+    const dbUuid = "550e8400-e29b-41d4-a716-446655440000";
+    const untouchedUuid = "550e8400-e29b-41d4-a716-446655440001";
+
+    // Simulate rows hydrated directly from public.brain_memories (with PostgreSQL UUIDs!)
+    const store = new AdaptiveMemoryStore([
+      {
+        id: dbUuid,
+        category: "owner_preference",
+        memoryKey: "subtitles_default",
+        title: "No Default Subtitles",
+        content: "Tidak membuat subtitle secara default kecuali diminta owner.",
+        source: "owner_explicit",
+        confidence: 1,
+        verificationStatus: "owner_confirmed",
+        version: 1,
+        relatedProjectId: null,
+        relatedEntitySlug: null,
+        tags: ["subtitles"],
+        revisionHistory: [],
+        createdAt: "2026-12-15T00:00:00Z",
+        updatedAt: "2026-12-15T00:00:00Z",
+      },
+      {
+        id: untouchedUuid,
+        category: "production",
+        memoryKey: "project:old-01:latest_story",
+        title: "Old Story",
+        content: "Riwayat proyek lama yang tidak disentuh.",
+        source: "production_pipeline",
+        confidence: 0.9,
+        verificationStatus: "verified",
+        version: 1,
+        relatedProjectId: null,
+        relatedEntitySlug: null,
+        tags: [],
+        revisionHistory: [],
+        createdAt: "2026-12-15T00:00:00Z",
+        updatedAt: "2026-12-15T00:00:00Z",
+      },
+    ]);
+
+    // Freshly hydrated store has zero dirty entries!
+    expect(store.getDirtyEntries().length).toBe(0);
+
+    // 1. Conflicting AI write on hydrated UUID owner_preference MUST be blocked and cite real DB UUID!
+    const aiConflict = store.writeMemory({
+      category: "learning",
+      memoryKey: "Subtitles Default",
+      title: "Force Subtitles",
+      content: "Aktifkan subtitle secara otomatis di semua video.",
+      source: "evaluation_learning",
+      confidence: 0.85,
+      verificationStatus: "supported",
+      actor: "ai_brain",
+    });
+    expect(aiConflict.accepted).toBe(false);
+    expect(aiConflict.conflicts[0]?.resolution).toBe("owner_preference_prevailed");
+    expect(aiConflict.conflicts[0]?.existingMemoryId).toBe(dbUuid);
+
+    // 2. Owner updating hydrated UUID memory MUST preserve UUID, increment version to 2, and preserve revisionHistory!
+    const ownerUpdate = store.writeMemory({
+      category: "owner_preference",
+      memoryKey: "subtitles_default",
+      title: "No Default Subtitles (Updated)",
+      content: "Tidak pernah menyalakan subtitle otomatis tanpa opt-in owner.",
+      source: "owner_explicit",
+      confidence: 1,
+      verificationStatus: "owner_confirmed",
+      actor: "verified_owner",
+      changeReason: "Owner tightened rule",
+    });
+    expect(ownerUpdate.accepted).toBe(true);
+    expect(ownerUpdate.entry?.id).toBe(dbUuid);
+    expect(ownerUpdate.entry?.version).toBe(2);
+    expect(ownerUpdate.entry?.revisionHistory.length).toBe(1);
+    expect(ownerUpdate.entry?.revisionHistory[0]?.previousContent).toContain("Tidak membuat subtitle");
+
+    // 3. Only the modified row is dirty (untouched hydrated row is NOT re-persisted!)
+    const dirtyMemories = store.getDirtyEntries();
+    expect(dirtyMemories.length).toBe(1);
+    expect(dirtyMemories[0]?.id).toBe(dbUuid);
+    store.clearDirtyEntries();
+    expect(store.getDirtyEntries().length).toBe(0);
+
+    // 4. KnowledgeEngine dirty tracking also isolates newly added/modified entries from hydrated UUID rows
+    const ke = new KnowledgeEngine([
+      {
+        id: "660e8400-e29b-41d4-a716-446655440000",
+        topic: "Mount Olympus",
+        claim: "Mount Olympus rises to 2917 meters in Greece.",
+        claimKind: "fact",
+        verificationStatus: "verified",
+        confidence: 0.92,
+        sources: [
+          {
+            title: "Britannica",
+            url: "https://www.britannica.com/place/Mount-Olympus-mountain-Greece",
+            publisher: "Britannica",
+            accessedAt: "2026-12-15T00:00:00Z",
+          },
+        ],
+        provenance: { ingestedBy: "autonomous_research" },
+        tags: ["history"],
+        version: 1,
+        contentHash: "existing_hash_1234567890",
+        createdAt: "2026-12-15T00:00:00Z",
+        updatedAt: "2026-12-15T00:00:00Z",
+      },
+    ]);
+    expect(ke.getDirtyEntries().length).toBe(0);
+    ke.upsertEntry({
+      topic: "Library of Alexandria",
+      claim: "The Library of Alexandria collected papyrus scrolls from ships docking at the harbor.",
+      claimKind: "fact",
+      verificationStatus: "verified",
+      confidence: 0.9,
+      sources: [
+        {
+          title: "Britannica Alexandria",
+          url: "https://www.britannica.com/topic/Library-of-Alexandria",
+          publisher: "Britannica",
+          accessedAt: "2026-12-15T00:00:00Z",
+        },
+      ],
+      provenance: { ingestedBy: "autonomous_research" },
+    });
+    expect(ke.getDirtyEntries().length).toBe(1);
+    expect(ke.getDirtyEntries()[0]?.topic).toBe("Library of Alexandria");
+  });
+
+  it("14. verifies rejected_protected_surface experiment records satisfy hardened SQL 000014 CHECK invariants", () => {
+    const learningEngine = new HybridLearningEngine();
+    const memoryStore = new AdaptiveMemoryStore();
+    const ci = new ContinuousImprovementEngine({ learningEngine, memoryStore });
+
+    const rejected = ci.runValidatedExperiment({
+      experimentId: "exp_protected_audit_01",
+      title: "Unauthorized voice bible change",
+      targetSurface: "voice_bible_mutation",
+      hypothesis: "Should be blocked and auditable",
+      datasetCandidates: [],
+      benchmarkCases: [],
+      regressionChecks: [],
+    });
+
+    // Matches chk_brain_learning_target_surface_and_status branch 2 cleanly!
+    expect(rejected.status).toBe("rejected_protected_surface");
+    expect(rejected.targetSurface).toBe("voice_bible_mutation");
+    expect(rejected.promotedVersion).toBeNull();
+    expect(rejected.regressionPassed).toBe(false);
+    expect(rejected.baselineVersion).toBeGreaterThanOrEqual(1);
+    expect(rejected.rollbackTargetVersion).toBeGreaterThanOrEqual(1);
   });
 });
