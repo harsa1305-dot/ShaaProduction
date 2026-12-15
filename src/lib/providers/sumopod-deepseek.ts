@@ -349,7 +349,19 @@ export class SumopodDeepSeekAdapter {
       });
     }
 
-    const model = (request.model ?? this.defaultModel).trim();
+    const requestedModel = request.model?.trim();
+    if (requestedModel && requestedModel !== this.defaultModel) {
+      throw new ProviderError({
+        provider: "sumopod",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        endpoint: PROVIDER_ENDPOINTS.sumopod.chatCompletions,
+        modelId: this.defaultModel,
+        message: `Fixed Model Policy violation: cannot switch or fallback from configured DeepSeek model '${this.defaultModel}' to '${requestedModel}'.`,
+      });
+    }
+
+    const model = this.defaultModel;
     const endpoint = PROVIDER_ENDPOINTS.sumopod.chatCompletions;
     const timeoutMs = request.timeoutMs ?? 60_000;
     const started = Date.now();

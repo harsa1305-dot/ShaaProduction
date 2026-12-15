@@ -1,14 +1,24 @@
 import {
+  AdaptiveMemoryStore,
   buildIntelligentDurationPlan,
   enforcePermanentStyleLockOnStory,
+  HybridLearningEngine,
+  KnowledgeEngine,
   resolveAdaptiveBrainStrategy,
+  resolveFixedBrainModelIdentity,
   resolvePermanentStyleLockForProject,
   runDeepSeekAiBrain,
+  type FixedBrainModelIdentity,
   type IntelligentDurationPlan,
+  type MultiLayerEvaluationReport,
   type PermanentAnimeStyleLock,
   type ResolvedAdaptiveBrainStrategy,
+  type ResourceLedgerSummary,
+  type RiskAdaptiveResearchPlan,
+  type RuleEngineReport,
   type ScriptQualityValidationReport,
   type ShaaAiBrainTrace,
+  type StrictDurationEvaluation,
   type StyleLockValidationReport,
 } from "@/lib/brain";
 import {
@@ -943,11 +953,17 @@ export interface GenerateStoryBundleResult {
   strippedOfficialSlugs: string[];
   deepseekMeta: DeepSeekCompletionResult | null;
   billedCostUsd: number;
+  fixedModel: FixedBrainModelIdentity;
   styleLock: PermanentAnimeStyleLock;
   styleValidation: StyleLockValidationReport;
   durationPlan: IntelligentDurationPlan;
   adaptiveStrategy: ResolvedAdaptiveBrainStrategy;
   scriptValidation?: ScriptQualityValidationReport | null;
+  strictDuration?: StrictDurationEvaluation | null;
+  ruleReport?: RuleEngineReport | null;
+  multiLayerEvaluation?: MultiLayerEvaluationReport | null;
+  resourceSummary?: ResourceLedgerSummary | null;
+  researchPlan?: RiskAdaptiveResearchPlan | null;
   brainTrace?: ShaaAiBrainTrace | null;
 }
 
@@ -955,9 +971,9 @@ export interface GenerateStoryBundleResult {
  * Generates a Zod-validated Stage 2–4 Creative Story & Storyboard bundle.
  * - `draft_template`: $0.00 deterministic offline preview blueprint (NEVER hits paid API).
  * - `live_deepseek`:
- *     * `brainMode: "multi_stage_ai_brain"` (production standard): executes full 8-Stage
- *       SHAA AI Brain (Understand -> Research -> Reason -> Plan -> Write -> Critique -> Revise
- *       -> Hard Pre-Storyboard Gate -> Direct -> Permanent Anime Style Lock Gate).
+ *     * `brainMode: "multi_stage_ai_brain"` (production standard): executes full Single-Brain
+ *       6-Mode SHAA AI Brain (Research -> Reasoning -> Writing -> Critic -> Director -> Learning)
+ *       with Fixed Model Policy, Rule Engine, Memory/RAG, Strict Duration & Multi-Layer Evaluation.
  *     * `brainMode: "single_shot_legacy"`: single structured completion with Permanent Style Lock
  *       enforcement (preserved for legacy single-mock unit tests).
  */
@@ -978,7 +994,11 @@ export async function generateStructuredStoryBundle(params: {
   }>;
   autonomousResearch?: AutonomousResearchOutput | null;
   deepseekAdapter?: Pick<SumopodDeepSeekAdapter, "createStructuredJsonCompletion"> | null;
+  memoryStore?: AdaptiveMemoryStore;
+  knowledgeEngine?: KnowledgeEngine;
+  learningEngine?: HybridLearningEngine;
 }): Promise<GenerateStoryBundleResult> {
+  const fixedModel = resolveFixedBrainModelIdentity();
   const styleLock = resolvePermanentStyleLockForProject(params.project);
   const adaptiveStrategy = resolveAdaptiveBrainStrategy(params.project);
   const durationPlan = buildIntelligentDurationPlan({
@@ -1027,11 +1047,17 @@ export async function generateStructuredStoryBundle(params: {
       strippedOfficialSlugs: [],
       deepseekMeta: null,
       billedCostUsd: 0,
+      fixedModel,
       styleLock,
       styleValidation: styleEnforced.report,
       durationPlan,
       adaptiveStrategy,
       scriptValidation: null,
+      strictDuration: null,
+      ruleReport: null,
+      multiLayerEvaluation: null,
+      resourceSummary: null,
+      researchPlan: null,
       brainTrace: null,
     };
   }
@@ -1063,6 +1089,10 @@ export async function generateStructuredStoryBundle(params: {
       revisionFeedback: params.revisionFeedback,
       verifiedSources: params.verifiedSources,
       autonomousResearch: params.autonomousResearch,
+      memoryStore: params.memoryStore,
+      knowledgeEngine: params.knowledgeEngine,
+      learningEngine: params.learningEngine,
+      ownerAuthorizationConfirmed: Boolean(params.confirmDeepSeekCall),
     });
     return {
       story: brainRes.story,
@@ -1070,11 +1100,17 @@ export async function generateStructuredStoryBundle(params: {
       strippedOfficialSlugs: brainRes.strippedOfficialSlugs,
       deepseekMeta: brainRes.deepseekMeta,
       billedCostUsd: brainRes.billedCostUsd,
+      fixedModel: brainRes.fixedModel,
       styleLock: brainRes.styleLock,
       styleValidation: brainRes.styleValidation,
       durationPlan: brainRes.durationPlan,
       adaptiveStrategy: brainRes.adaptiveStrategy,
       scriptValidation: brainRes.scriptValidation,
+      strictDuration: brainRes.strictDuration,
+      ruleReport: brainRes.ruleReport,
+      multiLayerEvaluation: brainRes.multiLayerEvaluation,
+      resourceSummary: brainRes.resourceSummary,
+      researchPlan: brainRes.researchPlan,
       brainTrace: brainRes.brainTrace,
     };
   }
@@ -1147,11 +1183,17 @@ export async function generateStructuredStoryBundle(params: {
     strippedOfficialSlugs: filteredChars.strippedOfficialSlugs,
     deepseekMeta: meta,
     billedCostUsd: meta.usage.estimatedCostUsd,
+    fixedModel,
     styleLock,
     styleValidation: styleEnforced.report,
     durationPlan,
     adaptiveStrategy,
     scriptValidation: null,
+    strictDuration: null,
+    ruleReport: null,
+    multiLayerEvaluation: null,
+    resourceSummary: null,
+    researchPlan: null,
     brainTrace: null,
   };
 }

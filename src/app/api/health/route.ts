@@ -1,4 +1,8 @@
 import { NextResponse } from "next/server";
+import {
+  resolveFixedBrainModelIdentity,
+  SHAA_AI_BRAIN_IDENTITY,
+} from "@/lib/brain";
 import { getStudioConfigStatus } from "@/lib/env";
 import {
   isPaidVideoGenerationEnabled,
@@ -12,6 +16,7 @@ const HEALTH_HEADERS = {
 
 export async function GET() {
   const status = getStudioConfigStatus();
+  const fixedBrainModel = resolveFixedBrainModelIdentity();
 
   return NextResponse.json(
     {
@@ -47,6 +52,17 @@ export async function GET() {
           enabled: status.deepseekReady,
           searxngConfigured: Boolean(process.env.SEARXNG_BASE_URL?.trim()),
           fallbackOpenSearchReady: true,
+        },
+        aiBrain: {
+          system: SHAA_AI_BRAIN_IDENTITY.system,
+          version: SHAA_AI_BRAIN_IDENTITY.version,
+          modelStrategy: SHAA_AI_BRAIN_IDENTITY.modelStrategy,
+          fixedModelProvider: fixedBrainModel.provider,
+          fixedModelId: fixedBrainModel.modelId,
+          automaticFallbackAllowed: fixedBrainModel.automaticFallbackAllowed,
+          resourceManagement: SHAA_AI_BRAIN_IDENTITY.resourceManagement,
+          specialization: SHAA_AI_BRAIN_IDENTITY.specialization,
+          internalModesCount: SHAA_AI_BRAIN_IDENTITY.internalModes.length,
         },
         endpoints: status.endpoints,
       },

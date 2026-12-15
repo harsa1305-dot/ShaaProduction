@@ -36,13 +36,43 @@ import {
 } from "@/lib/voice/expressive-cues";
 import { buildIndonesianLocalizationPromptRules } from "@/lib/voice/localization";
 import {
+  AdaptiveMemoryStore,
+  type ContextMemorySelection,
+} from "./adaptive-memory";
+import {
   resolveAdaptiveBrainStrategy,
   type ResolvedAdaptiveBrainStrategy,
 } from "./adaptive-strategy";
 import {
+  SHAA_AI_BRAIN_IDENTITY,
+  type BrainInternalModeId,
+  type ShaaAiBrainIdentityManifest,
+} from "./brain-identity";
+import {
+  analyzeProductionErrors,
+  type ErrorPatternInsight,
+  type ProductionEvaluationSignal,
+} from "./continuous-improvement";
+import {
   buildIntelligentDurationPlan,
   type IntelligentDurationPlan,
 } from "./duration-planner";
+import {
+  createFixedModelGuardedAdapter,
+  resolveFixedBrainModelIdentity,
+  type FixedBrainModelIdentity,
+} from "./fixed-model-policy";
+import {
+  HybridLearningEngine,
+  type RagRetrievalResult,
+} from "./hybrid-learning-engine";
+import { KnowledgeEngine } from "./knowledge-engine";
+import {
+  runMultiLayerEvaluation,
+  type MultiLayerEvaluationReport,
+  type OwnerFeedbackInput,
+  type RenderedMediaProbeInput,
+} from "./multi-layer-evaluator";
 import {
   enforcePermanentStyleLockOnStory,
   resolvePermanentStyleLockForProject,
@@ -51,10 +81,28 @@ import {
   type StyleLockValidationReport,
 } from "./permanent-style-lock";
 import {
+  BrainResourceLedger,
+  computeAnalysisFingerprint,
+  type MaximumIntelligencePolicyConfig,
+  type ResourceLedgerSummary,
+} from "./resource-policy";
+import {
+  assessRiskAdaptiveResearchPlan,
+  type RiskAdaptiveResearchPlan,
+} from "./risk-adaptive-research";
+import {
+  evaluateStoryOutputRules,
+  type RuleEngineReport,
+} from "./rule-engine";
+import {
   validateScriptQualityBeforeStoryboard,
   type DraftedScriptSceneInput,
   type ScriptQualityValidationReport,
 } from "./script-quality-validator";
+import {
+  evaluateStrictDuration,
+  type StrictDurationEvaluation,
+} from "./strict-duration-engine";
 
 // ============================================================================
 // Structured Schemas for Intermediate AI Brain Reasoning Stages (1..7)
@@ -185,6 +233,7 @@ export type BrainStageName =
   | "repair_style_lock";
 
 export interface BrainStageExecutionRecord {
+  mode: BrainInternalModeId;
   stage: BrainStageName;
   attempt: number;
   durationMs: number;
@@ -197,7 +246,8 @@ export interface BrainStageExecutionRecord {
 }
 
 export interface ShaaAiBrainTrace {
-  brainVersion: "shaa-ai-brain.v1";
+  brainVersion: "shaa-ai-brain.v2";
+  modesInvoked: BrainInternalModeId[];
   stagesExecuted: BrainStageExecutionRecord[];
   revisionPassesUsed: number;
   styleRepairPassesUsed: number;
@@ -207,6 +257,8 @@ export interface ShaaAiBrainTrace {
   finalSelfCritique: BrainSelfCritique;
   preStoryboardGatePassed: boolean;
   styleLockPassed: boolean;
+  ruleEnginePassed: boolean;
+  multiLayerCompositeScore: number;
 }
 
 export interface RunDeepSeekAiBrainInput {
@@ -223,6 +275,19 @@ export interface RunDeepSeekAiBrainInput {
     verified?: boolean;
   }>;
   autonomousResearch?: AutonomousResearchOutput | null;
+  /** Optional persistent Adaptive Memory store for owner preferences, production, knowledge & learning context. */
+  memoryStore?: AdaptiveMemoryStore;
+  /** Optional structured Knowledge Engine for verified fact ingestion & conflict-aware retrieval. */
+  knowledgeEngine?: KnowledgeEngine;
+  /** Optional Hybrid Learning RAG engine for validated context enrichment. */
+  learningEngine?: HybridLearningEngine;
+  /** Optional Maximum Intelligence resource policy overrides (never mutates global spending policy). */
+  resourcePolicy?: Partial<MaximumIntelligencePolicyConfig>;
+  /** Explicit owner authorization flag for live LLM resource usage (default true when invoked by confirmed route). */
+  ownerAuthorizationConfirmed?: boolean;
+  /** Optional Layer 4 Owner Feedback and final rendered media probe for post-production evaluation. */
+  ownerFeedback?: OwnerFeedbackInput | null;
+  renderedMediaProbe?: RenderedMediaProbeInput | null;
   /** Maximum automatic script rewrite passes when Critique/Validator detects defects (default 2). */
   maxRevisionPasses?: number;
   /** Maximum automatic storyboard style-repair passes if Style Lock detects blocking drift (default 1). */
@@ -234,13 +299,23 @@ export interface RunDeepSeekAiBrainInput {
 }
 
 export interface RunDeepSeekAiBrainResult {
+  identity: ShaaAiBrainIdentityManifest;
+  fixedModel: FixedBrainModelIdentity;
   story: StructuredStoryOutput;
   strippedOfficialSlugs: string[];
   styleLock: PermanentAnimeStyleLock;
   styleValidation: StyleLockValidationReport;
   durationPlan: IntelligentDurationPlan;
+  strictDuration: StrictDurationEvaluation;
   scriptValidation: ScriptQualityValidationReport;
   adaptiveStrategy: ResolvedAdaptiveBrainStrategy;
+  researchPlan: RiskAdaptiveResearchPlan;
+  ruleReport: RuleEngineReport;
+  multiLayerEvaluation: MultiLayerEvaluationReport;
+  resourceSummary: ResourceLedgerSummary;
+  ragContextUsed: RagRetrievalResult;
+  memoryContextUsed: ContextMemorySelection;
+  learningLessonsCaptured: ErrorPatternInsight[];
   brainTrace: ShaaAiBrainTrace;
   deepseekMeta: DeepSeekCompletionResult;
   billedCostUsd: number;
@@ -587,14 +662,66 @@ function aggregateDeepSeekMetas(
 export async function runDeepSeekAiBrain(
   input: RunDeepSeekAiBrainInput
 ): Promise<RunDeepSeekAiBrainResult> {
-  const { project, deepseekAdapter } = input;
-  const maxRevisionPasses = Math.max(0, Math.min(3, input.maxRevisionPasses ?? 2));
-  const maxStyleRepairPasses = Math.max(
-    0,
-    Math.min(2, input.maxStyleRepairPasses ?? 1)
+  const { project } = input;
+
+  // Enforce Fixed Model Strategy (ZERO automatic model switching or fallback!)
+  const fixedModel = resolveFixedBrainModelIdentity();
+  const deepseekAdapter = createFixedModelGuardedAdapter(
+    input.deepseekAdapter,
+    fixedModel
   );
+
+  // Enforce Maximum Intelligence Resource Policy (finite loop bounds + duplicate prevention + telemetry)
+  const resourceLedger = new BrainResourceLedger({
+    ownerAuthorizationConfirmed: input.ownerAuthorizationConfirmed !== false,
+    config: {
+      ...(input.resourcePolicy ?? {}),
+      maxRevisionPasses:
+        input.maxRevisionPasses ?? input.resourcePolicy?.maxRevisionPasses ?? 2,
+      maxStyleRepairPasses:
+        input.maxStyleRepairPasses ?? input.resourcePolicy?.maxStyleRepairPasses ?? 1,
+    },
+  });
+
+  const maxRevisionPasses = resourceLedger.policy.maxRevisionPasses;
+  const maxStyleRepairPasses = resourceLedger.policy.maxStyleRepairPasses;
   const failClosedOnScriptGate = input.failClosedOnScriptGate !== false;
   const failClosedOnStyleLock = input.failClosedOnStyleLock !== false;
+
+  const memoryStore = input.memoryStore ?? new AdaptiveMemoryStore();
+  const knowledgeEngine = input.knowledgeEngine ?? new KnowledgeEngine();
+  const learningEngine = input.learningEngine ?? new HybridLearningEngine();
+
+  // Mode 1 (Research Mode): ingest verified autonomous research into Knowledge Engine & compute Risk-Adaptive plan
+  if (input.autonomousResearch?.researchPerformed) {
+    knowledgeEngine.ingestFromAutonomousResearch(input.autonomousResearch, project.id);
+  }
+  const researchPlan = assessRiskAdaptiveResearchPlan({
+    topic: project.title,
+    ideaPrompt: project.ideaPrompt,
+    contentType: project.contentType,
+    targetDurationSeconds: project.targetDurationSeconds,
+    informationalSelection: project.informationalSelection ?? null,
+    knowledgeEngine,
+  });
+
+  // Retrieve strictly context-window-budgeted Adaptive Persistent Memory & RAG Knowledge
+  const topicQuery = `${project.title} ${project.ideaPrompt} ${project.genres.join(" ")}`;
+  const memoryContextUsed = memoryStore.selectRelevantForContext({
+    query: topicQuery,
+    projectId: project.id,
+    entitySlugs: [
+      ...(project.presenterSlugs ?? []),
+      ...(project.mainCastSlugs ?? []),
+    ],
+    maxTokenBudget: 900,
+    limit: 8,
+  });
+  const ragContextUsed = learningEngine.retrieve(topicQuery, {
+    contentType: project.contentType,
+    maxTokenBudget: 1100,
+    limit: 6,
+  });
 
   // Stage 0: Deterministic Single-Source-of-Truth Locks & Strategy
   const styleLock = resolvePermanentStyleLockForProject(project);
@@ -634,12 +761,64 @@ export async function runDeepSeekAiBrain(
   });
 
   const systemPrefix = buildStudioSystemPrefix(
-    "Execute the SHAA AI Brain 8-stage structured anime production workflow (Understand -> Research -> Reason -> Plan -> Write -> Critique -> Revise -> Direct) obeying the Permanent Anime Style Lock, Intelligent Duration Plan, and strict JSON output schemas."
+    "Execute the SHAA AI Brain single-central-intelligence 6-mode workflow (Research -> Reasoning -> Writing -> Critic -> Director -> Learning) obeying Fixed Model Policy, Permanent Anime Style Lock, Strict Duration Engine, and deterministic Rule Engine constraints."
   );
   const collectedMetas: DeepSeekCompletionResult[] = [];
   const stagesExecuted: BrainStageExecutionRecord[] = [];
+  const modesInvokedSet = new Set<BrainInternalModeId>(["research"]);
+
+  const invokeBrainMode = async <T>(params: {
+    mode: BrainInternalModeId;
+    stage: BrainStageName;
+    attempt: number;
+    prompt: string;
+    temperature: number;
+    maxTokens: number;
+    timeoutMs: number;
+    schema: z.ZodType<T>;
+  }): Promise<{ data: T; meta: DeepSeekCompletionResult; fingerprint: string }> => {
+    const fingerprint = computeAnalysisFingerprint(
+      params.mode,
+      params.stage,
+      `${params.attempt}::${params.prompt}`
+    );
+    resourceLedger.assertCanExecuteStep({
+      mode: params.mode,
+      stage: params.stage,
+      analysisFingerprint: fingerprint,
+    });
+    modesInvokedSet.add(params.mode);
+    const res = await deepseekAdapter.createStructuredJsonCompletion(
+      {
+        messages: [
+          { role: "system", content: systemPrefix },
+          { role: "user", content: params.prompt },
+        ],
+        temperature: params.temperature,
+        maxTokens: params.maxTokens,
+        timeoutMs: params.timeoutMs,
+      },
+      params.schema
+    );
+    resourceLedger.recordUsage({
+      mode: params.mode,
+      stage: params.stage,
+      attempt: params.attempt,
+      modelId: res.meta.model || fixedModel.modelId,
+      promptTokens: res.meta.usage.promptTokens,
+      cachedPromptTokens: res.meta.usage.cachedPromptTokens,
+      completionTokens: res.meta.usage.completionTokens,
+      totalTokens: res.meta.usage.totalTokens,
+      estimatedCostUsd: res.meta.usage.estimatedCostUsd,
+      actualCostUsd: null,
+      durationMs: res.meta.durationMs,
+      analysisFingerprint: fingerprint,
+    });
+    return { ...res, fingerprint };
+  };
 
   const recordStage = (
+    mode: BrainInternalModeId,
     stage: BrainStageName,
     attempt: number,
     meta: DeepSeekCompletionResult,
@@ -648,6 +827,7 @@ export async function runDeepSeekAiBrain(
   ) => {
     collectedMetas.push(meta);
     stagesExecuted.push({
+      mode,
       stage,
       attempt,
       durationMs: meta.durationMs,
@@ -683,27 +863,28 @@ export async function runDeepSeekAiBrain(
       )
       .join("\n")}`,
     `ACTIVE CAST (ONLY THESE OFFICIAL MASCOTS ALLOWED: ${castCtx.allowedSlugs.join(", ")}):\n${castCtx.castBlock}\nDynamics: ${castCtx.dynamicsBlock}`,
-    `RESEARCH & FACT SEPARATION:\n${researchContext}`,
+    `RESEARCH & FACT SEPARATION (Risk Tier: ${researchPlan.depthTier}):\n${researchContext}`,
+    memoryContextUsed.formattedMemoryBlock,
+    ragContextUsed.formattedContextBlock,
     `SERIES CONTINUITY:\n${continuity}`,
     "REASONING MANDATE: Separate verified facts vs assumptions vs unverified points clearly. Prioritize max key takeaways that fit naturally inside the allocated duration without rushing speech.",
   ]
     .filter(Boolean)
     .join("\n\n");
 
-  const planRes = await deepseekAdapter.createStructuredJsonCompletion(
-    {
-      messages: [
-        { role: "system", content: systemPrefix },
-        { role: "user", content: planPrompt },
-      ],
-      temperature: 0.45,
-      maxTokens: Math.min(3600, 1400 + durationPlan.sceneCount * 85),
-      timeoutMs: 90_000,
-    },
-    brainUnderstandReasonPlanSchema
-  );
+  const planRes = await invokeBrainMode({
+    mode: "reasoning",
+    stage: "understand_research_reason_plan",
+    attempt: 1,
+    prompt: planPrompt,
+    temperature: 0.45,
+    maxTokens: Math.min(3600, 1400 + durationPlan.sceneCount * 85),
+    timeoutMs: 90_000,
+    schema: brainUnderstandReasonPlanSchema,
+  });
   const plan = planRes.data;
   recordStage(
+    "reasoning",
     "understand_research_reason_plan",
     1,
     planRes.meta,
@@ -737,18 +918,16 @@ export async function runDeepSeekAiBrain(
     `5. Allowed emotions: ${CANONICAL_DIALOGUE_EMOTIONS.join(", ")}.`,
   ].join("\n\n");
 
-  const writeRes = await deepseekAdapter.createStructuredJsonCompletion(
-    {
-      messages: [
-        { role: "system", content: systemPrefix },
-        { role: "user", content: writePrompt },
-      ],
-      temperature: 0.6,
-      maxTokens: Math.min(5000, 1400 + durationPlan.sceneCount * 140),
-      timeoutMs: 90_000,
-    },
-    brainScriptDraftSchema
-  );
+  const writeRes = await invokeBrainMode({
+    mode: "writing",
+    stage: "write_script",
+    attempt: 1,
+    prompt: writePrompt,
+    temperature: 0.6,
+    maxTokens: Math.min(5000, 1400 + durationPlan.sceneCount * 140),
+    timeoutMs: 90_000,
+    schema: brainScriptDraftSchema,
+  });
 
   let currentDraft = writeRes.data;
   let alignedScenes = alignDraftSlotsWithDurationPlan(currentDraft, durationPlan);
@@ -766,6 +945,7 @@ export async function runDeepSeekAiBrain(
   const initialScriptScore = scriptValidation.overallScore;
 
   recordStage(
+    "writing",
     "write_script",
     1,
     writeRes.meta,
@@ -793,20 +973,19 @@ export async function runDeepSeekAiBrain(
       "Return STRICT JSON matching the self-critique schema. Set `isApproved: false` if ANY blocking issue exists or if pacing/logic/repetition/completeness needs rewriting.",
     ].join("\n\n");
 
-    const critiqueRes = await deepseekAdapter.createStructuredJsonCompletion(
-      {
-        messages: [
-          { role: "system", content: systemPrefix },
-          { role: "user", content: critiquePrompt },
-        ],
-        temperature: 0.2,
-        maxTokens: 1600,
-        timeoutMs: 60_000,
-      },
-      brainSelfCritiqueSchema
-    );
+    const critiqueRes = await invokeBrainMode({
+      mode: "critic",
+      stage: "critique_script",
+      attempt,
+      prompt: critiquePrompt,
+      temperature: 0.2,
+      maxTokens: 1600,
+      timeoutMs: 60_000,
+      schema: brainSelfCritiqueSchema,
+    });
 
     recordStage(
+      "critic",
       "critique_script",
       attempt,
       critiqueRes.meta,
@@ -854,18 +1033,16 @@ export async function runDeepSeekAiBrain(
       "Return the complete revised script as STRICT JSON matching the script draft schema.",
     ].join("\n\n");
 
-    const reviseRes = await deepseekAdapter.createStructuredJsonCompletion(
-      {
-        messages: [
-          { role: "system", content: systemPrefix },
-          { role: "user", content: revisePrompt },
-        ],
-        temperature: 0.45,
-        maxTokens: Math.min(5000, 1400 + durationPlan.sceneCount * 140),
-        timeoutMs: 90_000,
-      },
-      brainScriptDraftSchema
-    );
+    const reviseRes = await invokeBrainMode({
+      mode: "writing",
+      stage: "revise_script",
+      attempt: revisionPassesUsed,
+      prompt: revisePrompt,
+      temperature: 0.45,
+      maxTokens: Math.min(5000, 1400 + durationPlan.sceneCount * 140),
+      timeoutMs: 90_000,
+      schema: brainScriptDraftSchema,
+    });
 
     currentDraft = reviseRes.data;
     alignedScenes = alignDraftSlotsWithDurationPlan(currentDraft, durationPlan);
@@ -882,6 +1059,7 @@ export async function runDeepSeekAiBrain(
     });
 
     recordStage(
+      "writing",
       "revise_script",
       revisionPassesUsed,
       reviseRes.meta,
@@ -934,18 +1112,16 @@ export async function runDeepSeekAiBrain(
     `RESEARCH SOURCES TO PRESERVE:\n${researchContext}`,
   ].join("\n\n");
 
-  const directRes = await deepseekAdapter.createStructuredJsonCompletion(
-    {
-      messages: [
-        { role: "system", content: systemPrefix },
-        { role: "user", content: directPrompt },
-      ],
-      temperature: 0.55,
-      maxTokens: Math.min(6400, 2400 + durationPlan.sceneCount * 220),
-      timeoutMs: 110_000,
-    },
-    structuredStoryOutputSchema
-  );
+  const directRes = await invokeBrainMode({
+    mode: "director",
+    stage: "direct_storyboard",
+    attempt: 1,
+    prompt: directPrompt,
+    temperature: 0.55,
+    maxTokens: Math.min(6400, 2400 + durationPlan.sceneCount * 220),
+    timeoutMs: 110_000,
+    schema: structuredStoryOutputSchema,
+  });
 
   let sanitized = normalizeAndSanitizeDirectedStory({
     rawStory: directRes.data,
@@ -959,6 +1135,7 @@ export async function runDeepSeekAiBrain(
   });
 
   recordStage(
+    "director",
     "direct_storyboard",
     1,
     directRes.meta,
@@ -990,18 +1167,16 @@ export async function runDeepSeekAiBrain(
       "Return the complete repaired JSON matching structuredStoryOutputSchema.",
     ].join("\n\n");
 
-    const repairRes = await deepseekAdapter.createStructuredJsonCompletion(
-      {
-        messages: [
-          { role: "system", content: systemPrefix },
-          { role: "user", content: repairPrompt },
-        ],
-        temperature: 0.35,
-        maxTokens: Math.min(6400, 2400 + durationPlan.sceneCount * 220),
-        timeoutMs: 110_000,
-      },
-      structuredStoryOutputSchema
-    );
+    const repairRes = await invokeBrainMode({
+      mode: "director",
+      stage: "repair_style_lock",
+      attempt: styleRepairPassesUsed,
+      prompt: repairPrompt,
+      temperature: 0.35,
+      maxTokens: Math.min(6400, 2400 + durationPlan.sceneCount * 220),
+      timeoutMs: 110_000,
+      schema: structuredStoryOutputSchema,
+    });
 
     sanitized = normalizeAndSanitizeDirectedStory({
       rawStory: repairRes.data,
@@ -1014,6 +1189,7 @@ export async function runDeepSeekAiBrain(
     });
 
     recordStage(
+      "director",
       "repair_style_lock",
       styleRepairPassesUsed,
       repairRes.meta,
@@ -1041,16 +1217,131 @@ export async function runDeepSeekAiBrain(
 
   const aggregatedMeta = aggregateDeepSeekMetas(collectedMetas);
 
+  // Deterministic Strict Duration (11-factor) + Rule Engine + Multi-Layer Evaluation
+  const strictDuration = evaluateStrictDuration({
+    scenes: enforcedStyle.story.scenes.map((sc) => ({
+      sceneNumber: sc.sceneNumber,
+      allocatedSeconds: sc.durationSeconds,
+      environmentName: sc.environmentName,
+      characterCount: sc.characterSlugs.length,
+      dialogueLines: sc.dialogueLines,
+    })),
+    targetDurationSeconds: project.targetDurationSeconds,
+    language: project.dialogueLanguage,
+    contentType: project.contentType,
+    presentationStyle:
+      effectiveInfoSelection?.primaryPresentationStyle ??
+      project.presentationStyle ??
+      null,
+    renderedVideoSeconds: input.renderedMediaProbe?.videoDurationSeconds ?? null,
+    renderedAudioSeconds: input.renderedMediaProbe?.audioDurationSeconds ?? null,
+  });
+
+  const ruleReport = evaluateStoryOutputRules({
+    project,
+    story: enforcedStyle.story,
+    styleLock,
+    styleValidation: enforcedStyle.report,
+    scriptValidation,
+  });
+
+  const multiLayerEvaluation = runMultiLayerEvaluation({
+    project,
+    story: enforcedStyle.story,
+    ruleReport,
+    strictDuration,
+    styleValidation: enforcedStyle.report,
+    scriptValidation,
+    reasoningPlan: plan,
+    selfCritique,
+    ownerFeedback: input.ownerFeedback ?? null,
+    renderedMediaProbe: input.renderedMediaProbe ?? null,
+    billedCostUsd: aggregatedMeta.usage.estimatedCostUsd,
+  });
+
+  // Mode 6 (Learning Mode — deterministic reflection, $0.00 extra tokens, never touches protected owner controls)
+  modesInvokedSet.add("learning");
+  const evalIssues: ProductionEvaluationSignal["issues"] = [];
+  if (revisionPassesUsed > 0) {
+    evalIssues.push({
+      code: "initial_script_revision_required",
+      category: "script_quality",
+      severity: "warning",
+      message: `Initial script scored ${initialScriptScore}/100 and required ${revisionPassesUsed} revision pass(es).`,
+      provenFix: `Apply tight semantic duration budgets (${durationPlan.totalTargetWordRange[0]}-${durationPlan.totalTargetWordRange[1]} words) and sharp immediate hooks in Scene 1.`,
+    });
+  }
+  if (styleRepairPassesUsed > 0) {
+    evalIssues.push({
+      code: "director_style_drift_repaired",
+      category: "style",
+      severity: "warning",
+      message: `Initial storyboard required ${styleRepairPassesUsed} Permanent Anime Style Lock repair pass(es).`,
+      provenFix: `Anchor every scene promptVisual explicitly to ${styleLock.referenceInspiration} with zero cross-genre or generic observatory drift.`,
+    });
+  }
+  const learningLessonsCaptured = analyzeProductionErrors([
+    {
+      runId: aggregatedMeta.id,
+      projectId: project.id,
+      contentType: project.contentType,
+      overallScore: multiLayerEvaluation.compositeScore,
+      issues: evalIssues,
+    },
+  ]);
+
+  // Persist non-protected Production & Learning memory summaries safely
+  memoryStore.writeMemory({
+    category: "production",
+    memoryKey: `project:${project.id}:latest_story`,
+    title: `Production Plan: ${enforcedStyle.story.title}`,
+    content: `Generated ${enforcedStyle.story.scenes.length} scenes (${project.targetDurationSeconds}s, ${styleLock.lockedProfile}, strategy=${adaptiveStrategy.strategyFingerprint}, eval=${multiLayerEvaluation.compositeScore}/100).`,
+    source: "production_pipeline",
+    confidence: 0.9,
+    verificationStatus: "verified",
+    actor: "ai_brain",
+    relatedProjectId: project.id,
+    tags: [project.contentType, styleLock.lockedProfile, adaptiveStrategy.domainMode],
+  });
+
+  for (const lesson of learningLessonsCaptured) {
+    memoryStore.writeMemory({
+      category: "learning",
+      memoryKey: `lesson:${lesson.patternKey}`,
+      title: `Learned Pattern: ${lesson.patternKey}`,
+      content: `${lesson.representativeIssue} -> Verified Fix: ${lesson.recommendedFixLesson}`,
+      source: "evaluation_learning",
+      confidence: lesson.confidence,
+      verificationStatus: "supported",
+      actor: "ai_brain",
+      relatedProjectId: project.id,
+      tags: ["learning", lesson.category],
+    });
+  }
+
+  const resourceSummary = resourceLedger.summarize();
+
   return {
+    identity: SHAA_AI_BRAIN_IDENTITY,
+    fixedModel,
     story: enforcedStyle.story,
     strippedOfficialSlugs: sanitized.strippedOfficialSlugs,
     styleLock,
     styleValidation: enforcedStyle.report,
     durationPlan,
+    strictDuration,
     scriptValidation,
     adaptiveStrategy,
+    researchPlan,
+    ruleReport,
+    multiLayerEvaluation,
+    resourceSummary,
+    ragContextUsed,
+    memoryContextUsed,
+    learningLessonsCaptured,
     brainTrace: {
-      brainVersion: "shaa-ai-brain.v1",
+      brainVersion: "shaa-ai-brain.v2",
+      modesInvoked: [...modesInvokedSet],
       stagesExecuted,
       revisionPassesUsed,
       styleRepairPassesUsed,
@@ -1060,6 +1351,8 @@ export async function runDeepSeekAiBrain(
       finalSelfCritique: selfCritique,
       preStoryboardGatePassed: scriptValidation.passed,
       styleLockPassed: enforcedStyle.report.passed,
+      ruleEnginePassed: ruleReport.passed,
+      multiLayerCompositeScore: multiLayerEvaluation.compositeScore,
     },
     deepseekMeta: aggregatedMeta,
     billedCostUsd: aggregatedMeta.usage.estimatedCostUsd,

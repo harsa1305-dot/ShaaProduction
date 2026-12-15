@@ -1,4 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { SupabaseBrainRepository } from "@/lib/brain";
 import {
   generateStoryRequestSchema,
   generateStructuredStoryBundle,
@@ -192,6 +193,11 @@ export async function POST(request: NextRequest) {
 
     const mergedSources = [...mergedSourceMap.values()];
 
+    // Hydrate Adaptive Persistent Memory, Knowledge Engine, and RAG index safely
+    // (graceful no-op when optional additive Migration 000014 is not yet applied)
+    const brainRepo = new SupabaseBrainRepository();
+    const hydratedBrain = await brainRepo.hydrateBrainStores(auth.ownerId);
+
     const generated = await generateStructuredStoryBundle({
       project: projectForStory,
       executionMode: parsed.data.executionMode,
@@ -204,6 +210,9 @@ export async function POST(request: NextRequest) {
       verifiedSources: mergedSources.length > 0 ? mergedSources : undefined,
       autonomousResearch,
       deepseekAdapter: adapter,
+      memoryStore: hydratedBrain.memoryStore,
+      knowledgeEngine: hydratedBrain.knowledgeEngine,
+      learningEngine: hydratedBrain.learningEngine,
     });
 
     const saved = await store.persistGeneratedStoryBundle({
@@ -213,6 +222,16 @@ export async function POST(request: NextRequest) {
       generationSource: generated.generationSource,
       deepseekMeta: generated.deepseekMeta,
     });
+
+    if (hydratedBrain.schemaApplied && generated.multiLayerEvaluation) {
+      await brainRepo.persistEvaluation({
+        ownerId: auth.ownerId,
+        projectId: projectForStory.id,
+        fixedModelId: generated.fixedModel.modelId,
+        evaluation: generated.multiLayerEvaluation,
+        resourceSummary: generated.resourceSummary ?? null,
+      });
+    }
 
     const totalBilledCostUsd =
       Math.round(
@@ -246,6 +265,12 @@ export async function POST(request: NextRequest) {
             generated.generationSource === "deepseek"
               ? "multi_stage_ai_brain"
               : "draft_template_preview",
+          fixedModel: {
+            provider: generated.fixedModel.provider,
+            modelId: generated.fixedModel.modelId,
+            strategy: generated.fixedModel.strategy,
+            automaticFallbackAllowed: generated.fixedModel.automaticFallbackAllowed,
+          },
           styleLock: {
             version: generated.styleLock.version,
             lockedProfile: generated.styleLock.lockedProfile,
@@ -283,6 +308,7 @@ export async function POST(request: NextRequest) {
           brainTrace: generated.brainTrace
             ? {
                 brainVersion: generated.brainTrace.brainVersion,
+                modesInvoked: generated.brainTrace.modesInvoked,
                 stagesExecutedCount: generated.brainTrace.stagesExecuted.length,
                 revisionPassesUsed: generated.brainTrace.revisionPassesUsed,
                 styleRepairPassesUsed: generated.brainTrace.styleRepairPassesUsed,
@@ -290,6 +316,26 @@ export async function POST(request: NextRequest) {
                 finalScriptScore: generated.brainTrace.finalScriptScore,
                 preStoryboardGatePassed: generated.brainTrace.preStoryboardGatePassed,
                 styleLockPassed: generated.brainTrace.styleLockPassed,
+                ruleEnginePassed: generated.brainTrace.ruleEnginePassed,
+                multiLayerCompositeScore: generated.brainTrace.multiLayerCompositeScore,
+              }
+            : null,
+          multiLayerEvaluation: generated.multiLayerEvaluation
+            ? {
+                overallPassed: generated.multiLayerEvaluation.overallPassed,
+                compositeScore: generated.multiLayerEvaluation.compositeScore,
+                layer1Score: generated.multiLayerEvaluation.layers.deterministic.score,
+                layer2Score: generated.multiLayerEvaluation.layers.reasoning.score,
+                layer3Score: generated.multiLayerEvaluation.layers.creative.score,
+              }
+            : null,
+          resourceSummary: generated.resourceSummary
+            ? {
+                policyName: generated.resourceSummary.policyName,
+                totalInvocations: generated.resourceSummary.totalInvocations,
+                totalTokens: generated.resourceSummary.totalTokens,
+                totalEstimatedCostUsd: generated.resourceSummary.totalEstimatedCostUsd,
+                totalDurationMs: generated.resourceSummary.totalDurationMs,
               }
             : null,
         },

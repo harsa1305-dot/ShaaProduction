@@ -110,4 +110,5 @@ export const STUDIO_RATE_LIMITS = {
   /** Free read-only task polling; sized for ~8s UI cadence with headroom. */
   productionPoll: { limit: 40, windowMs: 60_000 } as const,
   voiceAudition: { limit: 30, windowMs: 60_000 } as const,
+  brainControl: { limit: 40, windowMs: 60_000 } as const,
 } as const;
