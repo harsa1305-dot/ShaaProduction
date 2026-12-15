@@ -1,4 +1,5 @@
 import { loadOwnerSpendingControls } from "@/lib/billing";
+import { resolvePermanentAnimeStyleLock } from "@/lib/brain/permanent-style-lock";
 import {
   normalizePresenterSlugs,
   resolveInformationalSelectionFromRecord,
@@ -16,7 +17,6 @@ import {
   normalizeVisualIntensityId,
   resolveProjectVisualProfileConfig,
   type CompositingEffectFlags,
-  type VisualProfileId,
 } from "./visual-profiles";
 import {
   normalizeGenerationResolution,
@@ -2170,6 +2170,25 @@ export async function loadProductionRoomSnapshot(
     pPkg.narratorSlug === "yuji"
       ? pPkg.narratorSlug
       : null;
+  // Permanent Anime Style Lock: contentType strictly binds the visual profile
+  // across video generation and assembly (never drifted by stale metadata).
+  const styleLock = resolvePermanentAnimeStyleLock({
+    contentType,
+    genres,
+    informationalCategory,
+    presentationStyle,
+    informationalSelection,
+    ideaPrompt: String(pRow.idea_prompt ?? ""),
+    aspectRatio,
+    visualIntensity:
+      typeof pPkg.visualIntensity === "string"
+        ? normalizeVisualIntensityId(pPkg.visualIntensity)
+        : null,
+    entertainmentPalette:
+      typeof pPkg.entertainmentPalette === "string"
+        ? normalizeEntertainmentPaletteId(pPkg.entertainmentPalette)
+        : null,
+  });
   const visualProfileConfig = resolveProjectVisualProfileConfig({
     contentType,
     genres,
@@ -2177,16 +2196,13 @@ export async function loadProductionRoomSnapshot(
     presentationStyle,
     informationalSelection,
     ideaPrompt: String(pRow.idea_prompt ?? ""),
-    overrideProfile:
-      pPkg.visualProfile === "informational_anime" ||
-      pPkg.visualProfile === "entertainment_anime"
-        ? (pPkg.visualProfile as VisualProfileId)
-        : null,
+    overrideProfile: styleLock.lockedProfile,
     overrideIntensity:
       typeof pPkg.visualIntensity === "string"
         ? normalizeVisualIntensityId(pPkg.visualIntensity)
         : null,
     overridePalette:
+      styleLock.lockedProfile === "entertainment_anime" &&
       typeof pPkg.entertainmentPalette === "string"
         ? normalizeEntertainmentPaletteId(pPkg.entertainmentPalette)
         : null,

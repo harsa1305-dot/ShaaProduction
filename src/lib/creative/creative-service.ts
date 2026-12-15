@@ -1,4 +1,17 @@
 import {
+  buildIntelligentDurationPlan,
+  enforcePermanentStyleLockOnStory,
+  resolveAdaptiveBrainStrategy,
+  resolvePermanentStyleLockForProject,
+  runDeepSeekAiBrain,
+  type IntelligentDurationPlan,
+  type PermanentAnimeStyleLock,
+  type ResolvedAdaptiveBrainStrategy,
+  type ScriptQualityValidationReport,
+  type ShaaAiBrainTrace,
+  type StyleLockValidationReport,
+} from "@/lib/brain";
+import {
   buildCharacterDraftDialogueLine,
   buildIdentityBiblePromptBlock,
   getRelationshipDynamicsForCast,
@@ -230,6 +243,15 @@ export function buildCreativeStoryMessages(params: {
           genres: params.project.genres,
         })
       : null;
+  const styleLock = resolvePermanentStyleLockForProject(params.project);
+  const adaptiveStrategy = resolveAdaptiveBrainStrategy(params.project);
+  const durationPlan = buildIntelligentDurationPlan({
+    targetDurationSeconds: params.project.targetDurationSeconds,
+    language: params.project.dialogueLanguage,
+    contentType: params.project.contentType,
+    ideaPrompt: params.project.ideaPrompt,
+    verifiedFactCount: params.autonomousResearch?.verifiedFacts.length ?? 0,
+  });
   const resolvedVisualProfile = resolveProjectVisualProfileConfig({
     contentType: params.project.contentType,
     genres: params.project.genres,
@@ -243,9 +265,12 @@ export function buildCreativeStoryMessages(params: {
       null,
     informationalSelection: effectiveInformationalSelection,
     ideaPrompt: params.project.ideaPrompt,
-    overrideProfile: params.project.visualProfile ?? null,
+    overrideProfile: styleLock.lockedProfile,
     overrideIntensity: params.project.visualIntensity ?? null,
-    overridePalette: params.project.entertainmentPalette ?? null,
+    overridePalette:
+      styleLock.lockedProfile === "entertainment_anime"
+        ? params.project.entertainmentPalette ?? null
+        : null,
     overrideFlags: params.project.visualEffectFlags ?? null,
     aspectRatio: params.project.aspectRatio,
   });
@@ -327,6 +352,9 @@ export function buildCreativeStoryMessages(params: {
     narrator
       ? `OWNER-SELECTED NARRATOR VOICE (STRICT OWNER CONTROL — SEPARATE FROM VISUAL PRESENTER): ${narrator.name} (${narrator.slug}) is the owner-selected Narrator Voice. NEVER silently switch or override the narrator voice and NEVER invent unauthorized recurring host/narrator personas.`
       : "NARRATOR VOICE POLICY: Use ONLY the selected cast/presenter voices (Neoz, Vara, or Yuji where selected). NEVER invent unauthorized recurring narrator personas or override owner voice choices.",
+    `PERMANENT ANIME STYLE LOCK (${styleLock.referenceInspiration}): ${styleLock.copyrightSafetyRule}`,
+    `ADAPTIVE STRATEGY (${adaptiveStrategy.strategyFingerprint}): ${adaptiveStrategy.domainDirective.reasoningPattern} | ${adaptiveStrategy.formatDirective.reasoningPattern}`,
+    ...durationPlan.durationPromptDirectives,
     `CATEGORY-AWARE VISUAL DIRECTION (${artDirectionSpec.artisticReferenceLabel}): ${visualProfileDirective}${
       visualProfileNegatives.length > 0
         ? ` Visual Negative Guardrails: ${visualProfileNegatives.join(" ")}`
@@ -915,17 +943,28 @@ export interface GenerateStoryBundleResult {
   strippedOfficialSlugs: string[];
   deepseekMeta: DeepSeekCompletionResult | null;
   billedCostUsd: number;
+  styleLock: PermanentAnimeStyleLock;
+  styleValidation: StyleLockValidationReport;
+  durationPlan: IntelligentDurationPlan;
+  adaptiveStrategy: ResolvedAdaptiveBrainStrategy;
+  scriptValidation?: ScriptQualityValidationReport | null;
+  brainTrace?: ShaaAiBrainTrace | null;
 }
 
 /**
  * Generates a Zod-validated Stage 2–4 Creative Story & Storyboard bundle.
- * - `draft_template`: $0.00 deterministic blueprint (NEVER hits paid API).
- * - `live_deepseek`: calls Sumopod DeepSeek V4.1 Flash (`createStructuredJsonCompletion`)
- *   and strictly validates output against `structuredStoryOutputSchema`.
+ * - `draft_template`: $0.00 deterministic offline preview blueprint (NEVER hits paid API).
+ * - `live_deepseek`:
+ *     * `brainMode: "multi_stage_ai_brain"` (production standard): executes full 8-Stage
+ *       SHAA AI Brain (Understand -> Research -> Reason -> Plan -> Write -> Critique -> Revise
+ *       -> Hard Pre-Storyboard Gate -> Direct -> Permanent Anime Style Lock Gate).
+ *     * `brainMode: "single_shot_legacy"`: single structured completion with Permanent Style Lock
+ *       enforcement (preserved for legacy single-mock unit tests).
  */
 export async function generateStructuredStoryBundle(params: {
   project: ProjectSummaryRecord;
   executionMode: "draft_template" | "live_deepseek";
+  brainMode?: "multi_stage_ai_brain" | "single_shot_legacy";
   confirmDeepSeekCall?: boolean;
   revisionFeedback?: string;
   previousEpisodeSummaries?: string[];
@@ -940,6 +979,16 @@ export async function generateStructuredStoryBundle(params: {
   autonomousResearch?: AutonomousResearchOutput | null;
   deepseekAdapter?: Pick<SumopodDeepSeekAdapter, "createStructuredJsonCompletion"> | null;
 }): Promise<GenerateStoryBundleResult> {
+  const styleLock = resolvePermanentStyleLockForProject(params.project);
+  const adaptiveStrategy = resolveAdaptiveBrainStrategy(params.project);
+  const durationPlan = buildIntelligentDurationPlan({
+    targetDurationSeconds: params.project.targetDurationSeconds,
+    language: params.project.dialogueLanguage,
+    contentType: params.project.contentType,
+    ideaPrompt: params.project.ideaPrompt,
+    verifiedFactCount: params.autonomousResearch?.verifiedFacts.length ?? 0,
+  });
+
   if (params.executionMode === "draft_template") {
     const draft = buildZeroCostDraftStoryTemplate({
       project: params.project,
@@ -967,12 +1016,23 @@ export async function generateStructuredStoryBundle(params: {
             mainCastSlugs: safeMainCast,
           })
         : { story: normalizedDraft, correctedDisallowedSlugs: [] };
+    const styleEnforced = enforcePermanentStyleLockOnStory(
+      enforcedDraft.story,
+      styleLock,
+      { topicText: `${params.project.title} ${params.project.ideaPrompt}` }
+    );
     return {
-      story: enforcedDraft.story,
+      story: styleEnforced.story,
       generationSource: "draft_template",
       strippedOfficialSlugs: [],
       deepseekMeta: null,
       billedCostUsd: 0,
+      styleLock,
+      styleValidation: styleEnforced.report,
+      durationPlan,
+      adaptiveStrategy,
+      scriptValidation: null,
+      brainTrace: null,
     };
   }
 
@@ -993,6 +1053,30 @@ export async function generateStructuredStoryBundle(params: {
       retryable: false,
       message: "Sumopod DeepSeek adapter is not configured (DEEPSEEK_API_KEY missing).",
     });
+  }
+
+  if (params.brainMode === "multi_stage_ai_brain") {
+    const brainRes = await runDeepSeekAiBrain({
+      project: params.project,
+      deepseekAdapter: params.deepseekAdapter,
+      previousEpisodeSummaries: params.previousEpisodeSummaries,
+      revisionFeedback: params.revisionFeedback,
+      verifiedSources: params.verifiedSources,
+      autonomousResearch: params.autonomousResearch,
+    });
+    return {
+      story: brainRes.story,
+      generationSource: "deepseek",
+      strippedOfficialSlugs: brainRes.strippedOfficialSlugs,
+      deepseekMeta: brainRes.deepseekMeta,
+      billedCostUsd: brainRes.billedCostUsd,
+      styleLock: brainRes.styleLock,
+      styleValidation: brainRes.styleValidation,
+      durationPlan: brainRes.durationPlan,
+      adaptiveStrategy: brainRes.adaptiveStrategy,
+      scriptValidation: brainRes.scriptValidation,
+      brainTrace: brainRes.brainTrace,
+    };
   }
 
   const messages = buildCreativeStoryMessages({
@@ -1051,12 +1135,23 @@ export async function generateStructuredStoryBundle(params: {
           mainCastSlugs: safeMainCastLive,
         })
       : { story: normalized, correctedDisallowedSlugs: [] };
+  const styleEnforced = enforcePermanentStyleLockOnStory(
+    enforced.story,
+    styleLock,
+    { topicText: `${params.project.title} ${params.project.ideaPrompt}` }
+  );
 
   return {
-    story: enforced.story,
+    story: styleEnforced.story,
     generationSource: "deepseek",
     strippedOfficialSlugs: filteredChars.strippedOfficialSlugs,
     deepseekMeta: meta,
     billedCostUsd: meta.usage.estimatedCostUsd,
+    styleLock,
+    styleValidation: styleEnforced.report,
+    durationPlan,
+    adaptiveStrategy,
+    scriptValidation: null,
+    brainTrace: null,
   };
 }

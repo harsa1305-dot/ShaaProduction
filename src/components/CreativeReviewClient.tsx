@@ -24,6 +24,9 @@ import {
   UserCheck,
   XCircle,
 } from "lucide-react";
+import { resolveAdaptiveBrainStrategy } from "@/lib/brain/adaptive-strategy";
+import { buildIntelligentDurationPlan } from "@/lib/brain/duration-planner";
+import { resolvePermanentStyleLockForProject } from "@/lib/brain/permanent-style-lock";
 import {
   INFORMATIONAL_CATEGORIES,
   INFORMATIONAL_PRESENTATION_STYLES,
@@ -87,9 +90,10 @@ export function CreativeReviewClient({
   const router = useRouter();
   const project = initialSnapshot.selectedProject;
 
-  // Stage 2 generation controls
+  // Stage 2 generation controls (default to live DeepSeek SHAA AI Brain when configured;
+  // explicit owner confirmation checkbox still prevents accidental paid calls)
   const [executionMode, setExecutionMode] = useState<"draft_template" | "live_deepseek">(
-    "draft_template"
+    initialSnapshot.deepseekConfigured ? "live_deepseek" : "draft_template"
   );
   const [confirmDeepSeekCall, setConfirmDeepSeekCall] = useState(false);
   const [enableAutonomousResearch, setEnableAutonomousResearch] = useState<boolean>(
@@ -100,6 +104,51 @@ export function CreativeReviewClient({
   const [runningAutonomousResearch, setRunningAutonomousResearch] = useState(false);
   const [latestAutonomousResearch, setLatestAutonomousResearch] =
     useState<AutonomousResearchOutput | null>(null);
+  const [latestAiBrainReport, setLatestAiBrainReport] = useState<{
+    brainMode: string;
+    styleLock: {
+      version: string;
+      lockedProfile: string;
+      referenceInspiration: string;
+      passed: boolean;
+      score: number;
+      blockingCount: number;
+      warningCount: number;
+    };
+    adaptiveStrategy: {
+      domainMode: string;
+      formatMode: string;
+      strategyFingerprint: string;
+    };
+    scriptValidation: {
+      passed: boolean;
+      overallScore: number;
+      totalWords: number;
+      totalEstimatedSeconds: number;
+      effectiveWordsPerMinute: number;
+      fitStatus: string;
+    } | null;
+    brainTrace: {
+      stagesExecutedCount: number;
+      revisionPassesUsed: number;
+      styleRepairPassesUsed: number;
+      initialScriptScore: number;
+      finalScriptScore: number;
+    } | null;
+  } | null>(null);
+
+  const preflightBrainPlan = useMemo(() => {
+    if (!project) return null;
+    const styleLock = resolvePermanentStyleLockForProject(project);
+    const adaptiveStrategy = resolveAdaptiveBrainStrategy(project);
+    const durationPlan = buildIntelligentDurationPlan({
+      targetDurationSeconds: project.targetDurationSeconds,
+      language: project.dialogueLanguage,
+      contentType: project.contentType,
+      ideaPrompt: project.ideaPrompt,
+    });
+    return { styleLock, adaptiveStrategy, durationPlan };
+  }, [project]);
 
   // Stage 3 Creative Review Approval controls
   const [approvalNotes, setApprovalNotes] = useState(
@@ -552,6 +601,38 @@ export function CreativeReviewClient({
           verifiedFactsCount: number;
           sourcesCount: number;
         } | null;
+        aiBrain?: {
+          brainMode: string;
+          styleLock: {
+            version: string;
+            lockedProfile: string;
+            referenceInspiration: string;
+            passed: boolean;
+            score: number;
+            blockingCount: number;
+            warningCount: number;
+          };
+          adaptiveStrategy: {
+            domainMode: string;
+            formatMode: string;
+            strategyFingerprint: string;
+          };
+          scriptValidation: {
+            passed: boolean;
+            overallScore: number;
+            totalWords: number;
+            totalEstimatedSeconds: number;
+            effectiveWordsPerMinute: number;
+            fitStatus: string;
+          } | null;
+          brainTrace: {
+            stagesExecutedCount: number;
+            revisionPassesUsed: number;
+            styleRepairPassesUsed: number;
+            initialScriptScore: number;
+            finalScriptScore: number;
+          } | null;
+        } | null;
         saved?: {
           scriptVersion: number;
           scenesSaved: number;
@@ -583,8 +664,12 @@ export function CreativeReviewClient({
 
       const sourceLabel =
         data.generationSource === "deepseek"
-          ? `DeepSeek V4.1 Flash (${formatUsd(data.billedCostUsd ?? 0)})`
-          : "Draft Template ($0.00 / Rp 0)";
+          ? `SHAA AI Brain · DeepSeek (${formatUsd(data.billedCostUsd ?? 0)})`
+          : "Draft Template Offline Preview ($0.00 / Rp 0)";
+
+      if (data.aiBrain) {
+        setLatestAiBrainReport(data.aiBrain);
+      }
 
       const researchNote =
         data.autonomousResearch?.researchPerformed
@@ -1269,8 +1354,103 @@ export function CreativeReviewClient({
               </div>
             </div>
 
+            {/* Permanent Anime Style Lock + Adaptive Strategy + Pre-Production Duration Intelligence */}
+            {preflightBrainPlan && (
+              <div className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-white inline-flex items-center gap-1.5">
+                    <Lock className="h-3.5 w-3.5 text-[#FBBF24]" />
+                    {isId
+                      ? "Permanent Anime Style Lock & Duration Intelligence"
+                      : "Permanent Anime Style Lock & Duration Intelligence"}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-white/[0.06] border border-white/12 font-mono text-[10px] text-gray-200">
+                    {preflightBrainPlan.styleLock.referenceInspiration}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-[11px]">
+                  <div className="rounded-lg bg-[#14161D] border border-white/8 px-3 py-2">
+                    <span className="text-[10px] uppercase tracking-wider text-gray-400 block">
+                      {isId ? "Strategi Adaptif AI Brain" : "Adaptive Brain Strategy"}
+                    </span>
+                    <span className="font-semibold text-sky-200">
+                      {preflightBrainPlan.adaptiveStrategy.domainDirective.label[lang]} ·{" "}
+                      {preflightBrainPlan.adaptiveStrategy.formatDirective.label[lang]}
+                    </span>
+                  </div>
+                  <div className="rounded-lg bg-[#14161D] border border-white/8 px-3 py-2">
+                    <span className="text-[10px] uppercase tracking-wider text-gray-400 block">
+                      {isId ? "Anggaran Durasi Natural" : "Natural Duration Budget"}
+                    </span>
+                    <span className="font-mono text-emerald-300">
+                      {preflightBrainPlan.durationPlan.targetDurationSeconds}s ·{" "}
+                      {preflightBrainPlan.durationPlan.sceneCount} scene ·{" "}
+                      {preflightBrainPlan.durationPlan.totalTargetWordRange[0]}–
+                      {preflightBrainPlan.durationPlan.totalTargetWordRange[1]}{" "}
+                      {isId ? "kata" : "words"}
+                    </span>
+                  </div>
+                  <div className="rounded-lg bg-[#14161D] border border-white/8 px-3 py-2">
+                    <span className="text-[10px] uppercase tracking-wider text-gray-400 block">
+                      {isId ? "Struktur Waktu (Hook / Inti / Tutup)" : "Time Allocation (Hook / Body / Close)"}
+                    </span>
+                    <span className="font-mono text-gray-200">
+                      {preflightBrainPlan.durationPlan.sections.hook.allocatedSeconds}s /{" "}
+                      {preflightBrainPlan.durationPlan.sections.mainBody.allocatedSeconds}s /{" "}
+                      {preflightBrainPlan.durationPlan.sections.closing.allocatedSeconds}s
+                    </span>
+                  </div>
+                </div>
+                {preflightBrainPlan.durationPlan.realism.requiresOwnerDecisionWarning && (
+                  <div className="rounded-lg bg-[#F59E0B]/12 border border-[#F59E0B]/45 px-3 py-2.5 text-[11px] text-[#FBBF24] space-y-1">
+                    <div className="font-bold flex items-center gap-1.5">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        {isId
+                          ? "Peringatan Realisme Durasi Sebelum Produksi"
+                          : "Pre-Production Duration Realism Warning"}
+                      </span>
+                    </div>
+                    <p className="text-amber-100/90">
+                      {preflightBrainPlan.durationPlan.realism.explanation[lang]}
+                    </p>
+                    <ul className="list-disc pl-4 space-y-0.5 text-amber-200/90">
+                      {preflightBrainPlan.durationPlan.realism.recommendations[lang].map(
+                        (rec, i) => (
+                          <li key={`dur-rec-${i}`}>{rec}</li>
+                        )
+                      )}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Execution Mode Toggle */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              <button
+                type="button"
+                disabled={!initialSnapshot.deepseekConfigured}
+                onClick={() => setExecutionMode("live_deepseek")}
+                className={`text-left rounded-xl p-4 border transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed space-y-1 ${
+                  executionMode === "live_deepseek"
+                    ? "bg-sky-500/12 border-sky-500/55 text-white"
+                    : "bg-[#090A0F] border-white/10 text-gray-300 hover:border-white/25"
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-bold">SHAA AI Brain · DeepSeek (8-Stage)</span>
+                  <span className="font-mono text-[11px] text-sky-300">
+                    {initialSnapshot.deepseekConfigured ? "Production · USD" : "Key Missing"}
+                  </span>
+                </div>
+                <p className="text-[11px] text-gray-400 leading-relaxed">
+                  {isId
+                    ? "Jalur produksi utama: Understand → Research → Reason → Plan → Write → Critique → Revise → Pre-Storyboard Gate → Direct + Permanent Anime Style Lock. Membutuhkan konfirmasi eksplisit owner."
+                    : "Primary production path: Understand → Research → Reason → Plan → Write → Critique → Revise → Pre-Storyboard Gate → Direct + Permanent Anime Style Lock. Requires explicit owner confirmation."}
+                </p>
+              </button>
+
               <button
                 type="button"
                 onClick={() => {
@@ -1284,38 +1464,19 @@ export function CreativeReviewClient({
                 }`}
               >
                 <div className="flex items-center justify-between">
-                  <span className="font-bold">Draft Template (Offline Blueprint)</span>
+                  <span className="font-bold">
+                    {isId
+                      ? "Draft Template (Preview Offline Saja)"
+                      : "Draft Template (Offline Preview Only)"}
+                  </span>
                   <span className="font-mono text-[11px] text-emerald-300">
                     $0.00 / Rp 0
                   </span>
                 </div>
                 <p className="text-[11px] text-gray-400 leading-relaxed">
                   {isId
-                    ? "Menyusun blueprint cerita, scene 4–12 detik, dialog, & storyboard deterministik murni dari ide Anda tanpa memanggil API berbayar. Ditandai jelas sebagai Draft Template."
-                    : "Builds deterministic story blueprint, 4–12s scenes, dialogue & storyboard strictly from your idea with zero API calls. Honestly labeled as Draft Template."}
-                </p>
-              </button>
-
-              <button
-                type="button"
-                disabled={!initialSnapshot.deepseekConfigured}
-                onClick={() => setExecutionMode("live_deepseek")}
-                className={`text-left rounded-xl p-4 border transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed space-y-1 ${
-                  executionMode === "live_deepseek"
-                    ? "bg-sky-500/12 border-sky-500/55 text-white"
-                    : "bg-[#090A0F] border-white/10 text-gray-300 hover:border-white/25"
-                }`}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="font-bold">Sumopod DeepSeek V4.1 Flash</span>
-                  <span className="font-mono text-[11px] text-sky-300">
-                    {initialSnapshot.deepseekConfigured ? "USD · Live API" : "Key Missing"}
-                  </span>
-                </div>
-                <p className="text-[11px] text-gray-400 leading-relaxed">
-                  {isId
-                    ? "AI Brain resmi SHAA Productions (JSON terstruktur tervalidasi Zod + prompt caching). Membutuhkan konfirmasi eksplisit owner sebelum dipanggil."
-                    : "Official SHAA Productions AI Brain (Zod-validated structured JSON + prompt caching). Requires explicit owner confirmation before calling."}
+                    ? "Khusus pratinjau struktur gratis tanpa AI (bukan untuk produksi video anime normal). Untuk produksi sungguhan gunakan SHAA AI Brain · DeepSeek."
+                    : "Zero-cost structural preview only (not for normal anime production). Use SHAA AI Brain · DeepSeek for real production."}
                 </p>
               </button>
             </div>
@@ -1444,6 +1605,43 @@ export function CreativeReviewClient({
                 {isId ? "versi script tersimpan" : "saved script version(s)"}
               </span>
             </div>
+
+            {latestAiBrainReport && (
+              <div className="rounded-xl bg-[#090A0F] border border-emerald-500/35 p-4 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-emerald-300 inline-flex items-center gap-1.5">
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    {isId
+                      ? "Laporan Kualitas SHAA AI Brain & Style Lock"
+                      : "SHAA AI Brain & Permanent Style Lock Report"}
+                  </span>
+                  <span className="font-mono text-[10px] text-gray-300">
+                    {latestAiBrainReport.styleLock.referenceInspiration} · Style{" "}
+                    {latestAiBrainReport.styleLock.score}/100
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-2 text-[11px] font-mono text-gray-200">
+                  <span className="px-2 py-0.5 rounded bg-white/[0.05] border border-white/10">
+                    Strategy: {latestAiBrainReport.adaptiveStrategy.strategyFingerprint}
+                  </span>
+                  {latestAiBrainReport.scriptValidation && (
+                    <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-200">
+                      Script Gate: {latestAiBrainReport.scriptValidation.overallScore}/100 ·{" "}
+                      {latestAiBrainReport.scriptValidation.totalWords}w ·{" "}
+                      {latestAiBrainReport.scriptValidation.totalEstimatedSeconds}s (
+                      {latestAiBrainReport.scriptValidation.effectiveWordsPerMinute} WPM)
+                    </span>
+                  )}
+                  {latestAiBrainReport.brainTrace && (
+                    <span className="px-2 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-sky-200">
+                      Stages: {latestAiBrainReport.brainTrace.stagesExecutedCount} · Revisions:{" "}
+                      {latestAiBrainReport.brainTrace.revisionPassesUsed} · Style Repairs:{" "}
+                      {latestAiBrainReport.brainTrace.styleRepairPassesUsed}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
 
             {latestAutonomousResearch && latestAutonomousResearch.researchPerformed && (
               <div className="rounded-xl bg-[#090A0F] border border-sky-500/35 p-4 space-y-3 text-xs">

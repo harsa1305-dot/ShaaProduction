@@ -1,0 +1,1067 @@
+import { z } from "zod";
+import {
+  buildInformationalDirectionPromptBlock,
+  resolveInformationalSelectionFromRecord,
+} from "@/lib/creative/informational-selection";
+import {
+  resolveEffectiveCastSelection,
+  structuredStoryOutputSchema,
+  type ProjectSummaryRecord,
+  type SceneCharacterAssignment,
+  type StructuredStoryOutput,
+} from "@/lib/creative/types";
+import {
+  buildIdentityBiblePromptBlock,
+  getRelationshipDynamicsForCast,
+  isOfficialMascotSlug,
+} from "@/lib/mascots/character-identity-bible";
+import {
+  getOfficialMascot,
+  OFFICIAL_MASCOTS,
+  type MascotSlug,
+} from "@/lib/mascots/official-mascots";
+import { enforceProjectCastDiscipline } from "@/lib/production/cinematography-pacing";
+import { ProviderError } from "@/lib/providers/errors";
+import {
+  buildStudioSystemPrefix,
+  compactSeriesContinuity,
+  type DeepSeekCompletionResult,
+  type SumopodDeepSeekAdapter,
+} from "@/lib/providers/sumopod-deepseek";
+import type { AutonomousResearchOutput } from "@/lib/research/types";
+import {
+  CANONICAL_DIALOGUE_EMOTIONS,
+  normalizeDialogueEmotion,
+  normalizeInterruptionMode,
+} from "@/lib/voice/expressive-cues";
+import { buildIndonesianLocalizationPromptRules } from "@/lib/voice/localization";
+import {
+  resolveAdaptiveBrainStrategy,
+  type ResolvedAdaptiveBrainStrategy,
+} from "./adaptive-strategy";
+import {
+  buildIntelligentDurationPlan,
+  type IntelligentDurationPlan,
+} from "./duration-planner";
+import {
+  enforcePermanentStyleLockOnStory,
+  resolvePermanentStyleLockForProject,
+  validatePermanentAnimeStyleLock,
+  type PermanentAnimeStyleLock,
+  type StyleLockValidationReport,
+} from "./permanent-style-lock";
+import {
+  validateScriptQualityBeforeStoryboard,
+  type DraftedScriptSceneInput,
+  type ScriptQualityValidationReport,
+} from "./script-quality-validator";
+
+// ============================================================================
+// Structured Schemas for Intermediate AI Brain Reasoning Stages (1..7)
+// ============================================================================
+
+export const brainUnderstandReasonPlanSchema = z.object({
+  understanding: z.object({
+    goal: z.string().min(4).max(320),
+    topic: z.string().min(2).max(200),
+    targetAudience: z.string().min(3).max(240),
+    contentType: z.enum(["entertainment", "informational"]),
+    narrativeTone: z.string().min(3).max(200),
+  }),
+  researchSeparation: z.object({
+    researchNeeded: z.boolean(),
+    verifiedFacts: z.array(z.string().min(3).max(320)).max(20).default([]),
+    assumptions: z.array(z.string().min(3).max(280)).max(12).default([]),
+    unverifiedPoints: z.array(z.string().min(3).max(280)).max(12).default([]),
+  }),
+  reasoning: z.object({
+    coreThesis: z.string().min(6).max(360),
+    keyTakeaways: z.array(z.string().min(4).max(260)).min(1).max(12),
+    causalChain: z.array(z.string().min(4).max(260)).min(1).max(12),
+    deliveryOrder: z.array(z.string().min(3).max(220)).min(2).max(16),
+    conclusionSummary: z.string().min(6).max(340),
+  }),
+  narrativePlan: z.object({
+    hookSummary: z.string().min(5).max(300),
+    bodyChapters: z.array(z.string().min(4).max(260)).min(1).max(12),
+    closingSummary: z.string().min(5).max(300),
+    sceneBlueprints: z
+      .array(
+        z.object({
+          sceneNumber: z.number().int().min(1).max(120),
+          section: z.enum(["hook", "main_body", "closing"]),
+          allocatedSeconds: z.number().int().min(4).max(12),
+          beatObjective: z.string().min(6).max(280),
+          keyPointDelivered: z.string().min(4).max(260),
+          environmentIdea: z.string().min(3).max(180),
+        })
+      )
+      .min(2)
+      .max(120),
+  }),
+});
+
+export type BrainUnderstandReasonPlan = z.infer<
+  typeof brainUnderstandReasonPlanSchema
+>;
+
+export const brainScriptDraftSchema = z.object({
+  scenes: z
+    .array(
+      z.object({
+        sceneNumber: z.number().int().min(1).max(120),
+        title: z.string().min(2).max(160),
+        section: z.enum(["hook", "main_body", "closing"]),
+        allocatedSeconds: z.number().int().min(4).max(12),
+        beatObjective: z.string().min(6).max(280),
+        actionBeatSeconds: z.number().min(0.2).max(8).optional(),
+        dialogueLines: z
+          .array(
+            z.object({
+              id: z.string().min(1).max(64),
+              speakerSlug: z.string().min(1).max(64),
+              speakerName: z.string().min(1).max(80),
+              text: z.string().min(2).max(400),
+              emotion: z.string().min(1).max(40).default("neutral"),
+              pauseBeforeMs: z.number().int().min(0).max(5000).optional(),
+              pauseAfterMs: z.number().int().min(0).max(5000).optional(),
+              interruptionMode: z
+                .enum(["none", "tight_turn", "overlap_interrupt"])
+                .optional(),
+            })
+          )
+          .min(1)
+          .max(6),
+      })
+    )
+    .min(2)
+    .max(120),
+});
+
+export type BrainScriptDraft = z.infer<typeof brainScriptDraftSchema>;
+
+export const brainSelfCritiqueSchema = z.object({
+  logicScore: z.number().min(0).max(100),
+  accuracyScore: z.number().min(0).max(100),
+  relevanceScore: z.number().min(0).max(100),
+  naturalnessScore: z.number().min(0).max(100),
+  isApproved: z.boolean(),
+  durationAssessment: z.enum(["optimal", "too_long", "too_short"]),
+  issuesFound: z
+    .array(
+      z.object({
+        category: z.enum([
+          "logic",
+          "accuracy",
+          "relevance",
+          "repetition",
+          "completeness",
+          "duration",
+          "naturalness",
+        ]),
+        severity: z.enum(["blocking", "warning"]),
+        sceneNumber: z.number().int().min(1).max(120).optional(),
+        description: z.string().min(4).max(280),
+        fixInstruction: z.string().min(4).max(280),
+      })
+    )
+    .max(16)
+    .default([]),
+  summary: z.string().min(4).max(400),
+});
+
+export type BrainSelfCritique = z.infer<typeof brainSelfCritiqueSchema>;
+
+// ============================================================================
+// Public Types & Trace Structure
+// ============================================================================
+
+export type BrainStageName =
+  | "understand_research_reason_plan"
+  | "write_script"
+  | "critique_script"
+  | "revise_script"
+  | "direct_storyboard"
+  | "repair_style_lock";
+
+export interface BrainStageExecutionRecord {
+  stage: BrainStageName;
+  attempt: number;
+  durationMs: number;
+  promptTokens: number;
+  cachedPromptTokens: number;
+  completionTokens: number;
+  estimatedCostUsd: number;
+  outcome: "passed" | "needs_revision" | "repaired" | "failed";
+  summary: string;
+}
+
+export interface ShaaAiBrainTrace {
+  brainVersion: "shaa-ai-brain.v1";
+  stagesExecuted: BrainStageExecutionRecord[];
+  revisionPassesUsed: number;
+  styleRepairPassesUsed: number;
+  plan: BrainUnderstandReasonPlan;
+  initialScriptScore: number;
+  finalScriptScore: number;
+  finalSelfCritique: BrainSelfCritique;
+  preStoryboardGatePassed: boolean;
+  styleLockPassed: boolean;
+}
+
+export interface RunDeepSeekAiBrainInput {
+  project: ProjectSummaryRecord;
+  deepseekAdapter: Pick<SumopodDeepSeekAdapter, "createStructuredJsonCompletion">;
+  previousEpisodeSummaries?: string[];
+  revisionFeedback?: string;
+  verifiedSources?: Array<{
+    title: string;
+    sourceUrl: string;
+    publisher?: string;
+    summary?: string;
+    keyFacts?: string[];
+    verified?: boolean;
+  }>;
+  autonomousResearch?: AutonomousResearchOutput | null;
+  /** Maximum automatic script rewrite passes when Critique/Validator detects defects (default 2). */
+  maxRevisionPasses?: number;
+  /** Maximum automatic storyboard style-repair passes if Style Lock detects blocking drift (default 1). */
+  maxStyleRepairPasses?: number;
+  /** Fail closed before storyboard if Script Quality Validator still fails blocking checks (default true). */
+  failClosedOnScriptGate?: boolean;
+  /** Fail closed if Permanent Anime Style Lock still reports blocking drift after repair (default true). */
+  failClosedOnStyleLock?: boolean;
+}
+
+export interface RunDeepSeekAiBrainResult {
+  story: StructuredStoryOutput;
+  strippedOfficialSlugs: string[];
+  styleLock: PermanentAnimeStyleLock;
+  styleValidation: StyleLockValidationReport;
+  durationPlan: IntelligentDurationPlan;
+  scriptValidation: ScriptQualityValidationReport;
+  adaptiveStrategy: ResolvedAdaptiveBrainStrategy;
+  brainTrace: ShaaAiBrainTrace;
+  deepseekMeta: DeepSeekCompletionResult;
+  billedCostUsd: number;
+}
+
+// ============================================================================
+// Internal Helpers
+// ============================================================================
+
+const OFFICIAL_SLUGS = new Set<string>(OFFICIAL_MASCOTS.map((m) => m.slug));
+
+function displayNameForSlug(slug: string): string {
+  const norm = slug.trim().toLowerCase();
+  if (isOfficialMascotSlug(norm)) return getOfficialMascot(norm).name;
+  return norm
+    .split(/[_-]+/)
+    .filter(Boolean)
+    .map((p) => p.charAt(0).toUpperCase() + p.slice(1))
+    .join(" ");
+}
+
+function buildCastContextBlock(project: ProjectSummaryRecord): {
+  allowedSlugs: string[];
+  presenterSlugs: MascotSlug[];
+  narratorSlug: MascotSlug | null;
+  castBlock: string;
+  dynamicsBlock: string;
+  localizationBlock: string;
+} {
+  const { presenterSlugs, mainCastSlugs } = resolveEffectiveCastSelection({
+    presenterSlug: project.presenterSlug,
+    presenterSlugs: project.presenterSlugs,
+    mainCastSlugs: project.mainCastSlugs,
+  });
+  const narratorSlug =
+    project.narratorSlug && isOfficialMascotSlug(project.narratorSlug)
+      ? project.narratorSlug
+      : null;
+  const allowedSlugs = [
+    ...new Set([
+      ...presenterSlugs,
+      ...(narratorSlug ? [narratorSlug] : []),
+      ...mainCastSlugs,
+    ]),
+  ];
+
+  const castBlock = allowedSlugs
+    .map((slug) => {
+      if (isOfficialMascotSlug(slug)) {
+        const isPres = presenterSlugs.includes(slug);
+        const roleTag =
+          isPres && mainCastSlugs.includes(slug)
+            ? "Presenter + Main Cast (Official Locked Mascot)"
+            : isPres
+              ? "Presenter Host (Official Locked Mascot)"
+              : "Main Cast (Official Locked Mascot)";
+        return buildIdentityBiblePromptBlock(slug, roleTag, project.dialogueLanguage);
+      }
+      return `- ${displayNameForSlug(slug)} (slug: '${slug}', Custom Cast)`;
+    })
+    .join("\n");
+
+  const dynamics = getRelationshipDynamicsForCast(allowedSlugs, "en");
+  const displayNames = allowedSlugs.map(displayNameForSlug);
+  const localization = buildIndonesianLocalizationPromptRules(
+    project.dialogueLanguage,
+    displayNames
+  );
+
+  return {
+    allowedSlugs,
+    presenterSlugs,
+    narratorSlug,
+    castBlock,
+    dynamicsBlock: dynamics.join(" | "),
+    localizationBlock: localization,
+  };
+}
+
+function buildResearchContextSummary(params: {
+  verifiedSources?: RunDeepSeekAiBrainInput["verifiedSources"];
+  autonomousResearch?: AutonomousResearchOutput | null;
+}): string {
+  const lines: string[] = [];
+
+  if (params.autonomousResearch?.researchPerformed) {
+    lines.push(
+      `AUTONOMOUS RESEARCH BRIEF (${params.autonomousResearch.verifiedFacts.length} verified facts across ${params.autonomousResearch.sources.length} sources):`
+    );
+    if (params.autonomousResearch.executiveSummary) {
+      lines.push(`Executive Summary: ${params.autonomousResearch.executiveSummary}`);
+    }
+    if (params.autonomousResearch.verifiedFacts.length > 0) {
+      lines.push("VERIFIED FACTS:");
+      for (const f of params.autonomousResearch.verifiedFacts.slice(0, 12)) {
+        const srcHint =
+          f.supportingUrls.length > 0 ? f.supportingUrls[0] : f.verificationNote;
+        lines.push(`- ${f.claim} [Confidence: ${f.confidence} | Evidence: ${srcHint}]`);
+      }
+    }
+    if (params.autonomousResearch.conflictingOrUncertainPoints.length > 0) {
+      lines.push("UNVERIFIED / UNCERTAIN POINTS (NEVER present as confirmed fact):");
+      for (const u of params.autonomousResearch.conflictingOrUncertainPoints.slice(0, 8)) {
+        lines.push(`- ${u}`);
+      }
+    }
+  }
+
+  if (params.verifiedSources && params.verifiedSources.length > 0) {
+    lines.push("SUPPLIED REFERENCE SOURCES:");
+    for (const src of params.verifiedSources.slice(0, 12)) {
+      lines.push(
+        `- ${src.title}${src.publisher ? ` (${src.publisher})` : ""}: ${src.summary ?? ""} ${
+          src.keyFacts && src.keyFacts.length > 0
+            ? `Key facts: ${src.keyFacts.slice(0, 4).join("; ")}`
+            : ""
+        }`
+      );
+    }
+  }
+
+  return lines.length > 0
+    ? lines.join("\n")
+    : "No external research sources supplied. For informational topics, rely strictly on well-established knowledge and explicitly flag any uncertain details inside unverifiedPoints rather than fabricating dates, quotes, or statistics.";
+}
+
+function alignDraftSlotsWithDurationPlan(
+  draft: BrainScriptDraft,
+  plan: IntelligentDurationPlan
+): DraftedScriptSceneInput[] {
+  return draft.scenes.map((scene, idx) => {
+    const slot = plan.sceneSlots[idx];
+    const allocatedSeconds = slot
+      ? slot.allocatedSeconds
+      : Math.max(4, Math.min(12, Math.round(scene.allocatedSeconds)));
+    return {
+      sceneNumber: idx + 1,
+      title: scene.title.trim(),
+      section: slot ? slot.section : scene.section,
+      allocatedSeconds,
+      beatObjective: scene.beatObjective.trim(),
+      actionBeatSeconds: scene.actionBeatSeconds,
+      dialogueLines: scene.dialogueLines.map((line) => ({
+        id: line.id,
+        speakerSlug: line.speakerSlug.trim().toLowerCase(),
+        speakerName: line.speakerName.trim(),
+        text: line.text.trim(),
+        pauseBeforeMs: line.pauseBeforeMs,
+        pauseAfterMs: line.pauseAfterMs,
+      })),
+    };
+  });
+}
+
+function normalizeAndSanitizeDirectedStory(params: {
+  rawStory: StructuredStoryOutput;
+  project: ProjectSummaryRecord;
+  verifiedSources?: RunDeepSeekAiBrainInput["verifiedSources"];
+  fallbackSlug: string;
+}): {
+  story: StructuredStoryOutput;
+  strippedOfficialSlugs: string[];
+} {
+  const strippedOfficialSlugs: string[] = [];
+  const allowedNewChars: StructuredStoryOutput["newCharacters"] = [];
+  for (const ch of params.rawStory.newCharacters ?? []) {
+    const norm = ch.slug.trim().toLowerCase();
+    if (OFFICIAL_SLUGS.has(norm)) {
+      strippedOfficialSlugs.push(norm);
+    } else {
+      allowedNewChars.push({ ...ch, slug: norm });
+    }
+  }
+
+  const clampedScenes = params.rawStory.scenes.map((scene, idx) => {
+    const dur = Math.max(4, Math.min(12, Math.round(scene.durationSeconds)));
+    const safeDialogue = scene.dialogueLines.map((line) => {
+      const start = Math.max(0, Math.min(dur - 0.5, line.startSec));
+      const end = Math.max(start + 0.3, Math.min(dur, line.endSec));
+      const normalizedEmotion = normalizeDialogueEmotion(line.emotion);
+      const interruptionMode = normalizeInterruptionMode(line.interruptionMode);
+      const pauseBeforeMs =
+        typeof line.pauseBeforeMs === "number" && Number.isFinite(line.pauseBeforeMs)
+          ? Math.max(0, Math.min(5000, Math.round(line.pauseBeforeMs)))
+          : undefined;
+      const pauseAfterMs =
+        typeof line.pauseAfterMs === "number" && Number.isFinite(line.pauseAfterMs)
+          ? Math.max(0, Math.min(5000, Math.round(line.pauseAfterMs)))
+          : undefined;
+      return {
+        ...line,
+        speakerSlug: line.speakerSlug.trim().toLowerCase(),
+        startSec: Math.round(start * 100) / 100,
+        endSec: Math.round(end * 100) / 100,
+        emotion: normalizedEmotion.canonicalEmotion,
+        interruptionMode,
+        ...(pauseBeforeMs !== undefined ? { pauseBeforeMs } : {}),
+        ...(pauseAfterMs !== undefined ? { pauseAfterMs } : {}),
+      };
+    });
+
+    const normalizedSlugs = [
+      ...new Set(
+        scene.characterSlugs.map((s) => s.trim().toLowerCase()).filter(Boolean)
+      ),
+    ];
+    const assignments: SceneCharacterAssignment[] =
+      scene.characterAssignments && scene.characterAssignments.length > 0
+        ? scene.characterAssignments.map((a) => ({
+            ...a,
+            characterSlug: a.characterSlug.trim().toLowerCase(),
+          }))
+        : normalizedSlugs.map((slug, sIdx) => ({
+            characterSlug: slug,
+            role: sIdx === 0 ? "lead" : "supporting",
+            actingNotes: scene.actingDirection.expression,
+            interactionNotes:
+              normalizedSlugs.length > 1
+                ? `Interacts naturally with ${normalizedSlugs
+                    .filter((o) => o !== slug)
+                    .map(displayNameForSlug)
+                    .join(", ")}`
+                : "Solo focus beat",
+          }));
+
+    return {
+      ...scene,
+      sceneNumber: idx + 1,
+      durationSeconds: dur,
+      characterSlugs:
+        normalizedSlugs.length > 0 ? normalizedSlugs : [params.fallbackSlug],
+      characterAssignments: assignments,
+      dialogueLines: safeDialogue,
+    };
+  });
+
+  const currentTotal = clampedScenes.reduce((acc, s) => acc + s.durationSeconds, 0);
+  const delta = params.project.targetDurationSeconds - currentTotal;
+  if (delta !== 0 && clampedScenes.length > 0) {
+    const last = clampedScenes[clampedScenes.length - 1]!;
+    const adj = last.durationSeconds + delta;
+    if (adj >= 4 && adj <= 12) {
+      last.durationSeconds = adj;
+    }
+  }
+
+  const mergedSources =
+    params.rawStory.researchSources.length > 0
+      ? params.rawStory.researchSources
+      : (params.verifiedSources ?? []).map((s) => ({
+          title: s.title,
+          sourceUrl: s.sourceUrl,
+          publisher: s.publisher ?? "",
+          summary: s.summary || `Verified source for ${params.project.title}`,
+          keyFacts: s.keyFacts ?? [],
+          verified: s.verified ?? true,
+        }));
+
+  const baseStory: StructuredStoryOutput = {
+    ...params.rawStory,
+    newCharacters: allowedNewChars,
+    researchSources: mergedSources,
+    scenes: clampedScenes,
+  };
+
+  const safeMainCast = Array.isArray(params.project.mainCastSlugs)
+    ? params.project.mainCastSlugs
+    : [];
+  const enforcedCast =
+    safeMainCast.length > 0 ||
+    params.project.presenterSlug ||
+    (params.project.presenterSlugs && params.project.presenterSlugs.length > 0)
+      ? enforceProjectCastDiscipline(baseStory, {
+          presenterSlug: params.project.presenterSlug,
+          presenterSlugs: params.project.presenterSlugs ?? null,
+          narratorSlug: params.project.narratorSlug ?? null,
+          mainCastSlugs: safeMainCast,
+        }).story
+      : baseStory;
+
+  return {
+    story: enforcedCast,
+    strippedOfficialSlugs,
+  };
+}
+
+function aggregateDeepSeekMetas(
+  metas: DeepSeekCompletionResult[]
+): DeepSeekCompletionResult {
+  const first = metas[0];
+  let promptTokens = 0;
+  let cachedPromptTokens = 0;
+  let completionTokens = 0;
+  let totalTokens = 0;
+  let estimatedCostUsd = 0;
+  let durationMs = 0;
+
+  for (const m of metas) {
+    promptTokens += m.usage.promptTokens;
+    cachedPromptTokens += m.usage.cachedPromptTokens;
+    completionTokens += m.usage.completionTokens;
+    totalTokens += m.usage.totalTokens;
+    estimatedCostUsd += m.usage.estimatedCostUsd;
+    durationMs += m.durationMs;
+  }
+
+  const last = metas[metas.length - 1];
+  return {
+    id: first?.id ?? "shaa-ai-brain-run",
+    model: first?.model ?? "deepseek-v4-flash",
+    content: last?.content ?? "{}",
+    reasoningContent: last?.reasoningContent ?? null,
+    toolCalls: [],
+    finishReason: last?.finishReason ?? "stop",
+    durationMs,
+    usage: {
+      promptTokens,
+      cachedPromptTokens,
+      completionTokens,
+      totalTokens,
+      estimatedCostUsd: Math.round(estimatedCostUsd * 1_000_000) / 1_000_000,
+    },
+  };
+}
+
+// ============================================================================
+// Primary 8-Stage DeepSeek AI Brain Orchestrator
+// ============================================================================
+
+/**
+ * Executes the complete 8-Stage SHAA AI Brain powered by Sumopod DeepSeek:
+ *   1. Understand   -> parse topic, goal, audience, content type, duration
+ *   2. Research     -> ground in autonomous/verified sources & separate facts vs assumptions vs unverified
+ *   3. Reason       -> establish core thesis, key takeaways, causal chain, delivery order, conclusion
+ *   4. Plan         -> construct adaptive narrative plan aligned to exact Intelligent Duration Plan slots
+ *   5. Write        -> draft natural spoken script fitting target duration (ZERO forced TTS speed-up)
+ *   6. Critique     -> run BOTH DeepSeek structured self-critique AND 8-check deterministic validator
+ *   7. Revise       -> automatically rewrite tightly when Critique or Validator flags defects (bounded)
+ *   [HARD PRE-STORYBOARD GATE] -> blocks broken/bloated/off-duration scripts before storyboard
+ *   8. Direct       -> direct full 2D anime storyboard, camera, acting & visuals strictly under
+ *                      Permanent Anime Style Lock (Violet Evergarden vs Attack on Titan)
+ *   [HARD STYLE LOCK GATE]     -> validates style/character/color/continuity drift & repairs if needed
+ */
+export async function runDeepSeekAiBrain(
+  input: RunDeepSeekAiBrainInput
+): Promise<RunDeepSeekAiBrainResult> {
+  const { project, deepseekAdapter } = input;
+  const maxRevisionPasses = Math.max(0, Math.min(3, input.maxRevisionPasses ?? 2));
+  const maxStyleRepairPasses = Math.max(
+    0,
+    Math.min(2, input.maxStyleRepairPasses ?? 1)
+  );
+  const failClosedOnScriptGate = input.failClosedOnScriptGate !== false;
+  const failClosedOnStyleLock = input.failClosedOnStyleLock !== false;
+
+  // Stage 0: Deterministic Single-Source-of-Truth Locks & Strategy
+  const styleLock = resolvePermanentStyleLockForProject(project);
+  const adaptiveStrategy = resolveAdaptiveBrainStrategy(project);
+  const durationPlan = buildIntelligentDurationPlan({
+    targetDurationSeconds: project.targetDurationSeconds,
+    language: project.dialogueLanguage,
+    contentType: project.contentType,
+    ideaPrompt: project.ideaPrompt,
+    verifiedFactCount: input.autonomousResearch?.verifiedFacts.length ?? 0,
+  });
+
+  const castCtx = buildCastContextBlock(project);
+  const fallbackSlug = castCtx.allowedSlugs[0] ?? "neoz";
+  const researchContext = buildResearchContextSummary({
+    verifiedSources: input.verifiedSources,
+    autonomousResearch: input.autonomousResearch,
+  });
+
+  const effectiveInfoSelection =
+    project.contentType === "informational"
+      ? project.informationalSelection ??
+        resolveInformationalSelectionFromRecord({
+          contentType: "informational",
+          informationalCategory: project.informationalCategory ?? null,
+          presentationStyle: project.presentationStyle ?? null,
+          genres: project.genres,
+        })
+      : null;
+
+  const continuity = compactSeriesContinuity({
+    seriesTitle: project.seriesTitle ?? project.title,
+    genres: project.genres,
+    endingType: project.endingType,
+    dialogueLanguage: project.dialogueLanguage,
+    previousEpisodeSummaries: input.previousEpisodeSummaries ?? [],
+  });
+
+  const systemPrefix = buildStudioSystemPrefix(
+    "Execute the SHAA AI Brain 8-stage structured anime production workflow (Understand -> Research -> Reason -> Plan -> Write -> Critique -> Revise -> Direct) obeying the Permanent Anime Style Lock, Intelligent Duration Plan, and strict JSON output schemas."
+  );
+  const collectedMetas: DeepSeekCompletionResult[] = [];
+  const stagesExecuted: BrainStageExecutionRecord[] = [];
+
+  const recordStage = (
+    stage: BrainStageName,
+    attempt: number,
+    meta: DeepSeekCompletionResult,
+    outcome: BrainStageExecutionRecord["outcome"],
+    summary: string
+  ) => {
+    collectedMetas.push(meta);
+    stagesExecuted.push({
+      stage,
+      attempt,
+      durationMs: meta.durationMs,
+      promptTokens: meta.usage.promptTokens,
+      cachedPromptTokens: meta.usage.cachedPromptTokens,
+      completionTokens: meta.usage.completionTokens,
+      estimatedCostUsd: meta.usage.estimatedCostUsd,
+      outcome,
+      summary,
+    });
+  };
+
+  // ==========================================================================
+  // STAGES 1–4: UNDERSTAND -> RESEARCH -> REASON -> PLAN
+  // ==========================================================================
+  const planPrompt = [
+    "STAGE 1-4 (SHAA AI BRAIN: UNDERSTAND -> RESEARCH -> REASON -> PLAN)",
+    "Return STRICT JSON matching the requested planning schema. Do NOT write full dialogue or storyboards yet.",
+    `PROJECT: Title="${project.title}" | Episode="${project.episodeTitle ?? project.title}" | ContentType=${project.contentType} | Platform=${project.platform} (${project.aspectRatio}) | Language=${project.dialogueLanguage} | TargetDuration=${project.targetDurationSeconds}s | Ending=${project.endingType}`,
+    `OWNER IDEA:\n${project.ideaPrompt}`,
+    input.revisionFeedback
+      ? `OWNER REVISION FEEDBACK:\n${input.revisionFeedback}`
+      : "",
+    effectiveInfoSelection
+      ? buildInformationalDirectionPromptBlock(effectiveInfoSelection)
+      : "",
+    adaptiveStrategy.combinedPromptBlock,
+    `PERMANENT ANIME STYLE LOCK (${styleLock.referenceInspiration}):\n${styleLock.promptDirective}\n${styleLock.copyrightSafetyRule}`,
+    `INTELLIGENT DURATION PLAN:\n${durationPlan.durationPromptDirectives.join("\n")}\nRealism Verdict: ${durationPlan.realism.status} — ${durationPlan.realism.explanation.en}\nScene Slots (MUST match exact sceneCount=${durationPlan.sceneCount} and exact allocatedSeconds):\n${durationPlan.sceneSlots
+      .map(
+        (s) =>
+          `- Scene ${s.sceneNumber} [${s.section}]: ${s.allocatedSeconds}s, target ${s.targetWords} words (${s.minWords}-${s.maxWords} words)`
+      )
+      .join("\n")}`,
+    `ACTIVE CAST (ONLY THESE OFFICIAL MASCOTS ALLOWED: ${castCtx.allowedSlugs.join(", ")}):\n${castCtx.castBlock}\nDynamics: ${castCtx.dynamicsBlock}`,
+    `RESEARCH & FACT SEPARATION:\n${researchContext}`,
+    `SERIES CONTINUITY:\n${continuity}`,
+    "REASONING MANDATE: Separate verified facts vs assumptions vs unverified points clearly. Prioritize max key takeaways that fit naturally inside the allocated duration without rushing speech.",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
+  const planRes = await deepseekAdapter.createStructuredJsonCompletion(
+    {
+      messages: [
+        { role: "system", content: systemPrefix },
+        { role: "user", content: planPrompt },
+      ],
+      temperature: 0.45,
+      maxTokens: Math.min(3600, 1400 + durationPlan.sceneCount * 85),
+      timeoutMs: 90_000,
+    },
+    brainUnderstandReasonPlanSchema
+  );
+  const plan = planRes.data;
+  recordStage(
+    "understand_research_reason_plan",
+    1,
+    planRes.meta,
+    "passed",
+    `Planned ${plan.narrativePlan.sceneBlueprints.length} scenes | ${plan.reasoning.keyTakeaways.length} key takeaways | strategy=${adaptiveStrategy.strategyFingerprint}`
+  );
+
+  // ==========================================================================
+  // STAGE 5: WRITE (Script strictly fitted to Duration Plan & Natural Cadence)
+  // ==========================================================================
+  const writePrompt = [
+    "STAGE 5 (SHAA AI BRAIN: WRITE SPOKEN SCRIPT)",
+    "Write the complete spoken script as STRICT JSON matching the script draft schema.",
+    `LANGUAGE: ${project.dialogueLanguage === "id" ? "Natural spoken Bahasa Indonesia" : "Natural spoken English"}`,
+    `CAST ALLOWED: ${castCtx.allowedSlugs.join(", ")} (NEVER include unselected official mascots!)`,
+    castCtx.castBlock,
+    `LOCALIZATION & EXPRESSIVE RULES:\n${castCtx.localizationBlock}`,
+    `APPROVED REASONING & NARRATIVE PLAN:\n${JSON.stringify(plan)}`,
+    `STRICT DURATION BUDGETS (NEVER force unnatural TTS speedup — stay strictly inside word ranges!):\n${durationPlan.sceneSlots
+      .map(
+        (s) =>
+          `- Scene ${s.sceneNumber} (${s.section}, ${s.allocatedSeconds}s): ${s.minWords}–${s.maxWords} words (target ~${s.targetWords} words), max ${s.maxDialogueLines} dialogue lines`
+      )
+      .join("\n")}`,
+    `TOTAL SPOKEN WORD BUDGET: ${durationPlan.totalTargetWordRange[0]}–${durationPlan.totalTargetWordRange[1]} words total (~${Math.round(durationPlan.speakingRate.naturalWordsPerSec * 60)} WPM natural pace).`,
+    "HARD WRITING RULES:",
+    "1. Hook MUST arrest attention in Scene 1 immediately — ZERO generic greetings ('Halo semuanya', 'Selamat datang di channel').",
+    "2. Every single line MUST deliver topic/story value — ZERO boilerplate filler or repeated sentences.",
+    "3. Closing scene MUST align directly with coreThesis and conclusionSummary.",
+    "4. Spoken text ONLY — ZERO URLs, ZERO markdown (**bold**), ZERO SSML tags (<break/>), max 30 words per cue for natural breathing.",
+    `5. Allowed emotions: ${CANONICAL_DIALOGUE_EMOTIONS.join(", ")}.`,
+  ].join("\n\n");
+
+  const writeRes = await deepseekAdapter.createStructuredJsonCompletion(
+    {
+      messages: [
+        { role: "system", content: systemPrefix },
+        { role: "user", content: writePrompt },
+      ],
+      temperature: 0.6,
+      maxTokens: Math.min(5000, 1400 + durationPlan.sceneCount * 140),
+      timeoutMs: 90_000,
+    },
+    brainScriptDraftSchema
+  );
+
+  let currentDraft = writeRes.data;
+  let alignedScenes = alignDraftSlotsWithDurationPlan(currentDraft, durationPlan);
+  let scriptValidation = validateScriptQualityBeforeStoryboard({
+    topicTitle: project.title,
+    ideaPrompt: project.ideaPrompt,
+    coreThesis: plan.reasoning.coreThesis,
+    keyTakeaways: plan.reasoning.keyTakeaways,
+    conclusionSummary: plan.reasoning.conclusionSummary,
+    targetDurationSeconds: project.targetDurationSeconds,
+    language: project.dialogueLanguage,
+    contentType: project.contentType,
+    scenes: alignedScenes,
+  });
+  const initialScriptScore = scriptValidation.overallScore;
+
+  recordStage(
+    "write_script",
+    1,
+    writeRes.meta,
+    scriptValidation.passed ? "passed" : "needs_revision",
+    `Initial draft: ${scriptValidation.durationEstimate.totalWords} words (~${scriptValidation.durationEstimate.totalEstimatedSeconds}s/${project.targetDurationSeconds}s), deterministic score=${scriptValidation.overallScore}/100`
+  );
+
+  // ==========================================================================
+  // STAGE 6: CRITIQUE (NEVER blindly accept DeepSeek's first output!)
+  // ==========================================================================
+  const runSelfCritique = async (
+    draft: BrainScriptDraft,
+    validation: ScriptQualityValidationReport,
+    attempt: number
+  ): Promise<BrainSelfCritique> => {
+    const critiquePrompt = [
+      `STAGE 6 (SHAA AI BRAIN: RIGOROUS SELF-CRITIQUE — ATTEMPT ${attempt})`,
+      "You are the strict Editorial Quality Critic for SHAA Productions. NEVER rubber-stamp a weak draft!",
+      "Evaluate the drafted script objectively for: (1) logical flow, (2) factual accuracy vs verified facts, (3) topic relevance, (4) repetition, (5) core message completeness, (6) natural duration fit (NEVER speeding up speech), and (7) spoken naturalness.",
+      `CORE THESIS: ${plan.reasoning.coreThesis}`,
+      `KEY TAKEAWAYS: ${plan.reasoning.keyTakeaways.join(" | ")}`,
+      `VERIFIED FACTS: ${plan.researchSeparation.verifiedFacts.join(" | ") || "None supplied"}`,
+      `DETERMINISTIC VALIDATOR DIAGNOSTIC:\n- Passed: ${validation.passed}\n- Overall Score: ${validation.overallScore}/100\n- Estimated Runtime: ${validation.durationEstimate.totalEstimatedSeconds}s vs target ${validation.durationEstimate.targetDurationSeconds}s (${validation.durationEstimate.effectiveWordsPerMinute} WPM, ${validation.durationEstimate.totalWords} words, fit=${validation.durationEstimate.fitStatus})\n- Blocking Issues: ${validation.blockingIssues.join(" ; ") || "None"}\n- Warnings: ${validation.warnings.join(" ; ") || "None"}`,
+      `DRAFTED SCRIPT TO CRITIQUE:\n${JSON.stringify(draft)}`,
+      "Return STRICT JSON matching the self-critique schema. Set `isApproved: false` if ANY blocking issue exists or if pacing/logic/repetition/completeness needs rewriting.",
+    ].join("\n\n");
+
+    const critiqueRes = await deepseekAdapter.createStructuredJsonCompletion(
+      {
+        messages: [
+          { role: "system", content: systemPrefix },
+          { role: "user", content: critiquePrompt },
+        ],
+        temperature: 0.2,
+        maxTokens: 1600,
+        timeoutMs: 60_000,
+      },
+      brainSelfCritiqueSchema
+    );
+
+    recordStage(
+      "critique_script",
+      attempt,
+      critiqueRes.meta,
+      critiqueRes.data.isApproved && validation.passed
+        ? "passed"
+        : "needs_revision",
+      `Critique approved=${critiqueRes.data.isApproved} (logic=${critiqueRes.data.logicScore}, accuracy=${critiqueRes.data.accuracyScore}, natural=${critiqueRes.data.naturalnessScore}, issues=${critiqueRes.data.issuesFound.length})`
+    );
+
+    return critiqueRes.data;
+  };
+
+  let selfCritique = await runSelfCritique(currentDraft, scriptValidation, 1);
+
+  // ==========================================================================
+  // STAGE 7: REVISE LOOP (Automatic Bounded Rewrite Until Quality Gate Passes)
+  // ==========================================================================
+  let revisionPassesUsed = 0;
+
+  while (
+    (!scriptValidation.passed || !selfCritique.isApproved) &&
+    revisionPassesUsed < maxRevisionPasses
+  ) {
+    revisionPassesUsed += 1;
+    const combinedFixes = [
+      ...scriptValidation.revisionInstructions,
+      ...selfCritique.issuesFound.map(
+        (iss) =>
+          `[${iss.category}${iss.sceneNumber ? ` Scene ${iss.sceneNumber}` : ""}] ${iss.description} -> FIX: ${iss.fixInstruction}`
+      ),
+    ];
+
+    const revisePrompt = [
+      `STAGE 7 (SHAA AI BRAIN: TARGETED SCRIPT REVISION — PASS ${revisionPassesUsed}/${maxRevisionPasses})`,
+      "Rewrite the script tightly to resolve EVERY defect listed below while preserving core message, factual integrity, and natural speaking pace.",
+      "CRITICAL REWRITE RULE: If the script is too long, distill and condense phrasing semantically so every essential takeaway survives cleanly — NEVER randomly delete sentences and NEVER force sped-up speech.",
+      `REQUIRED FIXES:\n${combinedFixes.map((f, i) => `${i + 1}. ${f}`).join("\n")}`,
+      `DURATION CONTRACT (${project.targetDurationSeconds}s total, natural ${durationPlan.totalTargetWordRange[0]}–${durationPlan.totalTargetWordRange[1]} words):\n${durationPlan.sceneSlots
+        .map(
+          (s) =>
+            `- Scene ${s.sceneNumber} (${s.section}, ${s.allocatedSeconds}s): ${s.minWords}–${s.maxWords} words`
+        )
+        .join("\n")}`,
+      `PREVIOUS DRAFT:\n${JSON.stringify(currentDraft)}`,
+      "Return the complete revised script as STRICT JSON matching the script draft schema.",
+    ].join("\n\n");
+
+    const reviseRes = await deepseekAdapter.createStructuredJsonCompletion(
+      {
+        messages: [
+          { role: "system", content: systemPrefix },
+          { role: "user", content: revisePrompt },
+        ],
+        temperature: 0.45,
+        maxTokens: Math.min(5000, 1400 + durationPlan.sceneCount * 140),
+        timeoutMs: 90_000,
+      },
+      brainScriptDraftSchema
+    );
+
+    currentDraft = reviseRes.data;
+    alignedScenes = alignDraftSlotsWithDurationPlan(currentDraft, durationPlan);
+    scriptValidation = validateScriptQualityBeforeStoryboard({
+      topicTitle: project.title,
+      ideaPrompt: project.ideaPrompt,
+      coreThesis: plan.reasoning.coreThesis,
+      keyTakeaways: plan.reasoning.keyTakeaways,
+      conclusionSummary: plan.reasoning.conclusionSummary,
+      targetDurationSeconds: project.targetDurationSeconds,
+      language: project.dialogueLanguage,
+      contentType: project.contentType,
+      scenes: alignedScenes,
+    });
+
+    recordStage(
+      "revise_script",
+      revisionPassesUsed,
+      reviseRes.meta,
+      scriptValidation.passed ? "repaired" : "needs_revision",
+      `Revision #${revisionPassesUsed}: ${scriptValidation.durationEstimate.totalWords} words (~${scriptValidation.durationEstimate.totalEstimatedSeconds}s/${project.targetDurationSeconds}s), score=${scriptValidation.overallScore}/100, passed=${scriptValidation.passed}`
+    );
+
+    selfCritique = await runSelfCritique(
+      currentDraft,
+      scriptValidation,
+      revisionPassesUsed + 1
+    );
+  }
+
+  // HARD PRE-STORYBOARD GATE: NEVER advance a broken script to storyboard!
+  if (!scriptValidation.passed && failClosedOnScriptGate) {
+    throw new ProviderError({
+      provider: "sumopod",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: `Pre-Storyboard Script Quality Gate blocked generation after ${revisionPassesUsed} revision pass(es) (score ${scriptValidation.overallScore}/100): ${scriptValidation.blockingIssues.join(" | ")}`,
+    });
+  }
+
+  // ==========================================================================
+  // STAGE 8: DIRECT (Storyboard, Camera, Acting, Visual Prompts + Style Lock)
+  // ==========================================================================
+  const directPrompt = [
+    "STAGE 8 (SHAA AI BRAIN: VISUAL & ANIME STORYBOARD DIRECTION)",
+    "Convert the VALIDATED SCRIPT below into a complete production-ready 2D Japanese TV Anime Creative Package (STRICT JSON matching structuredStoryOutputSchema).",
+    `PERMANENT ANIME STYLE LOCK (MANDATORY PIPELINE LAW — ${styleLock.referenceInspiration}):`,
+    styleLock.promptDirective,
+    `Storyboard Rule: ${styleLock.artDirection.storyboardRule}`,
+    `Animation Rule: ${styleLock.artDirection.animationRule}`,
+    `Camera Rule: ${styleLock.artDirection.cameraRule}`,
+    `Lighting & Background Rule: ${styleLock.artDirection.lightingAndBackgroundRule}`,
+    `Copyright & Identity Safety: ${styleLock.copyrightSafetyRule}`,
+    adaptiveStrategy.combinedPromptBlock,
+    "STRICT DIRECTION RULES:",
+    "1. Preserve the EXACT validated spoken dialogue lines and allocated scene durations (4–12s) — do NOT pad or bloat dialogue after validation!",
+    "2. EVERY scene promptVisual MUST direct living 24 FPS 2D Japanese TV anime animation with concrete character acting, facial expression, blinking, hand gestures, hair/clothing motion, and topic-authentic backgrounds (NEVER generic dark sci-fi studio rooms for non-sci-fi topics, NEVER 3D CGI/photoreal/slideshow).",
+    "3. Vary shot types & camera angles across consecutive scenes (wide establishing, over-the-shoulder, low-angle tracking, expressive close-up, side profile, pull-out).",
+    `4. ONLY use allowed cast slugs (${castCtx.allowedSlugs.join(", ")}). NEVER place neoz, vara, or yuji inside newCharacters. Preserve official mascot hair/outfit/eye/gender designs and strictly platonic Neoz+Vara canon.`,
+    "5. Register every scene's `environmentName` inside `environments[]` with explicit architecture, lighting, and colorPalette aligned to the Permanent Anime Style Lock.",
+    `VALIDATED SCRIPT & TIMING:\n${JSON.stringify({
+      title: project.episodeTitle ?? project.title,
+      reasoning: plan.reasoning,
+      scenes: alignedScenes,
+    })}`,
+    `RESEARCH SOURCES TO PRESERVE:\n${researchContext}`,
+  ].join("\n\n");
+
+  const directRes = await deepseekAdapter.createStructuredJsonCompletion(
+    {
+      messages: [
+        { role: "system", content: systemPrefix },
+        { role: "user", content: directPrompt },
+      ],
+      temperature: 0.55,
+      maxTokens: Math.min(6400, 2400 + durationPlan.sceneCount * 220),
+      timeoutMs: 110_000,
+    },
+    structuredStoryOutputSchema
+  );
+
+  let sanitized = normalizeAndSanitizeDirectedStory({
+    rawStory: directRes.data,
+    project,
+    verifiedSources: input.verifiedSources,
+    fallbackSlug,
+  });
+
+  let styleCheck = validatePermanentAnimeStyleLock(sanitized.story, styleLock, {
+    topicText: `${project.title} ${project.ideaPrompt}`,
+  });
+
+  recordStage(
+    "direct_storyboard",
+    1,
+    directRes.meta,
+    styleCheck.passed ? "passed" : "needs_revision",
+    `Directed ${sanitized.story.scenes.length} scenes | initial Style Lock score=${styleCheck.score}/100 (blocking=${styleCheck.blockingCount})`
+  );
+
+  // ==========================================================================
+  // POST-DIRECTION PERMANENT ANIME STYLE LOCK GATE + BOUNDED REPAIR
+  // ==========================================================================
+  let styleRepairPassesUsed = 0;
+
+  while (!styleCheck.passed && styleRepairPassesUsed < maxStyleRepairPasses) {
+    styleRepairPassesUsed += 1;
+    const repairPrompt = [
+      `PERMANENT ANIME STYLE LOCK REPAIR PASS (${styleRepairPassesUsed}/${maxStyleRepairPasses})`,
+      `The directed storyboard violated the Permanent Anime Style Lock (${styleLock.referenceInspiration}). Repair ALL blocking violations below while preserving the validated dialogue and durations!`,
+      `VIOLATIONS DETECTED:\n${styleCheck.violations
+        .map(
+          (v, idx) =>
+            `${idx + 1}. [${v.severity.toUpperCase()} / ${v.category}${v.sceneNumber ? ` Scene ${v.sceneNumber}` : ""}] ${v.message} -> FIX: ${v.suggestedFix}`
+        )
+        .join("\n")}`,
+      `PROTECTED MASCOT VISUAL IDENTITIES:\n${styleLock.protectedMascots
+        .map((m) => `- ${m.name} (${m.slug}): ${m.canonicalVisualTokens}`)
+        .join("\n")}`,
+      `LOCKED ART DIRECTION:\n${styleLock.promptDirective}\n${styleLock.copyrightSafetyRule}`,
+      `STORY TO REPAIR:\n${JSON.stringify(sanitized.story)}`,
+      "Return the complete repaired JSON matching structuredStoryOutputSchema.",
+    ].join("\n\n");
+
+    const repairRes = await deepseekAdapter.createStructuredJsonCompletion(
+      {
+        messages: [
+          { role: "system", content: systemPrefix },
+          { role: "user", content: repairPrompt },
+        ],
+        temperature: 0.35,
+        maxTokens: Math.min(6400, 2400 + durationPlan.sceneCount * 220),
+        timeoutMs: 110_000,
+      },
+      structuredStoryOutputSchema
+    );
+
+    sanitized = normalizeAndSanitizeDirectedStory({
+      rawStory: repairRes.data,
+      project,
+      verifiedSources: input.verifiedSources,
+      fallbackSlug,
+    });
+    styleCheck = validatePermanentAnimeStyleLock(sanitized.story, styleLock, {
+      topicText: `${project.title} ${project.ideaPrompt}`,
+    });
+
+    recordStage(
+      "repair_style_lock",
+      styleRepairPassesUsed,
+      repairRes.meta,
+      styleCheck.passed ? "repaired" : "failed",
+      `Style Lock repair #${styleRepairPassesUsed}: score=${styleCheck.score}/100 (blocking=${styleCheck.blockingCount})`
+    );
+  }
+
+  // Deterministic final pipeline enforcement of Permanent Anime Style Lock
+  const enforcedStyle = enforcePermanentStyleLockOnStory(sanitized.story, styleLock, {
+    topicText: `${project.title} ${project.ideaPrompt}`,
+  });
+
+  if (!enforcedStyle.report.passed && failClosedOnStyleLock) {
+    throw new ProviderError({
+      provider: "sumopod",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: `Permanent Anime Style Lock blocked output after ${styleRepairPassesUsed} repair pass(es): ${enforcedStyle.report.violations
+        .filter((v) => v.severity === "blocking")
+        .map((v) => `[${v.category}] ${v.message}`)
+        .join(" | ")}`,
+    });
+  }
+
+  const aggregatedMeta = aggregateDeepSeekMetas(collectedMetas);
+
+  return {
+    story: enforcedStyle.story,
+    strippedOfficialSlugs: sanitized.strippedOfficialSlugs,
+    styleLock,
+    styleValidation: enforcedStyle.report,
+    durationPlan,
+    scriptValidation,
+    adaptiveStrategy,
+    brainTrace: {
+      brainVersion: "shaa-ai-brain.v1",
+      stagesExecuted,
+      revisionPassesUsed,
+      styleRepairPassesUsed,
+      plan,
+      initialScriptScore,
+      finalScriptScore: scriptValidation.overallScore,
+      finalSelfCritique: selfCritique,
+      preStoryboardGatePassed: scriptValidation.passed,
+      styleLockPassed: enforcedStyle.report.passed,
+    },
+    deepseekMeta: aggregatedMeta,
+    billedCostUsd: aggregatedMeta.usage.estimatedCostUsd,
+  };
+}

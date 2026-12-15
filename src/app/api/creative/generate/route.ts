@@ -195,6 +195,10 @@ export async function POST(request: NextRequest) {
     const generated = await generateStructuredStoryBundle({
       project: projectForStory,
       executionMode: parsed.data.executionMode,
+      brainMode:
+        parsed.data.executionMode === "live_deepseek"
+          ? "multi_stage_ai_brain"
+          : undefined,
       confirmDeepSeekCall: parsed.data.confirmDeepSeekCall,
       revisionFeedback: parsed.data.revisionFeedback,
       verifiedSources: mergedSources.length > 0 ? mergedSources : undefined,
@@ -237,6 +241,58 @@ export async function POST(request: NextRequest) {
               llmCostUsd: autonomousResearch.llmUsage.estimatedCostUsd,
             }
           : null,
+        aiBrain: {
+          brainMode:
+            generated.generationSource === "deepseek"
+              ? "multi_stage_ai_brain"
+              : "draft_template_preview",
+          styleLock: {
+            version: generated.styleLock.version,
+            lockedProfile: generated.styleLock.lockedProfile,
+            referenceInspiration: generated.styleLock.referenceInspiration,
+            passed: generated.styleValidation.passed,
+            score: generated.styleValidation.score,
+            blockingCount: generated.styleValidation.blockingCount,
+            warningCount: generated.styleValidation.warningCount,
+          },
+          adaptiveStrategy: {
+            domainMode: generated.adaptiveStrategy.domainMode,
+            formatMode: generated.adaptiveStrategy.formatMode,
+            strategyFingerprint: generated.adaptiveStrategy.strategyFingerprint,
+          },
+          durationPlan: {
+            targetDurationSeconds: generated.durationPlan.targetDurationSeconds,
+            sceneCount: generated.durationPlan.sceneCount,
+            totalTargetWordRange: generated.durationPlan.totalTargetWordRange,
+            realism: generated.durationPlan.realism,
+          },
+          scriptValidation: generated.scriptValidation
+            ? {
+                passed: generated.scriptValidation.passed,
+                overallScore: generated.scriptValidation.overallScore,
+                totalWords: generated.scriptValidation.durationEstimate.totalWords,
+                totalEstimatedSeconds:
+                  generated.scriptValidation.durationEstimate.totalEstimatedSeconds,
+                effectiveWordsPerMinute:
+                  generated.scriptValidation.durationEstimate.effectiveWordsPerMinute,
+                fitStatus: generated.scriptValidation.durationEstimate.fitStatus,
+                blockingIssues: generated.scriptValidation.blockingIssues,
+                warnings: generated.scriptValidation.warnings,
+              }
+            : null,
+          brainTrace: generated.brainTrace
+            ? {
+                brainVersion: generated.brainTrace.brainVersion,
+                stagesExecutedCount: generated.brainTrace.stagesExecuted.length,
+                revisionPassesUsed: generated.brainTrace.revisionPassesUsed,
+                styleRepairPassesUsed: generated.brainTrace.styleRepairPassesUsed,
+                initialScriptScore: generated.brainTrace.initialScriptScore,
+                finalScriptScore: generated.brainTrace.finalScriptScore,
+                preStoryboardGatePassed: generated.brainTrace.preStoryboardGatePassed,
+                styleLockPassed: generated.brainTrace.styleLockPassed,
+              }
+            : null,
+        },
         saved,
         story: generated.story,
       },

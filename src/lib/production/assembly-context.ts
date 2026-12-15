@@ -1,3 +1,4 @@
+import { resolvePermanentAnimeStyleLock } from "@/lib/brain/permanent-style-lock";
 import {
   resolveInformationalSelectionFromRecord,
   type InformationalContentSelection,
@@ -13,7 +14,6 @@ import {
   type EntertainmentPaletteId,
   type ResolvedVisualProfileConfig,
   type VisualIntensityId,
-  type VisualProfileId,
 } from "@/lib/production/visual-profiles";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import type {
@@ -159,6 +159,29 @@ export async function loadAssemblyContextForRun(
         : {}),
       ...(overrides.visualEffectFlags ?? {}),
     };
+    // Permanent Anime Style Lock: contentType ALWAYS locks the visual profile
+    // (entertainment -> Violet Evergarden/Kyoto Animation; informational -> Attack on Titan/Wit Studio)
+    const styleLock = resolvePermanentAnimeStyleLock({
+      contentType: projContentType,
+      genres: projGenres,
+      informationalCategory:
+        informationalSelection?.primaryCategory ??
+        (typeof pPkg.informationalCategory === "string"
+          ? pPkg.informationalCategory
+          : null),
+      presentationStyle:
+        informationalSelection?.primaryPresentationStyle ??
+        (typeof pPkg.presentationStyle === "string" ? pPkg.presentationStyle : null),
+      informationalSelection,
+      ideaPrompt: typeof projRow.idea_prompt === "string" ? projRow.idea_prompt : "",
+      aspectRatio,
+      visualIntensity:
+        overrides.visualIntensity ?? normalizeVisualIntensityId(pPkg.visualIntensity),
+      entertainmentPalette:
+        overrides.entertainmentPalette !== undefined
+          ? overrides.entertainmentPalette
+          : normalizeEntertainmentPaletteId(pPkg.entertainmentPalette),
+    });
     visualProfile = resolveProjectVisualProfileConfig({
       contentType: projContentType,
       genres: projGenres,
@@ -172,17 +195,15 @@ export async function loadAssemblyContextForRun(
         (typeof pPkg.presentationStyle === "string" ? pPkg.presentationStyle : null),
       informationalSelection,
       ideaPrompt: typeof projRow.idea_prompt === "string" ? projRow.idea_prompt : "",
-      overrideProfile:
-        pPkg.visualProfile === "informational_anime" ||
-        pPkg.visualProfile === "entertainment_anime"
-          ? (pPkg.visualProfile as VisualProfileId)
-          : null,
+      overrideProfile: styleLock.lockedProfile,
       overrideIntensity:
         overrides.visualIntensity ?? normalizeVisualIntensityId(pPkg.visualIntensity),
       overridePalette:
-        overrides.entertainmentPalette !== undefined
-          ? overrides.entertainmentPalette
-          : normalizeEntertainmentPaletteId(pPkg.entertainmentPalette),
+        styleLock.lockedProfile === "entertainment_anime"
+          ? overrides.entertainmentPalette !== undefined
+            ? overrides.entertainmentPalette
+            : normalizeEntertainmentPaletteId(pPkg.entertainmentPalette)
+          : null,
       overrideFlags: Object.keys(mergedFlags).length > 0 ? mergedFlags : null,
       aspectRatio,
     });
