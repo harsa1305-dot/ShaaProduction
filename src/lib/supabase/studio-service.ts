@@ -3,6 +3,11 @@ import { redirect } from "next/navigation";
 import { OFFICIAL_MASCOTS, type MascotSlug } from "@/lib/mascots/official-mascots";
 import { sanitizeSecrets } from "@/lib/env";
 import { createSupabaseAdminClient, createSupabaseServerClient } from "./server";
+import {
+  evaluateProjectLifecycle,
+  type LifecycleEpisodeInput,
+  type LifecycleRunInput,
+} from "@/lib/studio/project-lifecycle";
 import type { UiLanguage } from "@/lib/i18n/types";
 
 export const EXPECTED_STORAGE_BUCKETS = [
@@ -52,6 +57,8 @@ export interface StudioDashboardSummary {
   activeSeriesPlatform: string | null;
   activeSeriesProgress: string | null;
   activeProjectsCount: number;
+  completedProjectsCount: number;
+  finalVideosCount: number;
   lockedMascotsCount: number;
   totalSpentUsd: number;
   infra: SupabaseInfraHealth;
@@ -1222,33 +1229,52 @@ export async function getStudioDashboardSummary(
       activeSeriesPlatform: null,
       activeSeriesProgress: null,
       activeProjectsCount: 0,
+      completedProjectsCount: 0,
+      finalVideosCount: 0,
       lockedMascotsCount: 0,
       totalSpentUsd: 0,
       infra,
     };
   }
 
-  const [infra, seriesRes, projectsRes, mascotsRes, costSummary] = await Promise.all([
-    checkSupabaseInfrastructure(),
-    supabase
-      .from("series")
-      .select("title, platform, completed_episodes, target_episodes")
-      .eq("user_id", ownerId)
-      .eq("status", "active")
-      .maybeSingle(),
-    supabase
-      .from("projects")
-      .select("id", { head: true, count: "exact" })
-      .eq("user_id", ownerId)
-      .not("stage", "in", '("completed","failed")'),
-    supabase
-      .from("characters")
-      .select("id", { head: true, count: "exact" })
-      .eq("user_id", ownerId)
-      .eq("is_official_mascot", true)
-      .eq("identity_locked", true),
-    includeCostTotal ? loadOwnerCostLedgerSummary(ownerId) : Promise.resolve(null),
-  ]);
+  const [infra, seriesRes, projectsRes, episodesRes, runsRes, assetsRes, mascotsRes, costSummary] =
+    await Promise.all([
+      checkSupabaseInfrastructure(),
+      supabase
+        .from("series")
+        .select("id, title, platform, status, completed_episodes, target_episodes")
+        .eq("user_id", ownerId),
+      supabase
+        .from("projects")
+        .select("id, series_id, stage, packaging")
+        .eq("user_id", ownerId)
+        .limit(200),
+      supabase
+        .from("episodes")
+        .select("id, series_id, project_id, episode_number, status")
+        .eq("user_id", ownerId)
+        .limit(300),
+      supabase
+        .from("production_runs")
+        .select("id, project_id, episode_id, status, error_code, final_video_asset_id, teaser_video_asset_id, completed_at, created_at")
+        .eq("user_id", ownerId)
+        .order("created_at", { ascending: false })
+        .limit(300),
+      supabase
+        .from("video_assets")
+        .select("id, asset_type, storage_bucket, storage_path, file_size_bytes")
+        .eq("user_id", ownerId)
+        .eq("storage_bucket", "exports")
+        .in("asset_type", ["assembled_episode", "teaser_clip", "short_export"])
+        .limit(300),
+      supabase
+        .from("characters")
+        .select("id", { head: true, count: "exact" })
+        .eq("user_id", ownerId)
+        .eq("is_official_mascot", true)
+        .eq("identity_locked", true),
+      includeCostTotal ? loadOwnerCostLedgerSummary(ownerId) : Promise.resolve(null),
+    ]);
 
   if (!infra.schemaMigrated) {
     return {
@@ -1256,24 +1282,155 @@ export async function getStudioDashboardSummary(
       activeSeriesPlatform: null,
       activeSeriesProgress: null,
       activeProjectsCount: 0,
+      completedProjectsCount: 0,
+      finalVideosCount: 0,
       lockedMascotsCount: 0,
       totalSpentUsd: 0,
       infra,
     };
   }
 
-  const activeSeries = seriesRes.data;
+  const allSeries = (Array.isArray(seriesRes.data) ? seriesRes.data : []) as Array<
+    Record<string, unknown>
+  >;
+  const seriesTargetById = new Map<string, number>();
+  for (const s of allSeries) {
+    seriesTargetById.set(String(s.id), Math.max(1, Number(s.target_episodes ?? 1)));
+  }
+
+  const episodesByProject = new Map<string, LifecycleEpisodeInput[]>();
+  const episodesBySeries = new Map<string, LifecycleEpisodeInput[]>();
+  for (const raw of (Array.isArray(episodesRes.data) ? episodesRes.data : []) as Array<
+    Record<string, unknown>
+  >) {
+    const ep: LifecycleEpisodeInput = {
+      id: String(raw.id ?? ""),
+      projectId: typeof raw.project_id === "string" ? raw.project_id : null,
+      seriesId: typeof raw.series_id === "string" ? raw.series_id : null,
+      episodeNumber: Number(raw.episode_number ?? 1),
+      status: String(raw.status ?? "planned"),
+    };
+    if (ep.projectId) {
+      const list = episodesByProject.get(ep.projectId) ?? [];
+      list.push(ep);
+      episodesByProject.set(ep.projectId, list);
+    }
+    if (ep.seriesId) {
+      const list = episodesBySeries.get(ep.seriesId) ?? [];
+      list.push(ep);
+      episodesBySeries.set(ep.seriesId, list);
+    }
+  }
+
+  const validFinalEpisodeAssetIds = new Set<string>();
+  const validAllFinalExportIds = new Set<string>();
+  for (const raw of (Array.isArray(assetsRes.data) ? assetsRes.data : []) as Array<
+    Record<string, unknown>
+  >) {
+    const id = typeof raw.id === "string" ? raw.id : "";
+    const sp = typeof raw.storage_path === "string" ? raw.storage_path.trim() : "";
+    const bytes = Number(raw.file_size_bytes ?? 0);
+    if (id && sp.length > 0 && bytes > 0 && raw.storage_bucket === "exports") {
+      validAllFinalExportIds.add(id);
+      if (raw.asset_type === "assembled_episode" || raw.asset_type === "short_export") {
+        validFinalEpisodeAssetIds.add(id);
+      }
+    }
+  }
+
+  const runsByProject = new Map<string, LifecycleRunInput[]>();
+  const completedLibraryAssetIds = new Set<string>();
+  for (const raw of (Array.isArray(runsRes.data) ? runsRes.data : []) as Array<
+    Record<string, unknown>
+  >) {
+    const pid = typeof raw.project_id === "string" ? raw.project_id : "";
+    if (!pid) continue;
+    const status = String(raw.status ?? "");
+    const finalId =
+      typeof raw.final_video_asset_id === "string" ? raw.final_video_asset_id : null;
+    const teaserId =
+      typeof raw.teaser_video_asset_id === "string" ? raw.teaser_video_asset_id : null;
+    if (status === "completed") {
+      if (finalId && validAllFinalExportIds.has(finalId)) completedLibraryAssetIds.add(finalId);
+      if (teaserId && validAllFinalExportIds.has(teaserId)) completedLibraryAssetIds.add(teaserId);
+    }
+    const list = runsByProject.get(pid) ?? [];
+    list.push({
+      id: String(raw.id ?? ""),
+      projectId: pid,
+      episodeId: typeof raw.episode_id === "string" ? raw.episode_id : null,
+      status,
+      errorCode: typeof raw.error_code === "string" ? raw.error_code : null,
+      finalVideoAssetId: finalId,
+      completedAt: typeof raw.completed_at === "string" ? raw.completed_at : null,
+      createdAt: String(raw.created_at ?? ""),
+    });
+    runsByProject.set(pid, list);
+  }
+
+  // Compute Dashboard counts via single-source-of-truth `evaluateProjectLifecycle()`
+  // matching Project Management Center categories 100%!
+  let activeProjectsCount = 0;
+  let completedProjectsCount = 0;
+  for (const raw of (Array.isArray(projectsRes.data) ? projectsRes.data : []) as Array<
+    Record<string, unknown>
+  >) {
+    const pid = String(raw.id ?? "");
+    const seriesId = typeof raw.series_id === "string" ? raw.series_id : null;
+    const projEps = episodesByProject.get(pid) ?? [];
+    const seriesEps = seriesId ? episodesBySeries.get(seriesId) ?? [] : [];
+    const seriesTarget = seriesId ? seriesTargetById.get(seriesId) ?? null : null;
+    const projectScopedTarget =
+      seriesTarget !== null && seriesEps.length <= projEps.length
+        ? seriesTarget
+        : projEps.length > 0
+          ? projEps.length
+          : 1;
+    const pkg =
+      raw.packaging && typeof raw.packaging === "object"
+        ? (raw.packaging as Record<string, unknown>)
+        : {};
+    const evalRes = evaluateProjectLifecycle({
+      projectId: pid,
+      stage: String(raw.stage ?? "create"),
+      draftArchived: Boolean(pkg.draftArchived),
+      trashedAt: typeof pkg.trashedAt === "string" && pkg.trashedAt.trim() ? pkg.trashedAt : null,
+      episodes: projEps,
+      seriesTargetEpisodes: projectScopedTarget,
+      runs: runsByProject.get(pid) ?? [],
+      validFinalAssetIds: validFinalEpisodeAssetIds,
+    });
+    if (evalRes.countsAsActiveInProgress) activeProjectsCount += 1;
+    if (evalRes.isFullyCompleted) completedProjectsCount += 1;
+  }
+
+  // Only treat a series as active if its status is `active` AND it still has unfinished episodes
+  const activeSeries =
+    allSeries.find((s) => {
+      if (String(s.status ?? "") !== "active") return false;
+      const sid = String(s.id);
+      const target = Math.max(1, Number(s.target_episodes ?? 1));
+      const eps = episodesBySeries.get(sid) ?? [];
+      const doneEps = Math.max(
+        Number(s.completed_episodes ?? 0),
+        eps.filter((e) => e.status === "completed").length
+      );
+      return doneEps < target;
+    }) ?? null;
+
   const totalSpentUsd = costSummary
     ? summarizeUsdActualCostsByCategory(costSummary).total
     : 0;
 
   return {
-    activeSeriesTitle: activeSeries?.title ?? null,
-    activeSeriesPlatform: activeSeries?.platform ?? null,
+    activeSeriesTitle: activeSeries ? String(activeSeries.title ?? "") : null,
+    activeSeriesPlatform: activeSeries ? String(activeSeries.platform ?? "") : null,
     activeSeriesProgress: activeSeries
       ? `${activeSeries.completed_episodes}/${activeSeries.target_episodes}`
       : null,
-    activeProjectsCount: projectsRes.count ?? 0,
+    activeProjectsCount,
+    completedProjectsCount,
+    finalVideosCount: completedLibraryAssetIds.size,
     lockedMascotsCount: mascotsRes.count ?? 0,
     totalSpentUsd: Math.max(0, totalSpentUsd),
     infra,

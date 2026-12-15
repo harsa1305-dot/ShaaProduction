@@ -382,9 +382,12 @@ export class ProductionWorkerRunner {
           });
         }
 
-        // 2. Download optional `.ass` subtitle from private `subtitles` bucket
+        // 2. Download optional `.ass` subtitle ONLY when explicitly opted in (`includeSubtitles: true`)
+        // Subtitles are strictly OFF by default across the entire SHAA rendering pipeline.
         let subtitleLocalPath: string | null = null;
-        if (job.payload.subtitlePath) {
+        const shouldUseSubtitles =
+          job.payload.includeSubtitles === true && Boolean(job.payload.subtitlePath);
+        if (shouldUseSubtitles && job.payload.subtitlePath) {
           const subDl = await this.storage.download({
             ownerId: job.userId,
             bucket: job.payload.subtitleBucket ?? "subtitles",
@@ -447,6 +450,7 @@ export class ProductionWorkerRunner {
           outputPath: outputLocalPath,
           clips: localClips,
           audioTracks: localAudioTracks,
+          includeSubtitles: shouldUseSubtitles,
           subtitleLocalPath,
           nativeResolution: job.payload.nativeResolution,
           exportResolution: job.payload.exportResolution,

@@ -79,7 +79,7 @@ export interface SimultaneousMultiProviderRunResult {
   videoModelUsed: string;
   audioTracks: MultiProviderTtsTrackOutcome[];
   archivedClipCount: number;
-  subtitleStoragePath: string;
+  subtitleStoragePath: string | null;
   assemblyJobId: string;
   ffmpegAudioPaths: AssemblyAudioPathPayload[];
   separatedCosts: {
@@ -570,13 +570,14 @@ export async function executeSimultaneousMultiProviderRun(
   }
 
   // ==========================================================================
-  // STAGE 3: SUBTITLES & UNIFIED FFMPEG ASSEMBLY ENQUEUE
+  // STAGE 3: UNIFIED FFMPEG ASSEMBLY ENQUEUE (SUBTITLES OFF BY DEFAULT)
   // ==========================================================================
   const assembly = await deps.orchestrator.prepareSubtitlesAndEnqueueAssembly(
     ownerId,
     run.id,
     {
       audioPaths: ffmpegAudioPaths,
+      includeSubtitles: false,
     }
   );
 

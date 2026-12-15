@@ -145,6 +145,8 @@ export interface AssemblyRequest {
   outputPath: string;
   clips: AssemblyClipInputFile[];
   audioTracks?: AssemblyAudioInputFile[];
+  /** Explicit opt-in required to burn `.ass` subtitles (STRICTLY `false` by default). */
+  includeSubtitles?: boolean;
   subtitleLocalPath?: string | null;
   nativeResolution: "768P" | "2K";
   exportResolution: TargetExportResolution;
@@ -244,6 +246,8 @@ export interface ClaimedAssemblyJob {
       dialogueWordCount?: number;
     }>;
     audioPaths?: AssemblyAudioPathPayload[];
+    /** Explicit owner opt-in required to burn subtitles (strictly `false` by default). */
+    includeSubtitles?: boolean;
     subtitleBucket?: ProductionStorageBucket | null;
     subtitlePath?: string | null;
     exportResolution: TargetExportResolution;

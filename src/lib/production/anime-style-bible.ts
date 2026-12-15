@@ -96,21 +96,47 @@ export function compileAnimeStyleLockedVideoPrompt(
 ): string {
   const aspectRule =
     input.aspectRatio === "9:16"
-      ? "Vertical 9:16 TV anime framing: center-weighted character silhouette, eyes in upper-middle third, bottom 20% unobstructed for clean subtitles and ShaaProduction ending mark."
-      : "Widescreen 16:9 TV anime framing: rule-of-thirds composition with clean breathing room and unobstructed lower safe zone.";
+      ? "Vertical 9:16 TV anime framing: dynamic off-center / rule-of-thirds character staging, expressive eyes in upper-middle third, clean unobstructed bottom frame (NO burned-in subtitles, reserve subtle end branding space)."
+      : "Widescreen 16:9 TV anime framing: cinematic rule-of-thirds depth composition with foreground/midground/background parallax and clean unobstructed frame (NO burned-in subtitles).";
 
   const refDirective = input.hasVisualReferenceAnchor
     ? "Visual Reference Anchor ACTIVE: Strictly preserve the exact face, hairstyle, eye color, outfit silhouette, accessories, markings, and body proportions from the supplied character reference image(s). Do NOT redesign or recolor."
     : "Text Canon Anchor ONLY (no visual image attached to this request): follow canonical character traits strictly without inventing new outfits or markings.";
 
+  const styleAnchorHeader =
+    input.visualProfile?.profile === "entertainment_anime"
+      ? `[2D TV Anime Style Lock ${ANIME_STYLE_BIBLE.version} — Violet Evergarden / Kyoto Animation-inspired Cinematic Painterly 2D Anime] Elegant high-detail 24 FPS Japanese TV anime characters with luminous expressive eyes and fluid acting inside hand-painted painterly watercolor environments.`
+      : input.visualProfile?.profile === "informational_anime"
+        ? `[2D TV Anime Style Lock ${ANIME_STYLE_BIBLE.version} — Attack on Titan / Wit Studio-inspired Dramatic Cinematic 2D Anime] Dramatic 24 FPS Japanese TV anime with bold dark ink linework, intense directional key/rim lighting, deep atmosphere, and vivid cinematic storytelling.`
+        : `[2D TV Anime Style Lock ${ANIME_STYLE_BIBLE.version}] High-budget 24 FPS cinematic Japanese TV anime style, consistent lineart & lighting. ${ANIME_STYLE_BIBLE.targetAesthetic}`;
+
+  // Front-load style, camera choreography, and concrete physical action so video diffusion
+  // models prioritize living character animation and visual storytelling over static standing poses.
   const sections: string[] = [
-    `[2D TV Anime Style Lock ${ANIME_STYLE_BIBLE.version}] High-budget 24 FPS cinematic Japanese TV anime style, consistent lineart & lighting. ${ANIME_STYLE_BIBLE.targetAesthetic}`,
+    styleAnchorHeader,
+    `Scene Action: ${input.sceneActionPrompt.trim()}`,
+  ];
+
+  if (input.cameraDirection.trim()) {
+    sections.push(`Camera Direction: ${input.cameraDirection.trim()}`);
+  }
+
+  if (input.environmentLock.trim()) {
+    sections.push(`Environment Continuity Lock: ${input.environmentLock.trim()}`);
+  }
+
+  if (input.spokenDialogueCueSummary && input.spokenDialogueCueSummary.trim()) {
+    sections.push(
+      `Dialogue Acting & Mouth Sync: ${input.spokenDialogueCueSummary.trim()}`
+    );
+  }
+
+  sections.push(
+    `Animation Motion (REQUIRED — NOT a static zoom or stiff lineup): ${ANIME_STYLE_BIBLE.requiredAnimationMotionStandards[0]} ${ANIME_STYLE_BIBLE.requiredAnimationMotionStandards[1]} ${ANIME_STYLE_BIBLE.requiredAnimationMotionStandards[2]} Natural eye blinking, expressive hand gestures, physical interaction between characters, and living environmental motion (wind, drifting light/clouds/particles).`,
     `Visual Direction: ${ANIME_STYLE_BIBLE.lineArtAndShadingRules[0]} ${ANIME_STYLE_BIBLE.lineArtAndShadingRules[1]}`,
     `Composition (${input.aspectRatio}): ${aspectRule}`,
-    `Animation Motion (REQUIRED — NOT a static zoom): ${ANIME_STYLE_BIBLE.requiredAnimationMotionStandards[0]} ${ANIME_STYLE_BIBLE.requiredAnimationMotionStandards[1]} ${ANIME_STYLE_BIBLE.requiredAnimationMotionStandards[2]}`,
-    `Scene Action: ${input.sceneActionPrompt.trim()}`,
-    refDirective,
-  ];
+    refDirective
+  );
 
   if (input.visualProfile) {
     sections.push(buildVisualProfilePromptDirective(input.visualProfile));
@@ -130,20 +156,6 @@ export function compileAnimeStyleLockedVideoPrompt(
     );
   }
 
-  if (input.environmentLock.trim()) {
-    sections.push(`Environment Continuity Lock: ${input.environmentLock.trim()}`);
-  }
-
-  if (input.cameraDirection.trim()) {
-    sections.push(`Camera Direction: ${input.cameraDirection.trim()}`);
-  }
-
-  if (input.spokenDialogueCueSummary && input.spokenDialogueCueSummary.trim()) {
-    sections.push(
-      `Dialogue Acting & Mouth Sync: ${input.spokenDialogueCueSummary.trim()}`
-    );
-  }
-
   if (
     typeof input.continuityFromClipOrder === "number" &&
     input.continuityFromClipOrder >= 1
@@ -154,8 +166,21 @@ export function compileAnimeStyleLockedVideoPrompt(
   }
 
   const profileNegatives = buildVisualProfileNegativeConstraints(input.visualProfile);
+  const informationalGuardrails =
+    input.visualProfile?.profile === "informational_anime"
+      ? [
+          "NO generic dark sci-fi studio backdrop when the topic calls for authentic historical, architectural, scientific, or real-world 2D anime scenery.",
+          "NO garbled on-screen HUD gibberish or flat muddy talking-head lighting.",
+        ]
+      : [];
   sections.push(
-    `Strict Negative Constraints: ${[...ANIME_STYLE_BIBLE.negativeConstraints, ...profileNegatives].join(" ")}`
+    `Strict Negative Constraints: ${[
+      ...ANIME_STYLE_BIBLE.negativeConstraints,
+      "NO stiff shoulder-to-shoulder standing lineup facing camera.",
+      "NO burned-in subtitles or garbled on-screen text.",
+      ...informationalGuardrails,
+      ...profileNegatives,
+    ].join(" ")}`
   );
 
   const maxLen = Math.max(500, Math.min(7000, input.maxLength ?? 6900));
@@ -270,5 +295,156 @@ export function evaluateClipVisualConsistencyChecklist(
     blockingIssues,
     recommendedAction:
       "Lock a single clean unwatermarked model-sheet reference image via keyframe I2V before retrying failed clip only.",
+  };
+}
+
+export interface SceneMotionContinuityClipInput {
+  clipOrder: number;
+  promptVisual: string;
+  cameraDirection: string;
+  environmentLock: string;
+  characterSlugs: string[];
+  dialogueCues?: Array<{
+    speakerSlug: string;
+    speakerName: string;
+    text: string;
+    language: "id" | "en";
+    emotion?: string;
+  }>;
+}
+
+export interface SceneMotionContinuityReport {
+  passed: boolean;
+  clipCount: number;
+  distinctCameraShotCount: number;
+  consecutiveRepeatedCameraCount: number;
+  clipsWithPhysicalMotionVerbs: number;
+  clipsWithDialogueAlignment: number;
+  duplicateDialogueLineCount: number;
+  warnings: string[];
+  blockingIssues: string[];
+}
+
+const ACTIVE_MOTION_VERB_REGEX =
+  /\b(steps?|walks?|turns?|leans?|gestures?|points?|reaches?|raises?|nods?|blinks?|shifts?|glances?|moves?|sweeps?|tracks?|pushes?|pulls?|breeze|wind|drifting|flowing|flutter|shadows?|lighting|reaches|extends|tilts?|clenches?|smiles?|frowns?|speaks?|exhales?|blocking|camera)\b/i;
+
+function normalizeCameraShotSignature(cameraDirection: string): string {
+  const lower = cameraDirection.toLowerCase();
+  const bracketMatch = lower.match(/\[([^\]]+)\]/);
+  if (bracketMatch?.[1]) return bracketMatch[1].trim();
+  const head = lower.split(/[—(-]/)[0]?.trim() ?? "";
+  return head || lower.slice(0, 32).trim();
+}
+
+/**
+ * Deterministic pre-dispatch quality gate auditing an episode's clip plan for genuine
+ * 2D TV anime direction quality:
+ *   - Shot/angle variety across consecutive clips (prevents 4x repeated Two-Shot Medium).
+ *   - Explicit physical motion verbs (prevents static standing lineups).
+ *   - Non-duplicate dialogue lines and clean character identity coverage.
+ */
+export function evaluateSceneMotionAndContinuityPlan(
+  clips: ReadonlyArray<SceneMotionContinuityClipInput>
+): SceneMotionContinuityReport {
+  const warnings: string[] = [];
+  const blockingIssues: string[] = [];
+  const ordered = [...clips].sort((a, b) => a.clipOrder - b.clipOrder);
+
+  if (ordered.length === 0) {
+    return {
+      passed: false,
+      clipCount: 0,
+      distinctCameraShotCount: 0,
+      consecutiveRepeatedCameraCount: 0,
+      clipsWithPhysicalMotionVerbs: 0,
+      clipsWithDialogueAlignment: 0,
+      duplicateDialogueLineCount: 0,
+      warnings: [],
+      blockingIssues: ["Episode plan contains zero clips."],
+    };
+  }
+
+  const shotSignatures: string[] = [];
+  let consecutiveRepeatedCameraCount = 0;
+  let clipsWithPhysicalMotionVerbs = 0;
+  let clipsWithDialogueAlignment = 0;
+  const seenDialogueNormalized = new Set<string>();
+  let duplicateDialogueLineCount = 0;
+
+  for (let i = 0; i < ordered.length; i += 1) {
+    const clip = ordered[i]!;
+    const sig = normalizeCameraShotSignature(clip.cameraDirection);
+    shotSignatures.push(sig);
+    if (i > 0 && sig && sig === shotSignatures[i - 1]) {
+      consecutiveRepeatedCameraCount += 1;
+    }
+    if (ACTIVE_MOTION_VERB_REGEX.test(clip.promptVisual)) {
+      clipsWithPhysicalMotionVerbs += 1;
+    } else {
+      warnings.push(
+        `Clip #${clip.clipOrder} prompt lacks concrete physical character/environment motion verbs.`
+      );
+    }
+
+    const cues = clip.dialogueCues ?? [];
+    if (cues.length > 0) {
+      const castSet = new Set(clip.characterSlugs.map((s) => s.trim().toLowerCase()));
+      const allSpeakersOnScreenOrNarrator = cues.every(
+        (c) => castSet.size === 0 || castSet.has(c.speakerSlug.trim().toLowerCase())
+      );
+      if (allSpeakersOnScreenOrNarrator) {
+        clipsWithDialogueAlignment += 1;
+      } else {
+        warnings.push(
+          `Clip #${clip.clipOrder} has spoken dialogue speaker not present in clip characterSlugs.`
+        );
+      }
+      for (const cue of cues) {
+        const norm = cue.text.trim().toLowerCase().replace(/\s+/g, " ");
+        if (norm.length >= 12) {
+          if (seenDialogueNormalized.has(norm)) {
+            duplicateDialogueLineCount += 1;
+          } else {
+            seenDialogueNormalized.add(norm);
+          }
+        }
+      }
+    } else {
+      clipsWithDialogueAlignment += 1;
+    }
+  }
+
+  const distinctCameraShotCount = new Set(shotSignatures.filter(Boolean)).size;
+  if (ordered.length >= 3 && distinctCameraShotCount < 3) {
+    blockingIssues.push(
+      `Insufficient shot/camera variety (${distinctCameraShotCount} distinct shots across ${ordered.length} clips; require >= 3 varied cinematic shots).`
+    );
+  }
+  if (consecutiveRepeatedCameraCount > 0) {
+    warnings.push(
+      `${consecutiveRepeatedCameraCount} consecutive clip pair(s) repeat identical shot framing.`
+    );
+  }
+  if (clipsWithPhysicalMotionVerbs < ordered.length) {
+    blockingIssues.push(
+      `Only ${clipsWithPhysicalMotionVerbs}/${ordered.length} clips specify concrete physical motion beyond camera zoom/pan.`
+    );
+  }
+  if (duplicateDialogueLineCount > 0) {
+    warnings.push(
+      `Detected ${duplicateDialogueLineCount} verbatim duplicate dialogue line(s) across scenes.`
+    );
+  }
+
+  return {
+    passed: blockingIssues.length === 0,
+    clipCount: ordered.length,
+    distinctCameraShotCount,
+    consecutiveRepeatedCameraCount,
+    clipsWithPhysicalMotionVerbs,
+    clipsWithDialogueAlignment,
+    duplicateDialogueLineCount,
+    warnings,
+    blockingIssues,
   };
 }

@@ -1378,7 +1378,9 @@ describe("Phase 15 — Completed Production Run Protection", () => {
         download: vi.fn(),
       },
     });
-    const asmOut = await orch2.prepareSubtitlesAndEnqueueAssembly(OWNER_ID, planned2.run.id);
+    const asmOut = await orch2.prepareSubtitlesAndEnqueueAssembly(OWNER_ID, planned2.run.id, {
+      includeSubtitles: true,
+    });
     expect(asmOut.run.status).toBe("completed");
     expect(asmOut.run.completedAt).toBe(COMPLETED_AT);
     expect(

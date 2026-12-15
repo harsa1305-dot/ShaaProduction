@@ -275,7 +275,7 @@ function mapClipRow(row: Record<string, unknown>): ProductionClipRecord {
       nativeAudioEnabled: audioDir.nativeAudioEnabled !== false,
     },
     subtitleDirection: {
-      enabled: subDir.enabled !== false,
+      enabled: subDir.enabled === true,
       language: subDir.language === "en" ? "en" : "id",
       secondaryLanguage:
         subDir.secondaryLanguage === "en" || subDir.secondaryLanguage === "id"
@@ -1796,7 +1796,7 @@ export async function loadProductionRoomSnapshot(
               nativeAudioEnabled: ad.nativeAudioEnabled !== false,
             },
             subtitleDirection: {
-              enabled: true,
+              enabled: subDir.enabled === true,
               language: dialogueLanguage,
               position: subDir.position === "top_safe" ? "top_safe" : "bottom_safe",
               speakerStyled: subDir.speakerStyled !== false,

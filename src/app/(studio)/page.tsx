@@ -22,6 +22,8 @@ import {
 import { MascotShowcaseCard } from "@/components/MascotShowcaseCard";
 import { loadOwnerProviderSelection } from "@/lib/providers/owner-selection-repository";
 
+export const dynamic = "force-dynamic";
+
 export default async function DashboardPage() {
   const owner = await requireOwnerSession();
   const [settings, summary, mascots, providerSelection] = await Promise.all([
@@ -193,7 +195,20 @@ export default async function DashboardPage() {
           <p className="text-2xl font-extrabold text-white">
             {summary.activeProjectsCount}
           </p>
-          <p className="text-[11px] text-gray-400">YouTube · Shorts · TikTok</p>
+          <div className="flex items-center justify-between gap-2 text-[11px] text-gray-400">
+            <span>
+              {lang === "id"
+                ? `Selesai: ${summary.completedProjectsCount} · Video Final: ${summary.finalVideosCount}`
+                : `Completed: ${summary.completedProjectsCount} · Final Videos: ${summary.finalVideosCount}`}
+            </span>
+            <Link
+              href="/projects?view=completed"
+              prefetch={false}
+              className="text-emerald-400 hover:text-emerald-300 font-semibold shrink-0"
+            >
+              {lang === "id" ? "Library →" : "Library →"}
+            </Link>
+          </div>
         </div>
 
         <div className="studio-card rounded-2xl p-5 space-y-2">

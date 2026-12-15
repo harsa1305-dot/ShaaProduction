@@ -230,6 +230,8 @@ export function ProductionRoomClient({
   const [renderMotionMode, setRenderMotionMode] = useState<AnimeMotionMode>(
     initialSnapshot.project?.motionMode ?? "auto_smart"
   );
+  // Owner decision: subtitles are strictly OFF by default across the rendering pipeline.
+  const [includeSubtitlesOnRender, setIncludeSubtitlesOnRender] = useState(false);
   const activeRenderPreset = VISUAL_PROFILE_PRESETS[renderIntensity];
   const effectiveRenderFlags: CompositingEffectFlags = {
     ...activeRenderPreset.defaultFlags,
@@ -458,6 +460,7 @@ export function ProductionRoomClient({
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify({
           runId: snapshot.activeRun.id,
+          includeSubtitles: includeSubtitlesOnRender,
           visualIntensity: renderIntensity,
           entertainmentPalette:
             activeRenderPreset.profile === "entertainment_anime"
@@ -470,7 +473,8 @@ export function ProductionRoomClient({
       const data = (await res.json()) as {
         ok?: boolean;
         run?: ProductionRoomSnapshot["activeRun"];
-        subtitleStoragePath?: string;
+        subtitlesEnabled?: boolean;
+        subtitleStoragePath?: string | null;
         subtitleCueCount?: number;
         audioTrackCount?: number;
         created?: boolean;
@@ -490,16 +494,26 @@ export function ProductionRoomClient({
         setSnapshot((prev) => ({
           ...prev,
           activeRun: data.run ?? prev.activeRun,
-          subtitleStoragePath: data.subtitleStoragePath ?? prev.subtitleStoragePath,
+          subtitleStoragePath:
+            data.subtitlesEnabled && data.subtitleStoragePath
+              ? data.subtitleStoragePath
+              : prev.subtitleStoragePath,
         }));
         const jobLabel = data.assemblyJob?.id
           ? ` (Job ${data.assemblyJob.id.slice(0, 8)})`
           : "";
+        const subStatusText = data.subtitlesEnabled
+          ? isId
+            ? `${data.subtitleCueCount ?? 0} subtitle cue (opt-in)`
+            : `${data.subtitleCueCount ?? 0} subtitle cues (opt-in)`
+          : isId
+            ? "subtitle nonaktif (default)"
+            : "subtitles disabled (default)";
         setActionBanner({
           tone: "ok",
           text: isId
-            ? `Job Render Episode Penuh${jobLabel} ${data.created === false ? "sudah ada di antrean (idempoten)" : "berhasil masuk antrean"} · ${data.subtitleCueCount ?? 0} subtitle cue · ${data.audioTrackCount ?? 0} track audio eksternal ($0.00). Jalankan \`npm run worker:ffmpeg:poll\` secara manual di terminal Windows untuk memproses antrean.`
-            : `Full Episode Assembly${jobLabel} ${data.created === false ? "already queued (idempotent)" : "enqueued"} · ${data.subtitleCueCount ?? 0} subtitle cues · ${data.audioTrackCount ?? 0} external audio tracks ($0.00). Run \`npm run worker:ffmpeg:poll\` manually in your Windows terminal to process the queue.`,
+            ? `Job Render Episode Penuh${jobLabel} ${data.created === false ? "sudah ada di antrean (idempoten)" : "berhasil masuk antrean"} · ${subStatusText} · ${data.audioTrackCount ?? 0} track audio eksternal ($0.00). Jalankan \`npm run worker:ffmpeg:poll\` secara manual di terminal Windows untuk memproses antrean.`
+            : `Full Episode Assembly${jobLabel} ${data.created === false ? "already queued (idempotent)" : "enqueued"} · ${subStatusText} · ${data.audioTrackCount ?? 0} external audio tracks ($0.00). Run \`npm run worker:ffmpeg:poll\` manually in your Windows terminal to process the queue.`,
         });
       }
     } catch {
@@ -524,6 +538,7 @@ export function ProductionRoomClient({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           runId: snapshot.activeRun.id,
+          includeSubtitles: includeSubtitlesOnRender,
           visualIntensity: renderIntensity,
           entertainmentPalette:
             activeRenderPreset.profile === "entertainment_anime"
@@ -2261,7 +2276,7 @@ export function ProductionRoomClient({
                       : "Anime Compositing Profile & Motion Engine (Local FFmpeg $0.00)"}
                   </span>
                 </div>
-                <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
                   <span className="px-2 py-0.5 rounded-full bg-white/[0.06] border border-white/12 text-sky-300">
                     {activeRenderPreset.profile} · {renderIntensity}
                   </span>
@@ -2273,6 +2288,23 @@ export function ProductionRoomClient({
                   <span className="px-2 py-0.5 rounded-full bg-white/[0.06] border border-white/12 text-gray-300">
                     Motion: {renderMotionMode}
                   </span>
+                  <label className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-white/[0.04] border border-white/12 text-gray-300 cursor-pointer font-sans">
+                    <input
+                      type="checkbox"
+                      checked={includeSubtitlesOnRender}
+                      onChange={(e) => setIncludeSubtitlesOnRender(e.target.checked)}
+                      className="rounded border-white/30 bg-[#090A0F] accent-[#E11D48]"
+                    />
+                    <span>
+                      {isId
+                        ? includeSubtitlesOnRender
+                          ? "Burn Subtitle .ass (Opt-In)"
+                          : "Subtitle: OFF (Default)"
+                        : includeSubtitlesOnRender
+                          ? "Burn .ass Subtitles (Opt-In)"
+                          : "Subtitles: OFF (Default)"}
+                    </span>
+                  </label>
                 </div>
               </div>
 
@@ -2475,11 +2507,20 @@ export function ProductionRoomClient({
                     : "Stage 7 · Final Video Player (Private Signed URL)"}
                 </h2>
               </div>
-              {snapshot.finalVideoAsset && (
-                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
-                  {isId ? "Video Final Siap" : "Final Video Ready"}
-                </span>
-              )}
+              <div className="flex items-center gap-2">
+                {snapshot.finalVideoAsset && (
+                  <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
+                    {isId ? "Video Final Siap" : "Final Video Ready"}
+                  </span>
+                )}
+                <Link
+                  href="/projects?view=completed"
+                  prefetch={false}
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-white/[0.06] hover:bg-white/[0.12] border border-white/12 text-white transition-colors"
+                >
+                  Final Video Library →
+                </Link>
+              </div>
             </div>
 
             {snapshot.finalVideoAsset ? (

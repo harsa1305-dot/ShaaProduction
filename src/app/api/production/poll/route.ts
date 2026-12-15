@@ -20,10 +20,12 @@ const pollRequestSchema = z
     productionRunId: z.string().uuid(),
     /**
      * When `true` (default), once EVERY clip of the run finishes and is archived to private
-     * Storage, automatically generates `.ass` subtitles, binds active audio/visual/motion
-     * settings, and idempotently enqueues the FFmpeg `video_assembly` job ($0.00).
+     * Storage, automatically binds active audio/visual/motion settings (with subtitles OFF by
+     * default) and idempotently enqueues the FFmpeg `video_assembly` job ($0.00).
      */
     autoEnqueueAssembly: z.boolean().optional().default(true),
+    /** Explicit owner opt-in to burn subtitles during auto-assembly (strictly `false` by default). */
+    includeSubtitles: z.boolean().optional().default(false),
   })
   .strict();
 
@@ -94,7 +96,7 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const { productionRunId, autoEnqueueAssembly } = parsed.data;
+  const { productionRunId, autoEnqueueAssembly, includeSubtitles } = parsed.data;
 
   try {
     const orchestrator = createServerProductionOrchestrator();
@@ -121,6 +123,7 @@ export async function POST(request: NextRequest) {
           productionRunId,
           {
             audioPaths: ctx.audioPaths,
+            includeSubtitles: includeSubtitles === true,
             visualProfile: ctx.visualProfile,
             motionConfig: ctx.motionConfig,
             informationalSelection: ctx.informationalSelection,

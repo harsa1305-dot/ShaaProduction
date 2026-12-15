@@ -1473,9 +1473,13 @@ export class ProductionOrchestrator {
   }
 
   /**
-   * Generates the episode `.ass` subtitle file, uploads it to private `subtitles` bucket,
-   * persists `public.subtitles` metadata, and enqueues the `video_assembly` job for the
-   * separate local modular FFmpeg worker (never runs FFmpeg inside Vercel HTTP handlers!).
+   * Enqueues the `video_assembly` job for the separate local modular FFmpeg worker
+   * (never runs FFmpeg inside Vercel HTTP handlers!).
+   *
+   * Subtitles are STRICTLY OFF by default (`includeSubtitles: false`).
+   * Only when the owner explicitly passes `includeSubtitles: true` will `.ass` subtitles
+   * be generated, uploaded to private `subtitles` bucket, and burned into the final video.
+   * Existing historical subtitle files/records are NEVER deleted.
    */
   async prepareSubtitlesAndEnqueueAssembly(
     ownerId: string,
@@ -1485,17 +1489,21 @@ export class ProductionOrchestrator {
       framingMode?: "pad" | "crop_fill";
       includeNativeClipAudio?: boolean;
       nativeAudioVolume?: number;
+      /** Explicit owner opt-in to generate & burn `.ass` subtitles. STRICTLY `false` by default! */
+      includeSubtitles?: boolean;
       visualProfile?: ResolvedVisualProfileConfig | null;
       motionConfig?: Partial<AnimeMotionConfig> | null;
       informationalSelection?: InformationalContentSelection | null;
     }
   ): Promise<{
     run: ProductionRunRecord;
-    subtitleStoragePath: string;
+    subtitlesEnabled: boolean;
+    subtitleStoragePath: string | null;
     subtitleCueCount: number;
     assemblyJob: PersistedProductionJobRecord;
     created: boolean;
   }> {
+    const includeSubtitles = options?.includeSubtitles === true;
     const run = await this.store.getRunById(ownerId, runId);
     if (!run) {
       throw new ProviderError({
@@ -1517,7 +1525,10 @@ export class ProductionOrchestrator {
         });
         return {
           run,
-          subtitleStoragePath: `${ownerId}/runs/${run.id}/subtitles-${run.dialogueLanguage}.ass`,
+          subtitlesEnabled: includeSubtitles,
+          subtitleStoragePath: includeSubtitles
+            ? `${ownerId}/runs/${run.id}/subtitles-${run.dialogueLanguage}.ass`
+            : null,
           subtitleCueCount: 0,
           assemblyJob: existingAssemblyJob,
           created: false,
@@ -1543,55 +1554,64 @@ export class ProductionOrchestrator {
       });
     }
 
-    // Offset calculation for global subtitle alignment
-    let cursor = 0;
-    const offsetClips = clips
-      .sort((a, b) => a.clipOrder - b.clipOrder)
-      .map((c) => {
-        const entry = {
-          startOffsetSeconds: cursor,
-          durationSeconds: c.durationSeconds,
-          dialogueCues: c.dialogueCues,
-        };
-        cursor += c.durationSeconds;
-        return entry;
+    let uploadedSubPath: string | null = null;
+    let subtitleCueCount = 0;
+    let subRowId: string | null = null;
+
+    if (includeSubtitles) {
+      // Offset calculation for global subtitle alignment (ONLY on explicit owner opt-in!)
+      let cursor = 0;
+      const offsetClips = [...clips]
+        .sort((a, b) => a.clipOrder - b.clipOrder)
+        .map((c) => {
+          const entry = {
+            startOffsetSeconds: cursor,
+            durationSeconds: c.durationSeconds,
+            dialogueCues: c.dialogueCues,
+          };
+          cursor += c.durationSeconds;
+          return entry;
+        });
+
+      const cues = extractGlobalSubtitleCuesFromClips(offsetClips, run.dialogueLanguage);
+      const generated = generateAnimeAssSubtitle({
+        ownerId,
+        runId: run.id,
+        title: run.title,
+        language: run.dialogueLanguage,
+        aspectRatio: run.aspectRatio,
+        cues,
       });
 
-    const cues = extractGlobalSubtitleCuesFromClips(offsetClips, run.dialogueLanguage);
-    const generated = generateAnimeAssSubtitle({
-      ownerId,
-      runId: run.id,
-      title: run.title,
-      language: run.dialogueLanguage,
-      aspectRatio: run.aspectRatio,
-      cues,
-    });
+      const uploadedSub = await this.storage.upload({
+        ownerId,
+        bucket: "subtitles",
+        path: generated.suggestedStoragePath,
+        bytes: new Uint8Array(Buffer.from(generated.content, "utf8")),
+        contentType: "text/plain; charset=utf-8",
+        upsert: true,
+      });
 
-    const uploadedSub = await this.storage.upload({
-      ownerId,
-      bucket: "subtitles",
-      path: generated.suggestedStoragePath,
-      bytes: new Uint8Array(Buffer.from(generated.content, "utf8")),
-      contentType: "text/plain; charset=utf-8",
-      upsert: true,
-    });
-
-    const subRow = await this.store.saveSubtitleMetadata({
-      userId: ownerId,
-      projectId: run.projectId,
-      episodeId: run.episodeId,
-      productionRunId: run.id,
-      language: run.dialogueLanguage,
-      storagePath: uploadedSub.path,
-      cueCount: generated.cueCount,
-      cuesJson: generated.cues,
-      styleConfig: {
-        stylePreset: generated.stylePreset,
-        playResX: generated.playResX,
-        playResY: generated.playResY,
-        aspectRatio: generated.aspectRatio,
-      },
-    });
+      const subRow = await this.store.saveSubtitleMetadata({
+        userId: ownerId,
+        projectId: run.projectId,
+        episodeId: run.episodeId,
+        productionRunId: run.id,
+        language: run.dialogueLanguage,
+        storagePath: uploadedSub.path,
+        cueCount: generated.cueCount,
+        cuesJson: generated.cues,
+        styleConfig: {
+          stylePreset: generated.stylePreset,
+          playResX: generated.playResX,
+          playResY: generated.playResY,
+          aspectRatio: generated.aspectRatio,
+        },
+      });
+      uploadedSubPath = uploadedSub.path;
+      subtitleCueCount = generated.cueCount;
+      subRowId = subRow.id;
+    }
 
     const validAudioPaths = (options?.audioPaths ?? []).filter(
       (a) => Boolean(a && !a.muted && typeof a.path === "string" && a.path.trim().length > 0)
@@ -1638,8 +1658,9 @@ export class ProductionOrchestrator {
             };
           }),
         audioPaths: validAudioPaths,
-        subtitleBucket: "subtitles",
-        subtitlePath: uploadedSub.path,
+        includeSubtitles,
+        subtitleBucket: includeSubtitles ? "subtitles" : null,
+        subtitlePath: uploadedSubPath,
         exportResolution: run.exportResolution,
         nativeResolution: run.nativeResolution,
         aspectRatio: run.aspectRatio,
@@ -1679,7 +1700,7 @@ export class ProductionOrchestrator {
     const updatedRun = alreadyCompleted
       ? latestRun
       : await this.store.updateRun(ownerId, run.id, {
-          subtitleId: subRow.id,
+          ...(subRowId ? { subtitleId: subRowId } : {}),
           stage: "assembling",
           status: "processing",
           progress: 85,
@@ -1687,8 +1708,9 @@ export class ProductionOrchestrator {
 
     return {
       run: updatedRun,
-      subtitleStoragePath: uploadedSub.path,
-      subtitleCueCount: generated.cueCount,
+      subtitlesEnabled: includeSubtitles,
+      subtitleStoragePath: uploadedSubPath,
+      subtitleCueCount,
       assemblyJob: assemblyJobRes.job,
       created: assemblyJobRes.created,
     };
@@ -1699,6 +1721,7 @@ export class ProductionOrchestrator {
    * derived strictly from already-completed & archived clips of a production run (ZERO new
    * paid video generation calls!).
    *
+   * Subtitles are strictly OFF by default (`includeSubtitles: false`) unless explicitly opted in.
    * Uses `framingMode: "crop_fill"` when reframing a 16:9 YouTube episode to 9:16 TikTok,
    * and enforces exact `ShaaProduction` corner watermark + 2–5s centered ending text
    * (`separateEndCard: false`).
@@ -1710,19 +1733,23 @@ export class ProductionOrchestrator {
       clipOrders?: number[];
       maxTeaserSeconds?: number;
       genres?: string[];
+      /** Explicit owner opt-in to generate & burn `.ass` subtitles. STRICTLY `false` by default! */
+      includeSubtitles?: boolean;
       visualProfile?: ResolvedVisualProfileConfig | null;
       motionConfig?: Partial<AnimeMotionConfig> | null;
       informationalSelection?: InformationalContentSelection | null;
     }
   ): Promise<{
     run: ProductionRunRecord;
-    teaserSubtitlePath: string;
+    subtitlesEnabled: boolean;
+    teaserSubtitlePath: string | null;
     teaserSubtitleCueCount: number;
     selectedClipOrders: number[];
     selectedDurationSeconds: number;
     teaserJob: PersistedProductionJobRecord;
     created: boolean;
   }> {
+    const includeSubtitles = options?.includeSubtitles === true;
     const run = await this.store.getRunById(ownerId, runId);
     if (!run) {
       throw new ProviderError({
@@ -1790,36 +1817,43 @@ export class ProductionOrchestrator {
       });
     }
 
-    let cursor = 0;
-    const offsetClips = selectedClips.map((c) => {
-      const entry = {
-        startOffsetSeconds: cursor,
-        durationSeconds: c.durationSeconds,
-        dialogueCues: c.dialogueCues,
-      };
-      cursor += c.durationSeconds;
-      return entry;
-    });
+    let uploadedTeaserSubPath: string | null = null;
+    let teaserSubCueCount = 0;
 
-    const cues = extractGlobalSubtitleCuesFromClips(offsetClips, run.dialogueLanguage);
-    const generated = generateAnimeAssSubtitle({
-      ownerId,
-      runId: run.id,
-      title: `${run.title} — 30s Teaser`,
-      language: run.dialogueLanguage,
-      aspectRatio: "9:16",
-      cues,
-    });
+    if (includeSubtitles) {
+      let cursor = 0;
+      const offsetClips = selectedClips.map((c) => {
+        const entry = {
+          startOffsetSeconds: cursor,
+          durationSeconds: c.durationSeconds,
+          dialogueCues: c.dialogueCues,
+        };
+        cursor += c.durationSeconds;
+        return entry;
+      });
 
-    const teaserSubPath = `${ownerId}/runs/${run.id}/teaser-30s-${run.dialogueLanguage}.ass`;
-    const uploadedSub = await this.storage.upload({
-      ownerId,
-      bucket: "subtitles",
-      path: teaserSubPath,
-      bytes: new Uint8Array(Buffer.from(generated.content, "utf8")),
-      contentType: "text/plain; charset=utf-8",
-      upsert: true,
-    });
+      const cues = extractGlobalSubtitleCuesFromClips(offsetClips, run.dialogueLanguage);
+      const generated = generateAnimeAssSubtitle({
+        ownerId,
+        runId: run.id,
+        title: `${run.title} — 30s Teaser`,
+        language: run.dialogueLanguage,
+        aspectRatio: "9:16",
+        cues,
+      });
+
+      const teaserSubPath = `${ownerId}/runs/${run.id}/teaser-30s-${run.dialogueLanguage}.ass`;
+      const uploadedSub = await this.storage.upload({
+        ownerId,
+        bucket: "subtitles",
+        path: teaserSubPath,
+        bytes: new Uint8Array(Buffer.from(generated.content, "utf8")),
+        contentType: "text/plain; charset=utf-8",
+        upsert: true,
+      });
+      uploadedTeaserSubPath = uploadedSub.path;
+      teaserSubCueCount = generated.cueCount;
+    }
 
     const teaserJobRes = await this.store.enqueueJob({
       userId: ownerId,
@@ -1856,8 +1890,9 @@ export class ProductionOrchestrator {
             dialogueWordCount,
           };
         }),
-        subtitleBucket: "subtitles",
-        subtitlePath: uploadedSub.path,
+        includeSubtitles,
+        subtitleBucket: includeSubtitles ? "subtitles" : null,
+        subtitlePath: uploadedTeaserSubPath,
         exportResolution: run.exportResolution,
         nativeResolution: run.nativeResolution,
         aspectRatio: "9:16",
@@ -1888,8 +1923,9 @@ export class ProductionOrchestrator {
 
     return {
       run: updatedRun,
-      teaserSubtitlePath: uploadedSub.path,
-      teaserSubtitleCueCount: generated.cueCount,
+      subtitlesEnabled: includeSubtitles,
+      teaserSubtitlePath: uploadedTeaserSubPath,
+      teaserSubtitleCueCount: teaserSubCueCount,
       selectedClipOrders: selectedClips.map((c) => c.clipOrder),
       selectedDurationSeconds,
       teaserJob: teaserJobRes.job,

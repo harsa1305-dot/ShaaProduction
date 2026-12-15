@@ -2,11 +2,13 @@ import {
   DraftAndSeriesManager,
   type ProjectManagerInitialView,
 } from "@/components/DraftAndSeriesManager";
+import { FinalVideoLibraryPanel } from "@/components/FinalVideoLibraryPanel";
 import { getServerI18n } from "@/lib/i18n/server";
 import {
   listOwnerProjectDrafts,
   listOwnerSeriesWithEpisodes,
 } from "@/lib/studio/draft-series-repository";
+import { listOwnerFinalVideoLibrary } from "@/lib/studio/final-video-library";
 import {
   getOwnerStudioSettings,
   requireOwnerSession,
@@ -28,10 +30,11 @@ export default async function ProjectsPage({ searchParams }: ProjectsPageProps) 
   const owner = await requireOwnerSession();
   const params = await searchParams;
   const view = resolveView(params.view);
-  const [settings, drafts, seriesWithEpisodes] = await Promise.all([
+  const [settings, drafts, seriesWithEpisodes, finalVideos] = await Promise.all([
     getOwnerStudioSettings(owner.id),
     listOwnerProjectDrafts(owner.id, { includeArchived: true, includeTrashed: true }),
     listOwnerSeriesWithEpisodes(owner.id),
+    listOwnerFinalVideoLibrary(owner.id),
   ]);
   const { lang } = await getServerI18n(settings.uiLanguage);
   const isId = lang === "id";
@@ -49,18 +52,22 @@ export default async function ProjectsPage({ searchParams }: ProjectsPageProps) 
               : "Series Library"
             : view === "completed"
               ? isId
-                ? "Video Selesai"
-                : "Completed Videos"
+                ? "Final Video Library & Proyek Selesai"
+                : "Final Video Library & Completed Projects"
               : isId
                 ? "Proyek"
                 : "Projects"}
         </h1>
         <p className="text-sm text-gray-400 max-w-3xl">
           {isId
-            ? "Kelola draft, proyek dalam produksi, video selesai, arsip, dan Trash. Semua data tersimpan persisten tanpa biaya."
-            : "Manage drafts, in-production projects, completed videos, archive, and Trash. All data is persisted at zero cost."}
+            ? "Kelola draft, proyek dalam produksi, Final Video Library (MP4 selesai yang dapat diputar), arsip, dan Trash. Semua data tersimpan persisten tanpa biaya."
+            : "Manage drafts, in-production projects, playable Final Video Library exports, archive, and Trash. All data is persisted at zero cost."}
         </p>
       </header>
+
+      {(view === "completed" || (view === "projects" && finalVideos.length > 0)) && (
+        <FinalVideoLibraryPanel lang={lang} initialVideos={finalVideos} />
+      )}
 
       <DraftAndSeriesManager
         lang={lang}

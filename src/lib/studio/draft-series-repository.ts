@@ -10,13 +10,15 @@ import {
   createSupabaseAdminClient,
   createSupabaseServerClient,
 } from "@/lib/supabase/server";
+import {
+  evaluateProjectLifecycle,
+  type LifecycleEpisodeInput,
+  type LifecycleRunInput,
+  type ProjectLifecycleStatus,
+  type ProjectManagementCategory,
+} from "./project-lifecycle";
 
-export type ProjectManagementCategory =
-  | "draft"
-  | "in_production"
-  | "completed"
-  | "cancelled_archive"
-  | "trash";
+export type { ProjectManagementCategory, ProjectLifecycleStatus };
 
 export interface OwnerDraftSummary {
   id: string;
@@ -37,6 +39,10 @@ export interface OwnerDraftSummary {
   targetDurationSeconds: number;
   stage: string;
   category: ProjectManagementCategory;
+  lifecycleStatus?: ProjectLifecycleStatus;
+  requiresAction?: boolean;
+  plannedEpisodesCount?: number;
+  completedEpisodesCount?: number;
   characterConcept: string;
   episodeConcept: string;
   voicePreferences: string;
@@ -314,6 +320,11 @@ function mapProjectRowToDraftSummary(
     finalVideoAssetId: string | null;
     latestRunCancelled: boolean;
     hasActiveRun: boolean;
+    categoryOverride?: ProjectManagementCategory;
+    lifecycleStatus?: ProjectLifecycleStatus;
+    requiresAction?: boolean;
+    plannedEpisodesCount?: number;
+    completedEpisodesCount?: number;
   }
 ): OwnerDraftSummary {
   const id = String(row.id ?? "");
@@ -323,14 +334,16 @@ function mapProjectRowToDraftSummary(
     typeof pkg.trashedAt === "string" && pkg.trashedAt.trim() ? pkg.trashedAt : null;
   const stage = String(row.stage ?? "create");
   const updatedAt = String(row.updated_at ?? new Date().toISOString());
-  const category = classifyProjectManagementCategory({
-    stage,
-    draftArchived,
-    trashedAt,
-    hasCompletedRun: meta.hasCompletedRun,
-    latestRunCancelled: meta.latestRunCancelled,
-    hasActiveRun: meta.hasActiveRun,
-  });
+  const category =
+    meta.categoryOverride ??
+    classifyProjectManagementCategory({
+      stage,
+      draftArchived,
+      trashedAt,
+      hasCompletedRun: meta.hasCompletedRun,
+      latestRunCancelled: meta.latestRunCancelled,
+      hasActiveRun: meta.hasActiveRun,
+    });
 
   return {
     id,
@@ -359,6 +372,10 @@ function mapProjectRowToDraftSummary(
     targetDurationSeconds: Number(row.target_duration_seconds ?? 60),
     stage,
     category,
+    lifecycleStatus: meta.lifecycleStatus,
+    requiresAction: meta.requiresAction,
+    plannedEpisodesCount: meta.plannedEpisodesCount,
+    completedEpisodesCount: meta.completedEpisodesCount,
     characterConcept:
       typeof pkg.characterConcept === "string" ? pkg.characterConcept : "",
     episodeConcept: typeof pkg.episodeConcept === "string" ? pkg.episodeConcept : "",
@@ -388,7 +405,7 @@ export async function listOwnerProjectDrafts(
   const supabase = await createSupabaseServerClient();
   if (!supabase) return [];
 
-  const [projectsRes, seriesRes, episodesRes, runsRes] = await Promise.all([
+  const [projectsRes, seriesRes, episodesRes, runsRes, assetsRes] = await Promise.all([
     supabase
       .from("projects")
       .select(
@@ -397,16 +414,23 @@ export async function listOwnerProjectDrafts(
       .eq("user_id", verifiedOwnerId)
       .order("updated_at", { ascending: false })
       .limit(150),
-    supabase.from("series").select("id, title").eq("user_id", verifiedOwnerId),
+    supabase.from("series").select("id, title, target_episodes").eq("user_id", verifiedOwnerId),
     supabase
       .from("episodes")
-      .select("id, project_id, episode_number")
+      .select("id, series_id, project_id, episode_number, status")
       .eq("user_id", verifiedOwnerId),
     supabase
       .from("production_runs")
-      .select("id, project_id, status, error_code, final_video_asset_id, created_at")
+      .select("id, project_id, episode_id, status, error_code, final_video_asset_id, completed_at, created_at")
       .eq("user_id", verifiedOwnerId)
       .order("created_at", { ascending: false })
+      .limit(300),
+    supabase
+      .from("video_assets")
+      .select("id, storage_bucket, storage_path, file_size_bytes, asset_type")
+      .eq("user_id", verifiedOwnerId)
+      .eq("storage_bucket", "exports")
+      .in("asset_type", ["assembled_episode", "short_export"])
       .limit(300),
   ]);
 
@@ -414,60 +438,70 @@ export async function listOwnerProjectDrafts(
     return [];
   }
 
-  const seriesTitleMap = new Map<string, string>();
+  const seriesMetaMap = new Map<string, { title: string; targetEpisodes: number }>();
   if (!seriesRes.error && Array.isArray(seriesRes.data)) {
-    for (const s of seriesRes.data) {
-      seriesTitleMap.set(String(s.id), String(s.title ?? ""));
+    for (const s of seriesRes.data as Array<Record<string, unknown>>) {
+      seriesMetaMap.set(String(s.id), {
+        title: String(s.title ?? ""),
+        targetEpisodes: Math.max(1, Number(s.target_episodes ?? 1)),
+      });
     }
   }
 
-  const epByProject = new Map<string, { id: string; episodeNumber: number }>();
+  const episodesByProject = new Map<string, LifecycleEpisodeInput[]>();
+  const episodesBySeries = new Map<string, LifecycleEpisodeInput[]>();
   if (!episodesRes.error && Array.isArray(episodesRes.data)) {
-    for (const e of episodesRes.data) {
-      if (typeof e.project_id === "string") {
-        epByProject.set(e.project_id, {
-          id: String(e.id),
-          episodeNumber: Number(e.episode_number ?? 1),
-        });
+    for (const e of episodesRes.data as Array<Record<string, unknown>>) {
+      const ep: LifecycleEpisodeInput = {
+        id: String(e.id),
+        projectId: typeof e.project_id === "string" ? e.project_id : null,
+        seriesId: typeof e.series_id === "string" ? e.series_id : null,
+        episodeNumber: Number(e.episode_number ?? 1),
+        status: String(e.status ?? "planned"),
+      };
+      if (ep.projectId) {
+        const list = episodesByProject.get(ep.projectId) ?? [];
+        list.push(ep);
+        episodesByProject.set(ep.projectId, list);
+      }
+      if (ep.seriesId) {
+        const sList = episodesBySeries.get(ep.seriesId) ?? [];
+        sList.push(ep);
+        episodesBySeries.set(ep.seriesId, sList);
       }
     }
   }
 
-  const runMetaByProject = new Map<
-    string,
-    {
-      hasCompletedRun: boolean;
-      finalVideoAssetId: string | null;
-      latestRunCancelled: boolean;
-      hasActiveRun: boolean;
+  const validFinalAssetIds = new Set<string>();
+  if (!assetsRes.error && Array.isArray(assetsRes.data)) {
+    for (const a of assetsRes.data as Array<Record<string, unknown>>) {
+      const aid = typeof a.id === "string" ? a.id : "";
+      const sp = typeof a.storage_path === "string" ? a.storage_path.trim() : "";
+      const bytes = Number(a.file_size_bytes ?? 0);
+      if (aid && sp.length > 0 && bytes > 0 && a.storage_bucket === "exports") {
+        validFinalAssetIds.add(aid);
+      }
     }
-  >();
+  }
+
+  const runsByProject = new Map<string, LifecycleRunInput[]>();
   if (!runsRes.error && Array.isArray(runsRes.data)) {
     for (const r of runsRes.data as Array<Record<string, unknown>>) {
       const pid = typeof r.project_id === "string" ? r.project_id : "";
       if (!pid) continue;
-      const status = String(r.status ?? "");
-      const errCode = typeof r.error_code === "string" ? r.error_code : "";
-      const finalId =
-        typeof r.final_video_asset_id === "string" ? r.final_video_asset_id : null;
-      const existing = runMetaByProject.get(pid);
-      if (!existing) {
-        runMetaByProject.set(pid, {
-          hasCompletedRun: status === "completed",
-          finalVideoAssetId: finalId,
-          latestRunCancelled: errCode === "OWNER_CANCELLED",
-          hasActiveRun:
-            status === "queued" || status === "processing" || status === "retrying",
-        });
-      } else {
-        if (status === "completed") {
-          existing.hasCompletedRun = true;
-          if (!existing.finalVideoAssetId && finalId) existing.finalVideoAssetId = finalId;
-        }
-        if (status === "queued" || status === "processing" || status === "retrying") {
-          existing.hasActiveRun = true;
-        }
-      }
+      const list = runsByProject.get(pid) ?? [];
+      list.push({
+        id: String(r.id ?? ""),
+        projectId: pid,
+        episodeId: typeof r.episode_id === "string" ? r.episode_id : null,
+        status: String(r.status ?? ""),
+        errorCode: typeof r.error_code === "string" ? r.error_code : null,
+        finalVideoAssetId:
+          typeof r.final_video_asset_id === "string" ? r.final_video_asset_id : null,
+        completedAt: typeof r.completed_at === "string" ? r.completed_at : null,
+        createdAt: String(r.created_at ?? ""),
+      });
+      runsByProject.set(pid, list);
     }
   }
 
@@ -475,19 +509,46 @@ export async function listOwnerProjectDrafts(
   for (const row of projectsRes.data as Array<Record<string, unknown>>) {
     const id = String(row.id ?? "");
     const seriesId = typeof row.series_id === "string" ? row.series_id : null;
-    const ep = epByProject.get(id);
-    const runMeta = runMetaByProject.get(id) ?? {
-      hasCompletedRun: false,
-      finalVideoAssetId: null,
-      latestRunCancelled: false,
-      hasActiveRun: false,
-    };
+    const seriesInfo = seriesId ? seriesMetaMap.get(seriesId) ?? null : null;
+    const projEps = episodesByProject.get(id) ?? [];
+    const primaryEp = projEps[0] ?? null;
+    const seriesEps = seriesId ? episodesBySeries.get(seriesId) ?? [] : [];
+    const pkg = asObj(row.packaging);
+    const draftArchived = Boolean(pkg.draftArchived);
+    const trashedAt =
+      typeof pkg.trashedAt === "string" && pkg.trashedAt.trim() ? pkg.trashedAt : null;
+
+    // Single-source-of-truth lifecycle evaluation (identical rules to Dashboard counters!)
+    const projectScopedTarget =
+      seriesInfo && seriesEps.length <= projEps.length
+        ? seriesInfo.targetEpisodes
+        : projEps.length > 0
+          ? projEps.length
+          : 1;
+    const lifecycle = evaluateProjectLifecycle({
+      projectId: id,
+      stage: String(row.stage ?? "create"),
+      draftArchived,
+      trashedAt,
+      episodes: projEps,
+      seriesTargetEpisodes: projectScopedTarget,
+      runs: runsByProject.get(id) ?? [],
+      validFinalAssetIds,
+    });
 
     const summary = mapProjectRowToDraftSummary(row, {
-      seriesTitle: seriesId ? seriesTitleMap.get(seriesId) ?? null : null,
-      episodeId: ep?.id ?? null,
-      episodeNumber: ep?.episodeNumber ?? null,
-      ...runMeta,
+      seriesTitle: seriesInfo?.title ?? null,
+      episodeId: primaryEp?.id ?? null,
+      episodeNumber: primaryEp?.episodeNumber ?? null,
+      hasCompletedRun: lifecycle.isFullyCompleted,
+      finalVideoAssetId: lifecycle.latestFinalVideoAssetId,
+      latestRunCancelled: lifecycle.latestRunCancelled,
+      hasActiveRun: lifecycle.hasActiveRun,
+      categoryOverride: lifecycle.managementCategory,
+      lifecycleStatus: lifecycle.lifecycleStatus,
+      requiresAction: lifecycle.requiresAction,
+      plannedEpisodesCount: lifecycle.plannedEpisodesCount,
+      completedEpisodesCount: lifecycle.completedEpisodesCount,
     });
 
     if (!options.includeTrashed && summary.trashedAt) continue;

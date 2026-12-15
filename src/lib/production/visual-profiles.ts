@@ -310,7 +310,7 @@ export const VISUAL_PROFILE_PRESETS: Readonly<
       coloredLineartOpacity: 0,
     },
     promptStyleDirective:
-      "Original SHAA Productions Soft Informative 2D anime look: crisp clean ink lineart, balanced natural contrast, subtle slate-cool shadow separation, clear readable lighting, zero exaggerated battle drama.",
+      "Original SHAA Productions Soft Informative 2D TV anime aesthetic (Attack on Titan / Wit Studio-inspired artistic craft — inspiration only, NEVER copy original characters, scenes, or assets): razor-crisp dark ink lineart with clean weight variation, structured anime cel shading, balanced dramatic atmospheric clarity, cool slate shadow separation, intentional cinematic framing, and lively character acting — keeping lighting restrained for light educational topics without exaggerated combat drama.",
   },
   cinematic_informative: {
     id: "cinematic_informative",
@@ -367,7 +367,7 @@ export const VISUAL_PROFILE_PRESETS: Readonly<
       coloredLineartOpacity: 0,
     },
     promptStyleDirective:
-      "Original SHAA Productions Cinematic Informative 2D anime look: razor-crisp dark ink lineart, high-focus cel shading, controlled desaturated midtones, slate-blue shadow depth, directional sunlight rim-light, atmospheric depth preserving skin tones.",
+      "Original SHAA Productions Cinematic Informative 2D TV anime aesthetic (Attack on Titan / Wit Studio-inspired artistic direction — inspiration only, NEVER copy original characters, scenes, or assets): sharp bold varied dark ink linework, intense high-focus cel shading, dramatic directional key light and rim highlights, deep slate-blue atmospheric shadow contrast, sweeping cinematic angles, expressive determined acting, and vivid topic-grounded visual storytelling.",
   },
   dramatic_informative: {
     id: "dramatic_informative",
@@ -424,7 +424,7 @@ export const VISUAL_PROFILE_PRESETS: Readonly<
       coloredLineartOpacity: 0,
     },
     promptStyleDirective:
-      "Original SHAA Productions Dramatic Informative 2D anime look: high-impact bold ink linework, dramatic directional key and rim lighting, deep slate-teal shadows, restrained saturation, atmospheric depth, crisp facial focus without clipping.",
+      "Original SHAA Productions Dramatic Informative 2D TV anime aesthetic (Attack on Titan / Wit Studio-inspired high-impact dramatic direction — inspiration only, NEVER copy original characters, scenes, or assets): bold heavy-and-fine dark ink linework, intense dramatic directional key and rim lighting, deep atmospheric shadows, monumental cinematic camera framing, palpable tension, and immersive historical/documentary anime visual storytelling while preserving crisp character faces.",
   },
 
   // =========================================================================
@@ -486,7 +486,7 @@ export const VISUAL_PROFILE_PRESETS: Readonly<
       coloredLineartOpacity: 0,
     },
     promptStyleDirective:
-      "Original SHAA Productions Soft Painterly 2D TV anime aesthetic (Violet Evergarden-inspired high-level cinematic direction): refined detailed 2D anime characters with crisp clean lineart, expressive eyes, natural hair strands and detailed fabric folds, set inside subtle hand-painted watercolor-like environmental backgrounds with soft natural daylight, gentle highlights, comfortable contrast, and seamless foreground-to-background integration (ZERO heavy global paper overlay).",
+      "Original SHAA Productions Soft Painterly 2D TV anime aesthetic (Violet Evergarden / Kyoto Animation-inspired artistic direction — inspiration only, NEVER copy original characters, scenes, or assets): refined detailed 2D anime characters with crisp delicate ink lineart, luminous expressive eyes, fluid hair-strand and cloth animation, and subtle emotional micro-expressions, set inside hand-painted painterly watercolor environments with soft natural daylight, harmonious colors, and graceful foreground-to-background depth (ZERO heavy global paper overlay).",
   },
   cinematic_painterly: {
     id: "cinematic_painterly",
@@ -543,7 +543,7 @@ export const VISUAL_PROFILE_PRESETS: Readonly<
       coloredLineartOpacity: 0,
     },
     promptStyleDirective:
-      "Original SHAA Productions Cinematic Painterly 2D TV anime aesthetic (Violet Evergarden-inspired high-level cinematic craft): finely illustrated 2D anime characters with crisp clean ink contours, luminous expressive eyes, detailed hair strands and natural clothing movement, integrated smoothly into rich hand-painted watercolor-like painterly environments with fine architectural/natural detail, atmospheric perspective, elegant natural cinematic lighting, and refined color grading.",
+      "Original SHAA Productions Cinematic Painterly 2D TV anime aesthetic (Violet Evergarden / Kyoto Animation-inspired cinematic craft — inspiration only, NEVER copy original characters, scenes, or assets): finely illustrated 2D anime characters with elegant clean ink contours, luminous emotional eyes, fluid natural blinking, delicate hand gestures, and flowing hair/clothing motion, seamlessly integrated into rich hand-painted painterly watercolor environments with intricate architectural/natural detail, atmospheric perspective, natural cinematic lighting, and harmonious color grading.",
   },
   expressive_painterly: {
     id: "expressive_painterly",
@@ -600,7 +600,7 @@ export const VISUAL_PROFILE_PRESETS: Readonly<
       coloredLineartOpacity: 0,
     },
     promptStyleDirective:
-      "Original SHAA Productions Expressive Painterly 2D TV anime aesthetic (Violet Evergarden-inspired high-impact emotional cinematography): exquisitely detailed expressive 2D anime characters with razor-clear facial emotion and clean contours, set against lush emotionally lit painterly watercolor environments with pronounced atmospheric depth, dramatic golden/twilight cinematic lighting, controlled luminous highlights, and deep natural shadow richness.",
+      "Original SHAA Productions Expressive Painterly 2D TV anime aesthetic (Violet Evergarden / Kyoto Animation-inspired high-impact emotional cinematography — inspiration only, NEVER copy original characters, scenes, or assets): exquisitely detailed expressive 2D anime characters with nuanced emotional acting, luminous eyes, smooth hair/cloth dynamics, and clean contours, set against lush painterly watercolor environments with deep atmospheric perspective, natural golden/twilight cinematic lighting, luminous highlights, and harmonious shadow depth.",
   },
 } as const;
 
@@ -1020,6 +1020,61 @@ export function resolveProjectVisualProfileConfig(input: {
   };
 }
 
+export interface PipelineArtDirectionSpec {
+  profile: VisualProfileId;
+  artisticReferenceLabel: string;
+  storyboardRule: string;
+  animationRule: string;
+  cameraRule: string;
+  lightingAndBackgroundRule: string;
+  antiGenericStyleRule: string;
+}
+
+/**
+ * Produces full-pipeline art direction rules tailored strictly to content type so
+ * Entertainment (Violet Evergarden / Kyoto Animation-inspired) and Informational
+ * (Attack on Titan / Wit Studio-inspired) diverge genuinely across storyboard,
+ * character acting/animation, camera choreography, lighting, and background design —
+ * NEVER applying one generic style or relying solely on post-process color filters.
+ */
+export function buildPipelineArtDirectionSpec(
+  config: ResolvedVisualProfileConfig
+): PipelineArtDirectionSpec {
+  if (config.profile === "entertainment_anime") {
+    return {
+      profile: "entertainment_anime",
+      artisticReferenceLabel:
+        "Violet Evergarden / Kyoto Animation-inspired Cinematic Painterly 2D TV Anime (artistic direction only — never copy copyrighted characters, scenes, or frames)",
+      storyboardRule:
+        "Compose poetic, emotionally driven anime storyboards alternating sweeping painterly establishing landscapes/interiors, intimate over-the-shoulder interactions, delicate hand/eye close-ups, and gentle side-profile reveals — NEVER static standing front-facing lineups.",
+      animationRule:
+        "Fluid Kyoto Animation-caliber 2D character acting: subtle breathing, natural eye blinks and gaze shifts, nuanced facial transitions, graceful hand/finger acting, and smooth secondary motion in hair strands, ribbons, sleeves, and foliage.",
+      cameraRule:
+        "Elegant cinematic camera movement: gentle dolly-ins on emotional beats, smooth lateral drift revealing painterly depth parallax, delicate rack-focus feeling, and expressive framing variety across consecutive scenes.",
+      lightingAndBackgroundRule:
+        "Lush hand-painted watercolor-like environmental backgrounds with sunlit dust motes, natural window/golden-hour lighting, harmonious color scripts, and sharp luminous foreground characters preserving Neoz, Vara, and Yuji canonical identities.",
+      antiGenericStyleRule:
+        "Strictly distinct from Informational dramatic dark style and strictly NOT a post-process filter over generic dark studio rooms.",
+    };
+  }
+
+  return {
+    profile: "informational_anime",
+    artisticReferenceLabel:
+      "Attack on Titan / Wit Studio-inspired Dramatic Cinematic 2D TV Anime (artistic direction only — never copy copyrighted characters, scenes, or frames)",
+    storyboardRule:
+      "Compose dramatic, high-impact visual storytelling storyboards depicting the REAL topic environments (historical monuments, ancient cities, scientific phenomena, dynamic spatial scales) with varied wide monumental shots, low-angle hero framing, over-the-shoulder exchanges, and intense close-up reactions — NEVER trap presenters standing stiffly in a generic dark sci-fi studio.",
+    animationRule:
+      "Dynamic Wit Studio-caliber 2D character animation: purposeful body weight-shifts, decisive gesturing, sharp eye-focus shifts, natural blinking, clear speaking mouth articulation, wind-swept hair/fabric physics, and active atmospheric background motion (drifting storm clouds, embers, sunlight beams, moving crowds/banners).",
+    cameraRule:
+      "Cinematic dramatic camera choreography: bold low/high angles, sweeping establishing pans, purposeful tracking moves, dramatic push-ins on crucial revelations, and strict shot-type variation so consecutive scenes never repeat the same static framing.",
+    lightingAndBackgroundRule:
+      "High-contrast directional cinematic key light and crisp rim lighting, deep atmospheric slate/shadow depth, textured hand-drawn 2D ink lineweight, and authentic topic-grounded anime background art preserving Neoz, Vara, and Yuji canonical identities.",
+    antiGenericStyleRule:
+      "Strictly distinct from Entertainment soft painterly style and strictly NOT a generic talking-head presentation or color filter.",
+  };
+}
+
 /**
  * Formats a concise visual direction block for DeepSeek story/storyboard prompts
  * and video generation prompts so AI cinematography matches the exact selected profile.
@@ -1037,18 +1092,19 @@ export function buildVisualProfilePromptDirective(
     normalizedPalette && ENTERTAINMENT_PALETTES[normalizedPalette]
       ? ` Palette (${normalizedPalette}): ${ENTERTAINMENT_PALETTES[normalizedPalette].promptLightingNote}`
       : "";
-  const extraEntertainmentGuidance =
+  const artSpec = buildPipelineArtDirectionSpec(config);
+  const extraProfileGuidance =
     config.profile === "entertainment_anime"
-      ? " Character vs Background Separation: Keep characters clean, sharp, detailed 2D anime illustration with expressive eyes, natural hair strands, and fabric folds; place painterly watercolor-like brushwork primarily in the hand-painted environmental background art with atmospheric depth and cinematic composition (wide establishing, environmental details, medium, close-up expressions, over-the-shoulder, side profiles)."
-      : "";
-  return `[Visual Profile: ${config.profile} / ${normalizedIntensity}] ${preset.promptStyleDirective}${paletteNote}${extraEntertainmentGuidance}`;
+      ? ` Character vs Background Separation: Keep characters clean, sharp, detailed 2D anime illustration with expressive eyes, natural hair strands, and fabric folds; place painterly watercolor-like brushwork primarily in the hand-painted environmental background art with atmospheric depth and cinematic composition (wide establishing, environmental details, medium, close-up expressions, over-the-shoulder, side profiles). ${artSpec.animationRule}`
+      : ` Dramatic Visual Storytelling (Wit Studio-inspired): ${artSpec.lightingAndBackgroundRule} ${artSpec.animationRule} ${artSpec.cameraRule}`;
+  return `[Visual Profile: ${config.profile} / ${normalizedIntensity}] ${preset.promptStyleDirective}${paletteNote}${extraProfileGuidance}`;
 }
 
 /**
  * Returns profile-specific negative visual constraints for video prompt compilers.
- * Preserves Profile A untouched while explicitly protecting Entertainment's Cinematic
- * Painterly 2D Anime craft against heavy global watercolor filters, strong paper overlays,
- * washed-out colors, blurry/plastic characters, and low-detail generic backgrounds.
+ * Preserves Profile A constraints (anti-generic flat talking-head) and explicitly protects
+ * Entertainment's Cinematic Painterly 2D Anime craft against heavy global watercolor filters,
+ * strong paper overlays, washed-out colors, blurry/plastic characters, and low-detail generic backgrounds.
  */
 export function buildVisualProfileNegativeConstraints(
   config: ResolvedVisualProfileConfig | null | undefined
@@ -1061,6 +1117,6 @@ export function buildVisualProfileNegativeConstraints(
     "NO strong artificial full-frame paper texture overlay or flickering boiling-paper effect.",
     "NO plastic-looking characters, excessively blurred eyes/faces, or low-detail generic backgrounds.",
     "NO excessive bloom clipping, muddy flat lifted shadows, or washed-out colors.",
-    "NO children's picture-book simplification, 3D CGI, photorealism, hybrid 2D/3D, or Ken Burns slideshow.",
+    "NO stiff front-facing standing lineup, children's picture-book simplification, 3D CGI, photorealism, hybrid 2D/3D, or Ken Burns slideshow.",
   ];
 }

@@ -23,6 +23,8 @@ const assembleRequestSchema = z
     framingMode: z.enum(["pad", "crop_fill"]).optional(),
     includeNativeClipAudio: z.boolean().optional(),
     nativeAudioVolume: z.number().min(0).max(2).optional(),
+    /** Explicit owner opt-in for burned-in `.ass` subtitles (STRICTLY `false` by default). */
+    includeSubtitles: z.boolean().optional().default(false),
     visualIntensity: visualIntensityInputSchema.optional(),
     entertainmentPalette: entertainmentPaletteInputSchema.nullable().optional(),
     visualEffectFlags: visualEffectFlagsPatchSchema.optional(),
@@ -117,6 +119,7 @@ export async function POST(request: NextRequest) {
         framingMode: parsed.data.framingMode,
         includeNativeClipAudio: parsed.data.includeNativeClipAudio,
         nativeAudioVolume: parsed.data.nativeAudioVolume,
+        includeSubtitles: parsed.data.includeSubtitles === true,
         visualProfile,
         motionConfig,
         informationalSelection,

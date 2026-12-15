@@ -1629,11 +1629,13 @@ describe("Phase 4 — Orchestrator Integration, Fallback Archival, Resume/Idempo
     expect(finalClips[1]?.actualCostIdr).toBe(28000);
     expect(finalClips[1]?.actualCostUsd).toBeNull();
 
-    // Prepare .ass subtitle & enqueue assembly job for worker
-    const prep = await restartedOrch.prepareSubtitlesAndEnqueueAssembly(OWNER_UUID, run2.run.id);
+    // Prepare opt-in .ass subtitle & enqueue assembly job for worker
+    const prep = await restartedOrch.prepareSubtitlesAndEnqueueAssembly(OWNER_UUID, run2.run.id, {
+      includeSubtitles: true,
+    });
     expect(prep.subtitleCueCount).toBe(3);
     expect(
-      await storage.exists({ ownerId: OWNER_UUID, bucket: "subtitles", path: prep.subtitleStoragePath })
+      await storage.exists({ ownerId: OWNER_UUID, bucket: "subtitles", path: prep.subtitleStoragePath! })
     ).toBe(true);
 
     // 13. Run modular worker with MockFixtureAssembler, verify lease lock, export upload, & temp cleanup

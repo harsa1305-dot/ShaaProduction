@@ -446,6 +446,41 @@ export function resolveFfmpegFontFile(options?: {
 }
 
 /**
+ * Probes the actual container duration (in seconds) of a local media file via `ffprobe` (`shell: false`).
+ * Used so FFmpeg end-branding timing (`endingWindowSeconds` on the final 2–5s) aligns strictly to the
+ * REAL concatenated clip duration rather than planned estimates (e.g. 32.96s actual vs 30.0s planned).
+ * Returns `null` if `ffprobe` is unavailable or fails so callers can safely fall back to planned duration.
+ */
+export async function probeMediaDurationSeconds(
+  mediaPath: string,
+  ffprobeBinary = "ffprobe"
+): Promise<number | null> {
+  try {
+    const { stdout } = await execFileAsync(
+      ffprobeBinary,
+      [
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "csv=p=0",
+        mediaPath,
+      ],
+      {
+        shell: false,
+        timeout: 10_000,
+        windowsHide: true,
+      }
+    );
+    const parsed = Number.parseFloat(stdout.trim());
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Probes whether a local media file contains at least one audio stream via `ffprobe` (`shell: false`).
  * Defaults to `true` only if `ffprobe` itself is unavailable (to preserve legacy behavior).
  */
@@ -626,6 +661,8 @@ function sanitizeDrawtextLiteral(text: string): string {
 export function buildFfmpegAssemblyArgs(params: {
   concatListPath: string;
   outputPath: string;
+  /** Explicit subtitle burn-in toggle; when explicitly `false`, subtitles are NEVER burned even if a path was supplied. */
+  includeSubtitles?: boolean;
   subtitlePath?: string | null;
   audioTracks?: AssemblyAudioInputFile[];
   hasNativeClipAudio?: boolean;
@@ -706,7 +743,10 @@ export function buildFfmpegAssemblyArgs(params: {
   ];
 
   const overlayBrandingFilters: string[] = [];
-  if (params.subtitlePath) {
+  const shouldBurnSubtitle =
+    Boolean(params.subtitlePath && params.subtitlePath.trim().length > 0) &&
+    params.includeSubtitles !== false;
+  if (shouldBurnSubtitle && params.subtitlePath) {
     overlayBrandingFilters.push(`ass='${escapePathForFfmpegFilter(params.subtitlePath)}'`);
   }
 
@@ -1134,7 +1174,7 @@ export class LocalFfmpegAssembler implements MediaAssembler {
     }
 
     let safeSubtitlePath: string | null = null;
-    if (request.subtitleLocalPath) {
+    if (request.subtitleLocalPath && request.includeSubtitles !== false) {
       const checkedSub = await validateLocalMediaFile(
         request.workDir,
         request.subtitleLocalPath,
@@ -1355,10 +1395,22 @@ export class LocalFfmpegAssembler implements MediaAssembler {
       .join("\n");
     await fs.writeFile(concatListPath, `${concatBody}\n`, "utf8");
 
-    const totalDurationSeconds = sortedClips.reduce((acc, c) => acc + c.durationSeconds, 0);
+    // Probe ACTUAL clip durations via ffprobe so final 2–5s `ShaaProduction` end-branding
+    // lands strictly on the real final seconds (e.g. 29.46s–32.96s on 32.96s clips, NOT 26.5s–30.0s!)
+    const probedDurations = await Promise.all(
+      concatReadyPaths.map((p) => probeMediaDurationSeconds(p, this.ffprobePath))
+    );
+    const totalDurationSeconds =
+      Math.round(
+        sortedClips.reduce((acc, c, idx) => {
+          const actual = probedDurations[idx];
+          return acc + (typeof actual === "number" && actual > 0 ? actual : c.durationSeconds);
+        }, 0) * 100
+      ) / 100;
     const built = buildFfmpegAssemblyArgs({
       concatListPath,
       outputPath: safeOutputPath,
+      includeSubtitles: request.includeSubtitles ?? Boolean(safeSubtitlePath),
       subtitlePath: safeSubtitlePath,
       audioTracks: validatedAudioTracks,
       hasNativeClipAudio: effectiveHasNativeClipAudio,
@@ -1472,6 +1524,12 @@ export class LocalFfmpegAssembler implements MediaAssembler {
 
     await request.onProgress?.(90, "ffmpeg_output_verified");
 
+    const finalReportedDuration =
+      typeof outputVerification.durationSeconds === "number" &&
+      outputVerification.durationSeconds > 0
+        ? Math.round(outputVerification.durationSeconds * 100) / 100
+        : totalDurationSeconds;
+
     return {
       engine: "local_ffmpeg",
       realFfmpegExecuted: true,
@@ -1491,7 +1549,7 @@ export class LocalFfmpegAssembler implements MediaAssembler {
       height,
       aspectRatio: request.aspectRatio,
       fps: request.fps,
-      totalDurationSeconds,
+      totalDurationSeconds: finalReportedDuration,
       brandingApplied: true,
       ffmpegArgs: args,
       durationMs: renderDurationMs,
@@ -1546,7 +1604,7 @@ export class MockFixtureAssembler implements MediaAssembler {
     }
 
     let safeSubtitlePath: string | null = null;
-    if (request.subtitleLocalPath) {
+    if (request.subtitleLocalPath && request.includeSubtitles !== false) {
       const checkedSub = await validateLocalMediaFile(
         request.workDir,
         request.subtitleLocalPath

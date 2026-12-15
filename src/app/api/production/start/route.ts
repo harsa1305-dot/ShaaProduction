@@ -182,6 +182,7 @@ export async function POST(request: NextRequest) {
 
       const planned = await orchestrator.createPlannedRun(auth.ownerId, {
         projectId,
+        episodeId: snapshot.project.episodeId ?? null,
         runKey: resolvePlanRunKey(),
         title: snapshot.project.title,
         storySummary: snapshot.project.storySummary,

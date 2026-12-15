@@ -34,6 +34,8 @@ const teaserRequestSchema = z
     runId: z.string().uuid(),
     clipOrders: z.array(z.number().int().min(1)).max(10).optional(),
     maxTeaserSeconds: z.number().int().min(6).max(35).optional(),
+    /** Explicit owner opt-in for burned-in subtitles on teaser (strictly `false` by default). */
+    includeSubtitles: z.boolean().optional().default(false),
     visualIntensity: visualIntensityInputSchema.optional(),
     entertainmentPalette: entertainmentPaletteInputSchema.nullable().optional(),
     visualEffectFlags: visualEffectFlagsPatchSchema.optional(),
@@ -211,6 +213,7 @@ export async function POST(request: NextRequest) {
       {
         clipOrders: parsed.data.clipOrders,
         maxTeaserSeconds: parsed.data.maxTeaserSeconds,
+        includeSubtitles: parsed.data.includeSubtitles === true,
         visualProfile,
         motionConfig,
         informationalSelection,

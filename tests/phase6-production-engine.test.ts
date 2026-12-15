@@ -871,7 +871,7 @@ describe("Phase 6 — Full Anime Production Engine (100% Mock, $0.00 / Rp 0)", (
     const teaser = await mockOrchestrator.enqueueTikTokTeaserAssembly(
       OWNER_ID,
       planned.run.id,
-      { genres: ["anime", "comedy"] }
+      { genres: ["anime", "comedy"], includeSubtitles: true }
     );
     expect(submittedKeys.length).toBe(submitCountBeforeTeaser);
     expect(teaser.selectedDurationSeconds).toBeLessThanOrEqual(30);

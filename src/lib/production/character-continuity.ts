@@ -92,10 +92,46 @@ export function validateCharacterReferences(
 }
 
 /**
+ * Formats concrete dialogue & lip-sync direction for MiniMax-H3 video generation.
+ * - When `generateAudio` is `true` (native audio mode): explicitly embeds the exact speaker,
+ *   language (`Indonesian` / `English`), emotion, and line so the video model does NOT
+ *   hallucinate gibberish speech or mismatched speakers!
+ * - When `generateAudio` is `false` (external Grok TTS voice-over mix): directs clean
+ *   silent mouth-articulation and listener reaction timing matched to the external audio track.
+ */
+export function buildSpokenDialogueCueSummary(params: {
+  dialogueCues?: PlannedClipSpec["dialogueCues"];
+  generateAudio: boolean;
+}): string | null {
+  const cues = (params.dialogueCues ?? []).filter(
+    (c) => typeof c.text === "string" && c.text.trim().length > 0
+  );
+  if (cues.length === 0) return null;
+
+  const langLabel = cues[0]?.language === "en" ? "English" : "Indonesian (Bahasa Indonesia)";
+  const linesSummary = cues
+    .slice(0, 3)
+    .map((c) => {
+      const emotionTag = c.emotion ? ` [${c.emotion}]` : "";
+      const cleanLine = c.text.replace(/\s+/g, " ").trim().slice(0, 140);
+      return `${c.speakerName}${emotionTag} (${c.startSec.toFixed(1)}s–${c.endSec.toFixed(1)}s): "${cleanLine}"`;
+    })
+    .join(" -> ");
+
+  if (params.generateAudio) {
+    return `Spoken dialogue strictly in clear ${langLabel} (NO gibberish or unintended languages) with synchronized 2D anime lip-sync, natural blinking, and reactive listener eye-line: ${linesSummary}`;
+  }
+
+  return `External voice-over lip-sync timing (silent video track; external Grok TTS voice-over mixed in FFmpeg — animate clear speaking mouth shapes, jaw/cheek movement, natural blinking, and listener reactions at these cues): ${linesSummary}`;
+}
+
+/**
  * Composes a continuity-locked prompt directive preserving:
  *   - Official Neoz / Vara / Yuji visual traits (never overwritten)
  *   - Environment continuity lock across scenes
  *   - Scene-to-scene & last-frame action continuity
+ *   - Content-type artistic direction (Violet Evergarden/Kyoto Animation vs Attack on Titan/Wit Studio)
+ *   - Dialogue & lip-sync timing alignment
  */
 export function buildContinuityPromptDirective(params: {
   clip: Pick<
@@ -106,10 +142,13 @@ export function buildContinuityPromptDirective(params: {
     | "characterSlugs"
     | "continuityMode"
     | "continuityFromClipOrder"
-  >;
+  > & {
+    dialogueCues?: PlannedClipSpec["dialogueCues"];
+  };
   registry: CharacterReferenceSummary[];
   aspectRatio?: ProductionAspectRatio;
   hasVisualReferenceAnchor?: boolean;
+  generateAudio?: boolean;
   visualProfile?: ResolvedVisualProfileConfig | null;
   motionMode?: AnimeMotionMode | null;
 }): string {
@@ -128,6 +167,11 @@ export function buildContinuityPromptDirective(params: {
     }
   }
 
+  const spokenDialogueCueSummary = buildSpokenDialogueCueSummary({
+    dialogueCues: params.clip.dialogueCues,
+    generateAudio: params.generateAudio !== false,
+  });
+
   return compileAnimeStyleLockedVideoPrompt({
     sceneActionPrompt: params.clip.promptVisual,
     characterLockLines: characterLocks,
@@ -139,6 +183,7 @@ export function buildContinuityPromptDirective(params: {
       params.clip.continuityMode === "last_frame_i2v"
         ? params.clip.continuityFromClipOrder
         : null,
+    spokenDialogueCueSummary,
     visualProfile: params.visualProfile ?? null,
     motionMode: params.motionMode ?? null,
     maxLength: 6900,
@@ -368,6 +413,7 @@ export function buildProviderAwareVideoInput(
     registry: params.registry,
     aspectRatio: params.aspectRatio,
     hasVisualReferenceAnchor: hasVisualAnchor,
+    generateAudio: params.generateAudio,
     visualProfile: params.visualProfile ?? null,
     motionMode: params.motionMode ?? null,
   });

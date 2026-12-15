@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { sanitizeSecrets } from "@/lib/env";
 import { ProviderError } from "@/lib/providers/errors";
 import { recordProviderLog } from "@/lib/providers/provider-logger";
+import { syncProjectLifecycleAfterRunCompletion } from "@/lib/studio/project-lifecycle";
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
 import type { ClaimedAssemblyJob, WorkerQueuePort } from "./types";
 
@@ -446,6 +447,20 @@ export class SupabaseWorkerQueue implements WorkerQueuePort {
             retryable: true,
             message: `Conditional completion update matched 0 rows on production run '${params.job.productionRunId}'.`,
           });
+        }
+      }
+
+      if (!isTeaser) {
+        try {
+          await syncProjectLifecycleAfterRunCompletion(admin, {
+            userId: params.job.userId,
+            projectId: params.job.projectId,
+            productionRunId: params.job.productionRunId,
+            episodeId: params.job.episodeId,
+            completedAt: params.completedAt,
+          });
+        } catch {
+          // Non-fatal on minimal unit-test mock clients; final asset & completed run remain preserved.
         }
       }
     }

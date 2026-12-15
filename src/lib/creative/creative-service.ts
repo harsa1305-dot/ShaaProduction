@@ -12,7 +12,7 @@ import {
 } from "@/lib/mascots/official-mascots";
 import {
   enforceProjectCastDiscipline,
-  selectPurposefulCinematographyShot,
+  selectDynamicShotForClip,
 } from "@/lib/production/cinematography-pacing";
 import {
   buildInformationalDirectionPromptBlock,
@@ -21,6 +21,7 @@ import {
 } from "./informational-selection";
 import { splitDurationIntoDualProviderClips } from "@/lib/production/clip-planner";
 import {
+  buildPipelineArtDirectionSpec,
   buildVisualProfileNegativeConstraints,
   buildVisualProfilePromptDirective,
   resolveProjectVisualProfileConfig,
@@ -250,6 +251,7 @@ export function buildCreativeStoryMessages(params: {
   });
   const visualProfileDirective = buildVisualProfilePromptDirective(resolvedVisualProfile);
   const visualProfileNegatives = buildVisualProfileNegativeConstraints(resolvedVisualProfile);
+  const artDirectionSpec = buildPipelineArtDirectionSpec(resolvedVisualProfile);
   const effectiveWorkflowMode =
     params.project.workflowMode ??
     (params.project.platform === "youtube" ? "post_youtube" : "post_short");
@@ -325,14 +327,16 @@ export function buildCreativeStoryMessages(params: {
     narrator
       ? `OWNER-SELECTED NARRATOR VOICE (STRICT OWNER CONTROL — SEPARATE FROM VISUAL PRESENTER): ${narrator.name} (${narrator.slug}) is the owner-selected Narrator Voice. NEVER silently switch or override the narrator voice and NEVER invent unauthorized recurring host/narrator personas.`
       : "NARRATOR VOICE POLICY: Use ONLY the selected cast/presenter voices (Neoz, Vara, or Yuji where selected). NEVER invent unauthorized recurring narrator personas or override owner voice choices.",
-    `CATEGORY-AWARE VISUAL DIRECTION: ${visualProfileDirective}${
+    `CATEGORY-AWARE VISUAL DIRECTION (${artDirectionSpec.artisticReferenceLabel}): ${visualProfileDirective}${
       visualProfileNegatives.length > 0
         ? ` Visual Negative Guardrails: ${visualProfileNegatives.join(" ")}`
         : ""
     }`,
+    `FULL-PIPELINE ART DIRECTION (NEVER ONE GENERIC STYLE, NOT JUST A COLOR FILTER): Storyboard=${artDirectionSpec.storyboardRule} | Animation=${artDirectionSpec.animationRule} | Camera=${artDirectionSpec.cameraRule} | Lighting & Background=${artDirectionSpec.lightingAndBackgroundRule} | Discipline=${artDirectionSpec.antiGenericStyleRule}`,
+    "STORY-DRIVEN SCENE DIRECTION & LIVING ANIMATION (MANDATORY): Every scene promptVisual MUST describe concrete physical character actions, blocking, facial expressions, blinking, hand gestures, hair/clothing secondary motion, and authentic topic-grounded 2D anime environments (NEVER trap presenters in a generic dark sci-fi room when the topic calls for real historical, natural, or narrative settings). NEVER repeat the same shot type, standing lineup, or verbatim dialogue line across scenes. Camera movement alone is NOT animation.",
     params.project.contentType === "entertainment"
-      ? "ENTERTAINMENT CINEMATOGRAPHY & ENVIRONMENT CRAFT: Compose varied cinematic anime shots (wide establishing, rich painterly environmental landscapes/interiors fitting the exact story & genre, medium character shots, expressive close-ups, over-the-shoulder, side profiles, environmental details, reaction shots) rather than repetitive centered portraits. Keep characters detailed and crisp 2D anime while placing painterly watercolor beauty primarily in the environment art."
-      : "",
+      ? "ENTERTAINMENT CINEMATOGRAPHY & ENVIRONMENT CRAFT (Violet Evergarden / Kyoto Animation-inspired): Compose poetic, emotionally nuanced anime shots (wide painterly establishing landscapes/interiors, delicate hand/eye close-ups, medium emotional beats, over-the-shoulder, side profiles, sunlight/wind environmental details) rather than repetitive centered portraits. Keep characters detailed and crisp 2D anime while placing lush painterly watercolor artistry primarily in the environment backgrounds."
+      : "INFORMATIONAL CINEMATOGRAPHY & VISUAL STORYTELLING (Attack on Titan / Wit Studio-inspired): Compose dramatic, high-impact cinematic anime shots rooted in the real topic setting (monumental architecture, historical atmospheres, dramatic directional lighting, low-angle/wide/close-up shot escalation, intense expressive character acting) rather than stiff talking-head studio lineups.",
     effectiveWorkflowMode === "post_youtube"
       ? "WORKFLOW MODE (POST YOUTUBE 16:9 + 30s TIKTOK TEASER): Structure the full-length narrative cleanly for YouTube without filler padding, and ensure the opening or pivotal beat includes a sharp, self-contained ~30-second vertical promotional teaser hook."
       : `WORKFLOW MODE (POST SHORT 9:16 — ${(params.project.shortFormPlatforms ?? [params.project.platform === "tiktok" ? "tiktok" : "youtube_shorts"]).join(" + ")}): Open with an immediate visual & verbal hook in the first 3 seconds, use concise punchy dialogue, and keep vertical 9:16 framing readable without filler.`,
@@ -510,14 +514,34 @@ export function buildZeroCostDraftStoryTemplate(params: {
   const draftStyleMeta = effectiveDraftInfoSelection
     ? PRESENTATION_STYLE_METADATA[effectiveDraftInfoSelection.primaryPresentationStyle]
     : null;
+  const resolvedDraftVisualProfile = resolveProjectVisualProfileConfig({
+    contentType: project.contentType,
+    genres: project.genres,
+    informationalCategory:
+      effectiveDraftInfoSelection?.primaryCategory ?? project.informationalCategory ?? null,
+    presentationStyle:
+      effectiveDraftInfoSelection?.primaryPresentationStyle ?? project.presentationStyle ?? null,
+    informationalSelection: effectiveDraftInfoSelection,
+    ideaPrompt: project.ideaPrompt,
+    overrideProfile: project.visualProfile ?? null,
+    overrideIntensity: project.visualIntensity ?? null,
+    overridePalette: project.entertainmentPalette ?? null,
+    overrideFlags: project.visualEffectFlags ?? null,
+    aspectRatio: project.aspectRatio,
+  });
+  const draftArtDirection = buildPipelineArtDirectionSpec(resolvedDraftVisualProfile);
+  const cleanTopicEnvLabel = project.title.trim().slice(0, 48) || "Story World";
   const envName =
     project.contentType === "informational"
-      ? "SHAA Dark Observatory Studio"
-      : "Neon Rooftop Overlook";
+      ? `Dramatic 2D Anime Archive & ${cleanTopicEnvLabel} Vista`
+      : `Painterly Cinematic ${cleanTopicEnvLabel} Overlook`;
 
   const revisionNote = params.revisionFeedback?.trim()
     ? ` [Revision note: ${params.revisionFeedback.trim()}]`
     : "";
+
+  let prevDraftShotLabel: string | null = null;
+  const usedDraftDialogue = new Set<string>();
 
   const scenes: StructuredStoryOutput["scenes"] = chunks.map((dur, idx) => {
     const isFirst = idx === 0;
@@ -583,7 +607,13 @@ export function buildZeroCostDraftStoryTemplate(params: {
       partnerOrLeadName: partnerName,
       partnerOrLeadSlug: partnerSlug,
     });
-    const primaryLine = primaryDraft.text;
+    const primaryLineBase = primaryDraft.text;
+    const primaryLine = usedDraftDialogue.has(primaryLineBase.trim().toLowerCase())
+      ? isId
+        ? `${primaryLineBase} (Bagian ${idx + 1}: ${project.title.slice(0, 40)})`
+        : `${primaryLineBase} (Beat ${idx + 1}: ${project.title.slice(0, 40)})`
+      : primaryLineBase;
+    usedDraftDialogue.add(primaryLine.trim().toLowerCase());
 
     const partnerDraft =
       partnerSlug && partnerName && dur >= 5
@@ -598,7 +628,16 @@ export function buildZeroCostDraftStoryTemplate(params: {
             partnerOrLeadSlug: leadSlug,
           })
         : null;
-    const partnerLine = partnerDraft?.text ?? null;
+    const rawPartnerLine = partnerDraft?.text ?? null;
+    const partnerLine =
+      rawPartnerLine && usedDraftDialogue.has(rawPartnerLine.trim().toLowerCase())
+        ? isId
+          ? `Betul, ${leadName}—di bagian ${idx + 1} tentang ${project.title.slice(0, 36)}, detail visualnya makin jelas.`
+          : `Right, ${leadName}—in beat ${idx + 1} of ${project.title.slice(0, 36)}, the visual story comes into focus.`
+        : rawPartnerLine;
+    if (partnerLine) {
+      usedDraftDialogue.add(partnerLine.trim().toLowerCase());
+    }
 
     const firstEnd = partnerLine
       ? Math.min(dur * 0.48, Math.max(1.8, dur / 2 - 0.3))
@@ -696,14 +735,14 @@ export function buildZeroCostDraftStoryTemplate(params: {
     );
 
     const castSceneLabel = sceneSlugs.map(getCharacterDisplayName).join(" & ");
-    const cineShot = selectPurposefulCinematographyShot({
+    const dynamicDraftShot = selectDynamicShotForClip({
+      clipOrder: idx + 1,
+      totalExpectedClips: chunks.length,
       beatRole: beatKind,
       characterCount: sceneSlugs.length,
-      aspectRatio: project.aspectRatio,
-      presentationStyle: effectiveDraftInfoSelection?.primaryPresentationStyle ?? null,
-      supportingPresentationStyle:
-        effectiveDraftInfoSelection?.supportingPresentationStyle ?? null,
+      previousShotLabel: prevDraftShotLabel,
     });
+    prevDraftShotLabel = dynamicDraftShot.shotLabel;
     const infoVisualTag = effectiveDraftInfoSelection
       ? ` [Informational Focus: ${effectiveDraftInfoSelection.primaryCategory}${
           effectiveDraftInfoSelection.supportingCategories.length > 0
@@ -715,22 +754,24 @@ export function buildZeroCostDraftStoryTemplate(params: {
             : ""
         }]`
       : "";
+    const styleVisualPrefix =
+      project.contentType === "entertainment"
+        ? "Violet Evergarden / Kyoto Animation-inspired elegant painterly 2D TV anime 24 FPS"
+        : "Attack on Titan / Wit Studio-inspired dramatic cinematic 2D TV anime 24 FPS";
 
     return {
       sceneNumber: idx + 1,
       title: sceneTitle,
       durationSeconds: dur,
       environmentName: envName,
-      promptVisual: `2D Japanese TV anime cel-shaded 24 FPS animation (NO 3D CGI, NO photorealistic, NO hybrid 2D/3D, NO slideshow) for '${project.title}' (${beatRole}).${infoVisualTag} ${castSceneLabel} ${
-        sceneSlugs.length > 1 ? "interact dynamically" : "acts expressively"
-      } in ${envName}. Prompt basis: ${project.ideaPrompt.slice(0, 220)}.${revisionNote}`,
+      promptVisual: `${styleVisualPrefix} (NO 3D CGI, NO photorealistic, NO hybrid 2D/3D, NO slideshow) for '${project.title}' (${beatRole}).${infoVisualTag} ${castSceneLabel} ${
+        sceneSlugs.length > 1
+          ? "step, turn, gesture, and exchange expressive looks dynamically"
+          : "shifts posture, blinks, gestures expressively, and moves naturally"
+      } inside ${envName} with hair and fabric catching directional wind/light. Shot: ${dynamicDraftShot.shotLabel} (${dynamicDraftShot.angleAndBlockingDirective}). Topic visual focus: ${project.ideaPrompt.slice(0, 220)}.${revisionNote}`,
       cameraDirection: effectiveDraftInfoSelection && draftStyleMeta
-        ? `${cineShot.shotType} (${cineShot.cameraMovement}) — ${draftStyleMeta.cinematographyCues.cameraDirective}`
-        : isFirst
-          ? "Slow cinematic establishing push-in, shallow depth of field"
-          : sceneSlugs.length > 1
-            ? "Medium over-the-shoulder two-shot with reactive camera drift"
-            : "Dynamic dramatic pan with rim lighting highlight",
+        ? `${dynamicDraftShot.shotType} (${dynamicDraftShot.cameraMovement}) [${dynamicDraftShot.shotLabel}] — ${draftStyleMeta.cinematographyCues.cameraDirective}`
+        : `${dynamicDraftShot.shotType} (${dynamicDraftShot.cameraMovement}) [${dynamicDraftShot.shotLabel}] — ${draftArtDirection.cameraRule}`,
       actingDirection: {
         expression: leadActing
           ? `${leadName}: ${leadActing.expression}`
@@ -758,8 +799,8 @@ export function buildZeroCostDraftStoryTemplate(params: {
       },
       subtitleDirection: {
         position: "bottom_safe",
-        speakerStyled: true,
-        notes: `Speaker-coded .ass style (${castSceneLabel})`,
+        speakerStyled: false,
+        notes: `Subtitles disabled by default (owner opt-in only; audio dialogue active for ${castSceneLabel})`,
       },
       continuityNotes: `Preserve ${castSceneLabel} canonical identity lock and ${envName} lighting from previous beat.`,
       characterSlugs: sceneSlugs,
@@ -768,19 +809,15 @@ export function buildZeroCostDraftStoryTemplate(params: {
       storyboards: [
         {
           panelOrder: 1,
-          shotType: isFirst
-            ? "Wide Establishing"
-            : sceneSlugs.length > 1
-              ? "Two-Shot Medium"
-              : "Medium Shot",
-          framingNotes: `${project.aspectRatio} rule-of-thirds, headroom safe for subtitles`,
-          actionDescription: `${castSceneLabel} initiates ${beatRole.toLowerCase()} beat inside ${envName}.`,
+          shotType: dynamicDraftShot.shotLabel,
+          framingNotes: `${project.aspectRatio} dynamic anime rule-of-thirds, clean frame without burned-in subtitles`,
+          actionDescription: `${castSceneLabel} moves expressively through ${beatRole.toLowerCase()} beat inside ${envName} (${dynamicDraftShot.angleAndBlockingDirective}).`,
         },
         {
           panelOrder: 2,
           shotType: "Close-Up Reaction",
-          framingNotes: "Eyes on upper third, clear lip/face lighting",
-          actionDescription: `${partnerName ?? leadName} delivers key reaction/dialogue and transitions toward next clip.`,
+          framingNotes: "Eyes on upper third, clear facial expression, natural blinking & lip-sync lighting",
+          actionDescription: `${partnerName ?? leadName} turns with expressive reaction/dialogue and transitions smoothly toward next clip.`,
         },
       ],
     };

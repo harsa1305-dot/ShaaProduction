@@ -76,8 +76,8 @@ export function selectPurposefulCinematographyShot(params: {
 }): CinematographyDirectionPlan {
   const isVertical = params.aspectRatio === "9:16";
   const verticalRule = isVertical
-    ? "Center-weighted 9:16 vertical composition keeping character eyes in upper-middle third and lower 20% clear for subtitles."
-    : "Rule-of-thirds 16:9 cinematic TV anime composition with clean breathing space and bottom safe zone.";
+    ? "Dynamic 9:16 vertical anime framing with off-center blocking, character eyes in upper-middle third, and clean lower edge (no burned-in subtitles)."
+    : "Rule-of-thirds 16:9 cinematic TV anime composition with foreground/midground/background depth parallax and clean frame (no burned-in subtitles).";
 
   const primaryStyleMeta = params.presentationStyle
     ? PRESENTATION_STYLE_METADATA[params.presentationStyle]
@@ -165,12 +165,105 @@ export function selectPurposefulCinematographyShot(params: {
     default:
       return {
         shotType: params.characterCount > 1 ? "over_the_shoulder" : "medium",
-        cameraMovement: "static",
+        cameraMovement: "gentle_pan",
         framingRule: verticalRule,
-        narrativePurpose: "Clear dialogue exchange and natural character body language.",
+        narrativePurpose: "Clear dialogue exchange and natural character body language with subtle spatial depth.",
         cleanVisualDirective,
       };
   }
+}
+
+export interface DynamicShotPlan {
+  shotLabel: string;
+  shotType: PurposefulShotType;
+  cameraMovement: CinematographyDirectionPlan["cameraMovement"];
+  angleAndBlockingDirective: string;
+}
+
+const DYNAMIC_SHOT_ROTATION: readonly DynamicShotPlan[] = [
+  {
+    shotLabel: "Wide Establishing",
+    shotType: "wide",
+    cameraMovement: "gentle_pan",
+    angleAndBlockingDirective:
+      "Wide cinematic establishing angle showing deep 2D anime environment architecture, characters staged across depth planes (not lined up shoulder-to-shoulder), subtle wind/light motion.",
+  },
+  {
+    shotLabel: "Over-the-Shoulder Exchange",
+    shotType: "over_the_shoulder",
+    cameraMovement: "slow_push_in",
+    angleAndBlockingDirective:
+      "Three-quarter over-the-shoulder angle with foreground shoulder parallax, characters turning heads and gesturing actively toward each other with expressive eye-line.",
+  },
+  {
+    shotLabel: "Low-Angle Dynamic Action",
+    shotType: "tracking",
+    cameraMovement: "smooth_tracking",
+    angleAndBlockingDirective:
+      "Dramatic low-angle tracking camera following a decisive step, lean, or hand gesture with flowing jacket/hair physics and crisp rim lighting.",
+  },
+  {
+    shotLabel: "Expressive Close-Up",
+    shotType: "close_up",
+    cameraMovement: "slow_push_in",
+    angleAndBlockingDirective:
+      "Intimate expressive close-up on upper face, luminous eyes blinking, brow/expression shift, and clear natural mouth articulation during key line.",
+  },
+  {
+    shotLabel: "Side-Profile Reveal",
+    shotType: "pan",
+    cameraMovement: "gentle_pan",
+    angleAndBlockingDirective:
+      "Cinematic side-profile medium shot panning gently as character turns toward background scenery or focal subject with hair and fabric catching directional light.",
+  },
+  {
+    shotLabel: "Cinematic Pull-Out",
+    shotType: "pull_out",
+    cameraMovement: "slow_pull_out",
+    angleAndBlockingDirective:
+      "Smooth cinematic pull-out widening from characters into the rich anime environment, leaving breathing room for final beat and subtle ShaaProduction ending mark.",
+  },
+];
+
+/**
+ * Selects a varied cinematic anime shot & camera choreography for each clip so
+ * consecutive clips NEVER repeat identical static `[Two-Shot Medium]` framing.
+ */
+export function selectDynamicShotForClip(params: {
+  clipOrder: number;
+  totalExpectedClips?: number;
+  beatRole: "hook" | "setup" | "development" | "tension" | "climax" | "resolution" | "cliffhanger";
+  characterCount: number;
+  previousShotLabel?: string | null;
+}): DynamicShotPlan {
+  let candidate: DynamicShotPlan;
+  if (params.beatRole === "hook" || params.clipOrder === 1) {
+    candidate = DYNAMIC_SHOT_ROTATION[0]!;
+  } else if (params.beatRole === "climax") {
+    candidate = DYNAMIC_SHOT_ROTATION[2]!;
+  } else if (params.beatRole === "cliffhanger") {
+    candidate = DYNAMIC_SHOT_ROTATION[3]!;
+  } else if (params.beatRole === "resolution") {
+    candidate = DYNAMIC_SHOT_ROTATION[5]!;
+  } else {
+    const midPool =
+      params.characterCount > 1
+        ? [DYNAMIC_SHOT_ROTATION[1]!, DYNAMIC_SHOT_ROTATION[3]!, DYNAMIC_SHOT_ROTATION[4]!]
+        : [DYNAMIC_SHOT_ROTATION[3]!, DYNAMIC_SHOT_ROTATION[4]!, DYNAMIC_SHOT_ROTATION[2]!];
+    candidate = midPool[(Math.max(0, params.clipOrder - 2)) % midPool.length]!;
+  }
+
+  if (
+    params.previousShotLabel &&
+    candidate.shotLabel.toLowerCase() === params.previousShotLabel.toLowerCase()
+  ) {
+    const idx = DYNAMIC_SHOT_ROTATION.findIndex(
+      (s) => s.shotLabel.toLowerCase() === candidate.shotLabel.toLowerCase()
+    );
+    candidate = DYNAMIC_SHOT_ROTATION[(idx + 1) % DYNAMIC_SHOT_ROTATION.length]!;
+  }
+
+  return candidate;
 }
 
 /**

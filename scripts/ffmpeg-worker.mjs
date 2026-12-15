@@ -400,6 +400,28 @@ function resolveSafeAudioExtension(storagePath) {
   return ALLOWED_AUDIO_EXTENSIONS.has(ext) ? ext : ".mp3";
 }
 
+export async function probeMediaDurationSeconds(mediaPath, ffprobeBinary = "ffprobe") {
+  try {
+    const { stdout } = await execFileAsync(
+      ffprobeBinary,
+      [
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "csv=p=0",
+        mediaPath,
+      ],
+      { shell: false, timeout: 10_000, windowsHide: true }
+    );
+    const parsed = Number.parseFloat((stdout || "").trim());
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function probeMediaHasAudioStream(mediaPath, ffprobeBinary = "ffprobe") {
   try {
     const { stdout } = await execFileAsync(
@@ -1186,6 +1208,7 @@ export function buildHonestResolutionDisclosure(nativeResolution, exportResoluti
 export function buildFfmpegArgs({
   concatListPath,
   outputPath,
+  includeSubtitles = undefined,
   subtitlePath = null,
   audioTracks = [],
   hasNativeClipAudio = true,
@@ -1242,7 +1265,10 @@ export function buildFfmpegArgs({
   const baseNormFilters = [...framingFilters, ...cadenceFilters, "setsar=1"];
 
   const overlayBrandingFilters = [];
-  if (subtitlePath) {
+  const shouldBurnSubtitle =
+    Boolean(subtitlePath && String(subtitlePath).trim().length > 0) &&
+    includeSubtitles !== false;
+  if (shouldBurnSubtitle) {
     overlayBrandingFilters.push(`ass='${escapePathForFfmpegFilter(subtitlePath)}'`);
   }
 
@@ -1599,6 +1625,164 @@ async function recordWorkerRunGuardLog(
     });
   } catch {
     // Non-throwing operational log helper
+  }
+}
+
+/**
+ * Idempotent lifecycle sync after an `assembled_episode` completes and persists a verified
+ * `video_assets` row. Mirrors `syncProjectLifecycleAfterRunCompletion` in TypeScript:
+ *   - Completes stuck `parent_production` job (`status = 'completed'`, `progress = 100`)
+ *   - Marks completed episode `status = 'completed'`
+ *   - Updates `series.completed_episodes` / `status`
+ *   - Transitions `projects.stage = 'completed'` ONLY when ALL planned episodes have verified
+ *     final assets (never marks multi-episode projects complete early!)
+ *   - NEVER mutates `production_runs.completed_at` and NEVER deletes data.
+ */
+async function syncProjectLifecycleOnWorkerCompletion(
+  supabaseClient,
+  { userId, projectId, productionRunId, episodeId, completedAt }
+) {
+  try {
+    await supabaseClient
+      .from("production_jobs")
+      .update({ status: "completed", progress: 100, completed_at: completedAt })
+      .eq("user_id", userId)
+      .eq("production_run_id", productionRunId)
+      .eq("job_type", "parent_production")
+      .neq("status", "completed");
+
+    const [projRes, epRes, runsRes, assetsRes] = await Promise.all([
+      supabaseClient
+        .from("projects")
+        .select("id, series_id, stage")
+        .eq("user_id", userId)
+        .eq("id", projectId)
+        .maybeSingle(),
+      supabaseClient
+        .from("episodes")
+        .select("id, series_id, project_id, episode_number, status")
+        .eq("user_id", userId)
+        .eq("project_id", projectId),
+      supabaseClient
+        .from("production_runs")
+        .select("id, episode_id, status, final_video_asset_id")
+        .eq("user_id", userId)
+        .eq("project_id", projectId),
+      supabaseClient
+        .from("video_assets")
+        .select("id, storage_bucket, storage_path, file_size_bytes")
+        .eq("user_id", userId)
+        .eq("project_id", projectId)
+        .in("asset_type", ["assembled_episode", "short_export"]),
+    ]);
+
+    if (projRes?.error || !projRes?.data) return;
+    const projectRow = projRes.data;
+    const projectEpisodes = Array.isArray(epRes?.data) ? epRes.data : [];
+    const targetEpisodeId =
+      episodeId || (projectEpisodes.length === 1 ? String(projectEpisodes[0].id) : null);
+
+    if (targetEpisodeId) {
+      await supabaseClient
+        .from("episodes")
+        .update({ status: "completed" })
+        .eq("user_id", userId)
+        .eq("id", targetEpisodeId)
+        .neq("status", "completed");
+    }
+
+    const validAssetIds = new Set(
+      (Array.isArray(assetsRes?.data) ? assetsRes.data : [])
+        .filter(
+          (a) =>
+            a &&
+            a.storage_bucket === "exports" &&
+            typeof a.storage_path === "string" &&
+            a.storage_path.trim().length > 0 &&
+            Number(a.file_size_bytes ?? 0) > 0
+        )
+        .map((a) => String(a.id))
+    );
+    const runs = Array.isArray(runsRes?.data) ? runsRes.data : [];
+    const hasActiveRun = runs.some((r) =>
+      ["queued", "processing", "retrying", "needs_reconciliation"].includes(String(r.status ?? ""))
+    );
+    const completedRunsWithAsset = runs.filter(
+      (r) =>
+        String(r.status ?? "") === "completed" &&
+        typeof r.final_video_asset_id === "string" &&
+        validAssetIds.has(r.final_video_asset_id)
+    );
+
+    let seriesTarget = null;
+    let allSeriesEpisodes = projectEpisodes;
+    if (projectRow.series_id) {
+      const [sRes, sEpRes] = await Promise.all([
+        supabaseClient
+          .from("series")
+          .select("id, target_episodes")
+          .eq("user_id", userId)
+          .eq("id", projectRow.series_id)
+          .maybeSingle(),
+        supabaseClient
+          .from("episodes")
+          .select("id, status")
+          .eq("user_id", userId)
+          .eq("series_id", projectRow.series_id),
+      ]);
+      if (sRes?.data?.target_episodes) {
+        seriesTarget = Math.max(1, Number(sRes.data.target_episodes));
+      }
+      if (Array.isArray(sEpRes?.data)) {
+        allSeriesEpisodes = sEpRes.data;
+      }
+    }
+
+    const plannedForProject =
+      seriesTarget && allSeriesEpisodes.length <= projectEpisodes.length
+        ? seriesTarget
+        : Math.max(1, projectEpisodes.length);
+    const doneForProject =
+      projectEpisodes.length > 0
+        ? projectEpisodes.filter(
+            (ep) =>
+              String(ep.id) === targetEpisodeId ||
+              String(ep.status ?? "") === "completed" ||
+              (plannedForProject === 1 && completedRunsWithAsset.length > 0)
+          ).length
+        : completedRunsWithAsset.length > 0
+          ? 1
+          : 0;
+
+    if (
+      !hasActiveRun &&
+      completedRunsWithAsset.length > 0 &&
+      doneForProject >= plannedForProject &&
+      String(projectRow.stage ?? "") !== "completed"
+    ) {
+      await supabaseClient
+        .from("projects")
+        .update({ stage: "completed" })
+        .eq("user_id", userId)
+        .eq("id", projectId);
+    }
+
+    if (projectRow.series_id) {
+      const doneSeriesEps = allSeriesEpisodes.filter(
+        (ep) => String(ep.id) === targetEpisodeId || String(ep.status ?? "") === "completed"
+      ).length;
+      const effectiveTarget = Math.max(1, seriesTarget ?? allSeriesEpisodes.length ?? 1);
+      await supabaseClient
+        .from("series")
+        .update({
+          completed_episodes: Math.min(effectiveTarget, doneSeriesEps),
+          status: doneSeriesEps >= effectiveTarget ? "completed" : "active",
+        })
+        .eq("user_id", userId)
+        .eq("id", projectRow.series_id);
+    }
+  } catch {
+    // Non-fatal on minimal unit-test mocks; completed run & asset remain safely committed.
   }
 }
 
@@ -1979,6 +2163,16 @@ export function createSupabaseQueueAdapter(supabaseClient) {
             throw err;
           }
         }
+
+        if (!isTeaser) {
+          await syncProjectLifecycleOnWorkerCompletion(supabaseClient, {
+            userId: job.userId,
+            projectId: job.projectId,
+            productionRunId: job.productionRunId,
+            episodeId: job.episodeId,
+            completedAt,
+          });
+        }
       }
 
       return { videoAssetId };
@@ -2230,6 +2424,7 @@ export function createRealFfmpegAssembler(options = {}) {
       workDir,
       clips,
       audioTracks = [],
+      includeSubtitles = undefined,
       subtitleLocalPath,
       outputFileName,
       nativeResolution,
@@ -2284,7 +2479,7 @@ export function createRealFfmpegAssembler(options = {}) {
       }
 
       let safeSubPath = null;
-      if (subtitleLocalPath) {
+      if (subtitleLocalPath && includeSubtitles !== false) {
         const checkedSub = await validateLocalFile(
           workDir,
           subtitleLocalPath,
@@ -2454,14 +2649,23 @@ export function createRealFfmpegAssembler(options = {}) {
       await fsp.writeFile(concatListPath, `${concatBody}\n`, "utf8");
 
       const outputPath = ensureSafeChildPath(workDir, outputFileName);
-      const totalDurationSeconds = sorted.reduce(
-        (acc, c) => acc + Math.max(1, Number(c.durationSeconds) || 4),
-        0
+      // Probe ACTUAL clip durations so final 2–5s `ShaaProduction` end-branding lands strictly
+      // on the real final seconds (e.g. 29.46s–32.96s on 32.96s clips, NOT 26.5s–30.0s!)
+      const probedDurations = await Promise.all(
+        concatReadyPaths.map((p) => probeMediaDurationSeconds(p, ffprobePath))
       );
+      const totalDurationSeconds =
+        Math.round(
+          sorted.reduce((acc, c, idx) => {
+            const actual = probedDurations[idx];
+            return acc + (typeof actual === "number" && actual > 0 ? actual : Math.max(1, Number(c.durationSeconds) || 4));
+          }, 0) * 100
+        ) / 100;
 
       const built = buildFfmpegArgs({
         concatListPath,
         outputPath,
+        includeSubtitles: includeSubtitles ?? Boolean(safeSubPath),
         subtitlePath: safeSubPath,
         audioTracks: verifiedAudioTracks,
         hasNativeClipAudio: effectiveHasNativeClipAudio,
@@ -2581,6 +2785,12 @@ export function createRealFfmpegAssembler(options = {}) {
         },
       };
 
+      const finalReportedDuration =
+        typeof outputVerification.durationSeconds === "number" &&
+        outputVerification.durationSeconds > 0
+          ? Math.round(outputVerification.durationSeconds * 100) / 100
+          : totalDurationSeconds;
+
       return {
         engine: "local_ffmpeg",
         realFfmpegExecuted: true,
@@ -2592,7 +2802,7 @@ export function createRealFfmpegAssembler(options = {}) {
         width,
         height,
         fps: safeFps,
-        totalDurationSeconds,
+        totalDurationSeconds: finalReportedDuration,
         brandingApplied: true,
         resolutionDisclosure: buildHonestResolutionDisclosure(
           nativeResolution,
@@ -2898,9 +3108,11 @@ export async function runWorkerTick({
         });
       }
 
+      // Owner policy: subtitles are strictly OFF by default unless `includeSubtitles === true`.
       let subtitleLocalPath = null;
       const rawSubtitlePath = payload.subtitlePath ?? payload.subtitleStoragePath ?? null;
-      if (rawSubtitlePath) {
+      const shouldUseSubtitles = payload.includeSubtitles === true && Boolean(rawSubtitlePath);
+      if (shouldUseSubtitles && rawSubtitlePath) {
         const safeSubStorage = validateStorageObjectPath(
           job.userId,
           String(rawSubtitlePath)
@@ -2975,6 +3187,7 @@ export async function runWorkerTick({
         workDir,
         clips: localClips,
         audioTracks: localAudioTracks,
+        includeSubtitles: shouldUseSubtitles,
         subtitleLocalPath,
         outputFileName,
         nativeResolution,

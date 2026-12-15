@@ -23,7 +23,10 @@ import {
   type VideoGenerationResolution,
 } from "@/lib/providers/cost-calculator";
 import { ProviderError } from "@/lib/providers/errors";
-import { selectPurposefulCinematographyShot } from "./cinematography-pacing";
+import {
+  selectDynamicShotForClip,
+  selectPurposefulCinematographyShot,
+} from "./cinematography-pacing";
 import {
   PHASE4_MAX_CLIP_SECONDS,
   PHASE4_MIN_CLIP_SECONDS,
@@ -166,6 +169,7 @@ export function planEpisodeClips(input: PlanEpisodeClipsInput): PlanEpisodeClips
   const clips: PlannedClipSpec[] = [];
   let runningOffset = 0;
   let clipOrder = 0;
+  let previousShotLabel: string | null = null;
 
   for (const scene of sortedScenes) {
     const chunks = splitDurationIntoDualProviderClips(
@@ -240,9 +244,28 @@ export function planEpisodeClips(input: PlanEpisodeClipsInput): PlanEpisodeClips
         characterCount: normalizedSceneSlugs.length || 1,
         aspectRatio: input.aspectRatio ?? "16:9",
       });
-      const panelFramingHint = matchingPanel
-        ? `Storyboard (${matchingPanel.shotType}): ${matchingPanel.framingNotes} — ${matchingPanel.actionDescription}`
-        : `Cinematography (${purposefulShot.shotType}, ${purposefulShot.cameraMovement}): ${purposefulShot.framingRule}`;
+      const dynamicShot = selectDynamicShotForClip({
+        clipOrder,
+        beatRole: inferredBeatRole,
+        characterCount: normalizedSceneSlugs.length || 1,
+        previousShotLabel,
+      });
+      const prevLabel: string | null = previousShotLabel;
+      const panelShotNormalized: string = matchingPanel?.shotType?.trim() || "";
+      const isPanelRepeatingPrev: boolean =
+        Boolean(panelShotNormalized) &&
+        Boolean(prevLabel) &&
+        panelShotNormalized.toLowerCase() === (prevLabel ?? "").toLowerCase();
+      const effectiveShotLabel: string =
+        panelShotNormalized && !isPanelRepeatingPrev
+          ? panelShotNormalized
+          : dynamicShot.shotLabel;
+      previousShotLabel = effectiveShotLabel;
+
+      const panelFramingHint =
+        matchingPanel && !isPanelRepeatingPrev
+          ? `Storyboard (${effectiveShotLabel}): ${matchingPanel.framingNotes} — ${matchingPanel.actionDescription} | Motion Blocking: ${dynamicShot.angleAndBlockingDirective}`
+          : `Cinematography (${effectiveShotLabel}, ${dynamicShot.cameraMovement}): ${dynamicShot.angleAndBlockingDirective} ${purposefulShot.framingRule}`;
       const actingCues = normalizedSceneSlugs
         .filter(isOfficialMascotSlug)
         .map((slug) => {
@@ -273,10 +296,8 @@ export function planEpisodeClips(input: PlanEpisodeClipsInput): PlanEpisodeClips
 
       const baseCam = scene.cameraDirection.trim();
       const effectiveCamera = baseCam
-        ? matchingPanel
-          ? `${baseCam} [${matchingPanel.shotType}]`
-          : baseCam
-        : `${purposefulShot.shotType} (${purposefulShot.cameraMovement})`;
+        ? `${baseCam} [${effectiveShotLabel}]`
+        : `${dynamicShot.shotType} (${dynamicShot.cameraMovement}) [${effectiveShotLabel}]`;
 
       clips.push({
         clipOrder,
@@ -300,7 +321,10 @@ export function planEpisodeClips(input: PlanEpisodeClipsInput): PlanEpisodeClips
         referenceImagePaths: [...(scene.referenceImagePaths ?? [])],
         dialogueCues: clipCues,
         audioDirection: scene.audioDirection,
-        subtitleDirection: scene.subtitleDirection,
+        subtitleDirection: {
+          ...scene.subtitleDirection,
+          enabled: scene.subtitleDirection?.enabled === true,
+        },
         estimatedCostUsd,
         estimatedCostIdr,
       });
