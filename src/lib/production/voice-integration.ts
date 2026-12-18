@@ -13,6 +13,7 @@ import {
 } from "@/lib/providers/cost-calculator";
 import { ProviderError } from "@/lib/providers/errors";
 import { toBcp47SpokenLanguage } from "@/lib/voice/localization";
+import { resolvePersonaVoiceForModel } from "@/lib/voice/manual-selection";
 import { isVerifiedIndonesianVoiceId, PAID_VOICE_GENERATION_ENABLED } from "@/lib/voice/presets";
 import type {
   NpcVoiceAssignmentRecord,
@@ -189,13 +190,27 @@ export function buildSceneVoiceTimeline(params: {
         });
       } else {
         // Ensure cue did not attempt to override a locked voice ID silently
+        // (permits provider-mapped Grok preset for locked MiniMax personas without unlocking Voice Bible)
         if (cue.providerVoiceId && cue.providerVoiceId !== binding.providerVoiceId) {
-          throw new ProviderError({
-            provider: "kiosapi_id",
-            code: "VALIDATION_ERROR",
-            retryable: false,
-            message: `Voice ID Lock Violation for '${binding.speakerName}': locked voice is '${binding.providerVoiceId}', cannot silently change to '${cue.providerVoiceId}'.`,
+          const grokMapped = resolvePersonaVoiceForModel({
+            characterSlug: binding.speakerSlug,
+            characterName: binding.speakerName,
+            lockedVoiceId: binding.providerVoiceId,
+            selectedProvider: "kiosapi_id",
+            selectedModelId: PRIMARY_TTS_MODEL_ID,
           });
+          const isValidMappedGrokVoice =
+            grokMapped.compatible &&
+            grokMapped.mappingMode === "provider_mapped_grok" &&
+            grokMapped.effectiveVoiceId === cue.providerVoiceId;
+          if (!isValidMappedGrokVoice) {
+            throw new ProviderError({
+              provider: "kiosapi_id",
+              code: "VALIDATION_ERROR",
+              retryable: false,
+              message: `Voice ID Lock Violation for '${binding.speakerName}': locked voice is '${binding.providerVoiceId}', cannot silently change to '${cue.providerVoiceId}'.`,
+            });
+          }
         }
 
         timeline.push({

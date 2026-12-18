@@ -462,16 +462,25 @@ export function ManualVoiceProviderSelector({
                           : "text-[#FBBF24]"
                     }`}
                   >
-                    {check.lockedVoiceId
-                      ? `${check.lockedVoiceId} ${check.compatible ? "✓" : "✕"}`
-                      : isId
-                        ? "Belum Disetujui"
-                        : "Draft"}
+                    {check.status === "compatible_mapped_grok" && check.effectiveVoiceId
+                      ? `Grok: ${check.effectiveVoiceId} ✓`
+                      : check.lockedVoiceId
+                        ? `${check.lockedVoiceId} ${check.compatible ? "✓" : "✕"}`
+                        : isId
+                          ? "Belum Disetujui"
+                          : "Draft"}
                   </span>
                 </div>
                 {canonical && (
                   <p className="text-[10px] text-gray-400">
                     {isId ? canonical.traitsId : canonical.traitsEn}
+                  </p>
+                )}
+                {check.status === "compatible_mapped_grok" && check.lockedVoiceId && (
+                  <p className="text-[10px] text-emerald-200/90 leading-snug">
+                    {isId
+                      ? `Siap pakai Grok TTS tanpa unlock · Voice Bible MiniMax (${check.lockedVoiceId}) tetap terkunci aman dan tidak dikirim ke Grok.`
+                      : `Ready on Grok TTS without unlock · Locked MiniMax Bible (${check.lockedVoiceId}) stays preserved and is never sent to Grok.`}
                   </p>
                 )}
                 {!check.compatible && (

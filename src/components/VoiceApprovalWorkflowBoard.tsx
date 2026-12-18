@@ -23,7 +23,11 @@ import {
   calculateKiosApiIdTtsCostIdr,
   type KiosApiIdTtsModelId,
 } from "@/lib/providers/cost-calculator";
-import type { KiosApiIdIndonesianVoiceId } from "@/lib/providers/voice-presets";
+import {
+  isLegacyMiniMaxVoiceId,
+  type KiosApiIdIndonesianVoiceId,
+} from "@/lib/providers/voice-presets";
+import { GROK_CANONICAL_PERSONA_VOICE_MAP } from "@/lib/voice/manual-selection";
 import {
   evaluateCharacterApprovalWorkflow,
   formatVoiceAuditionErrorMessage,
@@ -912,6 +916,20 @@ export function VoiceApprovalWorkflowBoard({
                               isId ? "id-ID" : "en-US"
                             )}
                           </span>
+                        </div>
+                      )}
+                      {entry.approvedVoiceId && isLegacyMiniMaxVoiceId(entry.approvedVoiceId) && (
+                        <div className="mt-2 pt-2 border-t border-emerald-500/25 text-[11px] text-sky-200 leading-snug">
+                          <span className="font-bold text-sky-300">
+                            {isId
+                              ? `Grok TTS (xai/grok-tts) Siap Tanpa Unlock → ${GROK_CANONICAL_PERSONA_VOICE_MAP[meta.slug]}`
+                              : `Grok TTS (xai/grok-tts) Ready Without Unlock → ${GROK_CANONICAL_PERSONA_VOICE_MAP[meta.slug]}`}
+                          </span>
+                          <p className="text-[10px] text-gray-300 mt-0.5">
+                            {isId
+                              ? `Saat produksi memakai Grok TTS, ${meta.name} otomatis menggunakan preset Grok '${GROK_CANONICAL_PERSONA_VOICE_MAP[meta.slug]}' tanpa mengirim Voice ID MiniMax. Kunci Voice Bible MiniMax ini tetap aman.`
+                              : `When producing with Grok TTS, ${meta.name} automatically uses Grok preset '${GROK_CANONICAL_PERSONA_VOICE_MAP[meta.slug]}' without sending MiniMax Voice IDs. This locked MiniMax Bible remains untouched.`}
+                          </p>
                         </div>
                       )}
                     </div>

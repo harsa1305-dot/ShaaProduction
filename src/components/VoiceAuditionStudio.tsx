@@ -1202,6 +1202,18 @@ export function VoiceAuditionStudio({
                 modelId === "minimax/speech-2.8-hd"
               ) {
                 setSelectedModelId(modelId);
+                if (modelId === "xai/grok-tts") {
+                  const grokValid = VERIFIED_INDONESIAN_VOICE_PRESETS.some(
+                    (p) => p.id === selectedVoiceId
+                  );
+                  if (!grokValid) {
+                    setSelectedVoiceId(
+                      targetChar === "npc_custom"
+                        ? VERIFIED_INDONESIAN_VOICE_PRESETS[0]!.id
+                        : MASCOT_AUDITION_SHORTLISTS[targetChar][0]
+                    );
+                  }
+                }
               }
             }}
             language={auditionLanguage}

@@ -1,10 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import { createProjectInputSchema } from "@/lib/creative/types";
+import { buildSceneVoiceTimeline } from "@/lib/production/voice-integration";
 import {
+  buildInitialProductionVoiceCueStates,
   buildProductionVoiceSynthesizePayload,
   type ProductionVoiceCueState,
 } from "@/lib/production/voice-tts-client";
+import type { ProductionRoomSnapshot } from "@/lib/production/types";
 import { KiosApiIdAdapter } from "@/lib/providers/kiosapi-id";
 import { ProviderError } from "@/lib/providers/errors";
 import {
@@ -17,10 +20,14 @@ import {
   CANONICAL_VOICE_PERSONAS,
   checkVoicePersonaCompatibility,
   estimateManualVoiceCost,
+  executeVoiceAudition,
   getVoiceModelDescriptor,
+  GROK_CANONICAL_PERSONA_VOICE_MAP,
   InMemoryAudioTakeStore,
   MANUAL_VOICE_PROVIDER_CATALOG,
+  resolvePersonaVoiceForModel,
   validateManualVoiceSelectionShape,
+  type VoiceIdentityBibleEntry,
   type VoiceModelDescriptor,
 } from "@/lib/voice";
 import {
@@ -34,7 +41,10 @@ import {
   isVoiceProviderConfigured,
   registerVoiceProviderEntry,
 } from "@/lib/voice/provider-registry";
-import { SupabaseAudioTakeStore } from "@/lib/voice/supabase-audio-take-store";
+import {
+  resolveApprovedVoiceForProductionSynthesis,
+  SupabaseAudioTakeStore,
+} from "@/lib/voice/supabase-audio-take-store";
 import { GET as getVoiceProvidersRoute } from "@/app/api/voice/providers/route";
 
 const OWNER_ID = "11111111-1111-4111-8111-111111111111";
@@ -471,37 +481,87 @@ describe("Phase 27 — Manual AI Voice Provider & Model Selection (Mocked, $0.00
       }
     });
 
-    it("flags incompatible locked voice or unapproved draft WITHOUT mutating lock or substituting default voice", () => {
-      // Legacy Indonesian_* locked voice is incompatible with xai/grok-tts
-      const incompat = checkVoicePersonaCompatibility({
-        characterSlug: "vara",
-        approvedStatus: "approved",
-        isLocked: true,
-        lockedVoiceId: "Indonesian_CalmWoman",
-        lockedProvider: "kiosapi_id",
-        selectedProvider: "kiosapi_id",
-        selectedModelId: "xai/grok-tts",
-      });
-      expect(incompat.compatible).toBe(false);
-      expect(incompat.status).toBe("incompatible_with_locked_voice");
-      expect(incompat.lockedVoiceId).toBe("Indonesian_CalmWoman");
-      expect(incompat.requiresAuditionWorkflow).toBe(true);
+    it("maps locked MiniMax Voice IDs (Neoz/Vara/Yuji) seamlessly to Grok TTS without unlocking Voice Bible, while still blocking unapproved drafts & unavailable models", () => {
+      // Exact locked MiniMax Voice IDs in Production Voice Bible:
+      // Neoz: Indonesian_BossyLeader -> Grok 'leo'
+      // Vara: Indonesian_ConfidentWoman -> Grok 'ara'
+      // Yuji: Indonesian_CaringMan -> Grok 'rex'
+      const lockedMiniMaxCases = [
+        {
+          slug: "neoz",
+          name: "Neoz",
+          minimaxId: "Indonesian_BossyLeader",
+          expectedGrok: "leo",
+          gender: "male",
+        },
+        {
+          slug: "vara",
+          name: "Vara",
+          minimaxId: "Indonesian_ConfidentWoman",
+          expectedGrok: "ara",
+          gender: "female",
+        },
+        {
+          slug: "yuji",
+          name: "Yuji",
+          minimaxId: "Indonesian_CaringMan",
+          expectedGrok: "rex",
+          gender: "male",
+        },
+      ] as const;
 
-      // Unavailable model preserves locked voice untouched
+      for (const c of lockedMiniMaxCases) {
+        expect(GROK_CANONICAL_PERSONA_VOICE_MAP[c.slug]).toBe(c.expectedGrok);
+
+        const compat = checkVoicePersonaCompatibility({
+          characterSlug: c.slug,
+          characterName: c.name,
+          approvedStatus: "approved",
+          isLocked: true,
+          lockedVoiceId: c.minimaxId,
+          lockedProvider: "kiosapi_id",
+          selectedProvider: "kiosapi_id",
+          selectedModelId: "xai/grok-tts",
+        });
+
+        expect(compat.compatible).toBe(true);
+        expect(compat.status).toBe("compatible_mapped_grok");
+        expect(compat.mappingMode).toBe("provider_mapped_grok");
+        expect(compat.effectiveVoiceId).toBe(c.expectedGrok);
+        // Preserves locked MiniMax Voice ID untouched!
+        expect(compat.lockedVoiceId).toBe(c.minimaxId);
+        expect(compat.gender).toBe(c.gender);
+        expect(compat.requiresAuditionWorkflow).toBe(false);
+
+        // And legacy MiniMax resolution STILL returns the exact saved MiniMax Voice ID!
+        const legacyRes = resolvePersonaVoiceForModel({
+          characterSlug: c.slug,
+          characterName: c.name,
+          lockedVoiceId: c.minimaxId,
+          selectedProvider: "kiosapi_id",
+          selectedModelId: "minimax/speech-2.8-turbo",
+        });
+        expect(legacyRes.compatible).toBe(true);
+        expect(legacyRes.mappingMode).toBe("direct_locked");
+        expect(legacyRes.effectiveVoiceId).toBe(c.minimaxId);
+        expect(legacyRes.preservedLockedVoiceId).toBe(c.minimaxId);
+      }
+
+      // Unavailable legacy model still reports model_unavailable without modifying locked voice
       const unavailable = checkVoicePersonaCompatibility({
         characterSlug: "neoz",
         approvedStatus: "approved",
         isLocked: true,
-        lockedVoiceId: "leo",
+        lockedVoiceId: "Indonesian_BossyLeader",
         lockedProvider: "kiosapi_id",
         selectedProvider: "kiosapi_id",
         selectedModelId: "minimax/speech-2.8-turbo",
       });
       expect(unavailable.compatible).toBe(false);
       expect(unavailable.status).toBe("model_unavailable");
-      expect(unavailable.lockedVoiceId).toBe("leo");
+      expect(unavailable.lockedVoiceId).toBe("Indonesian_BossyLeader");
 
-      // Unapproved draft requires owner Voice Audition Studio approval
+      // Unapproved draft still requires owner Voice Audition Studio approval
       const draft = checkVoicePersonaCompatibility({
         characterSlug: "yuji",
         approvedStatus: "draft",
@@ -516,46 +576,423 @@ describe("Phase 27 — Manual AI Voice Provider & Model Selection (Mocked, $0.00
       expect(draft.requiresAuditionWorkflow).toBe(true);
     });
 
-    it("blocks synthesis on backend when locked voice does not match selected model (never substitutes default voice)", async () => {
-      const spyFetch = vi.fn<typeof fetch>();
-      const req = makeJsonPostRequest({
+    it("routes locked MiniMax Neoz, Vara, and Yuji cleanly to Grok TTS without ever sending MiniMax Voice IDs to Grok, and preserves legacy MiniMax execution", async () => {
+      const store = new InMemoryAudioTakeStore();
+      const mockFetch = createMockFetchMp3({ costIdr: 20, balanceIdr: 30000 });
+      const adapter = new KiosApiIdAdapter({ apiKey: "test-grok-map", fetchImpl: mockFetch });
+
+      const lockedMascots = [
+        {
+          slug: "neoz",
+          name: "Neoz",
+          minimaxId: "Indonesian_BossyLeader" as const,
+          expectedGrok: "leo",
+          speed: 0.94,
+          text: "Tetap tenang. Periksa setiap sudut gerbang itu.",
+        },
+        {
+          slug: "vara",
+          name: "Vara",
+          minimaxId: "Indonesian_ConfidentWoman" as const,
+          expectedGrok: "ara",
+          speed: 0.98,
+          text: "Kita masih punya waktu, mari susun langkah bersama.",
+        },
+        {
+          slug: "yuji",
+          name: "Yuji",
+          minimaxId: "Indonesian_CaringMan" as const,
+          expectedGrok: "rex",
+          speed: 1.07,
+          text: "Wih keren! Ayo cepat masuk sebelum Neoz curiga!",
+        },
+      ] as const;
+
+      // 1) All 3 locked MiniMax mascots synthesize cleanly on Grok TTS (`xai/grok-tts`) WITHOUT sending MiniMax IDs!
+      for (let i = 0; i < lockedMascots.length; i += 1) {
+        const m = lockedMascots[i]!;
+        const req = makeJsonPostRequest({
+          projectId: PROJECT_ID,
+          sceneId: SCENE_ID,
+          productionRunId: RUN_ID,
+          dialogueLineId: `line-grok-mapped-${m.slug}`,
+          characterSlug: m.slug,
+          text: m.text,
+          language: "id",
+          provider: "kiosapi_id",
+          modelId: "xai/grok-tts",
+          // Even if an older client passes the locked MiniMax Voice ID, server maps cleanly without failing or leaking it to Grok!
+          voiceId: m.minimaxId,
+          responseFormat: "mp3",
+        });
+
+        const res = await handleProductionVoiceSynthesize(req, {
+          requireOwner: mockRequireOwner,
+          checkRateLimit: mockRateLimit,
+          allowPaidVoiceGeneration: true,
+          resolveApprovedVoice: async () => ({
+            speakerSlug: m.slug,
+            speakerName: m.name,
+            isNpc: false,
+            voiceProfileId: PROFILE_ID,
+            voiceProfileVersion: 1,
+            voiceId: m.minimaxId,
+            lockedBibleVoiceId: m.minimaxId,
+            modelId: "minimax/speech-2.8-turbo",
+            approvedAt: "2026-12-10T00:00:00.000Z",
+            approvedSpeed: m.speed,
+            baselineSpeed: m.speed,
+          }),
+          createStore: () => store,
+          createAdapter: () => adapter,
+          shouldPersistLogs: () => false,
+        });
+
+        expect(res.status).toBe(201);
+        const body = (await res.json()) as Record<string, unknown>;
+        expect(body.ok).toBe(true);
+        expect(body.provider).toBe("kiosapi_id");
+        expect(body.modelId).toBe("xai/grok-tts");
+        expect(body.voiceId).toBe(m.expectedGrok);
+        expect(body.lockedBibleVoiceId).toBe(m.minimaxId);
+        expect(body.voiceMappingMode).toBe("provider_mapped_grok");
+        expect(body.ffmpegAudioTrackPayload).toMatchObject({
+          kind: "voice",
+          bucket: "audio",
+        });
+
+        // Assert exact outbound HTTP payload sent to Kiosapi.id Grok TTS NEVER contains MiniMax Voice ID!
+        const fetchInit = mockFetch.mock.calls[i]?.[1];
+        const sentBody = JSON.parse(String(fetchInit?.body)) as Record<string, unknown>;
+        expect(sentBody.model).toBe("xai/grok-tts");
+        expect(sentBody.voice).toBe(m.expectedGrok);
+        expect(sentBody.voice).not.toBe(m.minimaxId);
+        expect(sentBody.language).toBe("id");
+        expect(sentBody.response_format).toBe("mp3");
+      }
+
+      // 2) All 3 locked mascots STILL execute cleanly with their exact MiniMax Voice IDs when legacy MiniMax is selected!
+      const legacyFetch = createMockFetchMp3({ costIdr: 120, balanceIdr: 29000 });
+      const legacyAdapter = new KiosApiIdAdapter({
+        apiKey: "test-minimax-legacy",
+        fetchImpl: legacyFetch,
+      });
+
+      for (let i = 0; i < lockedMascots.length; i += 1) {
+        const m = lockedMascots[i]!;
+        const req = makeJsonPostRequest({
+          projectId: PROJECT_ID,
+          sceneId: SCENE_ID,
+          productionRunId: RUN_ID,
+          dialogueLineId: `line-minimax-legacy-${m.slug}`,
+          characterSlug: m.slug,
+          text: m.text,
+          language: "id",
+          provider: "kiosapi_id",
+          modelId: "minimax/speech-2.8-turbo",
+          voiceId: m.minimaxId,
+          responseFormat: "mp3",
+        });
+
+        const res = await handleProductionVoiceSynthesize(req, {
+          requireOwner: mockRequireOwner,
+          checkRateLimit: mockRateLimit,
+          allowPaidVoiceGeneration: true,
+          resolveApprovedVoice: async () => ({
+            speakerSlug: m.slug,
+            speakerName: m.name,
+            isNpc: false,
+            voiceProfileId: PROFILE_ID,
+            voiceProfileVersion: 1,
+            voiceId: m.minimaxId,
+            lockedBibleVoiceId: m.minimaxId,
+            modelId: "minimax/speech-2.8-turbo",
+            approvedAt: "2026-12-10T00:00:00.000Z",
+            approvedSpeed: m.speed,
+            baselineSpeed: m.speed,
+          }),
+          createStore: () => store,
+          createAdapter: () => legacyAdapter,
+          shouldPersistLogs: () => false,
+        });
+
+        expect(res.status).toBe(201);
+        const body = (await res.json()) as Record<string, unknown>;
+        expect(body.modelId).toBe("minimax/speech-2.8-turbo");
+        expect(body.voiceId).toBe(m.minimaxId);
+        expect(body.voiceMappingMode).toBe("direct_locked");
+
+        const sentBody = JSON.parse(String(legacyFetch.mock.calls[i]?.[1]?.body)) as Record<
+          string,
+          unknown
+        >;
+        expect(sentBody.model).toBe("minimax/speech-2.8-turbo");
+        expect(sentBody.voice).toBe(m.minimaxId);
+      }
+
+      // 3) Unauthorized voice override (e.g. forcing Neoz to speak with Vara's 'ara') is STILL blocked (HTTP 400)!
+      const tamperFetch = vi.fn<typeof fetch>();
+      const tamperReq = makeJsonPostRequest({
         projectId: PROJECT_ID,
-        dialogueLineId: "line-mismatch-01",
-        characterSlug: "vara",
-        text: "Suara lama tidak boleh diganti diam-diam.",
+        dialogueLineId: "line-tamper-neoz",
+        characterSlug: "neoz",
+        text: "Tidak boleh mengganti suara Neoz ke Vara.",
         language: "id",
         provider: "kiosapi_id",
         modelId: "xai/grok-tts",
+        voiceId: "ara",
         responseFormat: "mp3",
       });
-
-      const res = await handleProductionVoiceSynthesize(req, {
+      const tamperRes = await handleProductionVoiceSynthesize(tamperReq, {
         requireOwner: mockRequireOwner,
         checkRateLimit: mockRateLimit,
         allowPaidVoiceGeneration: true,
         resolveApprovedVoice: async () => ({
-          speakerSlug: "vara",
-          speakerName: "Vara",
+          speakerSlug: "neoz",
+          speakerName: "Neoz",
           isNpc: false,
           voiceProfileId: PROFILE_ID,
           voiceProfileVersion: 1,
-          // Locked to legacy MiniMax preset while owner requested xai/grok-tts
-          voiceId: "Indonesian_CalmWoman",
+          voiceId: "Indonesian_BossyLeader",
+          lockedBibleVoiceId: "Indonesian_BossyLeader",
           modelId: "minimax/speech-2.8-turbo",
           approvedAt: "2026-12-10T00:00:00.000Z",
-          approvedSpeed: 1.0,
-          baselineSpeed: 1.0,
+          approvedSpeed: 0.94,
+          baselineSpeed: 0.94,
         }),
-        createStore: () => new InMemoryAudioTakeStore(),
-        createAdapter: () => new KiosApiIdAdapter({ apiKey: "never-called", fetchImpl: spyFetch }),
+        createStore: () => store,
+        createAdapter: () =>
+          new KiosApiIdAdapter({ apiKey: "never-called", fetchImpl: tamperFetch }),
         shouldPersistLogs: () => false,
       });
+      expect(tamperRes.status).toBe(400);
+      expect(tamperFetch).not.toHaveBeenCalled();
+    });
 
-      expect(res.status).toBe(400);
-      const body = (await res.json()) as Record<string, unknown>;
-      expect(body.code).toBe("VALIDATION_ERROR");
-      expect(String(body.error)).toMatch(/Indonesian_CalmWoman/);
-      expect(spyFetch).not.toHaveBeenCalled();
+    it("resolves locked MiniMax rows from Supabase voice_profiles cleanly for Grok without mutating DB, supports Grok audition preview & timeline without false lock errors", async () => {
+      // 1) Mocked Supabase admin with Neoz locked on Indonesian_BossyLeader (MiniMax)
+      const updateSpy = vi.fn();
+      const mockSupabase = {
+        from: (table: string) => {
+          if (table === "projects") {
+            return {
+              select: () => ({
+                eq: function eq() {
+                  return this;
+                },
+                maybeSingle: async () => ({ data: { id: PROJECT_ID }, error: null }),
+              }),
+            };
+          }
+          if (table === "characters") {
+            return {
+              select: () => ({
+                eq: function eq() {
+                  return this;
+                },
+                maybeSingle: async () => ({
+                  data: { id: "char-neoz-id", name: "Neoz", slug: "neoz" },
+                  error: null,
+                }),
+              }),
+            };
+          }
+          if (table === "voice_profiles") {
+            return {
+              select: () => ({
+                eq: function eq() {
+                  return this;
+                },
+                order: function order() {
+                  return this;
+                },
+                limit: () => ({
+                  maybeSingle: async () => ({
+                    data: {
+                      id: PROFILE_ID,
+                      version: 1,
+                      provider: "kiosapi_id",
+                      model_id: "minimax/speech-2.8-turbo",
+                      provider_voice_id: "Indonesian_BossyLeader",
+                      is_locked: true,
+                      approved_status: "approved",
+                      approved_at: "2026-12-10T00:00:00.000Z",
+                      personality_profile: { approvedSpeed: 0.94 },
+                    },
+                    error: null,
+                  }),
+                }),
+              }),
+              update: updateSpy,
+            };
+          }
+          return {
+            select: () => ({
+              eq: function eq() {
+                return this;
+              },
+              maybeSingle: async () => ({ data: null, error: null }),
+            }),
+          };
+        },
+      };
+
+      const resolved = await resolveApprovedVoiceForProductionSynthesis(
+        {
+          ownerId: OWNER_ID,
+          projectId: PROJECT_ID,
+          characterSlug: "neoz",
+          requestedModelId: "xai/grok-tts",
+        },
+        { adminClient: mockSupabase as never }
+      );
+      expect(resolved.voiceId).toBe("leo");
+      expect(resolved.lockedBibleVoiceId).toBe("Indonesian_BossyLeader");
+      expect(resolved.voiceMappingMode).toBe("provider_mapped_grok");
+      expect(resolved.modelId).toBe("xai/grok-tts");
+      // voice_profiles row is NEVER mutated or unlocked!
+      expect(updateSpy).not.toHaveBeenCalled();
+
+      // 2) Voice Audition Studio can preview Grok TTS (`xai/grok-tts` + `leo`) without being blocked by locked MiniMax Voice Bible
+      const auditionRes = await executeVoiceAudition(OWNER_ID, {
+        characterSlug: "neoz",
+        characterName: "Neoz",
+        voiceId: "leo",
+        modelId: "xai/grok-tts",
+        sampleType: "character_script",
+        scriptText: "Jangan bergerak gegabah di dekat gerbang itu.",
+        language: "id",
+        speed: 0.94,
+        executionMode: "mock_preview",
+      });
+      expect(auditionRes.record.modelId).toBe("xai/grok-tts");
+      expect(auditionRes.record.voiceId).toBe("leo");
+
+      // 3) Production Voice Timeline & Production Room UI payload cleanly map locked MiniMax Bible -> Grok preset & Rp 500/1k estimate
+      const lockedBible: VoiceIdentityBibleEntry[] = [
+        {
+          characterSlug: "neoz",
+          characterName: "Neoz",
+          voiceProfileId: PROFILE_ID,
+          provider: "kiosapi_id",
+          modelId: "minimax/speech-2.8-turbo",
+          approvedVoiceId: "Indonesian_BossyLeader",
+          voiceVersion: 1,
+          approvedStatus: "approved",
+          isLocked: true,
+          approvedAt: "2026-12-10T00:00:00.000Z",
+          personalityProfile: {
+            traitsId: ["Dingin"],
+            traitsEn: ["Cold"],
+            desiredVoice: "Rendah",
+            avoid: "Ceria",
+          },
+        },
+      ];
+
+      const timeline = buildSceneVoiceTimeline({
+        scenes: [
+          {
+            sceneId: SCENE_ID,
+            sceneNumber: 1,
+            title: "Opening",
+            durationSeconds: 6,
+            promptVisual: "2D TV anime rooftop",
+            cameraDirection: "Slow dolly",
+            environmentLock: "Rooftop",
+            continuityNotes: "",
+            characterSlugs: ["neoz"],
+            dialogueCues: [
+              {
+                id: "cue-neoz-grok-1",
+                speakerSlug: "neoz",
+                speakerName: "Neoz",
+                text: "Kita mulai malam ini.",
+                language: "id",
+                startSec: 0,
+                endSec: 2,
+                // Already carries Grok mapped voiceId 'leo' alongside locked MiniMax Bible 'Indonesian_BossyLeader'
+                providerVoiceId: "leo",
+              },
+            ],
+            audioDirection: {
+              mood: "tense",
+              bgmCue: "",
+              sfxCues: [],
+              ambientCue: "",
+              targetLufs: -14,
+              nativeAudioEnabled: false,
+            },
+            subtitleDirection: {
+              enabled: false,
+              language: "id",
+              position: "bottom_safe",
+              speakerStyled: false,
+              notes: "",
+            },
+          },
+        ],
+        mascotBible: lockedBible,
+        npcAssignments: [],
+        audioMode: "voice_bible_tts_mix",
+        allowPaidVoiceGeneration: true,
+      });
+      expect(timeline.ready).toBe(true);
+      expect(timeline.status).toBe("ready");
+
+      // Production Room UI cue state & payload map MiniMax -> Grok and estimate at Rp 500 / 1k chars!
+      const mockSnapshot = {
+        project: { id: PROJECT_ID },
+        characters: [
+          {
+            slug: "neoz",
+            name: "Neoz",
+            isOfficialMascot: true,
+            voiceApproved: true,
+            voiceProfileId: PROFILE_ID,
+            voiceVersion: 1,
+            providerVoiceId: "Indonesian_BossyLeader",
+            voiceModelId: "minimax/speech-2.8-turbo",
+          },
+        ],
+        scenes: [
+          {
+            sceneId: SCENE_ID,
+            sceneNumber: 1,
+            title: "Opening",
+            durationSeconds: 6,
+            dialogueCues: [
+              {
+                id: "cue-ui-1",
+                speakerSlug: "neoz",
+                speakerName: "Neoz",
+                text: "a".repeat(1000),
+                language: "id" as const,
+                startSec: 0,
+                endSec: 5,
+              },
+            ],
+          },
+        ],
+        voiceAudioTakes: [],
+      } as unknown as ProductionRoomSnapshot;
+
+      const grokCues = buildInitialProductionVoiceCueStates(mockSnapshot, "xai/grok-tts");
+      expect(grokCues).toHaveLength(1);
+      expect(grokCues[0]?.lockedVoiceId).toBe("Indonesian_BossyLeader");
+      expect(grokCues[0]?.effectiveVoiceId).toBe("leo");
+      expect(grokCues[0]?.voiceMappingMode).toBe("provider_mapped_grok");
+      expect(grokCues[0]?.estimatedCostIdr).toBe(500); // Rp 500 / 1,000 chars for Grok TTS!
+
+      const grokPayload = buildProductionVoiceSynthesizePayload({
+        projectId: PROJECT_ID,
+        productionRunId: RUN_ID,
+        provider: "kiosapi_id",
+        modelId: "xai/grok-tts",
+        cue: grokCues[0]!,
+      });
+      expect(grokPayload.modelId).toBe("xai/grok-tts");
+      expect(grokPayload.voiceId).toBe("leo"); // NEVER Indonesian_BossyLeader!
     });
 
     it("preserves exact locked voice identity across Indonesian (id) and English (en) without swapping speakers", async () => {

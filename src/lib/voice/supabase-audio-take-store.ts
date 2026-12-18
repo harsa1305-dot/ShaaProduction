@@ -22,6 +22,7 @@ import {
   mapExpressiveCueToProviderAndMix,
 } from "./expressive-cues";
 import { toBcp47SpokenLanguage, toShortLanguageCode } from "./localization";
+import { resolvePersonaVoiceForModel } from "./manual-selection";
 import { isVerifiedIndonesianVoiceId } from "./presets";
 
 const UUID_REGEX =
@@ -109,6 +110,14 @@ function hydrateAudioTakeRow(row: Record<string, unknown>): AudioTakeRecord | nu
         ? Math.max(1, Math.round(asFiniteNumber(meta.voiceProfileVersion, 1)))
         : null,
     voiceId: rawVoiceId,
+    lockedBibleVoiceId:
+      typeof meta.lockedBibleVoiceId === "string" && meta.lockedBibleVoiceId.trim()
+        ? meta.lockedBibleVoiceId.trim()
+        : rawVoiceId,
+    voiceMappingMode:
+      meta.voiceMappingMode === "provider_mapped_grok"
+        ? "provider_mapped_grok"
+        : "direct_locked",
     modelId: asTtsModelId(meta.modelId),
     language,
     spokenLanguageCode,
@@ -351,6 +360,8 @@ export class SupabaseAudioTakeStore implements AudioTakeStore {
       provider: take.provider ?? "kiosapi_id",
       modelId: take.modelId,
       voiceId: take.voiceId,
+      lockedBibleVoiceId: take.lockedBibleVoiceId ?? take.voiceId,
+      voiceMappingMode: take.voiceMappingMode ?? "direct_locked",
       voiceProfileId: take.voiceProfileId ?? null,
       voiceProfileVersion: take.voiceProfileVersion ?? null,
       characterSlug: take.characterSlug,
@@ -496,7 +507,11 @@ export interface ResolvedApprovedProductionVoice {
   isNpc: boolean;
   voiceProfileId: string | null;
   voiceProfileVersion: number;
+  /** Outbound provider-supported Voice ID for the target model (`leo`/`ara`/`rex` for Grok; `Indonesian_*` for MiniMax). */
   voiceId: KiosApiIdIndonesianVoiceId;
+  /** Preserved locked Voice ID stored in `public.voice_profiles` / `npc_voice_assignments` (never altered!). */
+  lockedBibleVoiceId?: KiosApiIdIndonesianVoiceId;
+  voiceMappingMode?: "direct_locked" | "provider_mapped_grok";
   modelId: KiosApiIdTtsModelId;
   approvedAt: string | null;
   /** Owner-approved speed stored in `voice_profiles.personality_profile.approvedSpeed` (null if not set). */
@@ -648,15 +663,34 @@ export async function resolveApprovedVoiceForProductionSynthesis(
       });
     }
 
+    const targetModelId: KiosApiIdTtsModelId =
+      params.requestedModelId ?? asTtsModelId(profileRow.model_id);
+    const resolvedMapping = resolvePersonaVoiceForModel({
+      characterSlug: normalizedSlug,
+      characterName: String(mascotRow.name ?? normalizedSlug),
+      lockedVoiceId,
+      selectedProvider: "kiosapi_id",
+      selectedModelId: targetModelId,
+    });
+    const effectiveVoiceId: KiosApiIdIndonesianVoiceId =
+      resolvedMapping.compatible && resolvedMapping.effectiveVoiceId
+        ? resolvedMapping.effectiveVoiceId
+        : lockedVoiceId;
+    const mappingMode: "direct_locked" | "provider_mapped_grok" =
+      resolvedMapping.mappingMode === "provider_mapped_grok"
+        ? "provider_mapped_grok"
+        : "direct_locked";
+
     if (
       params.requestedVoiceId &&
-      params.requestedVoiceId.trim() !== lockedVoiceId
+      params.requestedVoiceId.trim() !== lockedVoiceId &&
+      params.requestedVoiceId.trim() !== effectiveVoiceId
     ) {
       throw new ProviderError({
         provider: "kiosapi_id",
         code: "VALIDATION_ERROR",
         retryable: false,
-        message: `Voice ID Lock Violation for '${String(mascotRow.name ?? normalizedSlug)}': locked approved voice is '${lockedVoiceId}', cannot override with '${params.requestedVoiceId}'.`,
+        message: `Voice ID Lock Violation for '${String(mascotRow.name ?? normalizedSlug)}': locked approved voice is '${lockedVoiceId}'${effectiveVoiceId !== lockedVoiceId ? ` (mapped to '${effectiveVoiceId}' for ${targetModelId})` : ""}, cannot override with '${params.requestedVoiceId}'.`,
       });
     }
 
@@ -681,8 +715,10 @@ export async function resolveApprovedVoiceForProductionSynthesis(
       isNpc: false,
       voiceProfileId: String(profileRow.id),
       voiceProfileVersion: Math.max(1, Math.round(asFiniteNumber(profileRow.version, 1))),
-      voiceId: lockedVoiceId,
-      modelId: params.requestedModelId ?? asTtsModelId(profileRow.model_id),
+      voiceId: effectiveVoiceId,
+      lockedBibleVoiceId: lockedVoiceId,
+      voiceMappingMode: mappingMode,
+      modelId: targetModelId,
       approvedAt: typeof profileRow.approved_at === "string" ? profileRow.approved_at : null,
       approvedSpeed,
       baselineSpeed,
@@ -729,7 +765,29 @@ export async function resolveApprovedVoiceForProductionSynthesis(
     });
   }
 
-  if (params.requestedVoiceId && params.requestedVoiceId.trim() !== npcVoiceId) {
+  const npcTargetModelId: KiosApiIdTtsModelId =
+    params.requestedModelId ?? asTtsModelId(matchedNpc.model_id);
+  const npcResolved = resolvePersonaVoiceForModel({
+    characterSlug: normalizedSlug,
+    characterName: String(matchedNpc.npc_name ?? params.characterSlug),
+    lockedVoiceId: npcVoiceId,
+    selectedProvider: "kiosapi_id",
+    selectedModelId: npcTargetModelId,
+  });
+  const effectiveNpcVoiceId: KiosApiIdIndonesianVoiceId =
+    npcResolved.compatible && npcResolved.effectiveVoiceId
+      ? npcResolved.effectiveVoiceId
+      : npcVoiceId;
+  const npcMappingMode: "direct_locked" | "provider_mapped_grok" =
+    npcResolved.mappingMode === "provider_mapped_grok"
+      ? "provider_mapped_grok"
+      : "direct_locked";
+
+  if (
+    params.requestedVoiceId &&
+    params.requestedVoiceId.trim() !== npcVoiceId &&
+    params.requestedVoiceId.trim() !== effectiveNpcVoiceId
+  ) {
     throw new ProviderError({
       provider: "kiosapi_id",
       code: "VALIDATION_ERROR",
@@ -751,7 +809,10 @@ export async function resolveApprovedVoiceForProductionSynthesis(
     Array.isArray(lockedMascotProfiles)
       ? (lockedMascotProfiles as Array<Record<string, unknown>>)
       : []
-  ).find((p) => String(p.provider_voice_id ?? "").trim() === npcVoiceId);
+  ).find((p) => {
+    const mVoice = String(p.provider_voice_id ?? "").trim();
+    return mVoice === npcVoiceId || mVoice === effectiveNpcVoiceId;
+  });
 
   if (collidingMascot) {
     throw new ProviderError({
@@ -768,8 +829,10 @@ export async function resolveApprovedVoiceForProductionSynthesis(
     isNpc: true,
     voiceProfileId: null,
     voiceProfileVersion: 1,
-    voiceId: npcVoiceId,
-    modelId: params.requestedModelId ?? asTtsModelId(matchedNpc.model_id),
+    voiceId: effectiveNpcVoiceId,
+    lockedBibleVoiceId: npcVoiceId,
+    voiceMappingMode: npcMappingMode,
+    modelId: npcTargetModelId,
     approvedAt: null,
     approvedSpeed: null,
     baselineSpeed: 1.0,

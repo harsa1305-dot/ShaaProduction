@@ -7,8 +7,12 @@ import {
 } from "@/lib/providers/cost-calculator";
 import type { TtsProviderId } from "@/lib/providers/owner-selection-types";
 import {
+  isGrokVoiceId,
+  isLegacyMiniMaxVoiceId,
   KIOSAPI_ID_GROK_VOICE_PRESETS,
   KIOSAPI_ID_INDONESIAN_VOICE_PRESETS,
+  type KiosApiIdGrokVoiceId,
+  type KiosApiIdIndonesianVoiceId,
 } from "@/lib/providers/voice-presets";
 
 /**
@@ -449,8 +453,155 @@ export const CANONICAL_VOICE_PERSONAS: Readonly<
   },
 } as const;
 
+/**
+ * Verified canonical Grok TTS (`xai/grok-tts`) built-in voice presets per official mascot.
+ * Used ONLY when owner selects `kiosapi_id:xai/grok-tts` while the persona's Voice Bible
+ * holds a preserved locked MiniMax Voice ID (e.g. `Indonesian_BossyLeader`,
+ * `Indonesian_ConfidentWoman`, `Indonesian_CaringMan`).
+ *
+ * Guarantees:
+ *   - Uses ONLY the 5 verified xAI Grok TTS presets (`leo`, `ara`, `rex`, `eve`, `sal`).
+ *   - Distinct voice per mascot (`neoz -> leo`, `vara -> ara`, `yuji -> rex`); NPCs map to
+ *     `eve` (female) or `sal` (male/neutral) so NPCs never collide with official mascots.
+ *   - NEVER mutates, unlocks, or deletes stored MiniMax Voice IDs in `public.voice_profiles`.
+ *   - NEVER sends MiniMax `Indonesian_*` Voice IDs to `xai/grok-tts`.
+ */
+export const GROK_CANONICAL_PERSONA_VOICE_MAP: Readonly<
+  Record<MascotSlug, KiosApiIdGrokVoiceId>
+> = {
+  neoz: "leo",
+  vara: "ara",
+  yuji: "rex",
+} as const;
+
+export type PersonaVoiceMappingMode =
+  | "direct_locked"
+  | "provider_mapped_grok"
+  | "none";
+
+export interface ResolvedPersonaVoiceForModel {
+  compatible: boolean;
+  mappingMode: PersonaVoiceMappingMode;
+  effectiveVoiceId: KiosApiIdIndonesianVoiceId | null;
+  preservedLockedVoiceId: string | null;
+  noteId: string;
+  noteEn: string;
+}
+
+/**
+ * Resolves the exact provider-supported Voice ID for a character under the owner-selected
+ * `(provider, modelId)` WITHOUT modifying or unlocking the character's Voice Bible entry.
+ *
+ * - MiniMax (`minimax/speech-2.8-turbo` / `hd`): sends the exact stored MiniMax Voice ID.
+ * - Grok TTS (`xai/grok-tts`):
+ *     - If locked Voice ID is already a Grok preset (`leo`/`ara`/`rex`/`eve`/`sal`), uses it directly.
+ *     - If locked Voice ID is a verified legacy MiniMax preset (`Indonesian_*`), automatically
+ *       maps to the verified Grok built-in preset for that persona (`neoz->leo`, `vara->ara`,
+ *       `yuji->rex`, NPC female->`eve`, NPC male->`sal`) while preserving the MiniMax lock untouched.
+ * - Never fabricates unsupported Voice IDs or parameters, and never auto-falls back to MiniMax.
+ */
+export function resolvePersonaVoiceForModel(params: {
+  characterSlug: string;
+  characterName?: string;
+  lockedVoiceId?: string | null;
+  selectedProvider: string;
+  selectedModelId: string;
+}): ResolvedPersonaVoiceForModel {
+  const slug = params.characterSlug.trim().toLowerCase();
+  const canonical =
+    slug === "neoz" || slug === "vara" || slug === "yuji"
+      ? CANONICAL_VOICE_PERSONAS[slug]
+      : null;
+  const displayName = canonical?.name ?? (params.characterName?.trim() || params.characterSlug);
+  const lockedVoice =
+    typeof params.lockedVoiceId === "string" && params.lockedVoiceId.trim().length > 0
+      ? params.lockedVoiceId.trim()
+      : null;
+
+  const model = getVoiceModelDescriptor(params.selectedProvider, params.selectedModelId);
+  if (!model) {
+    return {
+      compatible: false,
+      mappingMode: "none",
+      effectiveVoiceId: null,
+      preservedLockedVoiceId: lockedVoice,
+      noteId: `${displayName}: provider/model '${params.selectedProvider}:${params.selectedModelId}' tidak terdaftar.`,
+      noteEn: `${displayName}: provider/model '${params.selectedProvider}:${params.selectedModelId}' is not registered.`,
+    };
+  }
+
+  if (!lockedVoice) {
+    return {
+      compatible: false,
+      mappingMode: "none",
+      effectiveVoiceId: null,
+      preservedLockedVoiceId: null,
+      noteId: `${displayName} belum memiliki Voice ID terkunci yang disetujui owner.`,
+      noteEn: `${displayName} does not have an owner-approved locked Voice ID yet.`,
+    };
+  }
+
+  // Case 1: Stored locked Voice ID natively belongs to the selected model (Grok->Grok or MiniMax->MiniMax)
+  if (model.supportedVoiceIds.includes(lockedVoice)) {
+    return {
+      compatible: true,
+      mappingMode: "direct_locked",
+      effectiveVoiceId: lockedVoice as KiosApiIdIndonesianVoiceId,
+      preservedLockedVoiceId: lockedVoice,
+      noteId: `${displayName} memakai Voice ID terkunci '${lockedVoice}' secara langsung pada ${model.modelId}.`,
+      noteEn: `${displayName} uses locked Voice ID '${lockedVoice}' directly on ${model.modelId}.`,
+    };
+  }
+
+  // Case 2: Owner selected Kiosapi.id Grok TTS (`xai/grok-tts`) while Voice Bible holds a locked MiniMax preset
+  if (
+    params.selectedProvider === "kiosapi_id" &&
+    model.modelId === "xai/grok-tts" &&
+    isLegacyMiniMaxVoiceId(lockedVoice)
+  ) {
+    let mappedGrokVoice: KiosApiIdGrokVoiceId;
+    if (canonical) {
+      mappedGrokVoice = GROK_CANONICAL_PERSONA_VOICE_MAP[canonical.slug];
+    } else {
+      const legacyPreset = KIOSAPI_ID_INDONESIAN_VOICE_PRESETS.find((p) => p.id === lockedVoice);
+      mappedGrokVoice = legacyPreset?.gender === "female" ? "eve" : "sal";
+    }
+
+    return {
+      compatible: true,
+      mappingMode: "provider_mapped_grok",
+      effectiveVoiceId: mappedGrokVoice,
+      preservedLockedVoiceId: lockedVoice,
+      noteId: `${displayName}: Grok TTS memakai preset bawaan '${mappedGrokVoice}' + speed/bahasa karakter (Voice ID MiniMax '${lockedVoice}' tetap terkunci aman tanpa unlock; Grok tidak mendukung custom voice cloning atau Voice ID MiniMax).`,
+      noteEn: `${displayName}: Grok TTS uses built-in preset '${mappedGrokVoice}' + persona speed/language (locked MiniMax Voice ID '${lockedVoice}' stays untouched without unlock; Grok does not support custom voice cloning or MiniMax Voice IDs).`,
+    };
+  }
+
+  // Case 3: Cross-model mismatch (e.g. Grok preset sent to MiniMax or unknown voice ID)
+  if (isGrokVoiceId(lockedVoice) && model.voiceMappingFamily === "minimax_indonesian_9") {
+    return {
+      compatible: false,
+      mappingMode: "none",
+      effectiveVoiceId: null,
+      preservedLockedVoiceId: lockedVoice,
+      noteId: `${displayName} terkunci pada preset Grok '${lockedVoice}', yang tidak didukung model legacy ${model.modelId}.`,
+      noteEn: `${displayName} is locked to Grok preset '${lockedVoice}', which is unsupported by legacy model ${model.modelId}.`,
+    };
+  }
+
+  return {
+    compatible: false,
+    mappingMode: "none",
+    effectiveVoiceId: null,
+    preservedLockedVoiceId: lockedVoice,
+    noteId: `${displayName}: Voice ID '${lockedVoice}' tidak kompatibel dengan '${params.selectedProvider}:${model.modelId}'.`,
+    noteEn: `${displayName}: Voice ID '${lockedVoice}' is incompatible with '${params.selectedProvider}:${model.modelId}'.`,
+  };
+}
+
 export type PersonaCompatibilityStatus =
   | "compatible_locked"
+  | "compatible_mapped_grok"
   | "incompatible_with_locked_voice"
   | "model_unavailable"
   | "unapproved_draft";
@@ -473,15 +624,22 @@ export interface VoicePersonaCompatibilityResult {
   compatible: boolean;
   status: PersonaCompatibilityStatus;
   lockedVoiceId: string | null;
+  effectiveVoiceId: string | null;
+  mappingMode: PersonaVoiceMappingMode;
   requiresAuditionWorkflow: boolean;
   messageId: string;
   messageEn: string;
 }
 
 /**
- * Strictly evaluates whether the owner-selected `(provider, modelId)` is compatible with
- * a character's existing locked Voice Identity Bible entry WITHOUT EVER altering lock state,
- * changing approval status, or silently falling back to a default voice!
+ * Evaluates whether the owner-selected `(provider, modelId)` can execute for a character's
+ * locked Voice Identity Bible entry WITHOUT altering lock state or forcing owner unlock.
+ *
+ * - Locked MiniMax personas (`Indonesian_BossyLeader`, `Indonesian_ConfidentWoman`, `Indonesian_CaringMan`)
+ *   are seamlessly mapped to Grok TTS's verified built-in presets (`leo`, `ara`, `rex`) when
+ *   owner selects `kiosapi_id:xai/grok-tts`, while keeping the locked MiniMax Voice Bible intact!
+ * - Unapproved drafts still require owner Voice Audition & approval in `/review`.
+ * - Unavailable models (e.g. legacy MiniMax during HTTP 502) remain honestly flagged `model_unavailable`.
  */
 export function checkVoicePersonaCompatibility(
   input: VoicePersonaCompatibilityInput
@@ -510,6 +668,8 @@ export function checkVoicePersonaCompatibility(
       compatible: false,
       status: "model_unavailable",
       lockedVoiceId,
+      effectiveVoiceId: null,
+      mappingMode: "none",
       requiresAuditionWorkflow: false,
       messageId: `${characterName}: provider/model '${input.selectedProvider}:${input.selectedModelId}' tidak aktif atau tidak tersedia saat ini. Locked voice tidak diubah.`,
       messageEn: `${characterName}: provider/model '${input.selectedProvider}:${input.selectedModelId}' is unavailable right now. Locked voice remains untouched.`,
@@ -524,17 +684,23 @@ export function checkVoicePersonaCompatibility(
       compatible: false,
       status: "unapproved_draft",
       lockedVoiceId: null,
+      effectiveVoiceId: null,
+      mappingMode: "none",
       requiresAuditionWorkflow: true,
       messageId: `${characterName} belum memiliki Voice ID yang disetujui & dikunci. Gunakan Voice Audition Studio (/review) untuk audisi dan persetujuan owner — tidak ada suara default otomatis.`,
       messageEn: `${characterName} does not have an approved & locked Voice ID yet. Complete owner audition & lock in Voice Audition Studio (/review) — no automatic default voice.`,
     };
   }
 
-  const lockedProv = (input.lockedProvider ?? "kiosapi_id").trim();
-  const providerMatches = lockedProv === input.selectedProvider;
-  const voiceSupportedByModel = model.supportedVoiceIds.includes(lockedVoiceId);
+  const resolved = resolvePersonaVoiceForModel({
+    characterSlug: slug,
+    characterName,
+    lockedVoiceId,
+    selectedProvider: input.selectedProvider,
+    selectedModelId: input.selectedModelId,
+  });
 
-  if (!providerMatches || !voiceSupportedByModel) {
+  if (!resolved.compatible || !resolved.effectiveVoiceId) {
     return {
       characterSlug: slug,
       characterName,
@@ -542,9 +708,27 @@ export function checkVoicePersonaCompatibility(
       compatible: false,
       status: "incompatible_with_locked_voice",
       lockedVoiceId,
+      effectiveVoiceId: null,
+      mappingMode: "none",
       requiresAuditionWorkflow: true,
-      messageId: `${characterName} terkunci pada Voice ID '${lockedVoiceId}' (${lockedProv}), yang TIDAK kompatibel dengan '${input.selectedProvider}:${model.modelId}'. Voice ID terkunci tetap dipertahankan — lakukan audisi & persetujuan manual di Voice Audition Studio jika ingin mengganti.`,
-      messageEn: `${characterName} is locked to Voice ID '${lockedVoiceId}' (${lockedProv}), which is INCOMPATIBLE with '${input.selectedProvider}:${model.modelId}'. Locked voice is preserved — use Voice Audition Studio for explicit owner approval before switching.`,
+      messageId: resolved.noteId,
+      messageEn: resolved.noteEn,
+    };
+  }
+
+  if (resolved.mappingMode === "provider_mapped_grok") {
+    return {
+      characterSlug: slug,
+      characterName,
+      gender,
+      compatible: true,
+      status: "compatible_mapped_grok",
+      lockedVoiceId,
+      effectiveVoiceId: resolved.effectiveVoiceId,
+      mappingMode: "provider_mapped_grok",
+      requiresAuditionWorkflow: false,
+      messageId: resolved.noteId,
+      messageEn: resolved.noteEn,
     };
   }
 
@@ -555,6 +739,8 @@ export function checkVoicePersonaCompatibility(
     compatible: true,
     status: "compatible_locked",
     lockedVoiceId,
+    effectiveVoiceId: resolved.effectiveVoiceId,
+    mappingMode: "direct_locked",
     requiresAuditionWorkflow: false,
     messageId: `${characterName} kompatibel penuh · Voice ID terkunci '${lockedVoiceId}' tervalidasi pada ${model.modelId} (ID & EN).`,
     messageEn: `${characterName} fully compatible · Locked Voice ID '${lockedVoiceId}' validated on ${model.modelId} (ID & EN).`,

@@ -41,6 +41,9 @@ export interface AudioTakeRecord {
   voiceProfileId: string | null;
   voiceProfileVersion?: number | null;
   voiceId: KiosApiIdIndonesianVoiceId;
+  /** Preserved Voice Bible locked ID (e.g. legacy MiniMax ID when mapped cleanly to Grok TTS). */
+  lockedBibleVoiceId?: string | null;
+  voiceMappingMode?: "direct_locked" | "provider_mapped_grok";
   modelId: KiosApiIdTtsModelId;
   language: "id" | "en";
   spokenLanguageCode: SpokenLanguageCode;
@@ -194,6 +197,9 @@ export interface SynthesizeAudioTakeInput {
   voiceProfileId?: string | null;
   voiceProfileVersion?: number | null;
   voiceId: string;
+  /** Preserved Voice Bible locked ID when routed through a different provider/model family. */
+  lockedBibleVoiceId?: string | null;
+  voiceMappingMode?: "direct_locked" | "provider_mapped_grok";
   modelId?: KiosApiIdTtsModelId;
   language?: "id" | "en" | SpokenLanguageCode;
   text: string;
@@ -499,6 +505,8 @@ export async function synthesizeOrReuseAudioTake(
       voiceProfileId: input.voiceProfileId ?? null,
       voiceProfileVersion: input.voiceProfileVersion ?? null,
       voiceId: input.voiceId,
+      lockedBibleVoiceId: input.lockedBibleVoiceId ?? input.voiceId,
+      voiceMappingMode: input.voiceMappingMode ?? "direct_locked",
       modelId,
       language: shortLang,
       spokenLanguageCode: spokenLang,
@@ -554,6 +562,8 @@ export async function synthesizeOrReuseAudioTake(
         costHeaderVerified,
         remainingBalanceIdr,
         voiceId: input.voiceId,
+        lockedBibleVoiceId: input.lockedBibleVoiceId ?? input.voiceId,
+        voiceMappingMode: input.voiceMappingMode ?? "direct_locked",
         voiceProfileId: input.voiceProfileId ?? null,
       },
     });

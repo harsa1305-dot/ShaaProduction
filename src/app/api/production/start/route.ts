@@ -498,19 +498,54 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const effectiveVoiceProvider: VoiceProviderId =
+      voiceProvider ??
+      lockedRunSnap?.ttsProvider ??
+      snapshot.project.voiceProvider ??
+      currentSelection.ttsProvider ??
+      "kiosapi_id";
+    const effectiveVoiceModel: string =
+      voiceModel?.trim() ||
+      (voiceProvider
+        ? getDefaultVoiceModelDescriptor(voiceProvider).modelId
+        : lockedRunSnap && lockedRunSnap.ttsProvider === effectiveVoiceProvider
+          ? lockedRunSnap.ttsModel
+          : snapshot.project.voiceProvider === effectiveVoiceProvider &&
+              snapshot.project.voiceModel
+            ? snapshot.project.voiceModel
+            : currentSelection.ttsProvider === effectiveVoiceProvider &&
+                currentSelection.ttsModel
+              ? currentSelection.ttsModel
+              : getDefaultVoiceModelDescriptor(effectiveVoiceProvider).modelId);
+
+    const hasExplicitDispatchVoice = Boolean(voiceProvider || voiceModel);
+    if (hasExplicitDispatchVoice) {
+      assertValidConfiguredVoiceSelection({
+        provider: effectiveVoiceProvider,
+        modelId: effectiveVoiceModel,
+        language: snapshot.project.dialogueLanguage,
+        requireExecutable: true,
+        requireConfiguredCredentials: true,
+      });
+    }
+
     if (
-      hasExplicitDispatchSelection &&
+      (hasExplicitDispatchSelection || hasExplicitDispatchVoice) &&
       admin &&
       existingRunStatus !== "completed" &&
       boundProviders.size === 0 &&
       (!lockedRunSnap ||
         lockedRunSnap.videoProvider !== validatedDispatch.provider ||
-        lockedRunSnap.videoModel !== validatedDispatch.modelId)
+        lockedRunSnap.videoModel !== validatedDispatch.modelId ||
+        lockedRunSnap.ttsProvider !== effectiveVoiceProvider ||
+        lockedRunSnap.ttsModel !== effectiveVoiceModel)
     ) {
       const updatedSnapshot = toImmutableProjectProviderSnapshot({
         ...currentSelection,
         videoProvider: validatedDispatch.provider,
         videoModel: validatedDispatch.modelId,
+        ttsProvider: effectiveVoiceProvider,
+        ttsModel: effectiveVoiceModel,
       });
       await admin
         .from("production_runs")
@@ -542,6 +577,8 @@ export async function POST(request: NextRequest) {
         ...result,
         selectedVideoProvider: validatedDispatch.provider,
         selectedVideoModel: validatedDispatch.modelId,
+        selectedVoiceProvider: effectiveVoiceProvider,
+        selectedVoiceModel: effectiveVoiceModel,
       },
       { status: 200, headers: SECURITY_HEADERS }
     );

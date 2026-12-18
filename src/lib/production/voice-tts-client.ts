@@ -14,6 +14,7 @@ import {
   formatVoiceAuditionErrorMessage,
   type VoiceAuditionErrorPayload,
 } from "@/lib/voice/approval-workflow";
+import { resolvePersonaVoiceForModel } from "@/lib/voice/manual-selection";
 import type {
   CharacterReferenceSummary,
   ProductionAudioAssetTakeSummary,
@@ -65,6 +66,9 @@ export interface ProductionVoiceCueState {
   voiceVersion: number | null;
   npcAssignmentId: string | null;
   lockedVoiceId: string | null;
+  /** Outbound provider-supported Voice ID for the active model (e.g. `leo`/`ara`/`rex` on Grok TTS). */
+  effectiveVoiceId?: string | null;
+  voiceMappingMode?: "direct_locked" | "provider_mapped_grok" | null;
   lockedModelId: KiosApiIdTtsModelId;
   /** Runtime & persisted audio_assets status. */
   status: ProductionVoiceLineStatus;
@@ -120,6 +124,8 @@ export interface ProductionVoiceSynthesizeApiSuccess {
   characterSlug: string;
   speakerName: string;
   voiceId: string;
+  lockedBibleVoiceId?: string | null;
+  voiceMappingMode?: "direct_locked" | "provider_mapped_grok";
   modelId: KiosApiIdTtsModelId;
   voiceProfileId: string | null;
   voiceProfileVersion: number | null;
@@ -222,7 +228,8 @@ export function estimateDialogueLineCostIdr(
  * Binds ONLY owner-approved & locked Voice Identity Bible entries and non-mock `audio_assets`.
  */
 export function buildInitialProductionVoiceCueStates(
-  snapshot: ProductionRoomSnapshot
+  snapshot: ProductionRoomSnapshot,
+  selectedModelId?: KiosApiIdTtsModelId | null
 ): ProductionVoiceCueState[] {
   const charBySlug = new Map<string, CharacterReferenceSummary>();
   for (const ch of snapshot.characters) {
@@ -248,11 +255,22 @@ export function buildInitialProductionVoiceCueStates(
         Boolean(char?.isOfficialMascot) || OFFICIAL_MASCOT_SET.has(normalizedSlug);
       const voiceApproved = Boolean(char?.voiceApproved && char?.providerVoiceId);
       const lockedModelId = normalizeTtsModelId(char?.voiceModelId);
+      const activeTargetModelId = selectedModelId ?? lockedModelId;
       const persistedTake = takeByLineId.get(cue.id) ?? null;
+      const lockedVoiceId = voiceApproved ? (char?.providerVoiceId ?? null) : null;
+      const mappedVoice = lockedVoiceId
+        ? resolvePersonaVoiceForModel({
+            characterSlug: normalizedSlug,
+            characterName: char?.name ?? cue.speakerName ?? normalizedSlug,
+            lockedVoiceId,
+            selectedProvider: "kiosapi_id",
+            selectedModelId: activeTargetModelId,
+          })
+        : null;
 
       const text = cue.text.trim();
       const charCount = text.length;
-      const estimatedCostIdr = estimateDialogueLineCostIdr(text, lockedModelId);
+      const estimatedCostIdr = estimateDialogueLineCostIdr(text, activeTargetModelId);
       const startOffsetSeconds =
         Math.round(Math.max(0, cumulativeSceneStartSec + Math.max(0, cue.startSec)) * 1000) /
         1000;
@@ -296,7 +314,17 @@ export function buildInitialProductionVoiceCueStates(
         voiceProfileId: persistedTake?.voiceProfileId ?? char?.voiceProfileId ?? null,
         voiceVersion: persistedTake?.voiceProfileVersion ?? char?.voiceVersion ?? null,
         npcAssignmentId: !isOfficialMascot ? (char?.npcAssignmentId ?? null) : null,
-        lockedVoiceId: voiceApproved ? (char?.providerVoiceId ?? null) : null,
+        lockedVoiceId,
+        effectiveVoiceId:
+          mappedVoice?.compatible && mappedVoice.effectiveVoiceId
+            ? mappedVoice.effectiveVoiceId
+            : lockedVoiceId,
+        voiceMappingMode:
+          mappedVoice?.mappingMode === "provider_mapped_grok"
+            ? "provider_mapped_grok"
+            : lockedVoiceId
+              ? "direct_locked"
+              : null,
         lockedModelId: persistedTake?.modelId ?? lockedModelId,
         status: persistedTake ? "completed" : "not_created",
         audioAssetId: persistedTake?.id ?? null,
@@ -486,14 +514,30 @@ export function buildProductionVoiceSynthesizePayload(params: {
     expressive.interruptionMode = cue.interruptionMode;
   }
 
+  const targetProvider = params.provider ?? "kiosapi_id";
+  const targetModelId = params.modelId ?? cue.lockedModelId;
+  const resolvedOutbound = cue.lockedVoiceId
+    ? resolvePersonaVoiceForModel({
+        characterSlug: cue.speakerSlug,
+        characterName: cue.speakerName,
+        lockedVoiceId: cue.lockedVoiceId,
+        selectedProvider: targetProvider,
+        selectedModelId: targetModelId,
+      })
+    : null;
+  const outboundVoiceId =
+    resolvedOutbound?.compatible && resolvedOutbound.effectiveVoiceId
+      ? resolvedOutbound.effectiveVoiceId
+      : cue.lockedVoiceId;
+
   const payload: ProductionVoiceSynthesizeApiPayload = {
     projectId: params.projectId,
     dialogueLineId: cue.dialogueLineId,
     characterSlug: cue.speakerSlug,
     text: cue.text,
     language: cue.language,
-    provider: params.provider ?? "kiosapi_id",
-    modelId: params.modelId ?? cue.lockedModelId,
+    provider: targetProvider,
+    modelId: targetModelId,
     responseFormat: "mp3",
     startOffsetSeconds: cue.startOffsetSeconds,
     offsetMs: cue.offsetMs,
@@ -512,8 +556,8 @@ export function buildProductionVoiceSynthesizePayload(params: {
   if (!cue.isOfficialMascot && isValidUuid(cue.npcAssignmentId)) {
     payload.npcAssignmentId = cue.npcAssignmentId;
   }
-  if (cue.lockedVoiceId) {
-    payload.voiceId = cue.lockedVoiceId;
+  if (outboundVoiceId) {
+    payload.voiceId = outboundVoiceId;
   }
   if (Object.keys(expressive).length > 0) {
     payload.expressive = expressive;
@@ -549,7 +593,9 @@ export function applySynthesisSuccessToCueState(
     storagePath: res.storagePath,
     voiceProfileId: res.voiceProfileId ?? cue.voiceProfileId,
     voiceVersion: res.voiceProfileVersion ?? cue.voiceVersion,
-    lockedVoiceId: res.voiceId || cue.lockedVoiceId,
+    lockedVoiceId: res.lockedBibleVoiceId ?? cue.lockedVoiceId ?? res.voiceId,
+    effectiveVoiceId: res.voiceId || cue.effectiveVoiceId || cue.lockedVoiceId,
+    voiceMappingMode: res.voiceMappingMode ?? cue.voiceMappingMode ?? "direct_locked",
     lockedModelId: res.modelId || cue.lockedModelId,
     takeVersion: res.takeVersion,
     totalTakeVersions: nextTotalVersions,

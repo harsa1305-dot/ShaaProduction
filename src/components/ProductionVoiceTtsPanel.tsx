@@ -145,7 +145,14 @@ export function ProductionVoiceTtsPanel({
 
   // Derive current cues cleanly from server snapshot + transient client execution overlays (zero useEffect setState)
   const cues = useMemo(() => {
-    const fresh = buildInitialProductionVoiceCueStates(snapshot);
+    const targetModelId = (
+      activeVoiceModel === "xai/grok-tts" ||
+      activeVoiceModel === "minimax/speech-2.8-turbo" ||
+      activeVoiceModel === "minimax/speech-2.8-hd"
+        ? activeVoiceModel
+        : "xai/grok-tts"
+    ) as KiosApiIdTtsModelId;
+    const fresh = buildInitialProductionVoiceCueStates(snapshot, targetModelId);
     return fresh.map((nextItem) => {
       const override = runtimeOverrides[`${nextItem.sceneId}:${nextItem.dialogueLineId}`];
       if (!override) return nextItem;
@@ -170,7 +177,7 @@ export function ProductionVoiceTtsPanel({
       }
       return nextItem;
     });
-  }, [snapshot, runtimeOverrides]);
+  }, [snapshot, runtimeOverrides, activeVoiceModel]);
 
   const parsedRequestedCap = useMemo(() => {
     const trimmed = maxCapInput.trim();
@@ -953,8 +960,11 @@ export function ProductionVoiceTtsPanel({
                               </span>
                               {cue.voiceApproved && cue.lockedVoiceId ? (
                                 <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-emerald-500/10 text-emerald-300 border border-emerald-500/30">
-                                  {cue.lockedVoiceId} · {cue.lockedModelId}
-                                  {cue.voiceVersion ? ` · Bible v${cue.voiceVersion}` : ""}
+                                  {cue.voiceMappingMode === "provider_mapped_grok" &&
+                                  cue.effectiveVoiceId
+                                    ? `Grok: ${cue.effectiveVoiceId} · ${activeVoiceModel} (Bible: ${cue.lockedVoiceId})`
+                                    : `${cue.lockedVoiceId} · ${activeVoiceModel}`}
+                                  {cue.voiceVersion ? ` · v${cue.voiceVersion}` : ""}
                                 </span>
                               ) : (
                                 <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-500/15 text-rose-300 border border-rose-500/35">

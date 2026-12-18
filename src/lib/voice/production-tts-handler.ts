@@ -16,8 +16,8 @@ import {
 } from "@/lib/supabase/owner-auth";
 import {
   assertNoClientUserIdOverride,
-  checkVoicePersonaCompatibility,
   isPaidVoiceGenerationEnabled,
+  resolvePersonaVoiceForModel,
   synthesizeOrReuseAudioTake,
   validateManualVoiceSelectionShape,
   type AudioTakeStore,
@@ -312,6 +312,8 @@ export async function handleProductionVoiceSynthesize(
     data.modelId === "minimax/speech-2.8-hd"
       ? data.modelId
       : null;
+  const effectiveRequestedModelId: KiosApiIdTtsModelId | null =
+    typedRequestedModelId ?? (!allowLegacyMockAdapter ? PRIMARY_TTS_MODEL_ID : null);
 
   try {
     const resolveVoice =
@@ -324,12 +326,16 @@ export async function handleProductionVoiceSynthesize(
       characterSlug: data.characterSlug,
       npcAssignmentId: data.npcAssignmentId ?? null,
       requestedVoiceId: data.voiceId ?? null,
-      requestedModelId: typedRequestedModelId,
+      requestedModelId: effectiveRequestedModelId,
     });
 
-    // Strict Locked Voice Persona Compatibility Guard:
-    // NEVER silently switch to a default voice or mutate a locked Voice Identity Bible entry!
-    const effectiveModelId: KiosApiIdTtsModelId = typedRequestedModelId ?? approvedVoice.modelId;
+    // Provider-Aware Persona Voice Resolution:
+    // - MiniMax models use the exact stored locked MiniMax Voice ID (`Indonesian_*`).
+    // - Grok TTS (`xai/grok-tts`) maps locked MiniMax personas cleanly to verified Grok
+    //   built-in presets (`neoz->leo`, `vara->ara`, `yuji->rex`, NPC->`eve`/`sal`) WITHOUT
+    //   sending MiniMax IDs to Grok, WITHOUT unlocking Voice Bible, and WITHOUT mutating DB!
+    const effectiveModelId: KiosApiIdTtsModelId =
+      effectiveRequestedModelId ?? approvedVoice.modelId;
     const modelShape = validateManualVoiceSelectionShape({
       provider: requestedProvider,
       modelId: effectiveModelId,
@@ -346,17 +352,21 @@ export async function handleProductionVoiceSynthesize(
         message: modelShape.errors.join(" "),
       });
     }
-    if (!modelShape.model.supportedVoiceIds.includes(approvedVoice.voiceId)) {
-      const compat = checkVoicePersonaCompatibility({
-        characterSlug: approvedVoice.speakerSlug,
-        characterName: approvedVoice.speakerName,
-        approvedStatus: "approved",
-        isLocked: true,
-        lockedVoiceId: approvedVoice.voiceId,
-        lockedProvider: "kiosapi_id",
-        selectedProvider: requestedProvider,
-        selectedModelId: effectiveModelId,
-      });
+
+    const lockedBibleVoiceId = approvedVoice.lockedBibleVoiceId ?? approvedVoice.voiceId;
+    const voiceResolution = resolvePersonaVoiceForModel({
+      characterSlug: approvedVoice.speakerSlug,
+      characterName: approvedVoice.speakerName,
+      lockedVoiceId: approvedVoice.voiceId,
+      selectedProvider: requestedProvider,
+      selectedModelId: effectiveModelId,
+    });
+
+    if (
+      !voiceResolution.compatible ||
+      !voiceResolution.effectiveVoiceId ||
+      !modelShape.model.supportedVoiceIds.includes(voiceResolution.effectiveVoiceId)
+    ) {
       throw new ProviderError({
         provider: "kiosapi_id",
         code: "VALIDATION_ERROR",
@@ -364,7 +374,32 @@ export async function handleProductionVoiceSynthesize(
         retryable: false,
         responseOrigin: "shaa_validation",
         modelId: effectiveModelId,
-        message: compat.messageId,
+        message: voiceResolution.noteId,
+      });
+    }
+
+    const outboundVoiceId = voiceResolution.effectiveVoiceId;
+    const voiceMappingMode: "direct_locked" | "provider_mapped_grok" =
+      approvedVoice.voiceMappingMode === "provider_mapped_grok" ||
+      voiceResolution.mappingMode === "provider_mapped_grok"
+        ? "provider_mapped_grok"
+        : "direct_locked";
+
+    // Anti-tampering lock check: client voiceId (if provided) MUST match either the locked Bible ID
+    // or the resolved provider-mapped voice ID — never an unrelated persona's voice!
+    if (
+      data.voiceId &&
+      data.voiceId.trim() !== outboundVoiceId &&
+      data.voiceId.trim() !== lockedBibleVoiceId
+    ) {
+      throw new ProviderError({
+        provider: "kiosapi_id",
+        code: "VALIDATION_ERROR",
+        httpStatus: 400,
+        retryable: false,
+        responseOrigin: "shaa_validation",
+        modelId: effectiveModelId,
+        message: `Voice ID Lock Violation for '${approvedVoice.speakerName}': locked voice is '${lockedBibleVoiceId}'${outboundVoiceId !== lockedBibleVoiceId ? ` (mapped to '${outboundVoiceId}' for ${effectiveModelId})` : ""}, cannot override with '${data.voiceId}'.`,
       });
     }
 
@@ -390,7 +425,9 @@ export async function handleProductionVoiceSynthesize(
         characterSlug: approvedVoice.speakerSlug,
         voiceProfileId: approvedVoice.voiceProfileId,
         voiceProfileVersion: approvedVoice.voiceProfileVersion,
-        voiceId: approvedVoice.voiceId,
+        voiceId: outboundVoiceId,
+        lockedBibleVoiceId,
+        voiceMappingMode,
         modelId: effectiveModelId,
         language: data.language,
         text: data.text,
@@ -452,6 +489,8 @@ export async function handleProductionVoiceSynthesize(
         characterSlug: result.take.characterSlug,
         speakerName: approvedVoice.speakerName,
         voiceId: result.take.voiceId,
+        lockedBibleVoiceId: result.take.lockedBibleVoiceId ?? lockedBibleVoiceId,
+        voiceMappingMode: result.take.voiceMappingMode ?? voiceMappingMode,
         modelId: result.take.modelId,
         voiceProfileId: result.take.voiceProfileId,
         voiceProfileVersion: approvedVoice.voiceProfileVersion,
