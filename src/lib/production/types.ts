@@ -22,6 +22,7 @@ import {
   PAID_VIDEO_GENERATION_ENABLED,
   type VideoProviderId,
 } from "@/lib/video/types";
+import type { ConfiguredVideoProviderOption } from "@/lib/video/manual-selection";
 import type { MascotBilingualAuditionStatus } from "@/lib/voice/expressive-cues";
 import {
   isPaidVoiceGenerationEnabled,
@@ -597,6 +598,11 @@ export interface ProductionRoomSnapshot {
   phase4TablesReady: boolean;
   activeVideoProvider: VideoProviderId;
   activeVideoProviderStatus: "primary_active" | "fallback_active" | "degraded";
+  /** Locked video provider & model on the active production run (if any). */
+  activeRunVideoProvider?: VideoProviderId | null;
+  activeRunVideoModel?: string | null;
+  /** Configured server-side AI video providers & verified models (zero secrets). */
+  configuredVideoProviders?: ConfiguredVideoProviderOption[];
   ffmpegAvailable: boolean;
   ffmpegVersion: string | null;
   ffmpegInstallHint: string;
@@ -641,6 +647,8 @@ export interface ProductionRoomSnapshot {
     targetDurationSeconds: number;
     visualProfileConfig?: ResolvedVisualProfileConfig;
     motionMode?: AnimeMotionMode;
+    videoProvider?: VideoProviderId | null;
+    videoModel?: string | null;
     researchRecord?: InformationalResearchRecord | null;
   } | null;
   scenes: CreativeSceneInput[];

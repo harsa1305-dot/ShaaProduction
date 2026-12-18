@@ -16,6 +16,7 @@ import {
   getCurrencyForVideoProvider,
   mapUnifiedInputToKiosApiIdRequest,
   mapUnifiedInputToKiosApiRequest,
+  VIDEO_PROVIDER_SPECS,
 } from "./provider-capabilities";
 import {
   PAID_VIDEO_GENERATION_ENABLED,
@@ -225,9 +226,19 @@ function computePrimaryEstimate(input: UnifiedVideoJobInput): {
   estimatedCost: number;
   unitPrice: number;
 } {
+  const modelId = input.selectedModelId?.trim() || "MiniMax-H3";
+  if (!VIDEO_PROVIDER_SPECS.kiosapi.models.includes(modelId)) {
+    throw new ProviderError({
+      provider: "kiosapi",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      endpoint: "https://kiosapi.com/v1/videos",
+      message: `Model '${modelId}' tidak kompatibel dengan provider KiosAPI.com. Didukung: ${VIDEO_PROVIDER_SPECS.kiosapi.models.join(", ")}.`,
+    });
+  }
   const estimatedCost = calculateMiniMaxClipCostUsd(input.seconds, input.resolution);
   return {
-    modelId: input.selectedModelId?.trim() || "MiniMax-H3",
+    modelId,
     estimatedCost,
     unitPrice: Math.round((estimatedCost / input.seconds) * 1_000_000) / 1_000_000,
   };
@@ -238,16 +249,29 @@ function computeSecondaryEstimate(input: UnifiedVideoJobInput): {
   estimatedCost: number;
   unitPrice: number;
 } {
+  const explicitModel = input.selectedModelId?.trim();
+  if (explicitModel && !VIDEO_PROVIDER_SPECS.kiosapi_id.models.includes(explicitModel)) {
+    throw new ProviderError({
+      provider: "kiosapi_id",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      endpoint: "https://api.kiosapi.id/v1/videos/generations",
+      message: `Model '${explicitModel}' tidak kompatibel dengan provider Kiosapi.id. Didukung: ${VIDEO_PROVIDER_SPECS.kiosapi_id.models.join(", ")}.`,
+    });
+  }
   const option: "768p" | "2k" = input.resolution === "768P" ? "768p" : "2k";
   const calc = calculateKiosApiIdVideoCostIdr({
     durationSeconds: input.seconds,
     option,
   });
   const modelId: "minimax/h3" | "minimax/h3-i2v" =
-    input.selectedModelId === "minimax/h3-i2v" ||
-    Boolean(input.fallbackImageBase64 && input.fallbackImageMime)
-      ? "minimax/h3-i2v"
-      : "minimax/h3";
+    explicitModel === "minimax/h3"
+      ? "minimax/h3"
+      : explicitModel === "minimax/h3-i2v"
+        ? "minimax/h3-i2v"
+        : Boolean(input.fallbackImageBase64 && input.fallbackImageMime)
+          ? "minimax/h3-i2v"
+          : "minimax/h3";
   return {
     modelId,
     estimatedCost: calc.netIdr,
@@ -649,6 +673,7 @@ export class VideoProviderRouter {
 
       await this.store.updateJob(ownerId, reservedJob.id, {
         status: isAmbiguous ? "reconciling" : "failed",
+        ...(providerErr.code === "INSUFFICIENT_BALANCE" ? { actualCost: 0 } : {}),
         errorCode: providerErr.code,
         errorMessage: providerErr.message,
       });

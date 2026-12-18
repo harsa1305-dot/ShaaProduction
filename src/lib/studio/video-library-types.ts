@@ -1,4 +1,5 @@
 import type { SocialMediaMetadataPackage } from "@/lib/brain/social-metadata-generator";
+import type { VideoProviderId } from "@/lib/video/types";
 import type { StudioSeriesWithEpisodes } from "./draft-series-repository";
 
 export type FinalLibraryAssetType = "assembled_episode" | "teaser_clip" | "short_export";
@@ -49,6 +50,9 @@ export interface FinalVideoLibraryItem {
   thumbnailHeadline?: string;
   thumbnailBadge?: string;
   thumbnailAccentHex?: string;
+  /** Video provider & model used to generate the source clips for this final video. */
+  videoProvider?: VideoProviderId | null;
+  videoModel?: string | null;
   /** True if this video's project or run currently has active/processing work (blocks deletion!). */
   isProcessing?: boolean;
   /** Soft-delete timestamp (stored in project packaging; files & DB relations preserved). */

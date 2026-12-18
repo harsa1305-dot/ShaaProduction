@@ -82,8 +82,18 @@ export function shouldTriggerVideoProviderFallback(_error: unknown): boolean {
 export function mapUnifiedInputToKiosApiRequest(
   input: UnifiedVideoJobInput
 ): CreateMiniMaxVideoInput {
+  const model = input.selectedModelId?.trim() || "MiniMax-H3";
+  if (!VIDEO_PROVIDER_SPECS.kiosapi.models.includes(model)) {
+    throw new ProviderError({
+      provider: "kiosapi",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      endpoint: "https://kiosapi.com/v1/videos",
+      message: `Model '${model}' tidak kompatibel dengan KiosAPI.com. Model yang didukung: ${VIDEO_PROVIDER_SPECS.kiosapi.models.join(", ")}.`,
+    });
+  }
   return {
-    model: input.selectedModelId?.trim() || "MiniMax-H3",
+    model,
     prompt: input.prompt,
     seconds: input.seconds,
     resolution: input.resolution,
@@ -139,8 +149,54 @@ export function mapUnifiedInputToKiosApiIdRequest(
     });
   }
 
+  const explicitModel = input.selectedModelId?.trim();
+  if (explicitModel && !VIDEO_PROVIDER_SPECS.kiosapi_id.models.includes(explicitModel)) {
+    throw new ProviderError({
+      provider: "kiosapi_id",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      endpoint: "https://api.kiosapi.id/v1/videos/generations",
+      message: `Model '${explicitModel}' tidak kompatibel dengan Kiosapi.id. Model yang didukung: ${VIDEO_PROVIDER_SPECS.kiosapi_id.models.join(", ")}.`,
+    });
+  }
+
   const option: "768p" | "2k" = input.resolution === "768P" ? "768p" : "2k";
   const hasBase64I2v = Boolean(input.fallbackImageBase64 && input.fallbackImageMime);
+
+  // Strict owner model fidelity: NEVER silently switch `minimax/h3` <-> `minimax/h3-i2v`.
+  if (explicitModel === "minimax/h3") {
+    return {
+      mode: "t2v",
+      model: "minimax/h3",
+      prompt: input.prompt,
+      option,
+      durationSeconds: input.seconds,
+      aspectRatio: input.aspectRatio as "16:9" | "9:16" | "1:1" | "4:3" | "3:4",
+    };
+  }
+
+  if (explicitModel === "minimax/h3-i2v") {
+    if (!hasBase64I2v) {
+      throw new ProviderError({
+        provider: "kiosapi_id",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        endpoint: "https://api.kiosapi.id/v1/videos/generations",
+        message:
+          "Model Kiosapi.id 'minimax/h3-i2v' membutuhkan gambar referensi base64 (karakter terkunci di bucket mascots). Pilih model 'minimax/h3' untuk Text-to-Video atau kunci referensi karakter terlebih dahulu.",
+      });
+    }
+    return {
+      mode: "i2v",
+      model: "minimax/h3-i2v",
+      prompt: input.prompt,
+      option,
+      durationSeconds: input.seconds,
+      aspectRatio: input.aspectRatio as "16:9" | "9:16" | "1:1" | "4:3" | "3:4",
+      imageBase64: input.fallbackImageBase64,
+      imageMime: input.fallbackImageMime,
+    };
+  }
 
   if (hasBase64I2v) {
     return {

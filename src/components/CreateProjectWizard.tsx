@@ -60,8 +60,12 @@ import {
   calculateAlternativeVideoScenarioCosts,
   type VideoGenerationResolution,
 } from "@/lib/providers/cost-calculator";
-import { resolveVideoProviderLabels } from "@/lib/video/provider-labels";
+import {
+  getDefaultVideoModelDescriptor,
+  type ConfiguredVideoProviderOption,
+} from "@/lib/video/manual-selection";
 import type { MediaProviderStatus, VideoProviderId } from "@/lib/video/types";
+import { ManualVideoProviderSelector } from "./ManualVideoProviderSelector";
 
 interface CreateProjectWizardProps {
   lang: UiLanguage;
@@ -70,6 +74,8 @@ interface CreateProjectWizardProps {
   selectableCharacters?: SelectableCharacterCardData[];
   activeVideoProvider?: VideoProviderId;
   activeVideoProviderStatus?: MediaProviderStatus;
+  defaultVideoModel?: string;
+  configuredVideoProviders?: ConfiguredVideoProviderOption[];
 }
 
 interface SourceDraft {
@@ -93,32 +99,59 @@ interface ClaimDraft {
 
 const DURATION_PRESETS = [18, 24, 30, 60, 180, 300, 600] as const;
 
-function formatUsd(n: number): string {
-  return `$${n.toFixed(4)}`;
-}
-
-function formatIdr(n: number): string {
-  return `Rp ${Math.round(n).toLocaleString("id-ID")}`;
-}
-
 export function CreateProjectWizard({
   lang,
   initialSeries,
   initialProjects,
   selectableCharacters,
   activeVideoProvider = "kiosapi",
-  activeVideoProviderStatus = "primary_active",
+  defaultVideoModel,
+  configuredVideoProviders = [],
 }: CreateProjectWizardProps) {
   const isId = lang === "id";
   const router = useRouter();
-  const providerLabels = useMemo(
-    () =>
-      resolveVideoProviderLabels(
-        { activeProvider: activeVideoProvider, status: activeVideoProviderStatus },
-        lang
-      ),
-    [activeVideoProvider, activeVideoProviderStatus, lang]
+  const [videoProviders, setVideoProviders] = useState<ConfiguredVideoProviderOption[]>(
+    configuredVideoProviders
   );
+  const [verifyingVideoProviders, setVerifyingVideoProviders] = useState(false);
+  const initialSelectedProvider: VideoProviderId =
+    configuredVideoProviders.find((p) => p.id === activeVideoProvider)?.id ??
+    configuredVideoProviders[0]?.id ??
+    activeVideoProvider;
+  const initialSelectedProviderObj = configuredVideoProviders.find(
+    (p) => p.id === initialSelectedProvider
+  );
+  const initialSelectedModel: string =
+    (defaultVideoModel &&
+    initialSelectedProviderObj?.models.some((m) => m.modelId === defaultVideoModel)
+      ? defaultVideoModel
+      : initialSelectedProviderObj?.models[0]?.modelId) ??
+    getDefaultVideoModelDescriptor(initialSelectedProvider).modelId;
+  const [selectedVideoProvider, setSelectedVideoProvider] =
+    useState<VideoProviderId>(initialSelectedProvider);
+  const [selectedVideoModel, setSelectedVideoModel] =
+    useState<string>(initialSelectedModel);
+
+  const handleVerifyVideoProviders = async () => {
+    setVerifyingVideoProviders(true);
+    try {
+      const res = await fetch("/api/video/providers?verify=1", {
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        providers?: ConfiguredVideoProviderOption[];
+      };
+      if (Array.isArray(data.providers)) {
+        setVideoProviders(data.providers);
+      }
+    } catch {
+      // Non-fatal connection verification error
+    } finally {
+      setVerifyingVideoProviders(false);
+    }
+  };
 
   const mascotCards = useMemo<SelectableCharacterCardData[]>(
     () =>
@@ -613,10 +646,6 @@ export function CreateProjectWizard({
   );
   const resPlan = scenarioCost.resolutionPlan;
   const estClips = scenarioCost.minClipCount;
-  const rateUsdPerSec = scenarioCost.primaryScenarioUsd.ratePerSecUsd;
-  const rateIdrPerSec = scenarioCost.fallbackScenarioIdr.ratePerSecIdr;
-  const estPrimaryUsd = scenarioCost.primaryScenarioUsd.totalUsd;
-  const estFallbackIdr = scenarioCost.fallbackScenarioIdr.totalIdr;
 
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -742,6 +771,12 @@ export function CreateProjectWizard({
         entertainmentPalette: resolvedVisual.entertainmentPalette,
         visualEffectFlags: resolvedVisual.flags,
         motionMode,
+        ...(videoProviders.length > 0
+          ? {
+              videoProvider: selectedVideoProvider,
+              videoModel: selectedVideoModel,
+            }
+          : {}),
         ...(hasResearchRecord
           ? {
               researchRecord: {
@@ -2537,59 +2572,38 @@ export function CreateProjectWizard({
               </div>
             </section>
 
-            {/* Separated USD & IDR Alternative Routing Scenarios Card */}
-            <section className="studio-card rounded-2xl p-6 space-y-3 text-xs border border-[#F59E0B]/25">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 font-bold text-white text-sm">
-                  <Coins className="h-4 w-4 text-[#F59E0B]" />
-                  <span>
-                    {isId ? "Estimasi Skenario Provider" : "Alternative Provider Estimates"}
-                  </span>
-                </div>
+            {/* Manual AI Video Provider & Model Selection + Dynamic Cost Estimate */}
+            <ManualVideoProviderSelector
+              lang={lang}
+              providers={videoProviders}
+              selectedProvider={selectedVideoProvider}
+              selectedModelId={selectedVideoModel}
+              onChange={(prov, modelId) => {
+                setSelectedVideoProvider(prov);
+                setSelectedVideoModel(modelId);
+              }}
+              durationSeconds={safeDuration}
+              clipCount={estClips}
+              generationResolution={generationResolution}
+              exportResolution={targetResolution}
+              aspectRatio={aspectRatio}
+              audioMode="minimax_h3_native"
+              onVerifyConnections={handleVerifyVideoProviders}
+              verifyingConnections={verifyingVideoProviders}
+              compact
+            />
+
+            <section className="studio-card rounded-2xl p-5 space-y-3 text-xs border border-[#E11D48]/30">
+              <div className="flex items-center gap-2 font-bold text-white text-sm">
+                <Coins className="h-4 w-4 text-[#F59E0B]" />
+                <span>
+                  {isId ? "Simpan Proyek & Pengaturan Provider" : "Save Project & Provider Choice"}
+                </span>
               </div>
-              <div className="rounded-lg bg-white/[0.04] border border-white/10 px-3 py-1.5 text-[10px] font-semibold text-emerald-300">
-                {providerLabels.activeHeading}:{" "}
-                <strong className="text-white">{providerLabels.activeDisplayName}</strong>{" "}
-                ({providerLabels.activeCurrency})
-              </div>
-              <div className="rounded-xl bg-[#090A0F] border border-white/10 p-3.5 space-y-1">
-                <div className="flex items-center justify-between gap-1 text-[10px]">
-                  <span className="text-gray-300 font-semibold">
-                    {providerLabels.primaryRoleLabel} · KiosAPI.com (USD)
-                  </span>
-                  <span className="text-emerald-300 font-mono">
-                    {providerLabels.primaryStatusBadge}
-                  </span>
-                </div>
-                <p className="text-lg font-extrabold font-mono text-white">
-                  {formatUsd(estPrimaryUsd)}
-                </p>
-                <p className="text-[10px] font-mono text-gray-500">
-                  {safeDuration}s × ${rateUsdPerSec.toFixed(3)}/s (Gen {generationResolution})
-                </p>
-              </div>
-              <div className="rounded-xl bg-[#090A0F] border border-white/10 p-3.5 space-y-1">
-                <div className="flex items-center justify-between gap-1 text-[10px]">
-                  <span className="text-gray-300 font-semibold">
-                    {providerLabels.secondaryRoleLabel} · Kiosapi.id (IDR)
-                  </span>
-                  <span className="text-[#FBBF24] font-mono">
-                    {providerLabels.secondaryStatusBadge}
-                  </span>
-                </div>
-                <p className="text-lg font-extrabold font-mono text-[#FBBF24]">
-                  {formatIdr(estFallbackIdr)}
-                </p>
-                <p className="text-[10px] font-mono text-gray-500">
-                  {safeDuration}s × Rp {rateIdrPerSec.toLocaleString("id-ID")}/s (Gen{" "}
-                  {resPlan.kiosApiIdOption})
-                </p>
-              </div>
-              <p className="text-[10px] text-gray-400 leading-relaxed">
-                {providerLabels.routingExplanation}
-              </p>
-              <p className="text-[10px] text-[#FBBF24] leading-relaxed">
-                {providerLabels.costSeparationExplanation}
+              <p className="text-[11px] text-gray-400 leading-relaxed">
+                {isId
+                  ? `Pilihan provider video (${selectedVideoProvider === "kiosapi_id" ? "Kiosapi.id" : "KiosAPI.com"} · ${selectedVideoModel}) disimpan ke proyek ini dan dapat diperiksa kembali sebelum generate di Stage 5. Pembuatan proyek bersifat gratis ($0.00).`
+                  : `Selected video provider (${selectedVideoProvider === "kiosapi_id" ? "Kiosapi.id" : "KiosAPI.com"} · ${selectedVideoModel}) is saved on this project and can be reviewed before paid generation at Stage 5. Saving a project costs $0.00.`}
               </p>
 
               <button
@@ -2683,6 +2697,9 @@ const SavedProjectsSection = memo(function SavedProjectsSection({
                   {proj.dialogueLanguage.toUpperCase()} · cast:{" "}
                   {(proj.mainCastSlugs ?? [proj.presenterSlug ?? "neoz"]).join(", ")} ·
                   presenter: {proj.presenterSlug ?? "none"}
+                  {proj.videoProvider
+                    ? ` · video: ${proj.videoProvider === "kiosapi_id" ? "Kiosapi.id" : "KiosAPI.com"}${proj.videoModel ? ` (${proj.videoModel})` : ""}`
+                    : ""}
                 </p>
               </div>
               <div className="flex flex-wrap gap-2 pt-2 border-t border-white/8">

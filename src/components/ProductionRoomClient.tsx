@@ -57,7 +57,14 @@ import {
   buildClientSafeDefaultSelection,
   type OwnerProviderSelectionRecord,
 } from "@/lib/providers/owner-selection-types";
+import {
+  estimateManualVideoProductionCost,
+  getDefaultVideoModelDescriptor,
+  type ConfiguredVideoProviderOption,
+} from "@/lib/video/manual-selection";
 import { resolveVideoProviderLabels } from "@/lib/video/provider-labels";
+import type { VideoProviderId } from "@/lib/video/types";
+import { ManualVideoProviderSelector } from "./ManualVideoProviderSelector";
 import { ProductionRunLifecycleControls } from "./ProductionRunLifecycleControls";
 import { SocialMediaMetadataPanel } from "./SocialMediaMetadataPanel";
 const TimelineEditor = dynamic(
@@ -138,6 +145,138 @@ export function ProductionRoomClient({
     );
   }, [initialProviderSelection, initialSnapshot.activeVideoProvider]);
   const [activeTab, setActiveTab] = useState<ActiveTab>("plan");
+
+  // Manual AI Video Provider & Model Selection state (owner-controlled, zero automatic switching)
+  const [videoProviders, setVideoProviders] = useState<ConfiguredVideoProviderOption[]>(
+    initialSnapshot.configuredVideoProviders ?? []
+  );
+  const [verifyingVideoProviders, setVerifyingVideoProviders] = useState(false);
+  const preferredInitialProvider: VideoProviderId =
+    initialSnapshot.activeRunVideoProvider ??
+    initialSnapshot.project?.videoProvider ??
+    resolvedProviderSelection.videoProvider ??
+    initialSnapshot.activeVideoProvider;
+  const resolvedInitProvider: VideoProviderId =
+    (initialSnapshot.configuredVideoProviders ?? []).find(
+      (p) => p.id === preferredInitialProvider
+    )?.id ??
+    initialSnapshot.configuredVideoProviders?.[0]?.id ??
+    preferredInitialProvider;
+  const preferredInitialModel =
+    initialSnapshot.activeRunVideoModel ??
+    (initialSnapshot.project?.videoProvider === resolvedInitProvider
+      ? initialSnapshot.project?.videoModel
+      : null) ??
+    (resolvedProviderSelection.videoProvider === resolvedInitProvider
+      ? resolvedProviderSelection.videoModel
+      : null) ??
+    getDefaultVideoModelDescriptor(resolvedInitProvider).modelId;
+  const initProviderObj = (initialSnapshot.configuredVideoProviders ?? []).find(
+    (p) => p.id === resolvedInitProvider
+  );
+  const resolvedInitModel =
+    initProviderObj &&
+    initProviderObj.models.some((m) => m.modelId === preferredInitialModel)
+      ? preferredInitialModel
+      : initProviderObj?.models[0]?.modelId ??
+        getDefaultVideoModelDescriptor(resolvedInitProvider).modelId;
+
+  const [selectedVideoProvider, setSelectedVideoProvider] =
+    useState<VideoProviderId>(resolvedInitProvider);
+  const [selectedVideoModel, setSelectedVideoModel] = useState<string>(resolvedInitModel);
+
+  const hasBoundClipsOnActiveRun = useMemo(
+    () =>
+      Boolean(
+        snapshot.activeRun &&
+          snapshot.activeRun.status !== "completed" &&
+          snapshot.clips.some(
+            (c) =>
+              Boolean(c.boundProvider || c.videoProviderJobId) &&
+              (c.status === "completed" ||
+                c.status === "processing" ||
+                c.status === "needs_reconciliation")
+          )
+      ),
+    [snapshot.activeRun, snapshot.clips]
+  );
+
+  const selectedProviderEstimate = useMemo(() => {
+    if (!snapshot.project) return null;
+    const effGenRes =
+      snapshot.project.generationResolution ??
+      (snapshot.project.targetResolution === "720p" ? "768P" : "2K");
+    const totalDialogueChars = snapshot.scenes.reduce(
+      (acc, s) =>
+        acc +
+        s.dialogueCues.reduce((lineSum, d) => lineSum + (d.text?.length ?? 0), 0),
+      0
+    );
+    const activeOpt = videoProviders.find((p) => p.id === selectedVideoProvider) ?? null;
+    const activeMod =
+      activeOpt?.models.find((m) => m.modelId === selectedVideoModel) ?? null;
+    return estimateManualVideoProductionCost({
+      provider: selectedVideoProvider,
+      modelId: selectedVideoModel,
+      totalDurationSeconds:
+        snapshot.estimate?.totalDurationSeconds ??
+        snapshot.project.targetDurationSeconds,
+      sceneCount: snapshot.scenes.length,
+      clipCount: snapshot.estimate?.clipCount ?? snapshot.clips.length,
+      generationResolution: effGenRes,
+      exportResolution: snapshot.project.targetResolution,
+      aspectRatio: snapshot.project.aspectRatio,
+      audioMode: snapshot.activeRun?.audioMode ?? "minimax_h3_native",
+      dialogueCharCount: totalDialogueChars,
+      balance: activeOpt?.balance ?? null,
+      customModelOverride: activeMod,
+    });
+  }, [
+    snapshot.project,
+    snapshot.scenes,
+    snapshot.estimate,
+    snapshot.clips.length,
+    snapshot.activeRun?.audioMode,
+    videoProviders,
+    selectedVideoProvider,
+    selectedVideoModel,
+  ]);
+
+  const handleVerifyVideoProviders = async () => {
+    setVerifyingVideoProviders(true);
+    try {
+      const res = await fetch("/api/video/providers?verify=1", {
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        providers?: ConfiguredVideoProviderOption[];
+        error?: string;
+      };
+      if (res.ok && Array.isArray(data.providers)) {
+        setVideoProviders(data.providers);
+        setActionBanner({
+          tone: "ok",
+          text: isId
+            ? `Status koneksi & saldo ${data.providers.length} provider video terkonfigurasi telah diperbarui ($0.00).`
+            : `Verified connectivity & balances for ${data.providers.length} configured video provider(s) ($0.00).`,
+        });
+      } else {
+        setActionBanner({
+          tone: "warn",
+          text: data.error ?? (isId ? "Gagal memeriksa koneksi provider." : "Failed to verify providers."),
+        });
+      }
+    } catch {
+      setActionBanner({
+        tone: "err",
+        text: isId ? "Kesalahan jaringan saat memeriksa provider." : "Network error checking providers.",
+      });
+    } finally {
+      setVerifyingVideoProviders(false);
+    }
+  };
 
   const providerLabels = useMemo(
     () =>
@@ -661,11 +800,14 @@ export function ProductionRoomClient({
     }
   };
 
-  const handleCreatePersistentPlan = async () => {
+  const handleCreatePersistentPlan = async (forceNewRunKey = false) => {
     if (!snapshot.project) return;
     setCreatingPlan(true);
     setActionBanner(null);
     try {
+      const customRunKey = forceNewRunKey
+        ? `plan-${snapshot.project.id.slice(0, 8)}-${selectedVideoProvider}-${Date.now().toString(36).slice(-5)}`
+        : undefined;
       const res = await fetch("/api/production/start", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -673,12 +815,17 @@ export function ProductionRoomClient({
           projectId: snapshot.project.id,
           mode: "plan_only",
           audioMode: "minimax_h3_native",
+          ...(customRunKey ? { runKey: customRunKey } : {}),
+          videoProvider: selectedVideoProvider,
+          videoModel: selectedVideoModel,
         }),
       });
       const data = (await res.json()) as {
         run?: ProductionRoomSnapshot["activeRun"];
         clips?: ProductionRoomSnapshot["clips"];
         timeline?: ProductionTimelineRecord;
+        selectedVideoProvider?: VideoProviderId;
+        selectedVideoModel?: string;
         error?: string;
       };
       if (res.ok && data.run) {
@@ -687,14 +834,24 @@ export function ProductionRoomClient({
           activeRun: data.run!,
           clips: data.clips ?? prev.clips,
           timeline: data.timeline ?? prev.timeline,
+          activeRunVideoProvider:
+            data.selectedVideoProvider ?? selectedVideoProvider,
+          activeRunVideoModel: data.selectedVideoModel ?? selectedVideoModel,
         }));
+        const provDisplay =
+          (data.selectedVideoProvider ?? selectedVideoProvider) === "kiosapi_id"
+            ? "Kiosapi.id"
+            : "KiosAPI.com";
+        const modelDisplay = data.selectedVideoModel ?? selectedVideoModel;
         setActionBanner({
           tone: "ok",
           text: isId
-            ? "Rencana produksi & klip 4–12s berhasil disimpan ke Supabase ($0.00 / Rp 0). Tidak ada panggilan API berbayar."
-            : "Production run & 4–12s clip plan saved to Supabase ($0.00 / Rp 0). Zero paid API calls invoked.",
+            ? `Rencana produksi & klip 4–12s tersimpan di Supabase untuk ${provDisplay} (${modelDisplay}) ($0.00 / Rp 0). Tidak ada panggilan API berbayar.`
+            : `Production run & 4–12s clip plan saved to Supabase for ${provDisplay} (${modelDisplay}) ($0.00 / Rp 0). Zero paid API calls invoked.`,
         });
-        startTransition(() => setActiveTab("orchestrator"));
+        if (!forceNewRunKey) {
+          startTransition(() => setActiveTab("orchestrator"));
+        }
       } else {
         setActionBanner({
           tone: "warn",
@@ -716,6 +873,14 @@ export function ProductionRoomClient({
     setDispatchingMode(mode);
     setActionBanner(null);
     try {
+      const dispatchProvider =
+        hasBoundClipsOnActiveRun && snapshot.activeRunVideoProvider
+          ? snapshot.activeRunVideoProvider
+          : selectedVideoProvider;
+      const dispatchModel =
+        hasBoundClipsOnActiveRun && snapshot.activeRunVideoModel
+          ? snapshot.activeRunVideoModel
+          : selectedVideoModel;
       const res = await fetch("/api/production/start", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -724,11 +889,15 @@ export function ProductionRoomClient({
           productionRunId: snapshot.activeRun?.id ?? null,
           mode,
           audioMode: snapshot.activeRun?.audioMode ?? "minimax_h3_native",
+          videoProvider: dispatchProvider,
+          videoModel: dispatchModel,
         }),
       });
       const data = (await res.json()) as {
         code?: string;
         error?: string;
+        selectedVideoProvider?: VideoProviderId;
+        selectedVideoModel?: string;
       };
       if (res.status === 409 && data.code === "PAID_GENERATION_DISABLED") {
         setActionBanner({
@@ -744,11 +913,16 @@ export function ProductionRoomClient({
           text: data.error ?? `Dispatch rejected (HTTP ${res.status}).`,
         });
       } else {
+        const provLabel =
+          (data.selectedVideoProvider ?? dispatchProvider) === "kiosapi_id"
+            ? "Kiosapi.id"
+            : "KiosAPI.com";
+        const modelLabel = data.selectedVideoModel ?? dispatchModel;
         setActionBanner({
           tone: "ok",
           text: isId
-            ? "Klip MiniMax H3 dikirim secara asynchronous. Polling otomatis & auto-assembly FFmpeg aktif."
-            : "MiniMax H3 clips submitted asynchronously. Automatic polling & FFmpeg auto-assembly active.",
+            ? `Klip dikirim melalui ${provLabel} (${modelLabel}) secara asynchronous. Tidak ada auto-failover; polling otomatis & auto-assembly FFmpeg aktif.`
+            : `Clips submitted asynchronously via ${provLabel} (${modelLabel}). No auto-failover; automatic polling & FFmpeg auto-assembly active.`,
         });
         await refreshProductionSnapshot();
       }
@@ -825,12 +999,16 @@ export function ProductionRoomClient({
             projectId: snapshot.project.id,
             mode: "plan_only",
             audioMode: "minimax_h3_native",
+            videoProvider: selectedVideoProvider,
+            videoModel: selectedVideoModel,
           }),
         });
         const planData = (await planRes.json()) as {
           run?: ProductionRoomSnapshot["activeRun"];
           clips?: ProductionRoomSnapshot["clips"];
           timeline?: ProductionTimelineRecord;
+          selectedVideoProvider?: VideoProviderId;
+          selectedVideoModel?: string;
           error?: string;
         };
         if (!planRes.ok || !planData.run) {
@@ -846,10 +1024,13 @@ export function ProductionRoomClient({
           activeRun: planData.run!,
           clips: planData.clips ?? prev.clips,
           timeline: planData.timeline ?? prev.timeline,
+          activeRunVideoProvider:
+            planData.selectedVideoProvider ?? selectedVideoProvider,
+          activeRunVideoModel: planData.selectedVideoModel ?? selectedVideoModel,
         }));
       }
 
-      // 3) Dispatch asynchronous MiniMax H3 video generation (server enforces owner auth, Stage 5 approval & paid gate — uncapped owner spending)
+      // 3) Dispatch asynchronous video generation STRICTLY via owner-selected provider & model (zero auto-failover!)
       const dispatchRes = await fetch("/api/production/start", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -858,6 +1039,8 @@ export function ProductionRoomClient({
           productionRunId: targetRunId,
           mode: "dispatch_live",
           audioMode: snapshot.activeRun?.audioMode ?? "minimax_h3_native",
+          videoProvider: selectedVideoProvider,
+          videoModel: selectedVideoModel,
         }),
       });
       const dispatchData = (await dispatchRes.json()) as {
@@ -1837,6 +2020,46 @@ export function ProductionRoomClient({
             </p>
           </section>
 
+          {/* Manual AI Video Provider & Model Selection (Owner-Controlled, Zero Auto-Failover) */}
+          {snapshot.project && (
+            <ManualVideoProviderSelector
+              lang={lang}
+              providers={videoProviders}
+              selectedProvider={selectedVideoProvider}
+              selectedModelId={selectedVideoModel}
+              onChange={(prov, modelId) => {
+                setSelectedVideoProvider(prov);
+                setSelectedVideoModel(modelId);
+              }}
+              durationSeconds={
+                snapshot.estimate?.totalDurationSeconds ??
+                snapshot.project.targetDurationSeconds
+              }
+              sceneCount={snapshot.scenes.length}
+              clipCount={snapshot.estimate?.clipCount ?? snapshot.clips.length}
+              generationResolution={
+                snapshot.project.generationResolution ??
+                (snapshot.project.targetResolution === "720p" ? "768P" : "2K")
+              }
+              exportResolution={snapshot.project.targetResolution}
+              aspectRatio={snapshot.project.aspectRatio}
+              audioMode={snapshot.activeRun?.audioMode ?? "minimax_h3_native"}
+              dialogueCharCount={snapshot.scenes.reduce(
+                (acc, s) =>
+                  acc +
+                  s.dialogueCues.reduce(
+                    (lineSum, d) => lineSum + (d.text?.length ?? 0),
+                    0
+                  ),
+                0
+              )}
+              locked={hasBoundClipsOnActiveRun}
+              onRequestNewRunForSwitch={() => void handleCreatePersistentPlan(true)}
+              onVerifyConnections={handleVerifyVideoProviders}
+              verifyingConnections={verifyingVideoProviders}
+            />
+          )}
+
           {/* 5-Checkpoint Persistent Production Approval Gate */}
           <section className="studio-card rounded-2xl p-6 space-y-4 border border-[#E11D48]/30">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1963,7 +2186,7 @@ export function ProductionRoomClient({
                   snapshot.scenes.length === 0 ||
                   creatingPlan
                 }
-                onClick={handleCreatePersistentPlan}
+                onClick={() => void handleCreatePersistentPlan(false)}
                 className="inline-flex items-center gap-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] disabled:opacity-40 disabled:cursor-not-allowed px-4 py-2.5 text-xs font-bold text-white cursor-pointer"
               >
                 <Cpu className="h-4 w-4 text-[#F59E0B]" />
@@ -1984,6 +2207,8 @@ export function ProductionRoomClient({
                   !snapshot.phase4TablesReady ||
                   !allFiveChecked ||
                   snapshot.scenes.length === 0 ||
+                  videoProviders.length === 0 ||
+                  (selectedProviderEstimate?.compatibilityErrors.length ?? 0) > 0 ||
                   dispatchingMode !== null
                 }
                 onClick={() => void handleApproveAndGenerateAnime()}
@@ -1997,8 +2222,8 @@ export function ProductionRoomClient({
                       : "Starting Anime Production..."
                     : snapshot.paidVideoGenerationEnabled
                       ? isId
-                        ? "Setujui & Generate Video Anime Otomatis"
-                        : "Approve & Auto-Generate Anime Video"
+                        ? `Setujui & Generate via ${selectedVideoProvider === "kiosapi_id" ? "Kiosapi.id" : "KiosAPI.com"} (${selectedVideoModel})${selectedProviderEstimate ? ` · ${selectedProviderEstimate.formattedTotal}` : ""}`
+                        : `Approve & Generate via ${selectedVideoProvider === "kiosapi_id" ? "Kiosapi.id" : "KiosAPI.com"} (${selectedVideoModel})${selectedProviderEstimate ? ` · ${selectedProviderEstimate.formattedTotal}` : ""}`
                       : isId
                         ? "Setujui & Uji Gate Generate (Server OFF)"
                         : "Approve & Test Generate Gate (Server OFF)"}
@@ -2040,13 +2265,21 @@ export function ProductionRoomClient({
                 </p>
               </div>
               {snapshot.activeRun && (
-                <span
-                  className={`px-3 py-1 rounded-full text-xs font-bold border uppercase ${statusPillClasses(
-                    snapshot.activeRun.status
-                  )}`}
-                >
-                  {snapshot.activeRun.status}
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="px-2.5 py-1 rounded-full text-[11px] font-mono font-semibold border bg-[#F59E0B]/12 text-[#FBBF24] border-[#F59E0B]/35">
+                    {(snapshot.activeRunVideoProvider ?? selectedVideoProvider) === "kiosapi_id"
+                      ? "Kiosapi.id"
+                      : "KiosAPI.com"}{" "}
+                    · {snapshot.activeRunVideoModel ?? selectedVideoModel}
+                  </span>
+                  <span
+                    className={`px-3 py-1 rounded-full text-xs font-bold border uppercase ${statusPillClasses(
+                      snapshot.activeRun.status
+                    )}`}
+                  >
+                    {snapshot.activeRun.status}
+                  </span>
+                </div>
               )}
             </div>
 
@@ -2065,10 +2298,56 @@ export function ProductionRoomClient({
                   </div>
                 </div>
 
-                {snapshot.activeRun.errorMessage && (
-                  <div className="rounded-xl bg-rose-500/15 border border-rose-500/35 px-4 py-3 text-xs text-rose-200">
-                    <strong>{snapshot.activeRun.errorCode ?? "ERROR"}:</strong>{" "}
-                    {snapshot.activeRun.errorMessage}
+                {(snapshot.activeRun.errorMessage ||
+                  snapshot.activeRun.failedClips > 0 ||
+                  snapshot.activeRun.status === "failed") && (
+                  <div className="rounded-xl bg-rose-500/15 border border-rose-500/35 px-4 py-3.5 text-xs text-rose-200 space-y-2.5">
+                    <div>
+                      <strong>
+                        {snapshot.activeRun.errorCode ?? "PROVIDER_ERROR"} (
+                        {(snapshot.activeRunVideoProvider ?? selectedVideoProvider) ===
+                        "kiosapi_id"
+                          ? "Kiosapi.id"
+                          : "KiosAPI.com"}{" "}
+                        · {snapshot.activeRunVideoModel ?? selectedVideoModel}):
+                      </strong>{" "}
+                      {snapshot.activeRun.errorMessage ??
+                        (isId
+                          ? `${snapshot.activeRun.failedClips} klip gagal pada provider terpilih. Sistem TIDAK melakukan auto-failover ke provider lain.`
+                          : `${snapshot.activeRun.failedClips} clip(s) failed on the selected provider. Automatic provider failover is disabled.`)}
+                    </div>
+                    <p className="text-[11px] text-rose-200/85">
+                      {isId
+                        ? "Pilih tindakan secara eksplisit: coba ulang hanya klip yang gagal pada provider yang sama (klip selesai tidak ditagih ulang), atau pindah ke Stage 5 untuk mengganti provider secara manual pada Production Run baru."
+                        : "Choose explicitly: retry failed clips on the same provider (completed clips are never re-billed), or open Stage 5 to switch providers manually on a new Production Run."}
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={dispatchingMode !== null}
+                        onClick={() => void handleDispatchLiveAttempt("retry_failed")}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600/30 hover:bg-rose-600/45 border border-rose-400/50 px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer disabled:opacity-45"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        <span>
+                          {isId
+                            ? "Coba Lagi dengan Provider Sama"
+                            : "Retry Same Provider"}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => startTransition(() => setActiveTab("plan"))}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] border border-white/20 px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer"
+                      >
+                        <Cpu className="h-3 w-3 text-[#F59E0B]" />
+                        <span>
+                          {isId
+                            ? "Ganti Provider Secara Manual (Stage 5)"
+                            : "Switch Provider Manually (Stage 5)"}
+                        </span>
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -2111,7 +2390,7 @@ export function ProductionRoomClient({
                           snapshot.scenes.length === 0 ||
                           creatingPlan
                         }
-                        onClick={handleCreatePersistentPlan}
+                        onClick={() => void handleCreatePersistentPlan(true)}
                         className="inline-flex items-center gap-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/50 disabled:opacity-40 disabled:cursor-not-allowed px-3.5 py-2 text-xs font-bold text-emerald-200 cursor-pointer"
                       >
                         <Cpu className="h-3.5 w-3.5" />
@@ -2151,12 +2430,12 @@ export function ProductionRoomClient({
                         <span>
                           {dispatchingMode === "dispatch_live"
                             ? isId
-                              ? "Mengirim Klip MiniMax H3..."
-                              : "Dispatching MiniMax H3 Clips..."
+                              ? `Mengirim Klip via ${(snapshot.activeRunVideoProvider ?? selectedVideoProvider) === "kiosapi_id" ? "Kiosapi.id" : "KiosAPI.com"}...`
+                              : `Dispatching Clips via ${(snapshot.activeRunVideoProvider ?? selectedVideoProvider) === "kiosapi_id" ? "Kiosapi.id" : "KiosAPI.com"}...`
                             : snapshot.paidVideoGenerationEnabled
                               ? isId
-                                ? "Dispatch Live Clips (MiniMax H3)"
-                                : "Dispatch Live Clips (MiniMax H3)"
+                                ? `Dispatch Live Clips (${(snapshot.activeRunVideoProvider ?? selectedVideoProvider) === "kiosapi_id" ? "Kiosapi.id" : "KiosAPI.com"} · ${snapshot.activeRunVideoModel ?? selectedVideoModel})`
+                                : `Dispatch Live Clips (${(snapshot.activeRunVideoProvider ?? selectedVideoProvider) === "kiosapi_id" ? "Kiosapi.id" : "KiosAPI.com"} · ${snapshot.activeRunVideoModel ?? selectedVideoModel})`
                               : isId
                                 ? "Dispatch Live Clips (Locked OFF)"
                                 : "Dispatch Live Clips (Locked OFF)"}

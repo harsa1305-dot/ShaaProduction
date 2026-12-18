@@ -3,6 +3,7 @@ import type { SocialMediaMetadataPackage } from "@/lib/brain/social-metadata-gen
 import { sanitizeSecrets } from "@/lib/env";
 import { extractSocialMetadataFromPublishingRow } from "@/lib/production/publishing-package";
 import { ProviderError } from "@/lib/providers/errors";
+import { parsePersistedProviderSnapshot } from "@/lib/providers/owner-selection-types";
 import {
   createSupabaseAdminClient,
   createSupabaseServerClient,
@@ -39,6 +40,7 @@ export interface RawLibraryRunRow {
   status: string;
   final_video_asset_id: string | null;
   teaser_video_asset_id: string | null;
+  diagnostics?: Record<string, unknown> | null;
   completed_at: string | null;
   created_at: string;
 }
@@ -276,6 +278,9 @@ export function buildFinalVideoLibraryItems(params: {
       (pubRow as Record<string, unknown> | null) ?? null
     );
     const thumbTypo = asObj(pubRow?.thumbnail_typography_json);
+    const runProviderSnap =
+      parsePersistedProviderSnapshot(asObj(run.diagnostics).providerSnapshot) ??
+      parsePersistedProviderSnapshot(asObj(project?.packaging).providerConfigSnapshot);
 
     items.push({
       id: asset.id,
@@ -326,6 +331,8 @@ export function buildFinalVideoLibraryItems(params: {
             : "SHAA PRODUCTIONS",
       thumbnailAccentHex:
         typeof thumbTypo.accentHex === "string" ? thumbTypo.accentHex : "#E11D48",
+      videoProvider: runProviderSnap?.videoProvider ?? null,
+      videoModel: runProviderSnap?.videoModel ?? null,
       isProcessing: activeProcProjects.has(run.project_id),
       trashedAt,
     });
@@ -361,7 +368,7 @@ export async function listOwnerVideoLibrarySnapshot(
       supabase
         .from("production_runs")
         .select(
-          "id, project_id, episode_id, title, status, final_video_asset_id, teaser_video_asset_id, completed_at, created_at"
+          "id, project_id, episode_id, title, status, final_video_asset_id, teaser_video_asset_id, diagnostics, completed_at, created_at"
         )
         .eq("user_id", verifiedOwnerId)
         .order("completed_at", { ascending: false })

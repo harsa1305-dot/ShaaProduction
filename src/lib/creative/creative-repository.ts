@@ -28,6 +28,12 @@ import {
   type VideoGenerationResolution,
 } from "@/lib/providers/cost-calculator";
 import { ProviderError } from "@/lib/providers/errors";
+import { loadOwnerProviderSelection } from "@/lib/providers/owner-selection-repository";
+import {
+  buildClientSafeDefaultSelection,
+  parsePersistedProviderSnapshot,
+  toImmutableProjectProviderSnapshot,
+} from "@/lib/providers/owner-selection-types";
 import {
   createSupabaseAdminClient,
   createSupabaseServerClient,
@@ -35,6 +41,14 @@ import {
 import { getOfficialMascotsWithReferences } from "@/lib/supabase/studio-service";
 import type { DeepSeekCompletionResult } from "@/lib/providers/sumopod-deepseek";
 import type { AutonomousResearchOutput } from "@/lib/research/types";
+import {
+  getDefaultVideoModelDescriptor,
+  type ConfiguredVideoProviderOption,
+} from "@/lib/video/manual-selection";
+import {
+  assertValidConfiguredVideoSelection,
+  listConfiguredVideoProviders,
+} from "@/lib/video/provider-registry";
 import type { MediaProviderStatus, VideoProviderId } from "@/lib/video/types";
 import { loadMascotVoiceBibleSummary } from "@/lib/voice/voice-repository";
 import {
@@ -278,6 +292,7 @@ function mapProjectRow(
   const motionMode: AnimeMotionMode | undefined = isAnimeMotionMode(pkg.motionMode)
     ? pkg.motionMode
     : undefined;
+  const providerConfigSnapshot = parsePersistedProviderSnapshot(pkg.providerConfigSnapshot);
   const researchRecord: InformationalResearchRecord | null =
     pkg.researchRecord && typeof pkg.researchRecord === "object" && !Array.isArray(pkg.researchRecord)
       ? (pkg.researchRecord as InformationalResearchRecord)
@@ -322,6 +337,8 @@ function mapProjectRow(
     entertainmentPalette,
     visualEffectFlags,
     motionMode,
+    videoProvider: providerConfigSnapshot?.videoProvider ?? null,
+    videoModel: providerConfigSnapshot?.videoModel ?? null,
     researchRecord,
     ...(sourceMetadataByUrl ? { sourceMetadataByUrl } : {}),
     stage: String(r.stage ?? "create"),
@@ -574,6 +591,30 @@ export class SupabaseCreativeStore implements CreativeStore {
       }
     }
 
+    // Validate & snapshot owner-selected video provider & model when explicitly provided
+    let persistedProviderSnapshot = null as ReturnType<
+      typeof toImmutableProjectProviderSnapshot
+    > | null;
+    if (input.videoProvider || input.videoModel) {
+      const targetProvider: VideoProviderId = input.videoProvider ?? "kiosapi";
+      const targetModel =
+        input.videoModel?.trim() || getDefaultVideoModelDescriptor(targetProvider).modelId;
+      const validated = assertValidConfiguredVideoSelection({
+        provider: targetProvider,
+        modelId: targetModel,
+        generationResolution,
+        aspectRatio: input.aspectRatio,
+      });
+      const baseSelection = await loadOwnerProviderSelection(ownerId).catch(() =>
+        buildClientSafeDefaultSelection(ownerId, validated.provider, "kiosapi_id")
+      );
+      persistedProviderSnapshot = toImmutableProjectProviderSnapshot({
+        ...baseSelection,
+        videoProvider: validated.provider,
+        videoModel: validated.modelId,
+      });
+    }
+
     const initialPackaging = {
       generationResolution,
       presenterMode: presenterSlugs.length === 0 ? "none" : "mascot",
@@ -596,6 +637,9 @@ export class SupabaseCreativeStore implements CreativeStore {
       entertainmentPalette: resolvedVisual.entertainmentPalette,
       visualEffectFlags: resolvedVisual.flags,
       motionMode: input.motionMode ?? "auto_smart",
+      ...(persistedProviderSnapshot
+        ? { providerConfigSnapshot: persistedProviderSnapshot }
+        : {}),
       ...(input.researchRecord ? { researchRecord: input.researchRecord } : {}),
       ...(Object.keys(sourceMetadataByUrl).length > 0
         ? { sourceMetadataByUrl }
@@ -1949,6 +1993,8 @@ export const loadCreatePageSnapshot = cache(
     selectableCharacters: SelectableCharacterCardData[];
     activeVideoProvider: VideoProviderId;
     activeVideoProviderStatus: MediaProviderStatus;
+    defaultVideoModel: string;
+    configuredVideoProviders: ConfiguredVideoProviderOption[];
   }> => {
     const defaultOfficialCards: SelectableCharacterCardData[] = OFFICIAL_MASCOTS.map(
       (m) => ({
@@ -1973,6 +2019,11 @@ export const loadCreatePageSnapshot = cache(
     );
 
     const supabase = await createSupabaseServerClient();
+    const configuredVideoProvidersPromise = listConfiguredVideoProviders(ownerId, {
+      verifyConnections: false,
+      includeBalances: true,
+    }).catch(() => [] as ConfiguredVideoProviderOption[]);
+
     if (!supabase) {
       return {
         series: [],
@@ -1980,6 +2031,8 @@ export const loadCreatePageSnapshot = cache(
         selectableCharacters: defaultOfficialCards,
         activeVideoProvider: "kiosapi",
         activeVideoProviderStatus: "primary_active",
+        defaultVideoModel: "MiniMax-H3",
+        configuredVideoProviders: await configuredVideoProvidersPromise,
       };
     }
 
@@ -1990,6 +2043,8 @@ export const loadCreatePageSnapshot = cache(
       providerStateRes,
       mascotRefs,
       mascotBible,
+      configuredVideoProviders,
+      ownerSelection,
     ] = await Promise.all([
       supabase
         .from("series")
@@ -2016,12 +2071,17 @@ export const loadCreatePageSnapshot = cache(
         .maybeSingle(),
       getOfficialMascotsWithReferences(ownerId).catch(() => []),
       loadMascotVoiceBibleSummary(ownerId).catch(() => []),
+      configuredVideoProvidersPromise,
+      loadOwnerProviderSelection(ownerId).catch(() => null),
     ]);
 
     const activeVideoProvider: VideoProviderId =
-      !providerStateRes.error && providerStateRes.data?.active_provider === "kiosapi_id"
+      ownerSelection?.videoProvider ??
+      (!providerStateRes.error && providerStateRes.data?.active_provider === "kiosapi_id"
         ? "kiosapi_id"
-        : "kiosapi";
+        : "kiosapi");
+    const defaultVideoModel =
+      ownerSelection?.videoModel ?? getDefaultVideoModelDescriptor(activeVideoProvider).modelId;
     const activeVideoProviderStatus: MediaProviderStatus =
       !providerStateRes.error &&
       (providerStateRes.data?.status === "fallback_active" ||
@@ -2097,6 +2157,8 @@ export const loadCreatePageSnapshot = cache(
       selectableCharacters,
       activeVideoProvider,
       activeVideoProviderStatus,
+      defaultVideoModel,
+      configuredVideoProviders,
     };
   }
 );

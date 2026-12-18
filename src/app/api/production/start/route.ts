@@ -12,9 +12,17 @@ import {
 } from "@/lib/production/types";
 import { ProviderError } from "@/lib/providers/errors";
 import { loadOwnerProviderSelection } from "@/lib/providers/owner-selection-repository";
-import { toImmutableProjectProviderSnapshot } from "@/lib/providers/owner-selection-types";
+import {
+  buildClientSafeDefaultSelection,
+  parsePersistedProviderSnapshot,
+  toImmutableProjectProviderSnapshot,
+} from "@/lib/providers/owner-selection-types";
 import { checkApiRouteRateLimit, STUDIO_RATE_LIMITS } from "@/lib/security/rate-limit";
 import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
+import { createSupabaseAdminClient } from "@/lib/supabase/server";
+import { getDefaultVideoModelDescriptor } from "@/lib/video/manual-selection";
+import { assertValidConfiguredVideoSelection } from "@/lib/video/provider-registry";
+import type { VideoProviderId } from "@/lib/video/types";
 import { assertNoClientUserIdOverride } from "@/lib/voice";
 
 const SECURITY_HEADERS = {
@@ -31,6 +39,9 @@ const startRequestSchema = z
       .enum(["minimax_h3_native", "voice_bible_tts_mix"])
       .default("minimax_h3_native"),
     runKey: z.string().trim().min(4).max(80).optional(),
+    /** Explicit owner-selected AI video provider & model (re-validated strictly on server). */
+    videoProvider: z.enum(["kiosapi", "kiosapi_id"]).optional(),
+    videoModel: z.string().trim().min(1).max(120).optional(),
   })
   .strict();
 
@@ -94,7 +105,15 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const { projectId, productionRunId, mode, audioMode, runKey } = parsed.data;
+  const {
+    projectId,
+    productionRunId,
+    mode,
+    audioMode,
+    runKey,
+    videoProvider,
+    videoModel,
+  } = parsed.data;
 
   const paidVideoEnabled = isPaidVideoGenerationEnabled();
   const paidVoiceEnabled = isPaidVoiceGenerationEnabled();
@@ -177,8 +196,43 @@ export async function POST(request: NextRequest) {
         return `${prefix}-v${nextVersion}-${suffix}`;
       };
 
-      const currentSelection = await loadOwnerProviderSelection(auth.ownerId);
-      const runProviderSnapshot = toImmutableProjectProviderSnapshot(currentSelection);
+      const hasExplicitVideoSelection = Boolean(videoProvider || videoModel);
+      const currentSelection = await loadOwnerProviderSelection(auth.ownerId).catch(() =>
+        buildClientSafeDefaultSelection(
+          auth.ownerId,
+          snapshot.activeVideoProvider ?? "kiosapi",
+          "kiosapi_id"
+        )
+      );
+      const chosenProvider: VideoProviderId =
+        videoProvider ??
+        snapshot.project.videoProvider ??
+        currentSelection.videoProvider;
+      const chosenModel: string =
+        videoModel?.trim() ||
+        (videoProvider
+          ? getDefaultVideoModelDescriptor(videoProvider).modelId
+          : snapshot.project.videoProvider === chosenProvider && snapshot.project.videoModel
+            ? snapshot.project.videoModel
+            : currentSelection.videoProvider === chosenProvider
+              ? currentSelection.videoModel
+              : getDefaultVideoModelDescriptor(chosenProvider).modelId);
+
+      // Authoritative server-side validation: verifies model compatibility, resolution,
+      // aspect ratio, and (when explicitly selected) configured server credentials.
+      const validated = assertValidConfiguredVideoSelection({
+        provider: chosenProvider,
+        modelId: chosenModel,
+        generationResolution: snapshot.project.generationResolution,
+        aspectRatio: snapshot.project.aspectRatio,
+        requireConfiguredCredentials: hasExplicitVideoSelection,
+      });
+
+      const runProviderSnapshot = toImmutableProjectProviderSnapshot({
+        ...currentSelection,
+        videoProvider: validated.provider,
+        videoModel: validated.modelId,
+      });
 
       const planned = await orchestrator.createPlannedRun(auth.ownerId, {
         projectId,
@@ -198,9 +252,83 @@ export async function POST(request: NextRequest) {
         isMockRun: false,
       });
 
+      // If an existing non-completed run had 0 dispatched clips and owner explicitly switched
+      // provider/model on Stage 5, update its locked diagnostics snapshot before any clip starts.
+      let finalPlannedRun = planned.run;
+      const existingSnap = parsePersistedProviderSnapshot(
+        finalPlannedRun.diagnostics?.providerSnapshot
+      );
+      const hasBoundClips = (planned.clips ?? []).some(
+        (c) =>
+          Boolean(c.boundProvider || c.videoProviderJobId) &&
+          (c.status === "completed" ||
+            c.status === "processing" ||
+            c.status === "needs_reconciliation")
+      );
+      if (
+        hasExplicitVideoSelection &&
+        finalPlannedRun.status !== "completed" &&
+        !hasBoundClips &&
+        (!existingSnap ||
+          existingSnap.videoProvider !== runProviderSnapshot.videoProvider ||
+          existingSnap.videoModel !== runProviderSnapshot.videoModel)
+      ) {
+        const admin = createSupabaseAdminClient();
+        if (admin) {
+          const nextDiagnostics = {
+            ...(finalPlannedRun.diagnostics ?? {}),
+            providerSnapshot: runProviderSnapshot,
+          };
+          const { error: updErr } = await admin
+            .from("production_runs")
+            .update({ diagnostics: nextDiagnostics })
+            .eq("user_id", auth.ownerId)
+            .eq("id", finalPlannedRun.id)
+            .neq("status", "completed");
+          if (!updErr) {
+            finalPlannedRun = {
+              ...finalPlannedRun,
+              diagnostics: nextDiagnostics,
+            };
+          }
+        }
+      }
+
+      // Persist owner's explicit project-level video provider/model snapshot (best-effort)
+      if (hasExplicitVideoSelection) {
+        const admin = createSupabaseAdminClient();
+        if (admin) {
+          const { data: projRow } = await admin
+            .from("projects")
+            .select("packaging")
+            .eq("user_id", auth.ownerId)
+            .eq("id", projectId)
+            .maybeSingle();
+          const currentPkg =
+            projRow?.packaging &&
+            typeof projRow.packaging === "object" &&
+            !Array.isArray(projRow.packaging)
+              ? (projRow.packaging as Record<string, unknown>)
+              : {};
+          await admin
+            .from("projects")
+            .update({
+              packaging: {
+                ...currentPkg,
+                providerConfigSnapshot: runProviderSnapshot,
+              },
+            })
+            .eq("user_id", auth.ownerId)
+            .eq("id", projectId);
+        }
+      }
+
       return NextResponse.json(
         {
           ...planned,
+          run: finalPlannedRun,
+          selectedVideoProvider: validated.provider,
+          selectedVideoModel: validated.modelId,
           mode: "plan_only",
           paidVideoGenerationEnabled: paidVideoEnabled,
           paidVoiceGenerationEnabled: paidVoiceEnabled,
@@ -218,6 +346,138 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // Re-validate provider & model on the server AND enforce single-provider consistency across a run
+    const hasExplicitDispatchSelection = Boolean(videoProvider || videoModel);
+    const matchedSnapshotRun =
+      snapshot.activeRun?.id === productionRunId ? snapshot.activeRun : null;
+    const admin = hasExplicitDispatchSelection || !matchedSnapshotRun
+      ? createSupabaseAdminClient()
+      : null;
+    let existingRunStatus: string | null = matchedSnapshotRun?.status ?? null;
+    let existingRunDiagnostics: Record<string, unknown> =
+      matchedSnapshotRun?.diagnostics ?? {};
+    let existingClips = matchedSnapshotRun ? (snapshot.clips ?? []) : [];
+
+    if (!matchedSnapshotRun && admin) {
+      const [runRes, clipsRes] = await Promise.all([
+        admin
+          .from("production_runs")
+          .select("id, status, diagnostics")
+          .eq("user_id", auth.ownerId)
+          .eq("id", productionRunId)
+          .maybeSingle(),
+        admin
+          .from("production_clip_plans")
+          .select("bound_provider, status")
+          .eq("user_id", auth.ownerId)
+          .eq("production_run_id", productionRunId),
+      ]);
+      if (runRes.data) {
+        const r = runRes.data as Record<string, unknown>;
+        existingRunStatus = typeof r.status === "string" ? r.status : null;
+        existingRunDiagnostics =
+          r.diagnostics && typeof r.diagnostics === "object" && !Array.isArray(r.diagnostics)
+            ? (r.diagnostics as Record<string, unknown>)
+            : {};
+      }
+      if (Array.isArray(clipsRes.data)) {
+        existingClips = (clipsRes.data as Array<Record<string, unknown>>).map((c) => ({
+          boundProvider:
+            c.bound_provider === "kiosapi" || c.bound_provider === "kiosapi_id"
+              ? c.bound_provider
+              : null,
+          status: String(c.status ?? "queued"),
+        })) as typeof existingClips;
+      }
+    }
+
+    const lockedRunSnap = parsePersistedProviderSnapshot(
+      existingRunDiagnostics.providerSnapshot
+    );
+    const currentSelection = await loadOwnerProviderSelection(auth.ownerId).catch(() =>
+      buildClientSafeDefaultSelection(
+        auth.ownerId,
+        snapshot.activeVideoProvider ?? "kiosapi",
+        "kiosapi_id"
+      )
+    );
+
+    const boundProviders = new Set<VideoProviderId>(
+      existingClips
+        .filter(
+          (c) =>
+            c.boundProvider &&
+            (c.status === "completed" ||
+              c.status === "processing" ||
+              c.status === "needs_reconciliation")
+        )
+        .map((c) => c.boundProvider!)
+    );
+
+    const effectiveProvider: VideoProviderId =
+      videoProvider ??
+      lockedRunSnap?.videoProvider ??
+      snapshot.project.videoProvider ??
+      currentSelection.videoProvider;
+    const effectiveModel: string =
+      videoModel?.trim() ||
+      (videoProvider
+        ? getDefaultVideoModelDescriptor(videoProvider).modelId
+        : lockedRunSnap && lockedRunSnap.videoProvider === effectiveProvider
+          ? lockedRunSnap.videoModel
+          : snapshot.project.videoProvider === effectiveProvider &&
+              snapshot.project.videoModel
+            ? snapshot.project.videoModel
+            : currentSelection.videoProvider === effectiveProvider
+              ? currentSelection.videoModel
+              : getDefaultVideoModelDescriptor(effectiveProvider).modelId);
+
+    const validatedDispatch = assertValidConfiguredVideoSelection({
+      provider: effectiveProvider,
+      modelId: effectiveModel,
+      generationResolution: snapshot.project.generationResolution,
+      aspectRatio: snapshot.project.aspectRatio,
+      requireConfiguredCredentials: hasExplicitDispatchSelection,
+    });
+
+    if (boundProviders.size > 0 && !boundProviders.has(validatedDispatch.provider)) {
+      return NextResponse.json(
+        {
+          error:
+            "Tidak dapat mengganti provider di tengah production run yang sudah memproses klip. Buat Production Run baru untuk mengganti provider video agar seluruh scene tetap konsisten.",
+          code: "VALIDATION_ERROR",
+        },
+        { status: 409, headers: SECURITY_HEADERS }
+      );
+    }
+
+    if (
+      hasExplicitDispatchSelection &&
+      admin &&
+      existingRunStatus !== "completed" &&
+      boundProviders.size === 0 &&
+      (!lockedRunSnap ||
+        lockedRunSnap.videoProvider !== validatedDispatch.provider ||
+        lockedRunSnap.videoModel !== validatedDispatch.modelId)
+    ) {
+      const updatedSnapshot = toImmutableProjectProviderSnapshot({
+        ...currentSelection,
+        videoProvider: validatedDispatch.provider,
+        videoModel: validatedDispatch.modelId,
+      });
+      await admin
+        .from("production_runs")
+        .update({
+          diagnostics: {
+            ...existingRunDiagnostics,
+            providerSnapshot: updatedSnapshot,
+          },
+        })
+        .eq("user_id", auth.ownerId)
+        .eq("id", productionRunId)
+        .neq("status", "completed");
+    }
+
     const result = await orchestrator.dispatchClips(auth.ownerId, productionRunId, {
       characterRegistry: snapshot.characters,
       onlyFailed: mode === "retry_failed",
@@ -230,7 +490,14 @@ export async function POST(request: NextRequest) {
       }),
     });
 
-    return NextResponse.json(result, { status: 200, headers: SECURITY_HEADERS });
+    return NextResponse.json(
+      {
+        ...result,
+        selectedVideoProvider: validatedDispatch.provider,
+        selectedVideoModel: validatedDispatch.modelId,
+      },
+      { status: 200, headers: SECURITY_HEADERS }
+    );
   } catch (err) {
     if (err instanceof ProviderError) {
       const status =

@@ -657,6 +657,12 @@ export function VideoLibraryClient({
               <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-white/[0.06] text-gray-300 border border-white/10">
                 {(video.dialogueLanguage ?? "id").toUpperCase()}
               </span>
+              {video.videoProvider && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-[#F59E0B]/12 text-[#FBBF24] border border-[#F59E0B]/30">
+                  {video.videoProvider === "kiosapi_id" ? "Kiosapi.id" : "KiosAPI.com"}
+                  {video.videoModel ? ` · ${video.videoModel}` : ""}
+                </span>
+              )}
               {video.hasNativeAudio && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] bg-sky-500/10 text-sky-300 border border-sky-500/25">
                   <Volume2 className="h-2.5 w-2.5" />
@@ -1022,6 +1028,9 @@ export function VideoLibraryClient({
                 {formatDuration(selectedVideo.durationSeconds)} ·{" "}
                 {formatBytes(selectedVideo.fileSizeBytes)} ·{" "}
                 {formatDate(selectedVideo.completedAt, lang)}
+                {selectedVideo.videoProvider
+                  ? ` · ${selectedVideo.videoProvider === "kiosapi_id" ? "Kiosapi.id" : "KiosAPI.com"}${selectedVideo.videoModel ? ` (${selectedVideo.videoModel})` : ""}`
+                  : ""}
               </p>
             </div>
 

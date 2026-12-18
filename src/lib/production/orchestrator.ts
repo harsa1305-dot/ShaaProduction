@@ -301,6 +301,7 @@ export interface ClipDispatchOutcome {
     | "halted_stop_condition"
     | "failed";
   provider: VideoProviderId | null;
+  modelId?: string | null;
   fallbackTriggered: boolean;
   videoProviderJobId: string | null;
   errorCode?: string | null;
@@ -618,6 +619,14 @@ export class ProductionOrchestrator {
           exportResolution: run.exportResolution,
           nativeResolution: run.nativeResolution,
           aspectRatio: run.aspectRatio,
+          ...(input.providerSnapshot
+            ? {
+                videoProvider: input.providerSnapshot.videoProvider,
+                videoModel: input.providerSnapshot.videoModel,
+                videoCurrency:
+                  input.providerSnapshot.videoProvider === "kiosapi" ? "USD" : "IDR",
+              }
+            : {}),
           ...(input.informationalSelection
             ? { informationalSelection: input.informationalSelection }
             : {}),
@@ -925,6 +934,10 @@ export class ProductionOrchestrator {
           durationSeconds: clip.durationSeconds,
           continuityMode: clip.continuityMode,
           attemptNumber: clip.attemptCount + 1,
+          videoProvider: targetProvider,
+          videoModel:
+            targetModelId ??
+            (targetProvider === "kiosapi" ? "MiniMax-H3" : "minimax/h3"),
         },
       });
 
@@ -996,6 +1009,7 @@ export class ProductionOrchestrator {
             clipOrder: clip.clipOrder,
             action: "needs_reconciliation",
             provider: submitted.job.provider,
+            modelId: submitted.job.modelId,
             fallbackTriggered: submitted.fallbackTriggered,
             videoProviderJobId: submitted.job.id,
           });
@@ -1036,6 +1050,7 @@ export class ProductionOrchestrator {
           clipOrder: clip.clipOrder,
           action: submitted.deduplicated ? "deduplicated_in_flight" : "submitted",
           provider: submitted.job.provider,
+          modelId: submitted.job.modelId,
           fallbackTriggered: submitted.fallbackTriggered,
           videoProviderJobId: submitted.job.id,
         });
@@ -1077,6 +1092,11 @@ export class ProductionOrchestrator {
           clipOrder: clip.clipOrder,
           action: needsReconcile ? "needs_reconciliation" : "failed",
           provider: clip.boundProvider ?? targetProvider,
+          modelId:
+            targetModelId ??
+            ((clip.boundProvider ?? targetProvider) === "kiosapi"
+              ? "MiniMax-H3"
+              : "minimax/h3"),
           fallbackTriggered: false,
           videoProviderJobId: clip.videoProviderJobId,
           errorCode: providerErr.code,
@@ -1620,6 +1640,9 @@ export class ProductionOrchestrator {
     const defaultNativeVol =
       run.audioMode === "voice_bible_tts_mix" && hasExternalVoiceTrack ? 0.12 : 1.0;
 
+    const assemblyProviderSnapshot = parsePersistedProviderSnapshot(
+      run.diagnostics?.providerSnapshot
+    );
     const assemblyJobRes = await this.store.enqueueJob({
       userId: ownerId,
       projectId: run.projectId,
@@ -1638,6 +1661,12 @@ export class ProductionOrchestrator {
         projectId: run.projectId,
         episodeId: run.episodeId,
         title: run.title,
+        ...(assemblyProviderSnapshot
+          ? {
+              videoProvider: assemblyProviderSnapshot.videoProvider,
+              videoModel: assemblyProviderSnapshot.videoModel,
+            }
+          : {}),
         clipPaths: clips
           .sort((a, b) => a.clipOrder - b.clipOrder)
           .map((c) => {
@@ -1855,6 +1884,9 @@ export class ProductionOrchestrator {
       teaserSubCueCount = generated.cueCount;
     }
 
+    const teaserProviderSnapshot = parsePersistedProviderSnapshot(
+      run.diagnostics?.providerSnapshot
+    );
     const teaserJobRes = await this.store.enqueueJob({
       userId: ownerId,
       projectId: run.projectId,
@@ -1873,6 +1905,12 @@ export class ProductionOrchestrator {
         projectId: run.projectId,
         episodeId: run.episodeId,
         title: pkg.tiktokTeaser30s.hookTitle,
+        ...(teaserProviderSnapshot
+          ? {
+              videoProvider: teaserProviderSnapshot.videoProvider,
+              videoModel: teaserProviderSnapshot.videoModel,
+            }
+          : {}),
         clipPaths: selectedClips.map((c) => {
           const dialogueWordCount = (c.dialogueCues ?? []).reduce(
             (sum, cue) =>

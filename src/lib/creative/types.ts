@@ -372,6 +372,9 @@ export const createProjectInputSchema = z
     motionMode: z
       .enum(["auto_smart", "animate_on_twos_12_in_24", "smooth_24fps"])
       .optional(),
+    /** Explicit owner-selected AI video provider & model (validated server-side). */
+    videoProvider: z.enum(["kiosapi", "kiosapi_id"]).optional(),
+    videoModel: z.string().trim().min(1).max(120).optional(),
     /** Optional structured informational research record (Addendum #4). */
     researchRecord: informationalResearchRecordSchema.nullable().optional(),
     informationalSources: z
@@ -753,6 +756,9 @@ export interface ProjectSummaryRecord {
   entertainmentPalette?: EntertainmentPaletteId | null;
   visualEffectFlags?: Partial<CompositingEffectFlags>;
   motionMode?: AnimeMotionMode;
+  /** Owner-selected AI video provider & model persisted on this project (if set). */
+  videoProvider?: VideoProviderId | null;
+  videoModel?: string | null;
   researchRecord?: InformationalResearchRecord | null;
   stage: string;
   createdAt: string;
