@@ -16,6 +16,7 @@ import {
   LogOut,
   Menu,
   Mic,
+  PlaySquare,
   Settings,
   ShieldCheck,
   SlidersHorizontal,
@@ -85,9 +86,10 @@ export function StudioShell({
     exactOnly?: boolean;
   }> = [
     { href: "/", label: nav.dashboard, icon: LayoutDashboard, primary: true },
+    { href: "/library", label: "Video Library", icon: PlaySquare },
     { href: "/projects", label: isId ? "Proyek" : "Projects", icon: FolderOpen },
     {
-      href: "/projects?view=series",
+      href: "/library?tab=series",
       label: isId ? "Pustaka Series" : "Series Library",
       icon: Library,
       exactOnly: true,
@@ -96,7 +98,7 @@ export function StudioShell({
     { href: "/production", label: nav.production, icon: Film, primary: true },
     {
       href: "/projects?view=completed",
-      label: isId ? "Video Selesai" : "Completed Videos",
+      label: isId ? "Proyek Selesai" : "Completed Projects",
       icon: CheckCircle2,
       exactOnly: true,
     },

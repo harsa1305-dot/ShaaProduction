@@ -196,6 +196,7 @@ export {
 } from "./adaptive-strategy";
 
 export {
+  BRAIN_STAGE_OUTPUT_BUDGETS,
   brainUnderstandReasonPlanSchema,
   brainScriptDraftSchema,
   brainSelfCritiqueSchema,
@@ -209,3 +210,22 @@ export {
   type RunDeepSeekAiBrainInput,
   type RunDeepSeekAiBrainResult,
 } from "./deepseek-ai-brain";
+
+export {
+  buildDeterministicSocialMediaMetadata,
+  buildSocialMetadataPromptMessages,
+  generateAiSocialMediaMetadata,
+  normalizeSocialMediaMetadata,
+  sanitizeRelevantHashtags,
+  sanitizeYoutubeTags,
+  SOCIAL_METADATA_JSON_CONTRACT,
+  socialMediaMetadataEditSchema,
+  socialMediaMetadataOutputSchema,
+  type GenerateAiSocialMediaMetadataResult,
+  type RawSocialMediaMetadataOutput,
+  type SocialMediaMetadataContext,
+  type SocialMediaMetadataEditInput,
+  type SocialMediaMetadataPackage,
+  type SocialMediaMetadataSceneSnippet,
+  type SocialMetadataGenerationSource,
+} from "./social-metadata-generator";

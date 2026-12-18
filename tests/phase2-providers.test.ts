@@ -8,8 +8,10 @@ import {
   calculateMiniMaxClipCostUsd,
   compactSeriesContinuity,
   computeBackoffDelayMs,
+  computeBrainStageMaxTokens,
   createKiosApiAdapter,
   createSumopodAdapter,
+  DEEPSEEK_OUTPUT_BUDGETS,
   estimateEpisodeProductionCost,
   executeWithRetry,
   extractJsonString,
@@ -346,6 +348,280 @@ describe("Phase 2 — Sumopod DeepSeek V4.1 Flash Adapter (Mocked)", () => {
         z.object({ ok: z.boolean() })
       )
     ).rejects.toThrow(/finish_reason=length/);
+  });
+
+  it("defaults structured JSON budget to 8192 tokens, parses reasoning_tokens, and keeps reasoning_effort opt-in", async () => {
+    const sentPayloads: Record<string, unknown>[] = [];
+    const mockFetch = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      sentPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return jsonResponse({
+        id: "chatcmpl_default_budget",
+        model: "deepseek-v4-flash",
+        choices: [
+          {
+            finish_reason: "stop",
+            message: {
+              content: '{"status":"ready","sceneCount":5}',
+              reasoning_content: "Checked schema keys and constraints.",
+            },
+          },
+        ],
+        usage: {
+          prompt_tokens: 450,
+          completion_tokens: 920,
+          completion_tokens_details: { reasoning_tokens: 860 },
+          total_tokens: 1370,
+        },
+      });
+    });
+
+    const adapter = createSumopodAdapter({
+      apiKey: "sk-mock-sumopod-key-budget",
+      model: "deepseek-v4-flash",
+      fetchImpl: mockFetch,
+    });
+
+    const schema = z.object({ status: z.string(), sceneCount: z.number() });
+
+    // Default call: max_tokens=8192, NO unverified reasoning_effort or max_completion_tokens
+    const first = await adapter.createStructuredJsonCompletion(
+      { messages: [{ role: "user", content: "Generate summary" }] },
+      schema
+    );
+    expect(first.data).toEqual({ status: "ready", sceneCount: 5 });
+    expect(first.meta.usage.reasoningTokens).toBe(860);
+    expect(sentPayloads[0]?.max_tokens).toBe(DEEPSEEK_OUTPUT_BUDGETS.defaultStructuredJsonMaxTokens);
+    expect(sentPayloads[0]?.max_completion_tokens).toBeUndefined();
+    expect(sentPayloads[0]?.reasoning_effort).toBeUndefined();
+    expect(sentPayloads[0]?.model).toBe("deepseek-v4-flash");
+
+    // Explicit opt-in call: max_completion_tokens + reasoning_effort
+    await adapter.createStructuredJsonCompletion(
+      {
+        messages: [{ role: "user", content: "Generate summary" }],
+        maxCompletionTokens: 12_000,
+        reasoningEffort: "medium",
+      },
+      schema
+    );
+    expect(sentPayloads[1]?.max_completion_tokens).toBe(12_000);
+    expect(sentPayloads[1]?.max_tokens).toBeUndefined();
+    expect(sentPayloads[1]?.reasoning_effort).toBe("medium");
+    expect(computeBrainStageMaxTokens({ baseJsonTokens: 2048, perSceneTokens: 120, sceneCount: 5 })).toBe(6744);
+  });
+
+  it("NEVER parses or accepts partial/truncated JSON when finish_reason=length (even if syntactically closed)", async () => {
+    const schema = z.object({ title: z.string() });
+
+    // Case A: broken partial JSON truncated mid-token
+    const brokenFetch = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      jsonResponse({
+        id: "chatcmpl_partial_broken",
+        model: "deepseek-v4-flash",
+        choices: [
+          {
+            finish_reason: "length",
+            message: {
+              content: '{"title":"Episode 1: Mystery of the',
+              reasoning_content: "Long chain of thought...",
+            },
+          },
+        ],
+        usage: {
+          prompt_tokens: 500,
+          completion_tokens: 2048,
+          completion_tokens_details: { reasoning_tokens: 2020 },
+          total_tokens: 2548,
+        },
+      })
+    );
+    const adapterBroken = createSumopodAdapter({
+      apiKey: "sk-mock-sumopod-partial-a",
+      model: "deepseek-v4-flash",
+      fetchImpl: brokenFetch,
+    });
+
+    await expect(
+      adapterBroken.createStructuredJsonCompletion(
+        { messages: [{ role: "user", content: "Write JSON" }], maxTokens: 2048 },
+        schema
+      )
+    ).rejects.toSatisfy((err: unknown) => {
+      return (
+        err instanceof ProviderError &&
+        err.code === "VALIDATION_ERROR" &&
+        err.upstreamCode === "FINISH_REASON_LENGTH" &&
+        err.responseOrigin === "provider_gateway" &&
+        err.retryable === false &&
+        err.message.includes("partial JSON discarded") &&
+        err.message.includes("reasoning_tokens=2020")
+      );
+    });
+
+    // Case B: syntactically valid JSON that STILL stopped with finish_reason="length" MUST be rejected!
+    const closedPartialFetch = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      jsonResponse({
+        id: "chatcmpl_partial_closed",
+        model: "deepseek-v4-flash",
+        choices: [
+          {
+            finish_reason: "length",
+            message: { content: '{"title":"Cut Short"}' },
+          },
+        ],
+        usage: { prompt_tokens: 300, completion_tokens: 1024, total_tokens: 1324 },
+      })
+    );
+    const adapterClosed = createSumopodAdapter({
+      apiKey: "sk-mock-sumopod-partial-b",
+      model: "deepseek-v4-flash",
+      fetchImpl: closedPartialFetch,
+    });
+
+    await expect(
+      adapterClosed.createStructuredJsonCompletion(
+        { messages: [{ role: "user", content: "Write JSON" }], maxTokens: 1024 },
+        schema
+      )
+    ).rejects.toMatchObject({
+      code: "VALIDATION_ERROR",
+      upstreamCode: "FINISH_REASON_LENGTH",
+      responseOrigin: "provider_gateway",
+    });
+  });
+
+  it("recovers safely in at most 1 bounded retry on the exact same fixed model with expanded budget and aggregated usage", async () => {
+    const sentPayloads: Record<string, unknown>[] = [];
+    let callCount = 0;
+
+    const mockFetch = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      callCount += 1;
+      sentPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      if (callCount === 1) {
+        return jsonResponse({
+          id: "chatcmpl_trunc_attempt_1",
+          model: "deepseek-v4-flash",
+          choices: [
+            {
+              finish_reason: "length",
+              message: {
+                content: "",
+                reasoning_content: "Deep analysis consumed entire 4096 budget...",
+              },
+            },
+          ],
+          usage: {
+            prompt_tokens: 1000,
+            completion_tokens: 4096,
+            completion_tokens_details: { reasoning_tokens: 4096 },
+            total_tokens: 5096,
+          },
+        });
+      }
+      return jsonResponse({
+        id: "chatcmpl_trunc_attempt_2",
+        model: "deepseek-v4-flash",
+        choices: [
+          {
+            finish_reason: "stop",
+            message: {
+              content: '{"title":"Alexandria","ok":true}',
+              reasoning_content: "Concise reasoning complete.",
+            },
+          },
+        ],
+        usage: {
+          prompt_tokens: 1050,
+          completion_tokens: 600,
+          completion_tokens_details: { reasoning_tokens: 520 },
+          total_tokens: 1650,
+        },
+      });
+    });
+
+    const adapter = createSumopodAdapter({
+      apiKey: "sk-mock-sumopod-recovery",
+      model: "deepseek-v4-flash",
+      fetchImpl: mockFetch,
+    });
+
+    const { data, meta } = await adapter.createStructuredJsonCompletion(
+      {
+        messages: [{ role: "user", content: "Produce Alexandria plan JSON" }],
+        maxTokens: 4096,
+        maxTruncationRetries: 1,
+      },
+      z.object({ title: z.string(), ok: z.boolean() })
+    );
+
+    expect(callCount).toBe(2);
+    expect(data).toEqual({ title: "Alexandria", ok: true });
+    // Fixed model preserved on BOTH attempts; budget doubled from 4096 -> 8192
+    expect(sentPayloads[0]?.model).toBe("deepseek-v4-flash");
+    expect(sentPayloads[1]?.model).toBe("deepseek-v4-flash");
+    expect(sentPayloads[0]?.max_tokens).toBe(4096);
+    expect(sentPayloads[1]?.max_tokens).toBe(8192);
+    // Recovery directive appended on attempt 2
+    const retryMsgs = sentPayloads[1]?.messages as Array<{ role: string; content: string }>;
+    expect(retryMsgs[retryMsgs.length - 1]?.content).toContain("RECOVERY DIRECTIVE");
+    // Usage aggregated faithfully across both attempts
+    expect(meta.usage.promptTokens).toBe(2050);
+    expect(meta.usage.completionTokens).toBe(4696);
+    expect(meta.usage.reasoningTokens).toBe(4616);
+    expect(meta.usage.totalTokens).toBe(6746);
+  });
+
+  it("hard-clamps truncation recovery to max 1 retry (zero infinite retries) and throws structured FINISH_REASON_LENGTH", async () => {
+    const mockFetch = vi.fn<typeof fetch>().mockImplementation(async () =>
+      jsonResponse({
+        id: "chatcmpl_always_trunc",
+        model: "deepseek-v4-flash",
+        choices: [
+          {
+            finish_reason: "length",
+            message: {
+              content: "",
+              reasoning_content: "Still reasoning...",
+            },
+          },
+        ],
+        usage: {
+          prompt_tokens: 500,
+          completion_tokens: 8192,
+          completion_tokens_details: { reasoning_tokens: 8192 },
+          total_tokens: 8692,
+        },
+      })
+    );
+
+    const adapter = createSumopodAdapter({
+      apiKey: "sk-mock-sumopod-exhaust",
+      model: "deepseek-v4-flash",
+      fetchImpl: mockFetch,
+    });
+
+    await expect(
+      adapter.createStructuredJsonCompletion(
+        {
+          messages: [{ role: "user", content: "Generate huge JSON" }],
+          maxTokens: 4096,
+          // Even if caller requests 99 retries, hard clamp MUST cap at 1 retry (2 total calls)!
+          maxTruncationRetries: 99,
+        },
+        z.object({ ok: z.boolean() })
+      )
+    ).rejects.toSatisfy((err: unknown) => {
+      return (
+        err instanceof ProviderError &&
+        err.code === "VALIDATION_ERROR" &&
+        err.upstreamCode === "FINISH_REASON_LENGTH" &&
+        err.retryable === false &&
+        err.message.includes("attempts=2") &&
+        err.message.includes("requested_max_tokens=8192")
+      );
+    });
+
+    expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 
   it("compacts long series continuity without resending unbounded history", () => {

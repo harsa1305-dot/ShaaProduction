@@ -54,6 +54,8 @@ import { ProviderError } from "@/lib/providers/errors";
 import {
   buildStudioSystemPrefix,
   compactSeriesContinuity,
+  computeBrainStageMaxTokens,
+  DEEPSEEK_OUTPUT_BUDGETS,
   type DeepSeekCompletionResult,
   type SumopodDeepSeekAdapter,
 } from "@/lib/providers/sumopod-deepseek";
@@ -1127,7 +1129,14 @@ export async function generateStructuredStoryBundle(params: {
     {
       messages,
       temperature: 0.7,
-      maxTokens: 4096,
+      maxTokens: computeBrainStageMaxTokens({
+        baseJsonTokens: 3_072,
+        perSceneTokens: 320,
+        sceneCount: durationPlan.sceneCount,
+        reasoningHeadroom: 5_120,
+        maxCeiling: 24_576,
+      }),
+      maxTruncationRetries: DEEPSEEK_OUTPUT_BUDGETS.maxTruncationRecoveryRetries,
       timeoutMs: 90_000,
     },
     structuredStoryOutputSchema

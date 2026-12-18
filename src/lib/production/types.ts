@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { SocialMediaMetadataPackage } from "@/lib/brain/social-metadata-generator";
 import type {
   InformationalContentSelection,
   InformationalPresentationStyle,
@@ -531,6 +532,8 @@ export interface PublishingPackageRecord {
   teaserVideoStoragePath?: string | null;
   /** Strictly false: owner downloads and publishes manually (zero automated social posting). */
   autoPublishEnabled?: false;
+  /** Rich AI Brain v2 / owner-edited social media metadata package persisted in short_form_bundle. */
+  socialMetadata?: SocialMediaMetadataPackage | null;
 }
 
 export interface CharacterReferenceSummary {

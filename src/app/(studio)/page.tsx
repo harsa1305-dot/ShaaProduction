@@ -6,6 +6,7 @@ import {
   Clapperboard,
   Film,
   Lock,
+  PlaySquare,
   Settings,
   ShieldCheck,
   Sparkles,
@@ -94,6 +95,14 @@ export default async function DashboardPage() {
               <Sparkles className="h-4 w-4" />
               <span>{t.dashboard.ctaCreate}</span>
               <ArrowRight className="h-4 w-4" />
+            </Link>
+            <Link
+              href="/library"
+              prefetch={false}
+              className="inline-flex items-center gap-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 px-5 py-3 text-sm font-semibold text-emerald-200 transition-colors"
+            >
+              <PlaySquare className="h-4 w-4 text-emerald-400" />
+              <span>Video Library</span>
             </Link>
             <Link
               href="/settings"
@@ -202,11 +211,11 @@ export default async function DashboardPage() {
                 : `Completed: ${summary.completedProjectsCount} · Final Videos: ${summary.finalVideosCount}`}
             </span>
             <Link
-              href="/projects?view=completed"
+              href="/library"
               prefetch={false}
               className="text-emerald-400 hover:text-emerald-300 font-semibold shrink-0"
             >
-              {lang === "id" ? "Library →" : "Library →"}
+              {lang === "id" ? "Video Library →" : "Video Library →"}
             </Link>
           </div>
         </div>

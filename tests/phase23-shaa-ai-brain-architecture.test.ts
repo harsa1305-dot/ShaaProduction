@@ -12,9 +12,11 @@ import {
   authorizeBrainAction,
   BRAIN_INTERNAL_MODES,
   BRAIN_MIGRATION_FILE,
+  BRAIN_STAGE_OUTPUT_BUDGETS,
   BrainResourceLedger,
   buildLessonCandidatesFromErrors,
   buildOwnerModelMigrationPlan,
+  buildRecoveryStrategy,
   compareMultiSourceEvidence,
   computeAnalysisFingerprint,
   ContinuousImprovementEngine,
@@ -1396,5 +1398,233 @@ describe("Phase 23 — SHAA AI Brain Complete Architecture ($0.00 Zero Paid API 
     expect(rejected.regressionPassed).toBe(false);
     expect(rejected.baselineVersion).toBeGreaterThanOrEqual(1);
     expect(rejected.rollbackTargetVersion).toBeGreaterThanOrEqual(1);
+  });
+
+  it("15. reserves sufficient DeepSeek V4 Flash reasoning+JSON budgets, embeds inline JSON contracts, enables bounded 1-retry recovery, and classifies finish_reason=length accurately", async () => {
+    // 1. Stage output budgets accommodate BOTH reasoning_content + JSON output (5 scenes & 30 scenes)
+    expect(BRAIN_STAGE_OUTPUT_BUDGETS.plan(5)).toBeGreaterThanOrEqual(6_000);
+    expect(BRAIN_STAGE_OUTPUT_BUDGETS.writeOrRevise(5)).toBeGreaterThanOrEqual(6_500);
+    expect(BRAIN_STAGE_OUTPUT_BUDGETS.critique(5)).toBeGreaterThanOrEqual(5_000);
+    expect(BRAIN_STAGE_OUTPUT_BUDGETS.directOrRepair(5)).toBeGreaterThanOrEqual(9_000);
+
+    expect(BRAIN_STAGE_OUTPUT_BUDGETS.plan(30)).toBeGreaterThanOrEqual(9_000);
+    expect(BRAIN_STAGE_OUTPUT_BUDGETS.writeOrRevise(30)).toBeGreaterThanOrEqual(11_000);
+    expect(BRAIN_STAGE_OUTPUT_BUDGETS.directOrRepair(30)).toBeGreaterThanOrEqual(17_000);
+    expect(BRAIN_STAGE_OUTPUT_BUDGETS.directOrRepair(60)).toBeLessThanOrEqual(24_576);
+
+    // 2. Production truncation message (containing the word "budget"!) MUST classify as schema_malformed, NOT spending_authorization_denied!
+    const prodTruncErr = new ProviderError({
+      provider: "sumopod",
+      code: "VALIDATION_ERROR",
+      upstreamCode: "FINISH_REASON_LENGTH",
+      responseOrigin: "provider_gateway",
+      retryable: false,
+      message:
+        "DeepSeek response hit max_tokens before emitting JSON content (finish_reason=length; reasoning tokens exhausted output budget; requested_max_tokens=1600, completion_tokens=1600, attempts=1).",
+    });
+    expect(diagnoseFailureCause(prodTruncErr)).toBe("schema_malformed");
+    expect(
+      diagnoseFailureCause(
+        new Error(
+          "DeepSeek response hit max_tokens before emitting JSON content (finish_reason=length; reasoning tokens exhausted output budget)."
+        )
+      )
+    ).toBe("schema_malformed");
+
+    const strategy = buildRecoveryStrategy("schema_malformed", 1);
+    expect(strategy.recoverable).toBe(true);
+    expect(strategy.mutatedParameters.increaseMaxTokensBy).toBe(4096);
+
+    // 3. Verify runDeepSeekAiBrain passes expanded maxTokens, maxTruncationRetries=1, and inline JSON schema contracts to every stage
+    const project = makeProject();
+    const capturedRequests: Array<{
+      maxTokens?: number;
+      maxTruncationRetries?: number;
+      systemPrompt: string;
+      userPrompt: string;
+    }> = [];
+
+    const plan: BrainUnderstandReasonPlan = {
+      understanding: {
+        goal: "Explain Alexandria",
+        topic: "Perpustakaan Aleksandria",
+        targetAudience: "General",
+        contentType: "informational",
+        narrativeTone: "Documentary",
+      },
+      researchSeparation: {
+        researchNeeded: false,
+        verifiedFacts: ["Alexandria copied ship scrolls."],
+        assumptions: [],
+        unverifiedPoints: [],
+      },
+      reasoning: {
+        coreThesis: "Perpustakaan Aleksandria mengumpulkan ilmu kuno dan mengalami kemunduran bertahap melintasi abad.",
+        keyTakeaways: [
+          "Kapal dagang wajib meminjamkan gulungan naskah untuk disalin ilmuwan.",
+          "Kehancuran perpustakaan terjadi bertahap melintasi abad.",
+        ],
+        causalChain: ["Kebijakan penyalinan naskah", "Akumulasi ilmu", "Kemunduran bertahap"],
+        deliveryOrder: ["Hook", "Penyalinan kapal", "Koleksi", "Kemunduran bertahap", "Kesimpulan"],
+        conclusionSummary: "Perpustakaan Aleksandria membuktikan ilmu pengetahuan bertahan lewat pelestarian aktif.",
+      },
+      narrativePlan: {
+        hookSummary: "Did Alexandria burn in one night?",
+        bodyChapters: ["Ship scroll policy", "Gradual decline"],
+        closingSummary: "Knowledge survives via active preservation.",
+        sceneBlueprints: [1, 2, 3, 4, 5].map((n) => ({
+          sceneNumber: n,
+          section: n === 1 ? "hook" : n === 5 ? "closing" : "main_body",
+          allocatedSeconds: 6,
+          beatObjective: `Beat ${n}`,
+          keyPointDelivered: `Point ${n}`,
+          environmentIdea: "Ancient Alexandria Limestone Library Hall",
+        })),
+      },
+    };
+    const draftLines = [
+      "Benarkah Perpustakaan Aleksandria musnah terbakar dalam satu malam saja?",
+      "Setiap kapal dagang wajib meminjamkan gulungan naskah untuk disalin ilmuwan.",
+      "Ribuan papirus astronomi dan sejarah berkumpul di aula batu Aleksandria.",
+      "Faktanya kehancuran perpustakaan itu terjadi bertahap akibat krisis melintasi abad.",
+      "Perpustakaan Aleksandria membuktikan ilmu pengetahuan bertahan hanya lewat pelestarian aktif.",
+    ];
+    const draft: BrainScriptDraft = {
+      scenes: [1, 2, 3, 4, 5].map((n) => ({
+        sceneNumber: n,
+        title: `Scene ${n}`,
+        section: n === 1 ? "hook" : n === 5 ? "closing" : "main_body",
+        allocatedSeconds: 6,
+        beatObjective: `Beat ${n}`,
+        dialogueLines: [
+          {
+            id: `s${n}`,
+            speakerSlug: n % 2 === 1 ? "neoz" : "vara",
+            speakerName: n % 2 === 1 ? "Neoz" : "Vara",
+            text: draftLines[n - 1]!,
+            emotion: "serious",
+          },
+        ],
+      })),
+    };
+    const critique: BrainSelfCritique = {
+      logicScore: 94,
+      accuracyScore: 95,
+      relevanceScore: 96,
+      naturalnessScore: 94,
+      isApproved: true,
+      durationAssessment: "optimal",
+      issuesFound: [],
+      summary: "Approved.",
+    };
+    const shots = ["Wide Establishing", "Over-The-Shoulder", "Low-Angle Tracking", "Expressive Close-Up", "Pull-Out Reveal"];
+    const directed: StructuredStoryOutput = {
+      title: project.title,
+      synopsis: project.ideaPrompt,
+      hook: draft.scenes[0]!.dialogueLines[0]!.text,
+      storyOutline: "30s Attack on Titan / Wit Studio-inspired documentary.",
+      conflict: "Myth vs gradual historical decline.",
+      plotTwist: "Single fire myth debunked.",
+      climax: "Funding decline across centuries.",
+      ending: "Active preservation protects knowledge.",
+      researchSources: [],
+      newCharacters: [],
+      environments: [
+        {
+          name: "Ancient Alexandria Limestone Library Hall",
+          architectureSpec: "Monumental limestone columns with papyrus alcoves",
+          layoutSpec: "Foreground stone ledge, active midground, vaulted colonnade",
+          propsSpec: "Papyrus scrolls, bronze lamps",
+          lightingSpec: "High-contrast directional sunlight",
+          colorPalette: "Limestone ochre and slate shadows",
+          cameraOrientationRules: "Maintain 180-degree axis",
+        },
+      ],
+      scenes: draft.scenes.map((sc, idx) => ({
+        sceneNumber: sc.sceneNumber,
+        title: sc.title,
+        durationSeconds: 6,
+        environmentName: "Ancient Alexandria Limestone Library Hall",
+        promptVisual:
+          "Attack on Titan / Wit Studio-inspired dramatic 2D TV anime 24 FPS (NO 3D CGI, NO slideshow). Character blinks, gestures, and speaks naturally in sunlit library hall.",
+        cameraDirection: `${shots[idx]} cinematic anime tracking`,
+        actingDirection: { expression: "Focused eyes", posture: "Dynamic documentary gesture", pacing: "6s beat" },
+        dialogueLines: [
+          {
+            ...sc.dialogueLines[0]!,
+            startSec: 0.3,
+            endSec: 5.4,
+            faceSafeZone: "bottom_safe",
+          },
+        ],
+        audioDirection: {
+          mood: "dramatic",
+          bgmCue: "Historical strings",
+          sfxCues: ["scroll_rustle"],
+          ambientCue: "Stone hall wind",
+          nativeAudioEnabled: true,
+        },
+        subtitleDirection: { position: "bottom_safe", speakerStyled: false, notes: "Off by default" },
+        continuityNotes: "Consistent Neoz and Vara canonical designs.",
+        characterSlugs: [sc.dialogueLines[0]!.speakerSlug],
+        characterAssignments: [
+          {
+            characterSlug: sc.dialogueLines[0]!.speakerSlug,
+            role: "lead",
+            actingNotes: "Documentary delivery",
+            interactionNotes: "Focused solo beat",
+          },
+        ],
+        inputMode: idx === 0 ? "images" : "input_reference",
+        storyboards: [
+          {
+            panelOrder: 1,
+            shotType: shots[idx]!,
+            framingNotes: "9:16 vertical cinematic framing",
+            actionDescription: "Natural animated character movement.",
+          },
+        ],
+      })),
+    };
+
+    const responses = [plan, draft, critique, directed];
+    let idx = 0;
+    const mockAdapter = {
+      createStructuredJsonCompletion: vi.fn(
+        async (req: {
+          messages: Array<{ content: string }>;
+          maxTokens?: number;
+          maxTruncationRetries?: number;
+        }) => {
+          capturedRequests.push({
+            maxTokens: req.maxTokens,
+            maxTruncationRetries: req.maxTruncationRetries,
+            systemPrompt: req.messages[0]?.content ?? "",
+            userPrompt: req.messages[1]?.content ?? "",
+          });
+          const data = responses[idx]!;
+          idx += 1;
+          return { data, meta: makeMockMeta(0.0005) };
+        }
+      ),
+    };
+
+    await runDeepSeekAiBrain({
+      project,
+      deepseekAdapter: mockAdapter as never,
+      ownerAuthorizationConfirmed: true,
+    });
+
+    expect(capturedRequests.length).toBe(4);
+    for (const req of capturedRequests) {
+      expect(req.maxTruncationRetries).toBe(1);
+      expect(req.maxTokens ?? 0).toBeGreaterThanOrEqual(5_000);
+      expect(req.userPrompt).toContain("REQUIRED JSON SCHEMA");
+      expect(req.userPrompt).toContain("OUTPUT EFFICIENCY RULE");
+    }
+    expect(capturedRequests[0]!.userPrompt).toContain("narrativePlan");
+    expect(capturedRequests[1]!.userPrompt).toContain("dialogueLines");
+    expect(capturedRequests[2]!.userPrompt).toContain("durationAssessment");
+    expect(capturedRequests[3]!.userPrompt).toContain("characterAssignments");
   });
 });

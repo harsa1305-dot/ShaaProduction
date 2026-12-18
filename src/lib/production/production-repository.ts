@@ -50,7 +50,11 @@ import {
   type ProductionRunPatch,
   type ProductionStore,
 } from "./orchestrator";
-import { buildPublishingPackage } from "./publishing-package";
+import {
+  applySocialMetadataToPublishingPackage,
+  buildPublishingPackage,
+  extractSocialMetadataFromPublishingRow,
+} from "./publishing-package";
 import { SupabaseProductionStorage } from "./storage-service";
 import { buildDefaultProductionTimeline } from "./timeline-service";
 import {
@@ -1245,7 +1249,10 @@ export class SupabaseProductionStore implements ProductionStore {
           thumbnail_frame_path: pkg.thumbnail.frameStoragePath,
           thumbnail_typography_json: pkg.thumbnail,
           tiktok_teaser_spec: pkg.tiktokTeaser30s,
-          short_form_bundle: pkg.shortFormBundle,
+          short_form_bundle: {
+            ...pkg.shortFormBundle,
+            ...(pkg.socialMetadata ? { aiSocialMetadata: pkg.socialMetadata } : {}),
+          },
         },
         { onConflict: "production_run_id" }
       )
@@ -2220,17 +2227,21 @@ export async function loadProductionRoomSnapshot(
       ? (pPkg.researchRecord as InformationalResearchRecord)
       : null;
 
-  const publishingPackage =
+  let publishingPackage =
     clips.length > 0 || plannedForEstimate.length > 0
       ? buildPublishingPackage({
           productionRunId: activeRun?.id ?? projectId,
           projectId,
           projectTitle: String(pRow.title ?? "SHAA Anime"),
+          seriesId: typeof pRow.series_id === "string" ? pRow.series_id : null,
           episodeTitle: typeof epRow?.title === "string" ? epRow.title : null,
           episodeNumber:
             epRow?.episode_number !== undefined && epRow?.episode_number !== null
               ? Math.round(toNum(epRow.episode_number, 1))
               : null,
+          contentType,
+          platform: String(pRow.platform ?? "youtube"),
+          aspectRatio,
           storySummary,
           genres,
           informationalSelection,
@@ -2241,6 +2252,24 @@ export async function loadProductionRoomSnapshot(
           teaserExportStoragePath: teaserVideoAsset?.storagePath ?? null,
         })
       : null;
+
+  if (publishingPackage && supabase && activeRun?.id) {
+    const { data: savedPkgRow } = await supabase
+      .from("production_publishing_packages")
+      .select("*")
+      .eq("user_id", verifiedOwnerId)
+      .eq("production_run_id", activeRun.id)
+      .maybeSingle();
+    const persistedSocial = extractSocialMetadataFromPublishingRow(
+      (savedPkgRow as Record<string, unknown> | null) ?? null
+    );
+    if (persistedSocial) {
+      publishingPackage = {
+        ...applySocialMetadataToPublishingPackage(publishingPackage, persistedSocial),
+        id: String((savedPkgRow as Record<string, unknown>).id ?? ""),
+      };
+    }
+  }
 
   return {
     paidVideoGenerationEnabled: isPaidVideoGenerationEnabled(),

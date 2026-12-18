@@ -6,6 +6,68 @@ import { executeWithRetry, type RetryPolicyOptions } from "./retry";
 
 export type ChatRole = "system" | "user" | "assistant" | "tool";
 
+export type DeepSeekReasoningEffort = "none" | "low" | "medium" | "high" | "max";
+
+/**
+ * Centralized output token budget configuration for Sumopod `deepseek-v4-flash`.
+ *
+ * `deepseek-v4-flash` is a thinking/reasoning model where `reasoning_content` (internal CoT)
+ * and final `content` (JSON answer) SHARE the same `max_tokens` output budget.
+ * Giving < 4,096 tokens routinely exhausts the budget inside reasoning before JSON emission.
+ */
+export const DEEPSEEK_OUTPUT_BUDGETS = {
+  /** Safe gateway ceiling well within deepseek-v4-flash's capacity (32K-64K standard, 384K arch). */
+  maxSafeOutputTokens: 32_768,
+  /** Default output budget when caller omits maxTokens on structured JSON calls (reasoning + JSON). */
+  defaultStructuredJsonMaxTokens: 8_192,
+  /** Standard reasoning headroom reserved inside SHAA AI Brain multi-stage budgets. */
+  brainStageReasoningHeadroomTokens: 4_096,
+  /** Hard upper bound on automatic recovery retries when `finish_reason === "length"` (NEVER infinite). */
+  maxTruncationRecoveryRetries: 1,
+} as const;
+
+const VALID_REASONING_EFFORTS = new Set<DeepSeekReasoningEffort>([
+  "none",
+  "low",
+  "medium",
+  "high",
+  "max",
+]);
+
+/**
+ * Computes a stage-calibrated `max_tokens` budget reserving headroom for BOTH
+ * `reasoning_content` (chain-of-thought) and structured JSON output tokens.
+ */
+export function computeBrainStageMaxTokens(params: {
+  baseJsonTokens: number;
+  perSceneTokens?: number;
+  sceneCount?: number;
+  reasoningHeadroom?: number;
+  maxCeiling?: number;
+}): number {
+  const ceiling = Math.min(
+    DEEPSEEK_OUTPUT_BUDGETS.maxSafeOutputTokens,
+    Math.max(2_048, Math.round(params.maxCeiling ?? DEEPSEEK_OUTPUT_BUDGETS.maxSafeOutputTokens))
+  );
+  const reasoning = Math.max(
+    0,
+    Math.round(params.reasoningHeadroom ?? DEEPSEEK_OUTPUT_BUDGETS.brainStageReasoningHeadroomTokens)
+  );
+  const sceneExtra =
+    Math.max(0, Math.round(params.perSceneTokens ?? 0)) *
+    Math.max(0, Math.round(params.sceneCount ?? 0));
+  const raw = Math.round(params.baseJsonTokens) + sceneExtra + reasoning;
+  return Math.max(2_048, Math.min(ceiling, raw));
+}
+
+function resolveOptionalEnvReasoningEffort(): DeepSeekReasoningEffort | undefined {
+  const raw = (process.env.DEEPSEEK_REASONING_EFFORT ?? "").trim().toLowerCase();
+  if (VALID_REASONING_EFFORTS.has(raw as DeepSeekReasoningEffort)) {
+    return raw as DeepSeekReasoningEffort;
+  }
+  return undefined;
+}
+
 export interface DeepSeekToolFunctionSpec {
   name: string;
   description: string;
@@ -40,7 +102,16 @@ export interface DeepSeekCompletionRequest {
   /** Overrides configured DEEPSEEK_MODEL only if explicitly needed for testing. */
   model?: string;
   temperature?: number;
+  /** Output token ceiling sent as `max_tokens` (proven Sumopod parameter; covers reasoning + content). */
   maxTokens?: number;
+  /** Optional OpenAI-compatible `max_completion_tokens` alias (sent instead of `max_tokens` if set). */
+  maxCompletionTokens?: number;
+  /**
+   * Optional reasoning depth control (`none` | `low` | `medium` | `high` | `max`).
+   * Sent ONLY when explicitly provided (or via `DEEPSEEK_REASONING_EFFORT` env) so default
+   * Sumopod gateway payloads remain 100% compatible without unverified extra fields.
+   */
+  reasoningEffort?: DeepSeekReasoningEffort;
   /** Request JSON object output from OpenAI-compatible chat completions endpoint. */
   responseFormatJson?: boolean;
   /** Optional OpenAI-compatible function calling tool definitions. */
@@ -52,10 +123,25 @@ export interface DeepSeekCompletionRequest {
   retry?: RetryPolicyOptions;
 }
 
+export interface DeepSeekStructuredJsonRequest
+  extends Omit<DeepSeekCompletionRequest, "responseFormatJson"> {
+  /**
+   * Bounded safe recovery retries when DeepSeek stops with `finish_reason === "length"`
+   * (empty content after reasoning OR partial truncated JSON).
+   * Hard-clamped strictly to `0..1` to prevent runaway/infinite retries.
+   * Defaults to `0` on direct low-level adapter calls; enabled (`1`) in SHAA AI Brain & Creative pipeline.
+   */
+  maxTruncationRetries?: number;
+  /** Maximum `max_tokens` ceiling used during a bounded truncation recovery attempt (default 32_768). */
+  truncationRecoveryMaxTokensCeiling?: number;
+}
+
 export interface DeepSeekTokenUsage {
   promptTokens: number;
   cachedPromptTokens: number;
   completionTokens: number;
+  /** Optional breakdown of internal reasoning tokens inside `completionTokens`, when reported by gateway. */
+  reasoningTokens?: number;
   totalTokens: number;
   estimatedCostUsd: number;
 }
@@ -116,9 +202,13 @@ interface RawOpenAIChatResponse {
     prompt_tokens?: number;
     completion_tokens?: number;
     total_tokens?: number;
+    reasoning_tokens?: number;
     prompt_cache_hit_tokens?: number;
     prompt_tokens_details?: {
       cached_tokens?: number;
+    };
+    completion_tokens_details?: {
+      reasoning_tokens?: number;
     };
   };
 }
@@ -371,8 +461,27 @@ export class SumopodDeepSeekAdapter {
       messages: request.messages,
       temperature: request.temperature ?? 0.7,
     };
-    if (request.maxTokens !== undefined) {
-      payload.max_tokens = request.maxTokens;
+    if (request.maxCompletionTokens !== undefined) {
+      payload.max_completion_tokens = Math.max(
+        1,
+        Math.min(
+          DEEPSEEK_OUTPUT_BUDGETS.maxSafeOutputTokens,
+          Math.floor(request.maxCompletionTokens)
+        )
+      );
+    } else if (request.maxTokens !== undefined) {
+      payload.max_tokens = Math.max(
+        1,
+        Math.min(
+          DEEPSEEK_OUTPUT_BUDGETS.maxSafeOutputTokens,
+          Math.floor(request.maxTokens)
+        )
+      );
+    }
+    const effectiveReasoningEffort =
+      request.reasoningEffort ?? resolveOptionalEnvReasoningEffort();
+    if (effectiveReasoningEffort && VALID_REASONING_EFFORTS.has(effectiveReasoningEffort)) {
+      payload.reasoning_effort = effectiveReasoningEffort;
     }
     if (request.responseFormatJson) {
       payload.response_format = { type: "json_object" };
@@ -467,6 +576,9 @@ export class SumopodDeepSeekAdapter {
         raw.usage?.prompt_tokens_details?.cached_tokens ??
         0;
       const completionTokens = raw.usage?.completion_tokens ?? 0;
+      const reasoningTokens =
+        raw.usage?.completion_tokens_details?.reasoning_tokens ??
+        raw.usage?.reasoning_tokens;
       const totalTokens = raw.usage?.total_tokens ?? promptTokens + completionTokens;
 
       const estimatedCostUsd = calculateDeepSeekTokenCostUsd({
@@ -486,6 +598,7 @@ export class SumopodDeepSeekAdapter {
           promptTokens,
           cachedPromptTokens,
           completionTokens,
+          ...(typeof reasoningTokens === "number" ? { reasoningTokens } : {}),
           totalTokens,
           estimatedCostUsd,
         },
@@ -496,62 +609,209 @@ export class SumopodDeepSeekAdapter {
 
   /**
    * Requests a JSON object completion and validates it strictly against a Zod schema.
+   *
+   * Truncation & Reasoning Safety Guarantees:
+   *   1. Reserves sufficient default output budget (`defaultStructuredJsonMaxTokens = 8192`)
+   *      when caller omits `maxTokens`/`maxCompletionTokens`.
+   *   2. Strictly checks `finishReason === "length"` BEFORE parsing — NEVER accepts or saves
+   *      partial/truncated JSON as valid!
+   *   3. Supports at most 1 bounded safe recovery retry (`maxTruncationRetries`, hard-clamped `0..1`)
+   *      with expanded output token budget and concise reasoning reminder on the exact same
+   *      fixed model (ZERO fallback to another model/provider, ZERO infinite retry).
+   *   4. Aggregates token usage and USD cost across attempts when bounded recovery runs.
    */
   async createStructuredJsonCompletion<T>(
-    request: Omit<DeepSeekCompletionRequest, "responseFormatJson">,
+    request: DeepSeekStructuredJsonRequest,
     schema: z.ZodType<T>
   ): Promise<{ data: T; meta: DeepSeekCompletionResult }> {
-    const result = await this.createChatCompletion({
-      ...request,
-      responseFormatJson: true,
+    const {
+      maxTruncationRetries: rawRetries,
+      truncationRecoveryMaxTokensCeiling,
+      ...baseRequest
+    } = request;
+
+    const maxTruncationRetries = Math.max(
+      0,
+      Math.min(
+        DEEPSEEK_OUTPUT_BUDGETS.maxTruncationRecoveryRetries,
+        Math.floor(rawRetries ?? 0)
+      )
+    );
+    const recoveryCeiling = Math.min(
+      DEEPSEEK_OUTPUT_BUDGETS.maxSafeOutputTokens,
+      Math.max(
+        4_096,
+        Math.floor(
+          truncationRecoveryMaxTokensCeiling ?? DEEPSEEK_OUTPUT_BUDGETS.maxSafeOutputTokens
+        )
+      )
+    );
+
+    const useCompletionTokensAlias = baseRequest.maxCompletionTokens !== undefined;
+    let activeBudget = useCompletionTokensAlias
+      ? Math.max(1, Math.floor(baseRequest.maxCompletionTokens!))
+      : baseRequest.maxTokens !== undefined
+        ? Math.max(1, Math.floor(baseRequest.maxTokens))
+        : DEEPSEEK_OUTPUT_BUDGETS.defaultStructuredJsonMaxTokens;
+
+    let totalPromptTokens = 0;
+    let totalCachedPromptTokens = 0;
+    let totalCompletionTokens = 0;
+    let totalReasoningTokens = 0;
+    let hasReasoningTokens = false;
+    let totalTokens = 0;
+    let totalEstimatedCostUsd = 0;
+    let totalDurationMs = 0;
+
+    for (let attempt = 0; attempt <= maxTruncationRetries; attempt += 1) {
+      const attemptMessages: DeepSeekChatMessage[] =
+        attempt === 0
+          ? baseRequest.messages
+          : [
+              ...baseRequest.messages,
+              {
+                role: "user",
+                content:
+                  "RECOVERY DIRECTIVE: Your previous response hit the output token limit (finish_reason=length). Keep internal reasoning brief and focused, then immediately output ONLY the complete, valid, minified JSON object conforming strictly to the required schema.",
+              },
+            ];
+
+      const result = await this.createChatCompletion({
+        ...baseRequest,
+        messages: attemptMessages,
+        ...(useCompletionTokensAlias
+          ? { maxCompletionTokens: activeBudget, maxTokens: undefined }
+          : { maxTokens: activeBudget, maxCompletionTokens: undefined }),
+        responseFormatJson: true,
+      });
+
+      totalPromptTokens += result.usage.promptTokens;
+      totalCachedPromptTokens += result.usage.cachedPromptTokens;
+      totalCompletionTokens += result.usage.completionTokens;
+      if (typeof result.usage.reasoningTokens === "number") {
+        totalReasoningTokens += result.usage.reasoningTokens;
+        hasReasoningTokens = true;
+      }
+      totalTokens += result.usage.totalTokens;
+      totalEstimatedCostUsd += result.usage.estimatedCostUsd;
+      totalDurationMs += result.durationMs;
+
+      const aggregatedMeta: DeepSeekCompletionResult = {
+        ...result,
+        durationMs: totalDurationMs,
+        usage: {
+          promptTokens: totalPromptTokens,
+          cachedPromptTokens: totalCachedPromptTokens,
+          completionTokens: totalCompletionTokens,
+          ...(hasReasoningTokens ? { reasoningTokens: totalReasoningTokens } : {}),
+          totalTokens,
+          estimatedCostUsd: Math.round(totalEstimatedCostUsd * 1_000_000) / 1_000_000,
+        },
+      };
+
+      // HARD TRUNCATION GUARD: NEVER parse or accept output when finish_reason === "length"!
+      if (result.finishReason === "length") {
+        const isEmptyContent = !result.content.trim();
+        const canRetryWithExpandedBudget =
+          attempt < maxTruncationRetries && activeBudget < recoveryCeiling;
+
+        if (canRetryWithExpandedBudget) {
+          activeBudget = Math.min(
+            recoveryCeiling,
+            Math.max(activeBudget * 2, activeBudget + 4_096)
+          );
+          continue;
+        }
+
+        const diagSuffix = `requested_max_tokens=${activeBudget}, completion_tokens=${result.usage.completionTokens}${
+          typeof result.usage.reasoningTokens === "number"
+            ? `, reasoning_tokens=${result.usage.reasoningTokens}`
+            : ""
+        }, attempts=${attempt + 1}`;
+
+        throw new ProviderError({
+          provider: "sumopod",
+          code: "VALIDATION_ERROR",
+          upstreamCode: "FINISH_REASON_LENGTH",
+          responseOrigin: "provider_gateway",
+          retryable: false,
+          endpoint: PROVIDER_ENDPOINTS.sumopod.chatCompletions,
+          modelId: result.model,
+          durationMs: totalDurationMs,
+          message: isEmptyContent
+            ? `DeepSeek response hit max_tokens before emitting JSON content (finish_reason=length; reasoning tokens exhausted output budget; ${diagSuffix}).`
+            : `DeepSeek JSON response was truncated at output limit and rejected safely (finish_reason=length; partial JSON discarded; ${diagSuffix}).`,
+        });
+      }
+
+      if (!result.content.trim()) {
+        throw new ProviderError({
+          provider: "sumopod",
+          code: "VALIDATION_ERROR",
+          upstreamCode: "EMPTY_JSON_CONTENT",
+          responseOrigin: "provider_gateway",
+          retryable: false,
+          endpoint: PROVIDER_ENDPOINTS.sumopod.chatCompletions,
+          modelId: result.model,
+          durationMs: totalDurationMs,
+          message: `DeepSeek returned empty content in json_object mode (finish_reason=${result.finishReason ?? "unknown"}; completion_tokens=${result.usage.completionTokens}).`,
+        });
+      }
+
+      const jsonString = extractJsonString(result.content);
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(jsonString);
+      } catch (err) {
+        throw new ProviderError({
+          provider: "sumopod",
+          code: "VALIDATION_ERROR",
+          upstreamCode: "INVALID_JSON_SYNTAX",
+          responseOrigin: "provider_gateway",
+          retryable: false,
+          endpoint: PROVIDER_ENDPOINTS.sumopod.chatCompletions,
+          modelId: result.model,
+          durationMs: totalDurationMs,
+          message: "DeepSeek response did not contain valid JSON.",
+          cause: err,
+        });
+      }
+
+      const validated = schema.safeParse(parsedJson);
+      if (!validated.success) {
+        throw new ProviderError({
+          provider: "sumopod",
+          code: "VALIDATION_ERROR",
+          upstreamCode: "SCHEMA_VALIDATION_FAILED",
+          responseOrigin: "shaa_validation",
+          retryable: false,
+          endpoint: PROVIDER_ENDPOINTS.sumopod.chatCompletions,
+          modelId: result.model,
+          durationMs: totalDurationMs,
+          message: `DeepSeek structured JSON failed schema validation: ${validated.error.issues
+            .map((i) => `${i.path.join(".")}: ${i.message}`)
+            .join("; ")}`,
+        });
+      }
+
+      return {
+        data: validated.data,
+        meta: aggregatedMeta,
+      };
+    }
+
+    throw new ProviderError({
+      provider: "sumopod",
+      code: "VALIDATION_ERROR",
+      upstreamCode: "FINISH_REASON_LENGTH",
+      responseOrigin: "provider_gateway",
+      retryable: false,
+      endpoint: PROVIDER_ENDPOINTS.sumopod.chatCompletions,
+      modelId: this.defaultModel,
+      durationMs: totalDurationMs,
+      message:
+        "DeepSeek response hit max_tokens before emitting complete valid JSON (finish_reason=length).",
     });
-
-    if (!result.content.trim() && result.finishReason === "length") {
-      throw new ProviderError({
-        provider: "sumopod",
-        code: "VALIDATION_ERROR",
-        retryable: false,
-        endpoint: PROVIDER_ENDPOINTS.sumopod.chatCompletions,
-        modelId: result.model,
-        message:
-          "DeepSeek response hit max_tokens before emitting JSON content (finish_reason=length; reasoning tokens exhausted output budget).",
-      });
-    }
-
-    const jsonString = extractJsonString(result.content);
-    let parsedJson: unknown;
-    try {
-      parsedJson = JSON.parse(jsonString);
-    } catch (err) {
-      throw new ProviderError({
-        provider: "sumopod",
-        code: "VALIDATION_ERROR",
-        retryable: false,
-        endpoint: PROVIDER_ENDPOINTS.sumopod.chatCompletions,
-        modelId: result.model,
-        message: "DeepSeek response did not contain valid JSON.",
-        cause: err,
-      });
-    }
-
-    const validated = schema.safeParse(parsedJson);
-    if (!validated.success) {
-      throw new ProviderError({
-        provider: "sumopod",
-        code: "VALIDATION_ERROR",
-        retryable: false,
-        endpoint: PROVIDER_ENDPOINTS.sumopod.chatCompletions,
-        modelId: result.model,
-        message: `DeepSeek structured JSON failed schema validation: ${validated.error.issues
-          .map((i) => `${i.path.join(".")}: ${i.message}`)
-          .join("; ")}`,
-      });
-    }
-
-    return {
-      data: validated.data,
-      meta: result,
-    };
   }
 }
 

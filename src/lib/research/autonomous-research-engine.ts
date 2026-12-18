@@ -543,7 +543,7 @@ export async function runAutonomousDeepSeekResearch(
     const turn = await adapter.createChatCompletion({
       messages,
       temperature: 0.25,
-      maxTokens: 2048,
+      maxTokens: 4096,
       tools: AUTONOMOUS_RESEARCH_TOOLS,
       toolChoice: "auto",
       timeoutMs: turnTimeoutMs,
@@ -563,8 +563,8 @@ export async function runAutonomousDeepSeekResearch(
     });
 
     if (turn.toolCalls.length === 0) {
-      // Model responded without calling a tool — check if it emitted valid synthesis JSON
-      if (turn.content.trim()) {
+      // Model responded without calling a tool — reject truncated outputs (`finishReason === "length"`)
+      if (turn.finishReason !== "length" && turn.content.trim()) {
         try {
           const parsedCandidate = JSON.parse(extractJsonString(turn.content));
           const checked = autonomousResearchSynthesisSchema.safeParse(parsedCandidate);
@@ -926,12 +926,23 @@ export async function runAutonomousDeepSeekResearch(
         const synthTurn = await adapter.createChatCompletion({
           messages: synthMessages,
           temperature: 0.2,
-          maxTokens: 4800,
+          maxTokens: 8192,
           timeoutMs: 45_000,
           retry: { maxAttempts: 1 },
         });
         addUsage(synthTurn.usage);
-        if (synthTurn.content.trim()) {
+        if (synthTurn.finishReason === "length") {
+          steps.push({
+            stepIndex: steps.length + 1,
+            phase: "synthesize",
+            toolName: "submit_research_report",
+            summary: `Synthesis output truncated (finish_reason=length; completion_tokens=${synthTurn.usage.completionTokens}) — partial JSON discarded safely; using grounded page evidence.`,
+            durationMs: synthTurn.durationMs,
+          });
+          console.warn(
+            `[SHAA Research] Synthesis truncated (finish_reason=length; completion_tokens=${synthTurn.usage.completionTokens}) — discarding partial JSON safely.`
+          );
+        } else if (synthTurn.content.trim()) {
           const checked = autonomousResearchSynthesisSchema.safeParse(
             JSON.parse(extractJsonString(synthTurn.content))
           );

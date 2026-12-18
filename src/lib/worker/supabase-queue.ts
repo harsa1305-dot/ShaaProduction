@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { sanitizeSecrets } from "@/lib/env";
+import { ensureSocialMetadataForRun } from "@/lib/production/social-metadata-service";
 import { ProviderError } from "@/lib/providers/errors";
 import { recordProviderLog } from "@/lib/providers/provider-logger";
 import { syncProjectLifecycleAfterRunCompletion } from "@/lib/studio/project-lifecycle";
@@ -461,6 +462,22 @@ export class SupabaseWorkerQueue implements WorkerQueuePort {
           });
         } catch {
           // Non-fatal on minimal unit-test mock clients; final asset & completed run remain preserved.
+        }
+
+        // Automatically generate & persist AI Social Media Metadata for completed video (non-fatal, idempotent).
+        try {
+          const allowLiveAi = !process.env.VITEST;
+          await ensureSocialMetadataForRun({
+            ownerId: params.job.userId,
+            projectId: params.job.projectId,
+            productionRunId: params.job.productionRunId,
+            useAiBrain: allowLiveAi,
+            forceRegenerate: false,
+            allowDeterministicFallback: true,
+            adminClient: admin,
+          });
+        } catch {
+          // Non-fatal: final video completion & asset persistence must never be reverted by metadata errors.
         }
       }
     }

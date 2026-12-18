@@ -447,6 +447,119 @@ describe("Phase 13 — Autonomous DeepSeek Internet Research", () => {
     expect(res.status).toBe(401);
   }, 15_000);
 
+  it("safely discards truncated synthesis JSON when DeepSeek returns finishReason=length and falls back to grounded read pages", async () => {
+    const searchUrl = "https://id.wikipedia.org/wiki/Kereta_Cepat_Whoosh";
+    let callCount = 0;
+
+    const mockAdapter = {
+      createChatCompletion: vi.fn(async (): Promise<DeepSeekCompletionResult> => {
+        callCount += 1;
+        if (callCount === 1) {
+          return {
+            id: "r1",
+            model: "deepseek-v4-flash",
+            content: "",
+            reasoningContent: "Searching topic.",
+            finishReason: "tool_calls",
+            toolCalls: [
+              {
+                id: "call_search",
+                type: "function",
+                function: {
+                  name: "web_search",
+                  arguments: JSON.stringify({ query: "Kereta Cepat Whoosh", language: "id" }),
+                },
+              },
+            ],
+            usage: makeUsage(200),
+            durationMs: 100,
+          };
+        }
+        if (callCount === 2) {
+          return {
+            id: "r2",
+            model: "deepseek-v4-flash",
+            content: "",
+            reasoningContent: "Reading source.",
+            finishReason: "tool_calls",
+            toolCalls: [
+              {
+                id: "call_read",
+                type: "function",
+                function: {
+                  name: "read_webpage",
+                  arguments: JSON.stringify({ url: searchUrl }),
+                },
+              },
+            ],
+            usage: makeUsage(220),
+            durationMs: 100,
+          };
+        }
+        // Forced final synthesis turn stops with finishReason="length" & partial JSON!
+        return {
+          id: "r3_trunc",
+          model: "deepseek-v4-flash",
+          content: '{"executiveSummary":"PARTIAL_TRUNCATED_MUST_NOT_BE_SAVED","verifiedFacts":[',
+          reasoningContent: "Ran out of tokens during synthesis.",
+          finishReason: "length",
+          toolCalls: [],
+          usage: makeUsage(4096),
+          durationMs: 180,
+        };
+      }),
+    };
+
+    const result = await runAutonomousDeepSeekResearch(
+      {
+        topic: "Kereta Cepat Whoosh",
+        contentType: "informational",
+        language: "id",
+        maxIterations: 2,
+      },
+      {
+        adapter: mockAdapter,
+        searchFn: async ({ query }) => ({
+          query,
+          results: [
+            {
+              title: "Kereta Cepat Whoosh - Wikipedia",
+              url: searchUrl,
+              snippet: "Kereta cepat pertama di Asia Tenggara.",
+              engine: "wikipedia_id",
+              domain: "id.wikipedia.org",
+            },
+          ],
+          enginesAttempted: ["wikipedia_id"],
+          enginesSucceeded: ["wikipedia_id"],
+          usedSearxng: false,
+          warnings: [],
+          durationMs: 25,
+        }),
+        readUrlFn: async (url) => ({
+          ok: true,
+          url,
+          finalUrl: url,
+          title: "Kereta Cepat Whoosh - Wikipedia",
+          domain: "id.wikipedia.org",
+          contentType: "text/html",
+          publishedDate: "2026-12-01",
+          excerpt: "Jalur sepanjang 142,3 km dengan kecepatan maksimal 350 km/jam.",
+          text: "Kereta Cepat Whoosh beroperasi di lintas Jakarta-Bandung sepanjang 142,3 km dengan kecepatan maksimal 350 km/jam.",
+          wordCount: 18,
+          fetchedAt: new Date().toISOString(),
+          error: null,
+        }),
+      }
+    );
+
+    // Partial truncated JSON MUST NOT leak into executiveSummary!
+    expect(result.executiveSummary).not.toContain("PARTIAL_TRUNCATED_MUST_NOT_BE_SAVED");
+    expect(result.steps.some((s) => /finish_reason=length/i.test(s.summary))).toBe(true);
+    // Grounded read source is still preserved cleanly
+    expect(result.sources.some((s) => s.sourceUrl === searchUrl && s.openedAndRead)).toBe(true);
+  });
+
   it.runIf(process.env.SHAA_RUN_LIVE_RESEARCH_TEST === "1")(
     "LIVE NO-URL END-TO-END: DeepSeek autonomously searches, opens & reads real web pages, verifies facts, and cites real URLs",
     async () => {

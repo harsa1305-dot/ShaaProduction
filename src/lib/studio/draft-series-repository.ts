@@ -98,10 +98,35 @@ export interface StudioSeriesWithEpisodes {
   targetResolution: "720p" | "1080p";
   status: "draft" | "active" | "completed" | "archived";
   continuityNotes: string;
+  trashedAt?: string | null;
+  trashedPreviousStatus?: string | null;
   createdAt: string;
   updatedAt: string;
   episodes: StudioEpisodeItem[];
 }
+
+export interface SeriesDeletionImpactSummary {
+  seriesId: string;
+  seriesTitle: string;
+  status: string;
+  episodeCount: number;
+  projectCount: number;
+  completedVideoCount: number;
+  activeProcessingCount: number;
+  audioAssetCount: number;
+  subtitleAssetCount: number;
+  canSoftDelete: boolean;
+  blockingReason: string | null;
+  retentionPolicyNotice: string;
+}
+
+export const softDeleteSeriesSchema = z
+  .object({
+    seriesId: z.string().uuid(),
+    confirmDelete: z.literal(true),
+    confirmSeriesTitle: z.string().trim().min(1).max(160),
+  })
+  .strict();
 
 const providerSnapshotInputSchema = z
   .object({
@@ -218,6 +243,7 @@ export const updateSeriesSchema = z
     endingType: z.enum(["complete", "open"]).optional(),
     genres: z.array(z.string().trim().min(1).max(40)).max(6).optional(),
     continuityNotes: z.string().max(4000).optional(),
+    restoreFromTrash: z.boolean().optional(),
   })
   .strict();
 
@@ -946,6 +972,14 @@ function mapSeriesWithBible(
         ? row.status
         : "draft",
     continuityNotes: typeof bible.notes === "string" ? bible.notes : "",
+    trashedAt:
+      typeof bible.trashedAt === "string" && bible.trashedAt.trim()
+        ? bible.trashedAt
+        : null,
+    trashedPreviousStatus:
+      typeof bible.trashedPreviousStatus === "string" && bible.trashedPreviousStatus.trim()
+        ? bible.trashedPreviousStatus
+        : null,
     createdAt: String(row.created_at ?? ""),
     updatedAt: String(row.updated_at ?? ""),
     episodes,
@@ -953,7 +987,8 @@ function mapSeriesWithBible(
 }
 
 export async function listOwnerSeriesWithEpisodes(
-  verifiedOwnerId: string
+  verifiedOwnerId: string,
+  options: { includeTrashed?: boolean } = {}
 ): Promise<StudioSeriesWithEpisodes[]> {
   const supabase = await createSupabaseServerClient();
   if (!supabase) return [];
@@ -1011,9 +1046,11 @@ export async function listOwnerSeriesWithEpisodes(
     }
   }
 
-  return (seriesRes.data as Array<Record<string, unknown>>).map((row) =>
+  const mapped = (seriesRes.data as Array<Record<string, unknown>>).map((row) =>
     mapSeriesWithBible(row, episodesBySeries.get(String(row.id ?? "")) ?? [])
   );
+  if (options.includeTrashed) return mapped;
+  return mapped.filter((s) => !s.trashedAt);
 }
 
 export async function createOwnerSeries(
@@ -1135,9 +1172,10 @@ export async function updateOwnerSeries(
     input.continuityNotes !== undefined ||
     input.synopsis !== undefined ||
     input.visualIdentity !== undefined ||
-    input.voiceBibleNotes !== undefined
+    input.voiceBibleNotes !== undefined ||
+    input.restoreFromTrash !== undefined
   ) {
-    patch.continuity_bible = {
+    const nextBible: Record<string, unknown> = {
       ...asObj(existing.continuity_bible),
       ...(input.continuityNotes !== undefined ? { notes: input.continuityNotes } : {}),
       ...(input.synopsis !== undefined ? { synopsis: input.synopsis } : {}),
@@ -1148,6 +1186,19 @@ export async function updateOwnerSeries(
         ? { voiceBibleNotes: input.voiceBibleNotes }
         : {}),
     };
+    if (input.restoreFromTrash) {
+      const prevStatus =
+        typeof nextBible.trashedPreviousStatus === "string"
+          ? nextBible.trashedPreviousStatus
+          : "draft";
+      nextBible.trashedAt = null;
+      nextBible.trashedPreviousStatus = null;
+      if (input.status === undefined) {
+        // Restore safely to `completed` if it was completed, else `draft` (never collides with 1-active-series index)
+        patch.status = prevStatus === "completed" ? "completed" : "draft";
+      }
+    }
+    patch.continuity_bible = nextBible;
   }
 
   const { data: updated, error: updateErr } = await admin
@@ -1422,5 +1473,255 @@ export async function updateOwnerEpisode(
         : "planned",
     createdAt: String(row.created_at ?? ""),
     updatedAt: String(row.updated_at ?? ""),
+  };
+}
+
+/**
+ * Inspects exact impact BEFORE soft-deleting a series: counts episodes, projects,
+ * completed videos, active processing runs/jobs, audio assets, and subtitle assets.
+ * Never mutates data.
+ */
+export async function getSeriesDeletionImpact(
+  verifiedOwnerId: string,
+  seriesId: string,
+  adminOverride?: NonNullable<ReturnType<typeof createSupabaseAdminClient>>
+): Promise<SeriesDeletionImpactSummary> {
+  const admin = adminOverride ?? createSupabaseAdminClient();
+  if (!admin) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "CONFIG_ERROR",
+      retryable: false,
+      message: "Supabase server admin client is not configured.",
+    });
+  }
+
+  const { data: seriesRow, error: seriesErr } = await admin
+    .from("series")
+    .select("id, title, status")
+    .eq("user_id", verifiedOwnerId)
+    .eq("id", seriesId)
+    .maybeSingle();
+
+  if (seriesErr || !seriesRow) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: "Serial tidak ditemukan untuk akun owner ini.",
+    });
+  }
+
+  const [episodesRes, projectsRes] = await Promise.all([
+    admin
+      .from("episodes")
+      .select("id, project_id, status")
+      .eq("user_id", verifiedOwnerId)
+      .eq("series_id", seriesId),
+    admin
+      .from("projects")
+      .select("id, stage")
+      .eq("user_id", verifiedOwnerId)
+      .eq("series_id", seriesId),
+  ]);
+
+  const episodes = (Array.isArray(episodesRes.data) ? episodesRes.data : []) as Array<
+    Record<string, unknown>
+  >;
+  const projects = (Array.isArray(projectsRes.data) ? projectsRes.data : []) as Array<
+    Record<string, unknown>
+  >;
+
+  const projectIdSet = new Set<string>();
+  for (const p of projects) {
+    if (typeof p.id === "string" && p.id) projectIdSet.add(p.id);
+  }
+  for (const ep of episodes) {
+    if (typeof ep.project_id === "string" && ep.project_id) projectIdSet.add(ep.project_id);
+  }
+  const projectIds = [...projectIdSet];
+
+  let completedVideoCount = 0;
+  let activeProcessingCount = 0;
+  let audioAssetCount = 0;
+  let subtitleAssetCount = 0;
+
+  if (projectIds.length > 0) {
+    const [runsRes, jobsRes, videoAssetsRes, audioAssetsRes, subtitleAssetsRes] = await Promise.all([
+      admin
+        .from("production_runs")
+        .select("id, status, final_video_asset_id")
+        .eq("user_id", verifiedOwnerId)
+        .in("project_id", projectIds),
+      admin
+        .from("production_jobs")
+        .select("id, status")
+        .eq("user_id", verifiedOwnerId)
+        .in("project_id", projectIds)
+        .in("status", ["queued", "processing", "retrying", "needs_reconciliation"]),
+      admin
+        .from("video_assets")
+        .select("id, asset_type, storage_bucket, file_size_bytes")
+        .eq("user_id", verifiedOwnerId)
+        .in("project_id", projectIds)
+        .eq("storage_bucket", "exports")
+        .in("asset_type", ["assembled_episode", "teaser_clip", "short_export"]),
+      admin
+        .from("audio_assets")
+        .select("id")
+        .eq("user_id", verifiedOwnerId)
+        .in("project_id", projectIds),
+      admin
+        .from("subtitle_assets")
+        .select("id")
+        .eq("user_id", verifiedOwnerId)
+        .in("project_id", projectIds),
+    ]);
+
+    const activeRunStatuses = new Set(["queued", "processing", "retrying", "needs_reconciliation"]);
+    const runs = (Array.isArray(runsRes.data) ? runsRes.data : []) as Array<
+      Record<string, unknown>
+    >;
+    const activeRuns = runs.filter((r) =>
+      activeRunStatuses.has(String(r.status ?? "").trim().toLowerCase())
+    ).length;
+    const activeJobs = Array.isArray(jobsRes.data) ? jobsRes.data.length : 0;
+    activeProcessingCount = Math.max(activeRuns, activeJobs);
+
+    const exports = (Array.isArray(videoAssetsRes.data) ? videoAssetsRes.data : []) as Array<
+      Record<string, unknown>
+    >;
+    completedVideoCount = exports.filter((a) => Number(a.file_size_bytes ?? 0) > 0).length;
+    audioAssetCount = Array.isArray(audioAssetsRes.data) ? audioAssetsRes.data.length : 0;
+    subtitleAssetCount = Array.isArray(subtitleAssetsRes.data) ? subtitleAssetsRes.data.length : 0;
+  }
+
+  const canSoftDelete = activeProcessingCount === 0;
+  const blockingReason = canSoftDelete
+    ? null
+    : `Serial ini memiliki ${activeProcessingCount} proses produksi yang sedang berjalan. Selesaikan atau batalkan proses tersebut terlebih dahulu sebelum memindahkan serial ke Trash.`;
+
+  return {
+    seriesId,
+    seriesTitle: String((seriesRow as Record<string, unknown>).title ?? ""),
+    status: String((seriesRow as Record<string, unknown>).status ?? "draft"),
+    episodeCount: episodes.length,
+    projectCount: projectIds.length,
+    completedVideoCount,
+    activeProcessingCount,
+    audioAssetCount,
+    subtitleAssetCount,
+    canSoftDelete,
+    blockingReason,
+    retentionPolicyNotice:
+      "Soft-delete (Trash): memindahkan serial ke Trash mengarsipkan serial tanpa melakukan hard-delete otomatis. File video final, audio, subtitle, dan referensi maskot bersama tetap aman di Storage & database, dan serial dapat dipulihkan kapan saja dari tab Trash.",
+  };
+}
+
+/**
+ * Safely moves a series to Trash (soft-delete ONLY — ZERO automatic hard-delete).
+ *
+ * Guarantees:
+ *   - Requires exact series title confirmation (`confirmDelete: true`, `confirmSeriesTitle`).
+ *   - Strictly blocks deletion (HTTP 409) if any episode/project in the series is actively processing!
+ *   - Preserves all database relations, episodes, final videos, audio, subtitles, and shared references!
+ *   - Restorable anytime via `PATCH /api/studio/series` (`restoreFromTrash: true`).
+ */
+export async function trashOwnerSeries(
+  verifiedOwnerId: string,
+  input: z.infer<typeof softDeleteSeriesSchema>,
+  adminOverride?: NonNullable<ReturnType<typeof createSupabaseAdminClient>>
+): Promise<{
+  seriesId: string;
+  trashedAt: string;
+  impact: SeriesDeletionImpactSummary;
+  storageFilesPreserved: true;
+  hardDeleted: false;
+}> {
+  const admin = adminOverride ?? createSupabaseAdminClient();
+  if (!admin) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "CONFIG_ERROR",
+      retryable: false,
+      message: "Supabase server admin client is not configured.",
+    });
+  }
+
+  const impact = await getSeriesDeletionImpact(verifiedOwnerId, input.seriesId, admin);
+  if (input.confirmSeriesTitle.trim() !== impact.seriesTitle.trim()) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: "Judul konfirmasi tidak cocok dengan judul serial. Penghapusan dibatalkan.",
+    });
+  }
+
+  if (!impact.canSoftDelete) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "TASK_NOT_READY",
+      retryable: false,
+      message:
+        impact.blockingReason ??
+        "Serial memiliki produksi aktif dan tidak dapat dipindahkan ke Trash.",
+    });
+  }
+
+  const { data: existing, error: readErr } = await admin
+    .from("series")
+    .select("id, status, continuity_bible")
+    .eq("user_id", verifiedOwnerId)
+    .eq("id", input.seriesId)
+    .maybeSingle();
+
+  if (readErr || !existing) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: "Serial tidak ditemukan untuk akun owner ini.",
+    });
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextBible = {
+    ...asObj((existing as Record<string, unknown>).continuity_bible),
+    trashedAt: nowIso,
+    trashedPreviousStatus: String((existing as Record<string, unknown>).status ?? "draft"),
+    trashedImpactSnapshot: {
+      episodeCount: impact.episodeCount,
+      projectCount: impact.projectCount,
+      completedVideoCount: impact.completedVideoCount,
+      audioAssetCount: impact.audioAssetCount,
+      subtitleAssetCount: impact.subtitleAssetCount,
+    },
+  };
+
+  const { error: updateErr } = await admin
+    .from("series")
+    .update({
+      status: "archived",
+      continuity_bible: nextBible,
+    })
+    .eq("user_id", verifiedOwnerId)
+    .eq("id", input.seriesId);
+
+  if (updateErr) {
+    throw new ProviderError({
+      provider: "supabase",
+      code: "UNKNOWN_ERROR",
+      retryable: false,
+      message: `Gagal memindahkan serial ke Trash: ${sanitizeSecrets(updateErr.message)}`,
+    });
+  }
+
+  return {
+    seriesId: input.seriesId,
+    trashedAt: nowIso,
+    impact,
+    storageFilesPreserved: true,
+    hardDeleted: false,
   };
 }

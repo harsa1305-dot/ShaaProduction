@@ -59,6 +59,7 @@ import {
 } from "@/lib/providers/owner-selection-types";
 import { resolveVideoProviderLabels } from "@/lib/video/provider-labels";
 import { ProductionRunLifecycleControls } from "./ProductionRunLifecycleControls";
+import { SocialMediaMetadataPanel } from "./SocialMediaMetadataPanel";
 const TimelineEditor = dynamic(
   () => import("./TimelineEditor").then((mod) => mod.TimelineEditor),
   {
@@ -2748,58 +2749,34 @@ export function ProductionRoomClient({
             </div>
 
             {snapshot.publishingPackage ? (
-              <div className="space-y-4 text-xs">
-                <div className="rounded-xl bg-[#090A0F] border border-white/8 p-4 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-gray-400 font-semibold">Video Title</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void copyText("title", snapshot.publishingPackage!.videoTitle)
-                      }
-                      className="inline-flex items-center gap-1 text-[11px] text-[#FBBF24] cursor-pointer"
-                    >
-                      <Copy className="h-3 w-3" />
-                      {copiedKey === "title" ? "Copied" : "Copy"}
-                    </button>
-                  </div>
-                  <p className="text-sm font-bold text-white">
-                    {snapshot.publishingPackage.videoTitle}
-                  </p>
-                </div>
+              <div className="space-y-5 text-xs">
+                <SocialMediaMetadataPanel
+                  key={snapshot.publishingPackage.productionRunId}
+                  lang={lang}
+                  projectId={snapshot.publishingPackage.projectId}
+                  productionRunId={snapshot.publishingPackage.productionRunId}
+                  initialMetadata={snapshot.publishingPackage.socialMetadata ?? null}
+                  isSeries={Boolean(snapshot.publishingPackage.socialMetadata?.seriesTitle)}
+                  onMetadataUpdated={(updatedMeta) => {
+                    setSnapshot((prev) =>
+                      prev.publishingPackage
+                        ? {
+                            ...prev,
+                            publishingPackage: {
+                              ...prev.publishingPackage,
+                              videoTitle: updatedMeta.videoTitle,
+                              description: updatedMeta.youtubeDescription,
+                              caption: updatedMeta.tiktokCaption,
+                              hashtags: updatedMeta.hashtags,
+                              socialMetadata: updatedMeta,
+                            },
+                          }
+                        : prev
+                    );
+                  }}
+                />
 
-                <div className="rounded-xl bg-[#090A0F] border border-white/8 p-4 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-gray-400 font-semibold">Description</span>
-                    <div className="flex items-center gap-3">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void copyText("caption", snapshot.publishingPackage!.caption)
-                        }
-                        className="inline-flex items-center gap-1 text-[11px] text-gray-300 hover:text-white cursor-pointer"
-                      >
-                        <Copy className="h-3 w-3" />
-                        {copiedKey === "caption" ? "Copied Caption" : "Copy Caption"}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void copyText("desc", snapshot.publishingPackage!.description)
-                        }
-                        className="inline-flex items-center gap-1 text-[11px] text-[#FBBF24] cursor-pointer"
-                      >
-                        <Copy className="h-3 w-3" />
-                        {copiedKey === "desc" ? "Copied" : "Copy Description"}
-                      </button>
-                    </div>
-                  </div>
-                  <pre className="whitespace-pre-wrap font-sans text-gray-200 leading-relaxed">
-                    {snapshot.publishingPackage.description}
-                  </pre>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 pt-2 border-t border-white/8">
                   <div className="rounded-xl bg-[#090A0F] border border-white/8 p-4 space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <p className="font-bold text-white">
@@ -2895,30 +2872,6 @@ export function ProductionRoomClient({
                         : "Automated social posting disabled (owner downloads & publishes manually)."}
                     </p>
                   </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {snapshot.publishingPackage.hashtags.map((tag) => (
-                    <span
-                      key={tag}
-                      className="px-2.5 py-1 rounded-full bg-white/[0.05] border border-white/10 font-mono text-[11px] text-gray-200"
-                    >
-                      {tag}
-                    </span>
-                  ))}
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void copyText(
-                        "hashtags",
-                        snapshot.publishingPackage!.hashtags.join(" ")
-                      )
-                    }
-                    className="ml-auto inline-flex items-center gap-1 text-[11px] text-[#FBBF24] cursor-pointer"
-                  >
-                    <Copy className="h-3 w-3" />
-                    {copiedKey === "hashtags" ? "Copied Hashtags" : "Copy Hashtags"}
-                  </button>
                 </div>
               </div>
             ) : (

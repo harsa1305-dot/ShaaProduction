@@ -4,6 +4,7 @@ import { ProviderError } from "@/lib/providers/errors";
 import type {
   DeepSeekCompletionRequest,
   DeepSeekCompletionResult,
+  DeepSeekStructuredJsonRequest,
   SumopodDeepSeekAdapter,
 } from "@/lib/providers/sumopod-deepseek";
 
@@ -171,7 +172,7 @@ export function createFixedModelGuardedAdapter(
         }
       : undefined,
     createStructuredJsonCompletion: async <T>(
-      request: Omit<DeepSeekCompletionRequest, "responseFormatJson">,
+      request: DeepSeekStructuredJsonRequest,
       schema: z.ZodType<T>
     ): Promise<{ data: T; meta: DeepSeekCompletionResult }> => {
       assertFixedModelCompliance({

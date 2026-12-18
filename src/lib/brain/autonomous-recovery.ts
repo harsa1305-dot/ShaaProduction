@@ -71,6 +71,12 @@ export function diagnoseFailureCause(err: unknown): BrainFailureCategory {
   if (/protected owner control|owner preference|cannot be mutated autonomously/i.test(msg)) {
     return "protected_control_violation";
   }
+  if (
+    (err instanceof ProviderError && err.upstreamCode === "FINISH_REASON_LENGTH") ||
+    /finish_reason=length|max_tokens|partial json discarded|truncated at output limit/i.test(lower)
+  ) {
+    return "schema_malformed";
+  }
   if (/owner confirmation|authorization|spending|budget|ceiling reached|401|403/i.test(lower)) {
     return "spending_authorization_denied";
   }
@@ -86,7 +92,7 @@ export function diagnoseFailureCause(err: unknown): BrainFailureCategory {
   if (/pre-storyboard|script quality|repetition|bloated intro/i.test(lower)) {
     return "script_quality_defect";
   }
-  if (/valid json|schema validation|max_tokens|malformed json/i.test(lower)) {
+  if (/valid json|schema validation|max_tokens|malformed json|finish_reason=length|truncated/i.test(lower)) {
     return "schema_malformed";
   }
   if (
@@ -167,11 +173,11 @@ export function buildRecoveryStrategy(
         recoverable: true,
         strategyMutationId: `strict_json_headroom_attempt_${attemptNumber}`,
         mutatedParameters: {
-          temperatureDelta: -0.25 * attemptNumber,
+          temperatureDelta: -0.2 * attemptNumber,
           tightenConstraintsPrompt:
-            "RECOVERY MUTATION: Emit STRICT minified JSON matching every required schema field with zero markdown fences or trailing prose.",
+            "RECOVERY MUTATION: Keep internal reasoning brief and emit STRICT minified JSON matching every required schema field with zero markdown fences or trailing prose.",
           backoffDelayMs: 0,
-          increaseMaxTokensBy: 800 * attemptNumber,
+          increaseMaxTokensBy: 4096 * attemptNumber,
         },
         preservesCompletedAssets: true,
         avoidsPaidRegenerationOfCompletedWork: true,

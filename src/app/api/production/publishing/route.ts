@@ -1,10 +1,11 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
-import { buildPublishingPackage } from "@/lib/production/publishing-package";
+import { socialMediaMetadataEditSchema } from "@/lib/brain/social-metadata-generator";
 import {
-  loadProductionRoomSnapshot,
-  SupabaseProductionStore,
-} from "@/lib/production/production-repository";
+  ensureSocialMetadataForRun,
+  loadPersistedSocialMetadata,
+  saveOwnerEditedSocialMetadata,
+} from "@/lib/production/social-metadata-service";
 import { ProviderError } from "@/lib/providers/errors";
 import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
 import { assertNoClientUserIdOverride } from "@/lib/voice";
@@ -14,18 +15,81 @@ const SECURITY_HEADERS = {
   "Referrer-Policy": "no-referrer",
 } as const;
 
-const savePublishingSchema = z
+const generatePublishingSchema = z
   .object({
     projectId: z.string().uuid(),
     productionRunId: z.string().uuid(),
+    useAiBrain: z.boolean().optional().default(true),
+    forceRegenerate: z.boolean().optional().default(false),
   })
   .strict();
 
+function mapProviderErrorResponse(err: ProviderError) {
+  const status =
+    err.code === "VALIDATION_ERROR"
+      ? 422
+      : err.code === "CONFIG_ERROR"
+        ? 503
+        : err.code === "RATE_LIMITED"
+          ? 429
+          : err.code === "AUTH_ERROR"
+            ? 502
+            : 500;
+  return NextResponse.json(
+    {
+      error: err.message,
+      code: err.code,
+      upstreamCode: err.upstreamCode ?? null,
+      responseOrigin: err.responseOrigin ?? null,
+    },
+    { status, headers: SECURITY_HEADERS }
+  );
+}
+
 /**
- * Owner-only endpoint generating and persisting the grounded Publishing Package
- * (`public.production_publishing_packages`) derived strictly from real project,
- * clip, and final/teaser video metadata ($0.00 / Rp 0, zero paid image generation,
- * zero automated social posting).
+ * GET /api/production/publishing?productionRunId=... | ?projectId=...
+ * Loads already-persisted social media metadata WITHOUT calling DeepSeek.
+ */
+export async function GET(request: NextRequest) {
+  const auth = await requireVerifiedOwnerApi({ headers: SECURITY_HEADERS });
+  if (!auth.ok) return auth.response;
+
+  const productionRunId = request.nextUrl.searchParams.get("productionRunId");
+  const projectId = request.nextUrl.searchParams.get("projectId");
+  if (!productionRunId && !projectId) {
+    return NextResponse.json(
+      { error: "Provide productionRunId or projectId query parameter.", code: "VALIDATION_ERROR" },
+      { status: 400, headers: SECURITY_HEADERS }
+    );
+  }
+
+  const persisted = await loadPersistedSocialMetadata(auth.ownerId, {
+    productionRunId,
+    projectId,
+  });
+
+  return NextResponse.json(
+    {
+      ok: true,
+      found: Boolean(persisted),
+      socialMetadata: persisted?.metadata ?? null,
+      productionRunId: persisted?.productionRunId ?? productionRunId ?? null,
+      projectId: persisted?.projectId ?? projectId ?? null,
+      autoPublishEnabled: false,
+    },
+    { status: 200, headers: SECURITY_HEADERS }
+  );
+}
+
+/**
+ * POST /api/production/publishing
+ * Owner-only endpoint generating (via SHAA AI Brain v2 on fixed `deepseek-v4-flash`)
+ * or returning cached persisted Social Media Metadata in `public.production_publishing_packages`.
+ *
+ * Guarantees:
+ *   - Cached by `productionRunId` (never re-calls DeepSeek unless `forceRegenerate: true`).
+ *   - Strictly validates JSON output & rejects `finish_reason=length` partial responses BEFORE saving.
+ *   - Never auto-publishes to any social platform (`autoPublishEnabled: false`).
  */
 export async function POST(request: NextRequest) {
   const auth = await requireVerifiedOwnerApi({ headers: SECURITY_HEADERS });
@@ -53,7 +117,7 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const parsed = savePublishingSchema.safeParse(json);
+  const parsed = generatePublishingSchema.safeParse(json);
   if (!parsed.success) {
     return NextResponse.json(
       {
@@ -65,55 +129,97 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const snapshot = await loadProductionRoomSnapshot(auth.ownerId, parsed.data.projectId);
-    if (!snapshot.project) {
-      return NextResponse.json(
-        { error: "Project not found for verified studio owner.", code: "NOT_FOUND" },
-        { status: 404, headers: SECURITY_HEADERS }
-      );
-    }
-
-    const pkg = buildPublishingPackage({
+    const result = await ensureSocialMetadataForRun({
+      ownerId: auth.ownerId,
+      projectId: parsed.data.projectId,
       productionRunId: parsed.data.productionRunId,
-      projectId: snapshot.project.id,
-      projectTitle: snapshot.project.title,
-      episodeTitle: snapshot.project.episodeTitle,
-      episodeNumber: snapshot.project.episodeNumber,
-      storySummary: snapshot.project.storySummary,
-      genres: snapshot.project.genres,
-      informationalSelection: snapshot.project.informationalSelection ?? null,
-      presenterSlug: snapshot.project.presenterSlug,
-      language: snapshot.project.dialogueLanguage,
-      clips: snapshot.clips,
-      finalExportStoragePath: snapshot.finalVideoAsset?.storagePath ?? null,
-      teaserExportStoragePath: snapshot.teaserVideoAsset?.storagePath ?? null,
+      useAiBrain: parsed.data.useAiBrain,
+      forceRegenerate: parsed.data.forceRegenerate,
+      allowDeterministicFallback: false,
     });
-
-    const store = new SupabaseProductionStore();
-    const persisted = await store.savePublishingPackage(auth.ownerId, pkg);
 
     return NextResponse.json(
       {
         ok: true,
-        publishingPackage: persisted,
+        cached: result.cached,
+        publishingPackage: result.publishingPackage,
+        socialMetadata: result.socialMetadata,
+        autoPublishEnabled: false,
+        aiUsage: result.aiMeta?.usage ?? null,
       },
       { status: 200, headers: SECURITY_HEADERS }
     );
   } catch (err) {
     if (err instanceof ProviderError) {
-      const status =
-        err.code === "VALIDATION_ERROR"
-          ? 400
-          : err.code === "CONFIG_ERROR"
-            ? 503
-            : 500;
-      return NextResponse.json(
-        { error: err.message, code: err.code },
-        { status, headers: SECURITY_HEADERS }
-      );
+      return mapProviderErrorResponse(err);
     }
     return NextResponse.json(
-      { error: "Failed to persist grounded publishing package.", code: "UNKNOWN_ERROR" },
+      { error: "Failed to generate or persist publishing metadata.", code: "UNKNOWN_ERROR" },
+      { status: 500, headers: SECURITY_HEADERS }
+    );
+  }
+}
+
+/**
+ * PATCH /api/production/publishing
+ * Owner-only endpoint saving manual owner edits to persisted Social Media Metadata.
+ * Marks `generationSource: "owner_edited"` and preserves `autoPublishEnabled: false`.
+ */
+export async function PATCH(request: NextRequest) {
+  const auth = await requireVerifiedOwnerApi({ headers: SECURITY_HEADERS });
+  if (!auth.ok) return auth.response;
+
+  let json: unknown;
+  try {
+    json = await request.json();
+  } catch {
+    return NextResponse.json(
+      { error: "Invalid JSON payload.", code: "VALIDATION_ERROR" },
+      { status: 400, headers: SECURITY_HEADERS }
+    );
+  }
+
+  try {
+    assertNoClientUserIdOverride(json);
+  } catch (err) {
+    return NextResponse.json(
+      {
+        error: err instanceof Error ? err.message : "user_id cannot be supplied by client.",
+        code: "VALIDATION_ERROR",
+      },
+      { status: 400, headers: SECURITY_HEADERS }
+    );
+  }
+
+  const parsed = socialMediaMetadataEditSchema.safeParse(json);
+  if (!parsed.success) {
+    return NextResponse.json(
+      {
+        error: parsed.error.issues.map((i) => i.message).join("; "),
+        code: "VALIDATION_ERROR",
+      },
+      { status: 400, headers: SECURITY_HEADERS }
+    );
+  }
+
+  try {
+    const result = await saveOwnerEditedSocialMetadata(auth.ownerId, parsed.data);
+    return NextResponse.json(
+      {
+        ok: true,
+        saved: true,
+        publishingPackage: result.publishingPackage,
+        socialMetadata: result.socialMetadata,
+        autoPublishEnabled: false,
+      },
+      { status: 200, headers: SECURITY_HEADERS }
+    );
+  } catch (err) {
+    if (err instanceof ProviderError) {
+      return mapProviderErrorResponse(err);
+    }
+    return NextResponse.json(
+      { error: "Failed to save edited social media metadata.", code: "UNKNOWN_ERROR" },
       { status: 500, headers: SECURITY_HEADERS }
     );
   }

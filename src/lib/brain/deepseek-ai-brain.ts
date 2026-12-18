@@ -25,6 +25,8 @@ import { ProviderError } from "@/lib/providers/errors";
 import {
   buildStudioSystemPrefix,
   compactSeriesContinuity,
+  computeBrainStageMaxTokens,
+  DEEPSEEK_OUTPUT_BUDGETS,
   type DeepSeekCompletionResult,
   type SumopodDeepSeekAdapter,
 } from "@/lib/providers/sumopod-deepseek";
@@ -103,6 +105,60 @@ import {
   evaluateStrictDuration,
   type StrictDurationEvaluation,
 } from "./strict-duration-engine";
+
+// ============================================================================
+// Compact Inline JSON Schema Contracts (Eliminates Schema-Guessing Reasoning Bloat)
+// ============================================================================
+
+const PLAN_JSON_CONTRACT =
+  'REQUIRED JSON SCHEMA: {"understanding":{"goal":"str","topic":"str","targetAudience":"str","contentType":"entertainment|informational","narrativeTone":"str"},"researchSeparation":{"researchNeeded":bool,"verifiedFacts":["str"],"assumptions":["str"],"unverifiedPoints":["str"]},"reasoning":{"coreThesis":"str","keyTakeaways":["str"],"causalChain":["str"],"deliveryOrder":["str"],"conclusionSummary":"str"},"narrativePlan":{"hookSummary":"str","bodyChapters":["str"],"closingSummary":"str","sceneBlueprints":[{"sceneNumber":1,"section":"hook|main_body|closing","allocatedSeconds":6,"beatObjective":"str","keyPointDelivered":"str","environmentIdea":"str"}]}}';
+
+const SCRIPT_DRAFT_JSON_CONTRACT =
+  'REQUIRED JSON SCHEMA: {"scenes":[{"sceneNumber":1,"title":"str","section":"hook|main_body|closing","allocatedSeconds":6,"beatObjective":"str","actionBeatSeconds":1.0,"dialogueLines":[{"id":"s1_l1","speakerSlug":"neoz","speakerName":"Neoz","text":"str","emotion":"calm","pauseBeforeMs":200,"pauseAfterMs":200,"interruptionMode":"none"}]}]}';
+
+const CRITIQUE_JSON_CONTRACT =
+  'REQUIRED JSON SCHEMA: {"logicScore":0,"accuracyScore":0,"relevanceScore":0,"naturalnessScore":0,"isApproved":true,"durationAssessment":"optimal|too_long|too_short","issuesFound":[{"category":"logic|accuracy|relevance|repetition|completeness|duration|naturalness","severity":"blocking|warning","sceneNumber":1,"description":"str","fixInstruction":"str"}],"summary":"str"}';
+
+const STORY_OUTPUT_JSON_CONTRACT =
+  'REQUIRED JSON SCHEMA: {"title":"str","synopsis":"str","hook":"str","storyOutline":"str","conflict":"str","plotTwist":"str","climax":"str","ending":"str","researchSources":[{"title":"str","sourceUrl":"https://...","publisher":"str","summary":"str","keyFacts":["str"],"verified":true}],"newCharacters":[],"environments":[{"name":"str","architectureSpec":"str","layoutSpec":"str","propsSpec":"str","lightingSpec":"str","colorPalette":"str","cameraOrientationRules":"str"}],"scenes":[{"sceneNumber":1,"title":"str","durationSeconds":6,"environmentName":"str","promptVisual":"str","cameraDirection":"str","actingDirection":{"expression":"str","posture":"str","pacing":"str"},"dialogueLines":[{"id":"s1_l1","speakerSlug":"neoz","speakerName":"Neoz","text":"str","emotion":"calm","startSec":0.2,"endSec":5.2,"faceSafeZone":"bottom_safe","pauseBeforeMs":200,"pauseAfterMs":200,"interruptionMode":"none"}],"audioDirection":{"mood":"str","bgmCue":"str","sfxCues":["str"],"ambientCue":"str","nativeAudioEnabled":true},"subtitleDirection":{"position":"bottom_safe","speakerStyled":false,"notes":"Subtitles disabled by default"},"continuityNotes":"str","characterSlugs":["neoz"],"characterAssignments":[{"characterSlug":"neoz","role":"lead","actingNotes":"str","interactionNotes":"str"}],"inputMode":"images|input_reference","storyboards":[{"panelOrder":1,"shotType":"str","framingNotes":"str","actionDescription":"str"}]}]}';
+
+const CONCISE_REASONING_JSON_REMINDER =
+  "OUTPUT EFFICIENCY RULE: Keep internal chain-of-thought concise and purposeful so output budget is never exhausted, then emit ONLY one complete valid minified JSON object with zero markdown fences or trailing commentary.";
+
+export const BRAIN_STAGE_OUTPUT_BUDGETS = {
+  plan: (sceneCount: number) =>
+    computeBrainStageMaxTokens({
+      baseJsonTokens: 2_048,
+      perSceneTokens: 120,
+      sceneCount,
+      reasoningHeadroom: DEEPSEEK_OUTPUT_BUDGETS.brainStageReasoningHeadroomTokens,
+      maxCeiling: 16_384,
+    }),
+  writeOrRevise: (sceneCount: number) =>
+    computeBrainStageMaxTokens({
+      baseJsonTokens: 2_048,
+      perSceneTokens: 180,
+      sceneCount,
+      reasoningHeadroom: DEEPSEEK_OUTPUT_BUDGETS.brainStageReasoningHeadroomTokens,
+      maxCeiling: 20_480,
+    }),
+  critique: (sceneCount: number) =>
+    computeBrainStageMaxTokens({
+      baseJsonTokens: 1_536,
+      perSceneTokens: 40,
+      sceneCount,
+      reasoningHeadroom: 3_584,
+      maxCeiling: 8_192,
+    }),
+  directOrRepair: (sceneCount: number) =>
+    computeBrainStageMaxTokens({
+      baseJsonTokens: 3_072,
+      perSceneTokens: 320,
+      sceneCount,
+      reasoningHeadroom: 5_120,
+      maxCeiling: 24_576,
+    }),
+} as const;
 
 // ============================================================================
 // Structured Schemas for Intermediate AI Brain Reasoning Stages (1..7)
@@ -714,13 +770,13 @@ export async function runDeepSeekAiBrain(
       ...(project.presenterSlugs ?? []),
       ...(project.mainCastSlugs ?? []),
     ],
-    maxTokenBudget: 900,
-    limit: 8,
+    maxTokenBudget: 650,
+    limit: 6,
   });
   const ragContextUsed = learningEngine.retrieve(topicQuery, {
     contentType: project.contentType,
-    maxTokenBudget: 1100,
-    limit: 6,
+    maxTokenBudget: 750,
+    limit: 5,
   });
 
   // Stage 0: Deterministic Single-Source-of-Truth Locks & Strategy
@@ -796,6 +852,7 @@ export async function runDeepSeekAiBrain(
         ],
         temperature: params.temperature,
         maxTokens: params.maxTokens,
+        maxTruncationRetries: DEEPSEEK_OUTPUT_BUDGETS.maxTruncationRecoveryRetries,
         timeoutMs: params.timeoutMs,
       },
       params.schema
@@ -843,31 +900,34 @@ export async function runDeepSeekAiBrain(
   // ==========================================================================
   // STAGES 1–4: UNDERSTAND -> RESEARCH -> REASON -> PLAN
   // ==========================================================================
+  const compactSceneSlots = durationPlan.sceneSlots
+    .map(
+      (s) =>
+        `S${s.sceneNumber}[${s.section},${s.allocatedSeconds}s,${s.minWords}-${s.maxWords}w,max${s.maxDialogueLines}L]`
+    )
+    .join(" | ");
+
   const planPrompt = [
     "STAGE 1-4 (SHAA AI BRAIN: UNDERSTAND -> RESEARCH -> REASON -> PLAN)",
-    "Return STRICT JSON matching the requested planning schema. Do NOT write full dialogue or storyboards yet.",
-    `PROJECT: Title="${project.title}" | Episode="${project.episodeTitle ?? project.title}" | ContentType=${project.contentType} | Platform=${project.platform} (${project.aspectRatio}) | Language=${project.dialogueLanguage} | TargetDuration=${project.targetDurationSeconds}s | Ending=${project.endingType}`,
-    `OWNER IDEA:\n${project.ideaPrompt}`,
+    "Do NOT write full dialogue or storyboards yet. Separate verifiedFacts, assumptions, and unverifiedPoints clearly, and prioritize key takeaways fitting naturally inside target duration.",
+    `PROJECT: Title="${project.title}" | Ep="${project.episodeTitle ?? project.title}" | Type=${project.contentType} | Platform=${project.platform} (${project.aspectRatio}) | Lang=${project.dialogueLanguage} | Target=${project.targetDurationSeconds}s | Ending=${project.endingType}`,
+    `OWNER IDEA: ${project.ideaPrompt.trim()}`,
     input.revisionFeedback
-      ? `OWNER REVISION FEEDBACK:\n${input.revisionFeedback}`
+      ? `OWNER REVISION FEEDBACK: ${input.revisionFeedback.trim()}`
       : "",
     effectiveInfoSelection
       ? buildInformationalDirectionPromptBlock(effectiveInfoSelection)
       : "",
-    adaptiveStrategy.combinedPromptBlock,
-    `PERMANENT ANIME STYLE LOCK (${styleLock.referenceInspiration}):\n${styleLock.promptDirective}\n${styleLock.copyrightSafetyRule}`,
-    `INTELLIGENT DURATION PLAN:\n${durationPlan.durationPromptDirectives.join("\n")}\nRealism Verdict: ${durationPlan.realism.status} — ${durationPlan.realism.explanation.en}\nScene Slots (MUST match exact sceneCount=${durationPlan.sceneCount} and exact allocatedSeconds):\n${durationPlan.sceneSlots
-      .map(
-        (s) =>
-          `- Scene ${s.sceneNumber} [${s.section}]: ${s.allocatedSeconds}s, target ${s.targetWords} words (${s.minWords}-${s.maxWords} words)`
-      )
-      .join("\n")}`,
-    `ACTIVE CAST (ONLY THESE OFFICIAL MASCOTS ALLOWED: ${castCtx.allowedSlugs.join(", ")}):\n${castCtx.castBlock}\nDynamics: ${castCtx.dynamicsBlock}`,
-    `RESEARCH & FACT SEPARATION (Risk Tier: ${researchPlan.depthTier}):\n${researchContext}`,
+    `ADAPTIVE STRATEGY (${adaptiveStrategy.strategyFingerprint}): Domain=${adaptiveStrategy.domainDirective.reasoningPattern} | Arc=${adaptiveStrategy.domainDirective.narrativeArcBlueprint} | Format=${adaptiveStrategy.formatDirective.reasoningPattern}`,
+    `PERMANENT ANIME STYLE LOCK (${styleLock.referenceInspiration}): ${styleLock.copyrightSafetyRule}`,
+    `DURATION CONTRACT (${durationPlan.sceneCount} scenes, ${durationPlan.totalTargetWordRange[0]}-${durationPlan.totalTargetWordRange[1]}w total, realism=${durationPlan.realism.status}): ${compactSceneSlots}`,
+    `ACTIVE CAST (ONLY ALLOWED OFFICIAL MASCOTS: ${castCtx.allowedSlugs.join(", ")}):\n${castCtx.castBlock}\nDynamics: ${castCtx.dynamicsBlock}`,
+    `RESEARCH (${researchPlan.depthTier}):\n${researchContext}`,
     memoryContextUsed.formattedMemoryBlock,
     ragContextUsed.formattedContextBlock,
-    `SERIES CONTINUITY:\n${continuity}`,
-    "REASONING MANDATE: Separate verified facts vs assumptions vs unverified points clearly. Prioritize max key takeaways that fit naturally inside the allocated duration without rushing speech.",
+    `CONTINUITY: ${continuity}`,
+    PLAN_JSON_CONTRACT,
+    CONCISE_REASONING_JSON_REMINDER,
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -878,7 +938,7 @@ export async function runDeepSeekAiBrain(
     attempt: 1,
     prompt: planPrompt,
     temperature: 0.45,
-    maxTokens: Math.min(3600, 1400 + durationPlan.sceneCount * 85),
+    maxTokens: BRAIN_STAGE_OUTPUT_BUDGETS.plan(durationPlan.sceneCount),
     timeoutMs: 90_000,
     schema: brainUnderstandReasonPlanSchema,
   });
@@ -895,27 +955,20 @@ export async function runDeepSeekAiBrain(
   // ==========================================================================
   // STAGE 5: WRITE (Script strictly fitted to Duration Plan & Natural Cadence)
   // ==========================================================================
+  const compactPlanForWriting = JSON.stringify({
+    reasoning: plan.reasoning,
+    narrativePlan: plan.narrativePlan,
+  });
   const writePrompt = [
     "STAGE 5 (SHAA AI BRAIN: WRITE SPOKEN SCRIPT)",
-    "Write the complete spoken script as STRICT JSON matching the script draft schema.",
-    `LANGUAGE: ${project.dialogueLanguage === "id" ? "Natural spoken Bahasa Indonesia" : "Natural spoken English"}`,
-    `CAST ALLOWED: ${castCtx.allowedSlugs.join(", ")} (NEVER include unselected official mascots!)`,
+    `LANGUAGE: ${project.dialogueLanguage === "id" ? "Natural spoken Bahasa Indonesia" : "Natural spoken English"} | ALLOWED CAST: ${castCtx.allowedSlugs.join(", ")}`,
     castCtx.castBlock,
-    `LOCALIZATION & EXPRESSIVE RULES:\n${castCtx.localizationBlock}`,
-    `APPROVED REASONING & NARRATIVE PLAN:\n${JSON.stringify(plan)}`,
-    `STRICT DURATION BUDGETS (NEVER force unnatural TTS speedup — stay strictly inside word ranges!):\n${durationPlan.sceneSlots
-      .map(
-        (s) =>
-          `- Scene ${s.sceneNumber} (${s.section}, ${s.allocatedSeconds}s): ${s.minWords}–${s.maxWords} words (target ~${s.targetWords} words), max ${s.maxDialogueLines} dialogue lines`
-      )
-      .join("\n")}`,
-    `TOTAL SPOKEN WORD BUDGET: ${durationPlan.totalTargetWordRange[0]}–${durationPlan.totalTargetWordRange[1]} words total (~${Math.round(durationPlan.speakingRate.naturalWordsPerSec * 60)} WPM natural pace).`,
-    "HARD WRITING RULES:",
-    "1. Hook MUST arrest attention in Scene 1 immediately — ZERO generic greetings ('Halo semuanya', 'Selamat datang di channel').",
-    "2. Every single line MUST deliver topic/story value — ZERO boilerplate filler or repeated sentences.",
-    "3. Closing scene MUST align directly with coreThesis and conclusionSummary.",
-    "4. Spoken text ONLY — ZERO URLs, ZERO markdown (**bold**), ZERO SSML tags (<break/>), max 30 words per cue for natural breathing.",
-    `5. Allowed emotions: ${CANONICAL_DIALOGUE_EMOTIONS.join(", ")}.`,
+    `LOCALIZATION:\n${castCtx.localizationBlock}`,
+    `APPROVED PLAN:\n${compactPlanForWriting}`,
+    `DURATION BUDGETS (${durationPlan.totalTargetWordRange[0]}-${durationPlan.totalTargetWordRange[1]}w total @ ~${Math.round(durationPlan.speakingRate.naturalWordsPerSec * 60)} WPM — NEVER force sped-up speech): ${compactSceneSlots}`,
+    `WRITING RULES: 1) Immediate hook in Scene 1 (ZERO greetings/channel intros). 2) Zero boilerplate/repetition. 3) Closing matches coreThesis & conclusionSummary. 4) Clean spoken text only (no URLs/markdown/SSML, <=30w/cue). 5) Emotions: ${CANONICAL_DIALOGUE_EMOTIONS.join(",")}.`,
+    SCRIPT_DRAFT_JSON_CONTRACT,
+    CONCISE_REASONING_JSON_REMINDER,
   ].join("\n\n");
 
   const writeRes = await invokeBrainMode({
@@ -924,7 +977,7 @@ export async function runDeepSeekAiBrain(
     attempt: 1,
     prompt: writePrompt,
     temperature: 0.6,
-    maxTokens: Math.min(5000, 1400 + durationPlan.sceneCount * 140),
+    maxTokens: BRAIN_STAGE_OUTPUT_BUDGETS.writeOrRevise(durationPlan.sceneCount),
     timeoutMs: 90_000,
     schema: brainScriptDraftSchema,
   });
@@ -961,16 +1014,23 @@ export async function runDeepSeekAiBrain(
     validation: ScriptQualityValidationReport,
     attempt: number
   ): Promise<BrainSelfCritique> => {
+    const compactDraftDigest = draft.scenes
+      .map(
+        (s) =>
+          `S${s.sceneNumber}[${s.section},${s.allocatedSeconds}s] "${s.title}": ${s.dialogueLines
+            .map((l) => `${l.speakerName}(${l.emotion}): "${l.text}"`)
+            .join(" / ")}`
+      )
+      .join("\n");
+
     const critiquePrompt = [
-      `STAGE 6 (SHAA AI BRAIN: RIGOROUS SELF-CRITIQUE — ATTEMPT ${attempt})`,
-      "You are the strict Editorial Quality Critic for SHAA Productions. NEVER rubber-stamp a weak draft!",
-      "Evaluate the drafted script objectively for: (1) logical flow, (2) factual accuracy vs verified facts, (3) topic relevance, (4) repetition, (5) core message completeness, (6) natural duration fit (NEVER speeding up speech), and (7) spoken naturalness.",
-      `CORE THESIS: ${plan.reasoning.coreThesis}`,
-      `KEY TAKEAWAYS: ${plan.reasoning.keyTakeaways.join(" | ")}`,
-      `VERIFIED FACTS: ${plan.researchSeparation.verifiedFacts.join(" | ") || "None supplied"}`,
-      `DETERMINISTIC VALIDATOR DIAGNOSTIC:\n- Passed: ${validation.passed}\n- Overall Score: ${validation.overallScore}/100\n- Estimated Runtime: ${validation.durationEstimate.totalEstimatedSeconds}s vs target ${validation.durationEstimate.targetDurationSeconds}s (${validation.durationEstimate.effectiveWordsPerMinute} WPM, ${validation.durationEstimate.totalWords} words, fit=${validation.durationEstimate.fitStatus})\n- Blocking Issues: ${validation.blockingIssues.join(" ; ") || "None"}\n- Warnings: ${validation.warnings.join(" ; ") || "None"}`,
-      `DRAFTED SCRIPT TO CRITIQUE:\n${JSON.stringify(draft)}`,
-      "Return STRICT JSON matching the self-critique schema. Set `isApproved: false` if ANY blocking issue exists or if pacing/logic/repetition/completeness needs rewriting.",
+      `STAGE 6 (SHAA AI BRAIN: EDITORIAL SELF-CRITIQUE — ATTEMPT ${attempt})`,
+      "Audit strictly for: logic, accuracy vs verified facts, relevance, repetition, completeness, natural duration fit (NEVER speeding up speech), and spoken naturalness. Set `isApproved: false` if ANY blocking issue exists.",
+      `THESIS: ${plan.reasoning.coreThesis} | TAKEAWAYS: ${plan.reasoning.keyTakeaways.join(" | ")} | VERIFIED FACTS: ${plan.researchSeparation.verifiedFacts.join(" | ") || "None"}`,
+      `VALIDATOR: passed=${validation.passed}, score=${validation.overallScore}/100, est=${validation.durationEstimate.totalEstimatedSeconds}s/${validation.durationEstimate.targetDurationSeconds}s (${validation.durationEstimate.effectiveWordsPerMinute} WPM, ${validation.durationEstimate.totalWords}w, fit=${validation.durationEstimate.fitStatus}) | blocking=${validation.blockingIssues.join(" ; ") || "None"} | warnings=${validation.warnings.join(" ; ") || "None"}`,
+      `SCRIPT:\n${compactDraftDigest}`,
+      CRITIQUE_JSON_CONTRACT,
+      CONCISE_REASONING_JSON_REMINDER,
     ].join("\n\n");
 
     const critiqueRes = await invokeBrainMode({
@@ -979,7 +1039,7 @@ export async function runDeepSeekAiBrain(
       attempt,
       prompt: critiquePrompt,
       temperature: 0.2,
-      maxTokens: 1600,
+      maxTokens: BRAIN_STAGE_OUTPUT_BUDGETS.critique(durationPlan.sceneCount),
       timeoutMs: 60_000,
       schema: brainSelfCritiqueSchema,
     });
@@ -1020,17 +1080,12 @@ export async function runDeepSeekAiBrain(
 
     const revisePrompt = [
       `STAGE 7 (SHAA AI BRAIN: TARGETED SCRIPT REVISION — PASS ${revisionPassesUsed}/${maxRevisionPasses})`,
-      "Rewrite the script tightly to resolve EVERY defect listed below while preserving core message, factual integrity, and natural speaking pace.",
-      "CRITICAL REWRITE RULE: If the script is too long, distill and condense phrasing semantically so every essential takeaway survives cleanly — NEVER randomly delete sentences and NEVER force sped-up speech.",
-      `REQUIRED FIXES:\n${combinedFixes.map((f, i) => `${i + 1}. ${f}`).join("\n")}`,
-      `DURATION CONTRACT (${project.targetDurationSeconds}s total, natural ${durationPlan.totalTargetWordRange[0]}–${durationPlan.totalTargetWordRange[1]} words):\n${durationPlan.sceneSlots
-        .map(
-          (s) =>
-            `- Scene ${s.sceneNumber} (${s.section}, ${s.allocatedSeconds}s): ${s.minWords}–${s.maxWords} words`
-        )
-        .join("\n")}`,
+      "Rewrite tightly to resolve EVERY defect below while preserving core message, factual integrity, and natural speaking pace (condense semantically if over budget — NEVER delete facts randomly or speed up speech).",
+      `FIXES:\n${combinedFixes.map((f, i) => `${i + 1}. ${f}`).join("\n")}`,
+      `DURATION CONTRACT (${project.targetDurationSeconds}s, ${durationPlan.totalTargetWordRange[0]}-${durationPlan.totalTargetWordRange[1]}w): ${compactSceneSlots}`,
       `PREVIOUS DRAFT:\n${JSON.stringify(currentDraft)}`,
-      "Return the complete revised script as STRICT JSON matching the script draft schema.",
+      SCRIPT_DRAFT_JSON_CONTRACT,
+      CONCISE_REASONING_JSON_REMINDER,
     ].join("\n\n");
 
     const reviseRes = await invokeBrainMode({
@@ -1039,7 +1094,7 @@ export async function runDeepSeekAiBrain(
       attempt: revisionPassesUsed,
       prompt: revisePrompt,
       temperature: 0.45,
-      maxTokens: Math.min(5000, 1400 + durationPlan.sceneCount * 140),
+      maxTokens: BRAIN_STAGE_OUTPUT_BUDGETS.writeOrRevise(durationPlan.sceneCount),
       timeoutMs: 90_000,
       schema: brainScriptDraftSchema,
     });
@@ -1089,27 +1144,18 @@ export async function runDeepSeekAiBrain(
   // ==========================================================================
   const directPrompt = [
     "STAGE 8 (SHAA AI BRAIN: VISUAL & ANIME STORYBOARD DIRECTION)",
-    "Convert the VALIDATED SCRIPT below into a complete production-ready 2D Japanese TV Anime Creative Package (STRICT JSON matching structuredStoryOutputSchema).",
-    `PERMANENT ANIME STYLE LOCK (MANDATORY PIPELINE LAW — ${styleLock.referenceInspiration}):`,
-    styleLock.promptDirective,
-    `Storyboard Rule: ${styleLock.artDirection.storyboardRule}`,
-    `Animation Rule: ${styleLock.artDirection.animationRule}`,
-    `Camera Rule: ${styleLock.artDirection.cameraRule}`,
-    `Lighting & Background Rule: ${styleLock.artDirection.lightingAndBackgroundRule}`,
-    `Copyright & Identity Safety: ${styleLock.copyrightSafetyRule}`,
-    adaptiveStrategy.combinedPromptBlock,
-    "STRICT DIRECTION RULES:",
-    "1. Preserve the EXACT validated spoken dialogue lines and allocated scene durations (4–12s) — do NOT pad or bloat dialogue after validation!",
-    "2. EVERY scene promptVisual MUST direct living 24 FPS 2D Japanese TV anime animation with concrete character acting, facial expression, blinking, hand gestures, hair/clothing motion, and topic-authentic backgrounds (NEVER generic dark sci-fi studio rooms for non-sci-fi topics, NEVER 3D CGI/photoreal/slideshow).",
-    "3. Vary shot types & camera angles across consecutive scenes (wide establishing, over-the-shoulder, low-angle tracking, expressive close-up, side profile, pull-out).",
-    `4. ONLY use allowed cast slugs (${castCtx.allowedSlugs.join(", ")}). NEVER place neoz, vara, or yuji inside newCharacters. Preserve official mascot hair/outfit/eye/gender designs and strictly platonic Neoz+Vara canon.`,
-    "5. Register every scene's `environmentName` inside `environments[]` with explicit architecture, lighting, and colorPalette aligned to the Permanent Anime Style Lock.",
-    `VALIDATED SCRIPT & TIMING:\n${JSON.stringify({
+    `PERMANENT ANIME STYLE LOCK (${styleLock.referenceInspiration}): Storyboard=${styleLock.artDirection.storyboardRule} | Animation=${styleLock.artDirection.animationRule} | Camera=${styleLock.artDirection.cameraRule} | Lighting=${styleLock.artDirection.lightingAndBackgroundRule} | Safety=${styleLock.copyrightSafetyRule}`,
+    `VISUAL STRATEGY (${adaptiveStrategy.strategyFingerprint}): ${adaptiveStrategy.domainDirective.visualStorytellingRule} | ${adaptiveStrategy.formatDirective.visualStorytellingRule}`,
+    `DIRECTION RULES: 1) Keep EXACT validated dialogue & scene durations (4-12s). 2) Direct living 24 FPS 2D Japanese TV anime acting, blinking, gestures, hair/clothing motion, and topic-authentic settings (NO 3D CGI/photoreal/slideshow/generic dark observatory). 3) Vary shot types across consecutive scenes. 4) Allowed cast ONLY (${castCtx.allowedSlugs.join(",")}); NEVER put neoz/vara/yuji in newCharacters; keep Neoz+Vara strictly platonic. 5) Register every scene environmentName in environments[]. 6) Keep subtitleDirection.speakerStyled=false (subtitles disabled by default).`,
+    `VALIDATED SCRIPT:\n${JSON.stringify({
       title: project.episodeTitle ?? project.title,
-      reasoning: plan.reasoning,
+      coreThesis: plan.reasoning.coreThesis,
+      conclusionSummary: plan.reasoning.conclusionSummary,
       scenes: alignedScenes,
     })}`,
-    `RESEARCH SOURCES TO PRESERVE:\n${researchContext}`,
+    `RESEARCH SOURCES:\n${researchContext}`,
+    STORY_OUTPUT_JSON_CONTRACT,
+    CONCISE_REASONING_JSON_REMINDER,
   ].join("\n\n");
 
   const directRes = await invokeBrainMode({
@@ -1118,7 +1164,7 @@ export async function runDeepSeekAiBrain(
     attempt: 1,
     prompt: directPrompt,
     temperature: 0.55,
-    maxTokens: Math.min(6400, 2400 + durationPlan.sceneCount * 220),
+    maxTokens: BRAIN_STAGE_OUTPUT_BUDGETS.directOrRepair(durationPlan.sceneCount),
     timeoutMs: 110_000,
     schema: structuredStoryOutputSchema,
   });
@@ -1152,19 +1198,18 @@ export async function runDeepSeekAiBrain(
     styleRepairPassesUsed += 1;
     const repairPrompt = [
       `PERMANENT ANIME STYLE LOCK REPAIR PASS (${styleRepairPassesUsed}/${maxStyleRepairPasses})`,
-      `The directed storyboard violated the Permanent Anime Style Lock (${styleLock.referenceInspiration}). Repair ALL blocking violations below while preserving the validated dialogue and durations!`,
-      `VIOLATIONS DETECTED:\n${styleCheck.violations
+      `Repair ALL blocking Style Lock violations (${styleLock.referenceInspiration}) while preserving validated dialogue & durations:`,
+      styleCheck.violations
         .map(
           (v, idx) =>
-            `${idx + 1}. [${v.severity.toUpperCase()} / ${v.category}${v.sceneNumber ? ` Scene ${v.sceneNumber}` : ""}] ${v.message} -> FIX: ${v.suggestedFix}`
+            `${idx + 1}. [${v.severity.toUpperCase()}/${v.category}${v.sceneNumber ? ` S${v.sceneNumber}` : ""}] ${v.message} -> ${v.suggestedFix}`
         )
-        .join("\n")}`,
-      `PROTECTED MASCOT VISUAL IDENTITIES:\n${styleLock.protectedMascots
-        .map((m) => `- ${m.name} (${m.slug}): ${m.canonicalVisualTokens}`)
-        .join("\n")}`,
-      `LOCKED ART DIRECTION:\n${styleLock.promptDirective}\n${styleLock.copyrightSafetyRule}`,
+        .join("\n"),
+      `PROTECTED MASCOTS: ${styleLock.protectedMascots.map((m) => `${m.name}(${m.slug})=${m.canonicalVisualTokens}`).join(" | ")}`,
+      `STYLE SAFETY: ${styleLock.copyrightSafetyRule}`,
       `STORY TO REPAIR:\n${JSON.stringify(sanitized.story)}`,
-      "Return the complete repaired JSON matching structuredStoryOutputSchema.",
+      STORY_OUTPUT_JSON_CONTRACT,
+      CONCISE_REASONING_JSON_REMINDER,
     ].join("\n\n");
 
     const repairRes = await invokeBrainMode({
@@ -1173,7 +1218,7 @@ export async function runDeepSeekAiBrain(
       attempt: styleRepairPassesUsed,
       prompt: repairPrompt,
       temperature: 0.35,
-      maxTokens: Math.min(6400, 2400 + durationPlan.sceneCount * 220),
+      maxTokens: BRAIN_STAGE_OUTPUT_BUDGETS.directOrRepair(durationPlan.sceneCount),
       timeoutMs: 110_000,
       schema: structuredStoryOutputSchema,
     });

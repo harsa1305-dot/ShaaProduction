@@ -1,3 +1,4 @@
+import Link from "next/link";
 import {
   DraftAndSeriesManager,
   type ProjectManagerInitialView,
@@ -63,6 +64,19 @@ export default async function ProjectsPage({ searchParams }: ProjectsPageProps) 
             ? "Kelola draft, proyek dalam produksi, Final Video Library (MP4 selesai yang dapat diputar), arsip, dan Trash. Semua data tersimpan persisten tanpa biaya."
             : "Manage drafts, in-production projects, playable Final Video Library exports, archive, and Trash. All data is persisted at zero cost."}
         </p>
+        <div className="pt-1">
+          <Link
+            href="/library"
+            prefetch={false}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 px-3.5 py-1.5 text-xs font-semibold text-emerald-200 transition-colors"
+          >
+            <span>
+              {isId
+                ? "Buka Video Library & Series Manager (AI Social Metadata) →"
+                : "Open Video Library & Series Manager (AI Social Metadata) →"}
+            </span>
+          </Link>
+        </div>
       </header>
 
       {(view === "completed" || (view === "projects" && finalVideos.length > 0)) && (

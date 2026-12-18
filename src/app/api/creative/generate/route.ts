@@ -363,7 +363,12 @@ export async function POST(request: NextRequest) {
               ? 429
               : 500;
       return NextResponse.json(
-        { error: err.message, code: err.code },
+        {
+          error: err.message,
+          code: err.code,
+          upstreamCode: err.upstreamCode ?? null,
+          responseOrigin: err.responseOrigin ?? null,
+        },
         { status, headers: SECURITY_HEADERS }
       );
     }
