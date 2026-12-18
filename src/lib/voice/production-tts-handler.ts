@@ -16,10 +16,13 @@ import {
 } from "@/lib/supabase/owner-auth";
 import {
   assertNoClientUserIdOverride,
+  checkVoicePersonaCompatibility,
   isPaidVoiceGenerationEnabled,
   synthesizeOrReuseAudioTake,
+  validateManualVoiceSelectionShape,
   type AudioTakeStore,
 } from "@/lib/voice";
+import { assertValidConfiguredVoiceSelection } from "@/lib/voice/provider-registry";
 import {
   buildFfmpegVoiceTrackPayload,
   resolveApprovedVoiceForProductionSynthesis,
@@ -52,6 +55,7 @@ export const productionVoiceSynthesizeSchema = z
     projectId: z.string().uuid(),
     episodeId: z.string().uuid().nullable().optional(),
     sceneId: z.string().uuid().nullable().optional(),
+    productionRunId: z.string().uuid().nullable().optional(),
     dialogueLineId: z.string().trim().min(1).max(120),
     characterSlug: z.string().trim().min(1).max(60),
     npcAssignmentId: z.string().uuid().nullable().optional(),
@@ -213,27 +217,23 @@ export async function handleProductionVoiceSynthesize(
   const logProvider = deps.recordLog ?? recordProviderLog;
   const persistLogs = deps.shouldPersistLogs ?? shouldPersistOperationalWrites;
 
-  // Fail-closed Multi-Provider Guard: NEVER route an explicit KiosAPI.com TTS request to Kiosapi.id!
-  if (
-    data.provider === "kiosapi" ||
-    (data.modelId &&
-      data.modelId !== "xai/grok-tts" &&
-      data.modelId !== "minimax/speech-2.8-turbo" &&
-      data.modelId !== "minimax/speech-2.8-hd")
-  ) {
-    const requestedProvider = data.provider ?? (data.modelId?.includes("/") ? "kiosapi_id" : "kiosapi");
-    const requestedModel = data.modelId ?? (requestedProvider === "kiosapi" ? "grok-tts" : PRIMARY_TTS_MODEL_ID);
+  // Authoritative Manual Voice Provider & Model Guard (ZERO silent provider or model fallback!)
+  const requestedProvider =
+    data.provider ?? (data.modelId && !data.modelId.includes("/") ? "kiosapi" : "kiosapi_id");
+  const requestedModel =
+    data.modelId?.trim() || (requestedProvider === "kiosapi" ? "grok-tts" : PRIMARY_TTS_MODEL_ID);
+  const allowLegacyMockAdapter = Boolean(deps.createAdapter);
+
+  if (requestedProvider === "kiosapi") {
     return NextResponse.json(
       {
         error: `Execution blocked (fail-closed, no automatic fallback): '${requestedProvider}:${requestedModel}' is not yet verified for live paid synthesis. Official endpoint/schema documentation and verified pricing are required before live execution.`,
         code: "UNSUPPORTED_CAPABILITY",
         errorCategory: "shaa_validation",
+        recoveryOptions: ["switch_provider_manually", "switch_model_manually"],
         diagnostics: {
           provider: requestedProvider,
-          endpoint:
-            requestedProvider === "kiosapi"
-              ? "https://kiosapi.com/v1/audio/speech"
-              : "https://api.kiosapi.id/v1/audio/speech",
+          endpoint: "https://kiosapi.com/v1/audio/speech",
           modelId: requestedModel,
           httpStatus: 403,
           upstreamCode: null,
@@ -248,13 +248,62 @@ export async function handleProductionVoiceSynthesize(
           labelId: "Model TTS Belum Terverifikasi (Fail-Closed)",
           labelEn: "Unverified TTS Model (Fail-Closed)",
           hintId:
-            "SHAA tidak pernah berpindah otomatis ke provider lain. Pilih model terverifikasi (kiosapi_id:xai/grok-tts) atau tunggu verifikasi dokumentasi resmi model ini.",
+            "SHAA tidak pernah berpindah otomatis ke provider lain. Pilih provider & model terverifikasi (kiosapi_id:xai/grok-tts) secara manual.",
           hintEn:
-            "SHAA never silently falls back to another provider. Choose a verified model (kiosapi_id:xai/grok-tts) or wait until official schema verification completes.",
+            "SHAA never silently falls back to another provider. Choose a verified provider & model (kiosapi_id:xai/grok-tts) manually.",
         },
       },
       { status: 403, headers: SECURITY_HEADERS }
     );
+  }
+
+  try {
+    // Re-validate provider, model membership, language, format, input length & credentials strictly on server
+    assertValidConfiguredVoiceSelection({
+      provider: requestedProvider,
+      modelId: requestedModel,
+      language: data.language,
+      responseFormat: data.responseFormat,
+      inputChars: data.text.length,
+      speed: data.expressive?.speed,
+      requireExecutable: !allowLegacyMockAdapter,
+      requireConfiguredCredentials: !allowLegacyMockAdapter,
+    });
+  } catch (valErr) {
+    if (valErr instanceof ProviderError) {
+      const httpStatus = valErr.httpStatus ?? (valErr.code === "CONFIG_ERROR" ? 503 : valErr.code === "UNSUPPORTED_CAPABILITY" ? 403 : 400);
+      return NextResponse.json(
+        {
+          error: valErr.message,
+          code: valErr.code,
+          errorCategory: "shaa_validation",
+          recoveryOptions: ["switch_provider_manually", "switch_model_manually"],
+          diagnostics: {
+            provider: requestedProvider,
+            endpoint: "https://api.kiosapi.id/v1/audio/speech",
+            modelId: requestedModel,
+            httpStatus,
+            upstreamCode: null,
+            requestId: null,
+            cfRay: null,
+            responseOrigin: "shaa_validation",
+            billedCostIdrHeader: null,
+            remainingBalanceIdrHeader: null,
+            durationMs: Date.now() - startedAt,
+            characterSlug: data.characterSlug,
+            voiceId: data.voiceId ?? null,
+            labelId: "Pilihan Provider / Model Suara Tidak Valid (Fail-Closed)",
+            labelEn: "Invalid Voice Provider / Model Selection (Fail-Closed)",
+            hintId:
+              "Tidak ada fallback otomatis ke provider atau model lain. Pilih provider dan model suara aktif yang kompatibel secara manual.",
+            hintEn:
+              "Automatic fallback is disabled. Choose an active compatible voice provider and model manually.",
+          },
+        },
+        { status: httpStatus, headers: SECURITY_HEADERS }
+      );
+    }
+    throw valErr;
   }
 
   const typedRequestedModelId: KiosApiIdTtsModelId | null =
@@ -278,6 +327,47 @@ export async function handleProductionVoiceSynthesize(
       requestedModelId: typedRequestedModelId,
     });
 
+    // Strict Locked Voice Persona Compatibility Guard:
+    // NEVER silently switch to a default voice or mutate a locked Voice Identity Bible entry!
+    const effectiveModelId: KiosApiIdTtsModelId = typedRequestedModelId ?? approvedVoice.modelId;
+    const modelShape = validateManualVoiceSelectionShape({
+      provider: requestedProvider,
+      modelId: effectiveModelId,
+      requireExecutable: !allowLegacyMockAdapter,
+    });
+    if (!modelShape.valid || !modelShape.model) {
+      throw new ProviderError({
+        provider: "kiosapi_id",
+        code: "UNSUPPORTED_CAPABILITY",
+        httpStatus: 403,
+        retryable: false,
+        responseOrigin: "shaa_validation",
+        modelId: effectiveModelId,
+        message: modelShape.errors.join(" "),
+      });
+    }
+    if (!modelShape.model.supportedVoiceIds.includes(approvedVoice.voiceId)) {
+      const compat = checkVoicePersonaCompatibility({
+        characterSlug: approvedVoice.speakerSlug,
+        characterName: approvedVoice.speakerName,
+        approvedStatus: "approved",
+        isLocked: true,
+        lockedVoiceId: approvedVoice.voiceId,
+        lockedProvider: "kiosapi_id",
+        selectedProvider: requestedProvider,
+        selectedModelId: effectiveModelId,
+      });
+      throw new ProviderError({
+        provider: "kiosapi_id",
+        code: "VALIDATION_ERROR",
+        httpStatus: 400,
+        retryable: false,
+        responseOrigin: "shaa_validation",
+        modelId: effectiveModelId,
+        message: compat.messageId,
+      });
+    }
+
     // Owner spending caps are removed by default (`null` = unlimited).
     // Honors an explicit caller-supplied `maxCapIdr` or test override only if provided.
     const spendingCapIdr: number | null = deps.getSpendingCapIdr
@@ -294,12 +384,14 @@ export async function handleProductionVoiceSynthesize(
         projectId: data.projectId,
         episodeId: data.episodeId ?? null,
         sceneId: data.sceneId ?? null,
+        productionRunId: data.productionRunId ?? null,
+        provider: requestedProvider,
         dialogueLineId: data.dialogueLineId,
         characterSlug: approvedVoice.speakerSlug,
         voiceProfileId: approvedVoice.voiceProfileId,
         voiceProfileVersion: approvedVoice.voiceProfileVersion,
         voiceId: approvedVoice.voiceId,
-        modelId: approvedVoice.modelId,
+        modelId: effectiveModelId,
         language: data.language,
         text: data.text,
         expressive: data.expressive,
@@ -350,7 +442,8 @@ export async function handleProductionVoiceSynthesize(
     return NextResponse.json(
       {
         ok: true,
-        provider: "kiosapi_id",
+        provider: requestedProvider,
+        productionRunId: data.productionRunId ?? null,
         deduplicated: result.deduplicated,
         audioAssetId: result.take.id,
         storageBucket: result.take.storageBucket,
@@ -477,6 +570,11 @@ export async function handleProductionVoiceSynthesize(
           error: err.message,
           code: err.code,
           errorCategory: classified.category,
+          recoveryOptions: [
+            "retry_same_provider_and_model",
+            "switch_provider_manually",
+            "switch_model_manually",
+          ],
           diagnostics: {
             provider: err.provider,
             endpoint: err.endpoint ?? "https://api.kiosapi.id/v1/audio/speech",

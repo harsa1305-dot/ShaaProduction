@@ -50,6 +50,15 @@ import {
   listConfiguredVideoProviders,
 } from "@/lib/video/provider-registry";
 import type { MediaProviderStatus, VideoProviderId } from "@/lib/video/types";
+import {
+  getDefaultVoiceModelDescriptor,
+  type ConfiguredVoiceProviderOption,
+  type VoiceProviderId,
+} from "@/lib/voice/manual-selection";
+import {
+  assertValidConfiguredVoiceSelection,
+  listConfiguredVoiceProviders,
+} from "@/lib/voice/provider-registry";
 import { loadMascotVoiceBibleSummary } from "@/lib/voice/voice-repository";
 import {
   normalizePresenterSlugs,
@@ -339,6 +348,8 @@ function mapProjectRow(
     motionMode,
     videoProvider: providerConfigSnapshot?.videoProvider ?? null,
     videoModel: providerConfigSnapshot?.videoModel ?? null,
+    voiceProvider: providerConfigSnapshot?.ttsProvider ?? null,
+    voiceModel: providerConfigSnapshot?.ttsModel ?? null,
     researchRecord,
     ...(sourceMetadataByUrl ? { sourceMetadataByUrl } : {}),
     stage: String(r.stage ?? "create"),
@@ -591,27 +602,59 @@ export class SupabaseCreativeStore implements CreativeStore {
       }
     }
 
-    // Validate & snapshot owner-selected video provider & model when explicitly provided
+    // Validate & snapshot owner-selected video AND/OR voice provider independently when explicitly provided
     let persistedProviderSnapshot = null as ReturnType<
       typeof toImmutableProjectProviderSnapshot
     > | null;
-    if (input.videoProvider || input.videoModel) {
-      const targetProvider: VideoProviderId = input.videoProvider ?? "kiosapi";
-      const targetModel =
-        input.videoModel?.trim() || getDefaultVideoModelDescriptor(targetProvider).modelId;
-      const validated = assertValidConfiguredVideoSelection({
-        provider: targetProvider,
-        modelId: targetModel,
-        generationResolution,
-        aspectRatio: input.aspectRatio,
-      });
+    if (
+      input.videoProvider ||
+      input.videoModel ||
+      input.voiceProvider ||
+      input.voiceModel
+    ) {
       const baseSelection = await loadOwnerProviderSelection(ownerId).catch(() =>
-        buildClientSafeDefaultSelection(ownerId, validated.provider, "kiosapi_id")
+        buildClientSafeDefaultSelection(ownerId, "kiosapi", "kiosapi_id")
       );
+
+      let nextVideoProvider: VideoProviderId = baseSelection.videoProvider;
+      let nextVideoModel: string = baseSelection.videoModel;
+      if (input.videoProvider || input.videoModel) {
+        const targetProvider: VideoProviderId = input.videoProvider ?? baseSelection.videoProvider;
+        const targetModel =
+          input.videoModel?.trim() || getDefaultVideoModelDescriptor(targetProvider).modelId;
+        const validatedVideo = assertValidConfiguredVideoSelection({
+          provider: targetProvider,
+          modelId: targetModel,
+          generationResolution,
+          aspectRatio: input.aspectRatio,
+        });
+        nextVideoProvider = validatedVideo.provider;
+        nextVideoModel = validatedVideo.modelId;
+      }
+
+      let nextVoiceProvider: VoiceProviderId = baseSelection.ttsProvider;
+      let nextVoiceModel: string = baseSelection.ttsModel;
+      if (input.voiceProvider || input.voiceModel) {
+        const targetVoiceProv: VoiceProviderId = input.voiceProvider ?? "kiosapi_id";
+        const targetVoiceModel =
+          input.voiceModel?.trim() || getDefaultVoiceModelDescriptor(targetVoiceProv).modelId;
+        const validatedVoice = assertValidConfiguredVoiceSelection({
+          provider: targetVoiceProv,
+          modelId: targetVoiceModel,
+          language: input.dialogueLanguage,
+          requireExecutable: true,
+          requireConfiguredCredentials: true,
+        });
+        nextVoiceProvider = validatedVoice.provider;
+        nextVoiceModel = validatedVoice.modelId;
+      }
+
       persistedProviderSnapshot = toImmutableProjectProviderSnapshot({
         ...baseSelection,
-        videoProvider: validated.provider,
-        videoModel: validated.modelId,
+        videoProvider: nextVideoProvider,
+        videoModel: nextVideoModel,
+        ttsProvider: nextVoiceProvider,
+        ttsModel: nextVoiceModel,
       });
     }
 
@@ -1995,6 +2038,9 @@ export const loadCreatePageSnapshot = cache(
     activeVideoProviderStatus: MediaProviderStatus;
     defaultVideoModel: string;
     configuredVideoProviders: ConfiguredVideoProviderOption[];
+    activeVoiceProvider: VoiceProviderId;
+    defaultVoiceModel: string;
+    configuredVoiceProviders: ConfiguredVoiceProviderOption[];
   }> => {
     const defaultOfficialCards: SelectableCharacterCardData[] = OFFICIAL_MASCOTS.map(
       (m) => ({
@@ -2023,8 +2069,16 @@ export const loadCreatePageSnapshot = cache(
       verifyConnections: false,
       includeBalances: true,
     }).catch(() => [] as ConfiguredVideoProviderOption[]);
+    const configuredVoiceProvidersPromise = listConfiguredVoiceProviders(ownerId, {
+      verifyConnections: false,
+      includeBalances: true,
+    }).catch(() => [] as ConfiguredVoiceProviderOption[]);
 
     if (!supabase) {
+      const [videoProvs, voiceProvs] = await Promise.all([
+        configuredVideoProvidersPromise,
+        configuredVoiceProvidersPromise,
+      ]);
       return {
         series: [],
         projects: [],
@@ -2032,7 +2086,10 @@ export const loadCreatePageSnapshot = cache(
         activeVideoProvider: "kiosapi",
         activeVideoProviderStatus: "primary_active",
         defaultVideoModel: "MiniMax-H3",
-        configuredVideoProviders: await configuredVideoProvidersPromise,
+        configuredVideoProviders: videoProvs,
+        activeVoiceProvider: "kiosapi_id",
+        defaultVoiceModel: "xai/grok-tts",
+        configuredVoiceProviders: voiceProvs,
       };
     }
 
@@ -2044,6 +2101,7 @@ export const loadCreatePageSnapshot = cache(
       mascotRefs,
       mascotBible,
       configuredVideoProviders,
+      configuredVoiceProviders,
       ownerSelection,
     ] = await Promise.all([
       supabase
@@ -2072,6 +2130,7 @@ export const loadCreatePageSnapshot = cache(
       getOfficialMascotsWithReferences(ownerId).catch(() => []),
       loadMascotVoiceBibleSummary(ownerId).catch(() => []),
       configuredVideoProvidersPromise,
+      configuredVoiceProvidersPromise,
       loadOwnerProviderSelection(ownerId).catch(() => null),
     ]);
 
@@ -2082,6 +2141,14 @@ export const loadCreatePageSnapshot = cache(
         : "kiosapi");
     const defaultVideoModel =
       ownerSelection?.videoModel ?? getDefaultVideoModelDescriptor(activeVideoProvider).modelId;
+    const activeVoiceProvider: VoiceProviderId =
+      ownerSelection?.ttsProvider === "kiosapi_id"
+        ? "kiosapi_id"
+        : configuredVoiceProviders[0]?.id ?? "kiosapi_id";
+    const defaultVoiceModel =
+      ownerSelection?.ttsProvider === activeVoiceProvider && ownerSelection.ttsModel
+        ? ownerSelection.ttsModel
+        : getDefaultVoiceModelDescriptor(activeVoiceProvider).modelId;
     const activeVideoProviderStatus: MediaProviderStatus =
       !providerStateRes.error &&
       (providerStateRes.data?.status === "fallback_active" ||
@@ -2159,6 +2226,9 @@ export const loadCreatePageSnapshot = cache(
       activeVideoProviderStatus,
       defaultVideoModel,
       configuredVideoProviders,
+      activeVoiceProvider,
+      defaultVoiceModel,
+      configuredVoiceProviders,
     };
   }
 );

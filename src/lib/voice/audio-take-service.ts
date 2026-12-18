@@ -34,6 +34,8 @@ export interface AudioTakeRecord {
   projectId: string;
   episodeId: string | null;
   sceneId: string | null;
+  productionRunId?: string | null;
+  provider?: "kiosapi_id" | "kiosapi";
   dialogueLineId: string;
   characterSlug: string;
   voiceProfileId: string | null;
@@ -185,6 +187,8 @@ export interface SynthesizeAudioTakeInput {
   projectId: string;
   episodeId?: string | null;
   sceneId?: string | null;
+  productionRunId?: string | null;
+  provider?: "kiosapi_id" | "kiosapi";
   dialogueLineId: string;
   characterSlug: string;
   voiceProfileId?: string | null;
@@ -488,6 +492,8 @@ export async function synthesizeOrReuseAudioTake(
       projectId: input.projectId,
       episodeId: input.episodeId ?? null,
       sceneId: input.sceneId ?? null,
+      productionRunId: input.productionRunId ?? null,
+      provider: input.provider ?? "kiosapi_id",
       dialogueLineId: input.dialogueLineId,
       characterSlug: slugSafe,
       voiceProfileId: input.voiceProfileId ?? null,

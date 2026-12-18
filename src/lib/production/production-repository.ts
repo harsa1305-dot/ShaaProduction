@@ -29,6 +29,7 @@ import { ProviderError } from "@/lib/providers/errors";
 import { parsePersistedProviderSnapshot } from "@/lib/providers/owner-selection-types";
 import { recordProviderLog } from "@/lib/providers/provider-logger";
 import { listConfiguredVideoProviders } from "@/lib/video/provider-registry";
+import { listConfiguredVoiceProviders } from "@/lib/voice/provider-registry";
 import {
   buildProductionRunUpdatePayload,
   partitionCompletedRunPatch,
@@ -1420,10 +1421,16 @@ export async function loadProductionRoomSnapshot(
     source: ownerSpendingCtrl.source,
   };
 
-  const configuredVideoProviders = await listConfiguredVideoProviders(verifiedOwnerId, {
-    verifyConnections: false,
-    includeBalances: true,
-  }).catch(() => []);
+  const [configuredVideoProviders, configuredVoiceProviders] = await Promise.all([
+    listConfiguredVideoProviders(verifiedOwnerId, {
+      verifyConnections: false,
+      includeBalances: true,
+    }).catch(() => []),
+    listConfiguredVoiceProviders(verifiedOwnerId, {
+      verifyConnections: false,
+      includeBalances: true,
+    }).catch(() => []),
+  ]);
 
   const baseEmpty: ProductionRoomSnapshot = {
     paidVideoGenerationEnabled: isPaidVideoGenerationEnabled(),
@@ -1434,6 +1441,10 @@ export async function loadProductionRoomSnapshot(
     activeRunVideoProvider: null,
     activeRunVideoModel: null,
     configuredVideoProviders,
+    activeVoiceProvider: configuredVoiceProviders[0]?.id ?? "kiosapi_id",
+    activeRunVoiceProvider: null,
+    activeRunVoiceModel: null,
+    configuredVoiceProviders,
     ffmpegAvailable: ffmpegInfo.available,
     ffmpegVersion: ffmpegInfo.versionLine,
     ffmpegInstallHint: ffmpegInfo.installHint || FFMPEG_WINDOWS_INSTALL_HINT,
@@ -2297,6 +2308,13 @@ export async function loadProductionRoomSnapshot(
     activeRunVideoProvider: activeRunProviderSnapshot?.videoProvider ?? null,
     activeRunVideoModel: activeRunProviderSnapshot?.videoModel ?? null,
     configuredVideoProviders,
+    activeVoiceProvider:
+      projectProviderSnapshot?.ttsProvider ??
+      configuredVoiceProviders[0]?.id ??
+      "kiosapi_id",
+    activeRunVoiceProvider: activeRunProviderSnapshot?.ttsProvider ?? null,
+    activeRunVoiceModel: activeRunProviderSnapshot?.ttsModel ?? null,
+    configuredVoiceProviders,
     ffmpegAvailable: ffmpegInfo.available,
     ffmpegVersion: ffmpegInfo.versionLine,
     ffmpegInstallHint: ffmpegInfo.installHint || FFMPEG_WINDOWS_INSTALL_HINT,
@@ -2334,6 +2352,8 @@ export async function loadProductionRoomSnapshot(
       motionMode,
       videoProvider: projectProviderSnapshot?.videoProvider ?? null,
       videoModel: projectProviderSnapshot?.videoModel ?? null,
+      voiceProvider: projectProviderSnapshot?.ttsProvider ?? null,
+      voiceModel: projectProviderSnapshot?.ttsModel ?? null,
       researchRecord,
     },
     scenes: hydratedScenes,

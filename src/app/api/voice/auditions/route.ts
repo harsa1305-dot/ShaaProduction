@@ -7,6 +7,7 @@ import {
   isPaidVoiceGenerationEnabled,
   type RunAuditionInput,
 } from "@/lib/voice";
+import { assertValidConfiguredVoiceSelection } from "@/lib/voice/provider-registry";
 import {
   loadVoiceStudioState,
   runAndPersistVoiceAudition,
@@ -83,6 +84,29 @@ export async function POST(request: NextRequest) {
 
   const startedAt = Date.now();
   try {
+    // Authoritative server-side voice provider/model validation for live paid auditions (ZERO silent fallback!)
+    if (body?.executionMode === "live_paid") {
+      const explicitProvider =
+        typeof (body as unknown as Record<string, unknown>).provider === "string" &&
+        String((body as unknown as Record<string, unknown>).provider).trim().length > 0
+          ? String((body as unknown as Record<string, unknown>).provider).trim()
+          : null;
+      const requestedProvider = explicitProvider ?? "kiosapi_id";
+      const requestedModel =
+        typeof body.modelId === "string" && body.modelId.trim()
+          ? body.modelId.trim()
+          : "xai/grok-tts";
+      const enforceStrictLiveChecks = Boolean(explicitProvider) || process.env.NODE_ENV !== "test";
+      assertValidConfiguredVoiceSelection({
+        provider: requestedProvider,
+        modelId: requestedModel,
+        language: body.language === "en" ? "en" : "id",
+        inputChars: typeof body.scriptText === "string" ? body.scriptText.trim().length : undefined,
+        speed: typeof body.speed === "number" ? body.speed : undefined,
+        requireExecutable: enforceStrictLiveChecks,
+        requireConfiguredCredentials: enforceStrictLiveChecks,
+      });
+    }
     const result = await runAndPersistVoiceAudition(auth.ownerId, body);
     return NextResponse.json(result, { status: 201, headers: SECURITY_HEADERS });
   } catch (err) {

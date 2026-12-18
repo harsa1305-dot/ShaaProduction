@@ -86,11 +86,13 @@ export interface ProductionVoiceSynthesizeApiPayload {
   projectId: string;
   episodeId?: string | null;
   sceneId?: string | null;
+  productionRunId?: string | null;
   dialogueLineId: string;
   characterSlug: string;
   npcAssignmentId?: string | null;
   text: string;
   language: ProductionLanguage;
+  provider?: "kiosapi_id" | "kiosapi";
   modelId: KiosApiIdTtsModelId;
   voiceId?: string;
   responseFormat: "mp3";
@@ -459,6 +461,9 @@ export function getVoiceLineBlockInfo(params: {
 export function buildProductionVoiceSynthesizePayload(params: {
   projectId: string;
   episodeId?: string | null;
+  productionRunId?: string | null;
+  provider?: "kiosapi_id" | "kiosapi";
+  modelId?: KiosApiIdTtsModelId | null;
   cue: ProductionVoiceCueState;
   maxCapIdr?: number | null;
   regenerate?: boolean;
@@ -487,7 +492,8 @@ export function buildProductionVoiceSynthesizePayload(params: {
     characterSlug: cue.speakerSlug,
     text: cue.text,
     language: cue.language,
-    modelId: cue.lockedModelId,
+    provider: params.provider ?? "kiosapi_id",
+    modelId: params.modelId ?? cue.lockedModelId,
     responseFormat: "mp3",
     startOffsetSeconds: cue.startOffsetSeconds,
     offsetMs: cue.offsetMs,
@@ -496,6 +502,9 @@ export function buildProductionVoiceSynthesizePayload(params: {
 
   if (isValidUuid(params.episodeId)) {
     payload.episodeId = params.episodeId;
+  }
+  if (isValidUuid(params.productionRunId)) {
+    payload.productionRunId = params.productionRunId;
   }
   if (isValidUuid(cue.sceneId)) {
     payload.sceneId = cue.sceneId;
@@ -587,6 +596,9 @@ export interface SynthesizeLineExecutionResult {
 export async function synthesizeDialogueLineRequest(params: {
   projectId: string;
   episodeId?: string | null;
+  productionRunId?: string | null;
+  provider?: "kiosapi_id" | "kiosapi";
+  modelId?: KiosApiIdTtsModelId | null;
   cue: ProductionVoiceCueState;
   paidVoiceGenerationEnabled: boolean;
   effectiveCapIdr: number | null;
@@ -614,6 +626,9 @@ export async function synthesizeDialogueLineRequest(params: {
   const payload = buildProductionVoiceSynthesizePayload({
     projectId: params.projectId,
     episodeId: params.episodeId,
+    productionRunId: params.productionRunId,
+    provider: params.provider,
+    modelId: params.modelId,
     cue: params.cue,
     maxCapIdr: params.effectiveCapIdr,
     regenerate: params.regenerate,
@@ -699,6 +714,9 @@ export interface SynthesizeSceneBatchResult {
 export async function synthesizeSceneDialoguesSequentially(params: {
   projectId: string;
   episodeId?: string | null;
+  productionRunId?: string | null;
+  provider?: "kiosapi_id" | "kiosapi";
+  modelId?: KiosApiIdTtsModelId | null;
   sceneCues: readonly ProductionVoiceCueState[];
   paidVoiceGenerationEnabled: boolean;
   batchCapIdr: number | null;
@@ -744,6 +762,9 @@ export async function synthesizeSceneDialoguesSequentially(params: {
     const outcome = await synthesizeDialogueLineRequest({
       projectId: params.projectId,
       episodeId: params.episodeId,
+      productionRunId: params.productionRunId,
+      provider: params.provider,
+      modelId: params.modelId,
       cue: processingCue,
       paidVoiceGenerationEnabled: params.paidVoiceGenerationEnabled,
       effectiveCapIdr: remainingCapIdr,

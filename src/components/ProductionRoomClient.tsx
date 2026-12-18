@@ -64,6 +64,11 @@ import {
 } from "@/lib/video/manual-selection";
 import { resolveVideoProviderLabels } from "@/lib/video/provider-labels";
 import type { VideoProviderId } from "@/lib/video/types";
+import {
+  getDefaultVoiceModelDescriptor,
+  type ConfiguredVoiceProviderOption,
+  type VoiceProviderId,
+} from "@/lib/voice/manual-selection";
 import { ManualVideoProviderSelector } from "./ManualVideoProviderSelector";
 import { ProductionRunLifecycleControls } from "./ProductionRunLifecycleControls";
 import { SocialMediaMetadataPanel } from "./SocialMediaMetadataPanel";
@@ -184,6 +189,67 @@ export function ProductionRoomClient({
   const [selectedVideoProvider, setSelectedVideoProvider] =
     useState<VideoProviderId>(resolvedInitProvider);
   const [selectedVideoModel, setSelectedVideoModel] = useState<string>(resolvedInitModel);
+
+  // Independent Manual AI Voice Provider & Model Selection state (never coupled to video provider!)
+  const [voiceProviders, setVoiceProviders] = useState<ConfiguredVoiceProviderOption[]>(
+    initialSnapshot.configuredVoiceProviders ?? []
+  );
+  const [verifyingVoiceProviders, setVerifyingVoiceProviders] = useState(false);
+  const preferredVoiceProvider: VoiceProviderId =
+    initialSnapshot.activeRunVoiceProvider ??
+    initialSnapshot.project?.voiceProvider ??
+    resolvedProviderSelection.ttsProvider ??
+    initialSnapshot.activeVoiceProvider ??
+    "kiosapi_id";
+  const resolvedInitVoiceProvider: VoiceProviderId =
+    (initialSnapshot.configuredVoiceProviders ?? []).find(
+      (p) => p.id === preferredVoiceProvider
+    )?.id ??
+    initialSnapshot.configuredVoiceProviders?.[0]?.id ??
+    "kiosapi_id";
+  const initVoiceProviderObj = (initialSnapshot.configuredVoiceProviders ?? []).find(
+    (p) => p.id === resolvedInitVoiceProvider
+  );
+  const preferredVoiceModel =
+    initialSnapshot.activeRunVoiceModel ??
+    (initialSnapshot.project?.voiceProvider === resolvedInitVoiceProvider
+      ? initialSnapshot.project?.voiceModel
+      : null) ??
+    (resolvedProviderSelection.ttsProvider === resolvedInitVoiceProvider
+      ? resolvedProviderSelection.ttsModel
+      : null) ??
+    getDefaultVoiceModelDescriptor(resolvedInitVoiceProvider).modelId;
+  const resolvedInitVoiceModel =
+    initVoiceProviderObj &&
+    initVoiceProviderObj.models.some((m) => m.modelId === preferredVoiceModel && m.executable)
+      ? preferredVoiceModel
+      : initVoiceProviderObj?.models.find((m) => m.executable)?.modelId ??
+        getDefaultVoiceModelDescriptor(resolvedInitVoiceProvider).modelId;
+
+  const [selectedVoiceProvider, setSelectedVoiceProvider] =
+    useState<VoiceProviderId>(resolvedInitVoiceProvider);
+  const [selectedVoiceModel, setSelectedVoiceModel] = useState<string>(resolvedInitVoiceModel);
+
+  const handleVerifyVoiceProviders = async () => {
+    setVerifyingVoiceProviders(true);
+    try {
+      const res = await fetch("/api/voice/providers?verify=1", {
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        providers?: ConfiguredVoiceProviderOption[];
+      };
+      if (Array.isArray(data.providers)) {
+        setVoiceProviders(data.providers);
+      }
+    } catch {
+      // Non-fatal connection verification error
+    } finally {
+      setVerifyingVoiceProviders(false);
+    }
+  };
 
   const hasBoundClipsOnActiveRun = useMemo(
     () =>
@@ -1001,6 +1067,12 @@ export function ProductionRoomClient({
             audioMode: "minimax_h3_native",
             videoProvider: selectedVideoProvider,
             videoModel: selectedVideoModel,
+            ...(voiceProviders.length > 0
+              ? {
+                  voiceProvider: selectedVoiceProvider,
+                  voiceModel: selectedVoiceModel,
+                }
+              : {}),
           }),
         });
         const planData = (await planRes.json()) as {
@@ -2536,10 +2608,19 @@ export function ProductionRoomClient({
             </section>
           )}
 
-          {/* Stage 6 — Production Dialogue TTS Pipeline (Kiosapi.id · Grok TTS · xai/grok-tts) */}
+          {/* Stage 6 — Production Dialogue TTS Pipeline (Independent Manual Voice Provider & Model Selection) */}
           <ProductionVoiceTtsPanel
             lang={lang}
             snapshot={snapshot}
+            voiceProviders={voiceProviders}
+            selectedVoiceProvider={selectedVoiceProvider}
+            selectedVoiceModel={selectedVoiceModel}
+            onVoiceSelectionChange={(prov, modelId) => {
+              setSelectedVoiceProvider(prov);
+              setSelectedVoiceModel(modelId);
+            }}
+            onVerifyVoiceProviders={handleVerifyVoiceProviders}
+            verifyingVoiceProviders={verifyingVoiceProviders}
             onTakePersisted={handleVoiceTakePersisted}
             onRefreshSnapshot={refreshProductionSnapshot}
           />

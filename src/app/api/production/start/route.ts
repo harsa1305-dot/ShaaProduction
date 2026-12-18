@@ -24,6 +24,11 @@ import { getDefaultVideoModelDescriptor } from "@/lib/video/manual-selection";
 import { assertValidConfiguredVideoSelection } from "@/lib/video/provider-registry";
 import type { VideoProviderId } from "@/lib/video/types";
 import { assertNoClientUserIdOverride } from "@/lib/voice";
+import {
+  getDefaultVoiceModelDescriptor,
+  type VoiceProviderId,
+} from "@/lib/voice/manual-selection";
+import { assertValidConfiguredVoiceSelection } from "@/lib/voice/provider-registry";
 
 const SECURITY_HEADERS = {
   "Cache-Control": "private, no-store",
@@ -42,6 +47,9 @@ const startRequestSchema = z
     /** Explicit owner-selected AI video provider & model (re-validated strictly on server). */
     videoProvider: z.enum(["kiosapi", "kiosapi_id"]).optional(),
     videoModel: z.string().trim().min(1).max(120).optional(),
+    /** Independent owner-selected AI voice provider & model (re-validated strictly on server). */
+    voiceProvider: z.enum(["kiosapi_id", "kiosapi"]).optional(),
+    voiceModel: z.string().trim().min(1).max(120).optional(),
   })
   .strict();
 
@@ -113,6 +121,8 @@ export async function POST(request: NextRequest) {
     runKey,
     videoProvider,
     videoModel,
+    voiceProvider,
+    voiceModel,
   } = parsed.data;
 
   const paidVideoEnabled = isPaidVideoGenerationEnabled();
@@ -197,6 +207,7 @@ export async function POST(request: NextRequest) {
       };
 
       const hasExplicitVideoSelection = Boolean(videoProvider || videoModel);
+      const hasExplicitVoiceSelection = Boolean(voiceProvider || voiceModel);
       const currentSelection = await loadOwnerProviderSelection(auth.ownerId).catch(() =>
         buildClientSafeDefaultSelection(
           auth.ownerId,
@@ -228,10 +239,42 @@ export async function POST(request: NextRequest) {
         requireConfiguredCredentials: hasExplicitVideoSelection,
       });
 
+      // Independent server-side validation for Voice Provider & Model (never alters Video selection!)
+      const chosenVoiceProvider: VoiceProviderId =
+        voiceProvider ??
+        snapshot.project.voiceProvider ??
+        currentSelection.ttsProvider ??
+        "kiosapi_id";
+      const chosenVoiceModel: string =
+        voiceModel?.trim() ||
+        (voiceProvider
+          ? getDefaultVoiceModelDescriptor(voiceProvider).modelId
+          : snapshot.project.voiceProvider === chosenVoiceProvider && snapshot.project.voiceModel
+            ? snapshot.project.voiceModel
+            : currentSelection.ttsProvider === chosenVoiceProvider && currentSelection.ttsModel
+              ? currentSelection.ttsModel
+              : getDefaultVoiceModelDescriptor(chosenVoiceProvider).modelId);
+
+      let finalVoiceProvider: VoiceProviderId = chosenVoiceProvider;
+      let finalVoiceModel: string = chosenVoiceModel;
+      if (hasExplicitVoiceSelection) {
+        const validatedVoice = assertValidConfiguredVoiceSelection({
+          provider: chosenVoiceProvider,
+          modelId: chosenVoiceModel,
+          language: snapshot.project.dialogueLanguage,
+          requireExecutable: true,
+          requireConfiguredCredentials: true,
+        });
+        finalVoiceProvider = validatedVoice.provider;
+        finalVoiceModel = validatedVoice.modelId;
+      }
+
       const runProviderSnapshot = toImmutableProjectProviderSnapshot({
         ...currentSelection,
         videoProvider: validated.provider,
         videoModel: validated.modelId,
+        ttsProvider: finalVoiceProvider,
+        ttsModel: finalVoiceModel,
       });
 
       const planned = await orchestrator.createPlannedRun(auth.ownerId, {
@@ -266,12 +309,14 @@ export async function POST(request: NextRequest) {
             c.status === "needs_reconciliation")
       );
       if (
-        hasExplicitVideoSelection &&
+        (hasExplicitVideoSelection || hasExplicitVoiceSelection) &&
         finalPlannedRun.status !== "completed" &&
         !hasBoundClips &&
         (!existingSnap ||
           existingSnap.videoProvider !== runProviderSnapshot.videoProvider ||
-          existingSnap.videoModel !== runProviderSnapshot.videoModel)
+          existingSnap.videoModel !== runProviderSnapshot.videoModel ||
+          existingSnap.ttsProvider !== runProviderSnapshot.ttsProvider ||
+          existingSnap.ttsModel !== runProviderSnapshot.ttsModel)
       ) {
         const admin = createSupabaseAdminClient();
         if (admin) {
@@ -294,8 +339,8 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      // Persist owner's explicit project-level video provider/model snapshot (best-effort)
-      if (hasExplicitVideoSelection) {
+      // Persist owner's explicit project-level video/voice provider snapshot (best-effort)
+      if (hasExplicitVideoSelection || hasExplicitVoiceSelection) {
         const admin = createSupabaseAdminClient();
         if (admin) {
           const { data: projRow } = await admin
@@ -329,6 +374,8 @@ export async function POST(request: NextRequest) {
           run: finalPlannedRun,
           selectedVideoProvider: validated.provider,
           selectedVideoModel: validated.modelId,
+          selectedVoiceProvider: finalVoiceProvider,
+          selectedVoiceModel: finalVoiceModel,
           mode: "plan_only",
           paidVideoGenerationEnabled: paidVideoEnabled,
           paidVoiceGenerationEnabled: paidVoiceEnabled,

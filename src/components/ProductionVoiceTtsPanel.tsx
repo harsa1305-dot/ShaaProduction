@@ -24,6 +24,13 @@ import type {
 } from "@/lib/production/types";
 import { getCharacterBaselineSpeed } from "@/lib/voice/expressive-cues";
 import { MASCOT_VOICE_CANDIDATE_PLANS } from "@/lib/voice/presets";
+import type { KiosApiIdTtsModelId } from "@/lib/providers/cost-calculator";
+import {
+  getDefaultVoiceModelDescriptor,
+  type ConfiguredVoiceProviderOption,
+  type VoiceProviderId,
+} from "@/lib/voice/manual-selection";
+import { ManualVoiceProviderSelector } from "./ManualVoiceProviderSelector";
 import {
   buildInitialProductionVoiceCueStates,
   estimateProductionVoiceBatch,
@@ -39,6 +46,12 @@ import {
 interface ProductionVoiceTtsPanelProps {
   lang: UiLanguage;
   snapshot: ProductionRoomSnapshot;
+  voiceProviders?: ConfiguredVoiceProviderOption[];
+  selectedVoiceProvider?: VoiceProviderId;
+  selectedVoiceModel?: string;
+  onVoiceSelectionChange?: (provider: VoiceProviderId, modelId: string) => void;
+  onVerifyVoiceProviders?: () => Promise<void> | void;
+  verifyingVoiceProviders?: boolean;
   onTakePersisted?: (
     take: ProductionAudioAssetTakeSummary,
     response: ProductionVoiceSynthesizeApiSuccess
@@ -81,10 +94,37 @@ function voiceStatusMeta(
 export function ProductionVoiceTtsPanel({
   lang,
   snapshot,
+  voiceProviders,
+  selectedVoiceProvider,
+  selectedVoiceModel,
+  onVoiceSelectionChange,
+  onVerifyVoiceProviders,
+  verifyingVoiceProviders = false,
   onTakePersisted,
   onRefreshSnapshot,
 }: ProductionVoiceTtsPanelProps) {
   const isId = lang === "id";
+  const effectiveVoiceProviders = voiceProviders ?? snapshot.configuredVoiceProviders ?? [];
+  const [localVoiceProvider, setLocalVoiceProvider] = useState<VoiceProviderId>(
+    selectedVoiceProvider ??
+      snapshot.activeRunVoiceProvider ??
+      snapshot.project?.voiceProvider ??
+      snapshot.activeVoiceProvider ??
+      "kiosapi_id"
+  );
+  const [localVoiceModel, setLocalVoiceModel] = useState<string>(
+    selectedVoiceModel ??
+      snapshot.activeRunVoiceModel ??
+      snapshot.project?.voiceModel ??
+      getDefaultVoiceModelDescriptor("kiosapi_id").modelId
+  );
+  const activeVoiceProvider: VoiceProviderId = selectedVoiceProvider ?? localVoiceProvider;
+  const activeVoiceModel: string = selectedVoiceModel ?? localVoiceModel;
+  const handleVoiceChange = (prov: VoiceProviderId, modelId: string) => {
+    setLocalVoiceProvider(prov);
+    setLocalVoiceModel(modelId);
+    onVoiceSelectionChange?.(prov, modelId);
+  };
   const paidVoiceEnabled = Boolean(snapshot.paidVoiceGenerationEnabled);
   const spendingCapIdr = snapshot.voiceBudgetControl?.perJobCapIdr ?? null;
   const monthlyCapIdr = snapshot.voiceBudgetControl?.monthlyCapIdr ?? null;
@@ -260,6 +300,9 @@ export function ProductionVoiceTtsPanel({
     const outcome = await synthesizeDialogueLineRequest({
       projectId: snapshot.project.id,
       episodeId: snapshot.project.episodeId ?? null,
+      productionRunId: snapshot.activeRun?.id ?? null,
+      provider: activeVoiceProvider,
+      modelId: activeVoiceModel as KiosApiIdTtsModelId,
       cue: processingCue,
       paidVoiceGenerationEnabled: paidVoiceEnabled,
       effectiveCapIdr,
@@ -347,6 +390,9 @@ export function ProductionVoiceTtsPanel({
       const batch = await synthesizeSceneDialoguesSequentially({
         projectId: snapshot.project.id,
         episodeId: snapshot.project.episodeId ?? null,
+        productionRunId: snapshot.activeRun?.id ?? null,
+        provider: activeVoiceProvider,
+        modelId: activeVoiceModel as KiosApiIdTtsModelId,
         sceneCues,
         paidVoiceGenerationEnabled: paidVoiceEnabled,
         batchCapIdr: effectiveCapIdr,
@@ -443,6 +489,40 @@ export function ProductionVoiceTtsPanel({
           )}
         </div>
       </div>
+
+      {/* Independent Manual AI Voice Provider & Model Selection + Persona Compatibility + Cost Estimate */}
+      <ManualVoiceProviderSelector
+        lang={lang}
+        providers={effectiveVoiceProviders}
+        selectedProvider={activeVoiceProvider}
+        selectedModelId={activeVoiceModel}
+        onChange={handleVoiceChange}
+        language={snapshot.project?.dialogueLanguage ?? "id"}
+        totalChars={summary.pendingChars > 0 ? summary.pendingChars : summary.totalChars}
+        segments={cues.map((c) => ({
+          id: `${c.sceneId}:${c.dialogueLineId}`,
+          speakerName: `${c.speakerName} (S${c.sceneNumber})`,
+          charCount: c.charCount,
+        }))}
+        personas={snapshot.characters
+          .filter((ch) => ch.isOfficialMascot)
+          .map((ch) => ({
+            slug: ch.slug,
+            name: ch.name,
+            approvedStatus: ch.voiceApproved ? "approved" : "draft",
+            isLocked: Boolean(ch.voiceApproved && ch.providerVoiceId),
+            lockedVoiceId: ch.providerVoiceId ?? null,
+            lockedProvider: "kiosapi_id",
+          }))}
+        locked={summary.completedLines > 0 && Boolean(snapshot.activeRun)}
+        lockedReason={
+          isId
+            ? `${summary.completedLines} audio dialog sudah selesai pada run ini. Aset suara yang sudah selesai tetap utuh dan tidak diganti otomatis.`
+            : `${summary.completedLines} dialogue take(s) are already completed on this run. Completed audio assets remain untouched.`
+        }
+        onVerifyConnections={onVerifyVoiceProviders}
+        verifyingConnections={verifyingVoiceProviders}
+      />
 
       {/* Explicit Gate & Voice Identity Bible Warnings */}
       {!paidVoiceEnabled && (

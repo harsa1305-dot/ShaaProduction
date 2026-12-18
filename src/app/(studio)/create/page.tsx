@@ -51,6 +51,9 @@ export default async function CreateNewAnimePage() {
         activeVideoProviderStatus={createSnapshot.activeVideoProviderStatus}
         defaultVideoModel={createSnapshot.defaultVideoModel}
         configuredVideoProviders={createSnapshot.configuredVideoProviders}
+        activeVoiceProvider={createSnapshot.activeVoiceProvider}
+        defaultVoiceModel={createSnapshot.defaultVoiceModel}
+        configuredVoiceProviders={createSnapshot.configuredVoiceProviders}
       />
     </div>
   );

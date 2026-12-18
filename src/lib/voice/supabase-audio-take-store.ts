@@ -96,6 +96,11 @@ function hydrateAudioTakeRow(row: Record<string, unknown>): AudioTakeRecord | nu
     projectId: String(row.project_id),
     episodeId: typeof row.episode_id === "string" ? row.episode_id : null,
     sceneId: typeof row.scene_id === "string" ? row.scene_id : null,
+    productionRunId:
+      typeof meta.productionRunId === "string" && meta.productionRunId.trim()
+        ? meta.productionRunId.trim()
+        : null,
+    provider: meta.provider === "kiosapi" ? "kiosapi" : "kiosapi_id",
     dialogueLineId: String(row.dialogue_line_id ?? meta.dialogueLineId ?? ""),
     characterSlug: String(row.speaker_slug ?? meta.characterSlug ?? ""),
     voiceProfileId: typeof row.voice_profile_id === "string" ? row.voice_profile_id : null,
@@ -343,12 +348,15 @@ export class SupabaseAudioTakeStore implements AudioTakeStore {
       isActiveTake: true,
       muted: false,
       isMockPreview: false,
-      provider: "kiosapi_id",
+      provider: take.provider ?? "kiosapi_id",
       modelId: take.modelId,
       voiceId: take.voiceId,
+      voiceProfileId: take.voiceProfileId ?? null,
       voiceProfileVersion: take.voiceProfileVersion ?? null,
       characterSlug: take.characterSlug,
       dialogueLineId: take.dialogueLineId,
+      productionRunId: take.productionRunId ?? null,
+      generationStatus: "completed",
       spokenLanguageCode: take.spokenLanguageCode,
       takeVersion: take.takeVersion,
       supersedesAssetId: take.supersedesAssetId,

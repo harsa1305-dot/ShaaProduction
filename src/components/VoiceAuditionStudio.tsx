@@ -67,6 +67,11 @@ import {
   type VoiceAuditionErrorPayload,
 } from "@/lib/voice/approval-workflow";
 import { VoiceApprovalWorkflowBoard } from "./VoiceApprovalWorkflowBoard";
+import { ManualVoiceProviderSelector } from "./ManualVoiceProviderSelector";
+import type {
+  ConfiguredVoiceProviderOption,
+  VoiceProviderId,
+} from "@/lib/voice/manual-selection";
 
 interface VoiceAuditionStudioProps {
   lang: UiLanguage;
@@ -113,6 +118,53 @@ export function VoiceAuditionStudio({
   const [selectedModelId, setSelectedModelId] = useState<KiosApiIdTtsModelId>(
     "xai/grok-tts"
   );
+  const [selectedVoiceProvider, setSelectedVoiceProvider] =
+    useState<VoiceProviderId>("kiosapi_id");
+  const [configuredVoiceProviders, setConfiguredVoiceProviders] = useState<
+    ConfiguredVoiceProviderOption[]
+  >([]);
+  const [verifyingVoiceProviders, setVerifyingVoiceProviders] = useState(false);
+
+  const loadOrVerifyVoiceProviders = async (verify: boolean) => {
+    setVerifyingVoiceProviders(true);
+    try {
+      const res = await fetch(
+        verify ? "/api/voice/providers?verify=1" : "/api/voice/providers",
+        { headers: { Accept: "application/json" }, cache: "no-store" }
+      );
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        providers?: ConfiguredVoiceProviderOption[];
+      };
+      if (Array.isArray(data.providers)) {
+        setConfiguredVoiceProviders(data.providers);
+      }
+    } catch {
+      // Non-fatal provider fetch error
+    } finally {
+      setVerifyingVoiceProviders(false);
+    }
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/voice/providers", {
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { providers?: ConfiguredVoiceProviderOption[] } | null) => {
+        if (!cancelled && data && Array.isArray(data.providers)) {
+          setConfiguredVoiceProviders(data.providers);
+        }
+      })
+      .catch(() => {
+        // Non-fatal initial provider fetch error
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [scriptMode, setScriptMode] = useState<ScriptMode>("shared_script");
   const [auditionLanguage, setAuditionLanguage] = useState<"id" | "en">("id");
   const [scriptText, setScriptText] = useState<string>(AUDITION_SCRIPTS.shared.text);
@@ -382,6 +434,7 @@ export function VoiceAuditionStudio({
       body: JSON.stringify({
         characterSlug: slug,
         characterName: name,
+        provider: selectedVoiceProvider,
         voiceId: selectedVoiceId,
         modelId,
         sampleType: scriptMode,
@@ -1136,6 +1189,35 @@ export function VoiceAuditionStudio({
       ===================================================================== */}
       {activeTab === "audition" && (
         <div className="space-y-6">
+          <ManualVoiceProviderSelector
+            lang={lang}
+            providers={configuredVoiceProviders}
+            selectedProvider={selectedVoiceProvider}
+            selectedModelId={selectedModelId}
+            onChange={(prov, modelId) => {
+              setSelectedVoiceProvider(prov);
+              if (
+                modelId === "xai/grok-tts" ||
+                modelId === "minimax/speech-2.8-turbo" ||
+                modelId === "minimax/speech-2.8-hd"
+              ) {
+                setSelectedModelId(modelId);
+              }
+            }}
+            language={auditionLanguage}
+            totalChars={scriptText.trim().length}
+            personas={mascotBible.map((entry) => ({
+              slug: entry.characterSlug,
+              name: entry.characterName,
+              approvedStatus: entry.approvedStatus,
+              isLocked: entry.isLocked,
+              lockedVoiceId: entry.approvedVoiceId,
+              lockedProvider: "kiosapi_id",
+            }))}
+            onVerifyConnections={() => void loadOrVerifyVoiceProviders(true)}
+            verifyingConnections={verifyingVoiceProviders}
+            compact
+          />
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
             {/* Left Column: Character + Preset Picker */}
             <div className="xl:col-span-7 studio-card rounded-2xl p-5 sm:p-6 space-y-5">

@@ -350,6 +350,8 @@ export function buildFinalVideoLibraryItems(params: {
         typeof thumbTypo.accentHex === "string" ? thumbTypo.accentHex : "#E11D48",
       videoProvider: runProviderSnap?.videoProvider ?? null,
       videoModel: runProviderSnap?.videoModel ?? null,
+      voiceProvider: runProviderSnap?.ttsProvider ?? null,
+      voiceModel: runProviderSnap?.ttsModel ?? null,
       isProcessing: activeProcProjects.has(run.project_id),
       trashedAt,
     });

@@ -23,6 +23,10 @@ import {
   type VideoProviderId,
 } from "@/lib/video/types";
 import type { ConfiguredVideoProviderOption } from "@/lib/video/manual-selection";
+import type {
+  ConfiguredVoiceProviderOption,
+  VoiceProviderId,
+} from "@/lib/voice/manual-selection";
 import type { MascotBilingualAuditionStatus } from "@/lib/voice/expressive-cues";
 import {
   isPaidVoiceGenerationEnabled,
@@ -603,6 +607,11 @@ export interface ProductionRoomSnapshot {
   activeRunVideoModel?: string | null;
   /** Configured server-side AI video providers & verified models (zero secrets). */
   configuredVideoProviders?: ConfiguredVideoProviderOption[];
+  /** Independent server-side AI voice provider & model state (zero secrets). */
+  activeVoiceProvider?: VoiceProviderId;
+  activeRunVoiceProvider?: VoiceProviderId | null;
+  activeRunVoiceModel?: string | null;
+  configuredVoiceProviders?: ConfiguredVoiceProviderOption[];
   ffmpegAvailable: boolean;
   ffmpegVersion: string | null;
   ffmpegInstallHint: string;
@@ -649,6 +658,8 @@ export interface ProductionRoomSnapshot {
     motionMode?: AnimeMotionMode;
     videoProvider?: VideoProviderId | null;
     videoModel?: string | null;
+    voiceProvider?: VoiceProviderId | null;
+    voiceModel?: string | null;
     researchRecord?: InformationalResearchRecord | null;
   } | null;
   scenes: CreativeSceneInput[];
