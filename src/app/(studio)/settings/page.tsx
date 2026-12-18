@@ -20,6 +20,8 @@ import { SettingsVerificationSection } from "@/components/SettingsVerificationSe
 import { VideoProviderRouterCard } from "@/components/VideoProviderRouterCard";
 import { loadProviderBalanceMonitorSnapshot } from "@/lib/billing";
 import { loadOwnerProviderSelection } from "@/lib/providers/owner-selection-repository";
+import { buildClientSafeDefaultSelection } from "@/lib/providers/owner-selection-types";
+import { safeStudioLoad } from "@/lib/studio/safe-loader";
 import { loadVideoProviderDashboardSnapshot } from "@/lib/video/video-repository";
 
 export const dynamic = "force-dynamic";
@@ -32,15 +34,20 @@ export default async function SettingsPage() {
     infra,
     videoRouterSnapshot,
     balanceSnapshot,
-    providerSelection,
+    providerSelectionRes,
   ] = await Promise.all([
     getOwnerStudioSettings(owner.id),
     getOfficialMascotsWithReferences(owner.id),
     checkSupabaseInfrastructure(),
     loadVideoProviderDashboardSnapshot(owner.id),
     loadProviderBalanceMonitorSnapshot(owner.id),
-    loadOwnerProviderSelection(owner.id),
+    safeStudioLoad(
+      "owner_provider_selection",
+      () => loadOwnerProviderSelection(owner.id),
+      buildClientSafeDefaultSelection(owner.id, "kiosapi", "kiosapi_id")
+    ),
   ]);
+  const providerSelection = providerSelectionRes.data;
 
   const { lang, t } = await getServerI18n(
     infra.schemaMigrated ? settings.uiLanguage : undefined

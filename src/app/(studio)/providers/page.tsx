@@ -1,6 +1,9 @@
 import { ProviderIntelligenceCenter } from "@/components/ProviderIntelligenceCenter";
+import { StudioModuleBoundary } from "@/components/StudioModuleBoundary";
 import { getServerI18n } from "@/lib/i18n/server";
 import { loadOwnerProviderSelection } from "@/lib/providers/owner-selection-repository";
+import { buildClientSafeDefaultSelection } from "@/lib/providers/owner-selection-types";
+import { safeStudioLoad } from "@/lib/studio/safe-loader";
 import {
   getOwnerStudioSettings,
   requireOwnerSession,
@@ -22,10 +25,15 @@ export default async function ProvidersPage({ searchParams }: ProvidersPageProps
   const owner = await requireOwnerSession();
   const params = await searchParams;
   const tab = resolveTab(params.tab);
-  const [settings, providerSelection] = await Promise.all([
+  const [settings, providerSelectionRes] = await Promise.all([
     getOwnerStudioSettings(owner.id),
-    loadOwnerProviderSelection(owner.id),
+    safeStudioLoad(
+      "owner_provider_selection",
+      () => loadOwnerProviderSelection(owner.id),
+      buildClientSafeDefaultSelection(owner.id, "kiosapi", "kiosapi_id")
+    ),
   ]);
+  const providerSelection = providerSelectionRes.data;
   const { lang } = await getServerI18n(settings.uiLanguage);
   const isId = lang === "id";
 
@@ -55,11 +63,13 @@ export default async function ProvidersPage({ searchParams }: ProvidersPageProps
         </p>
       </header>
 
-      <ProviderIntelligenceCenter
-        lang={lang}
-        initialSelection={providerSelection}
-        initialView={tab}
-      />
+      <StudioModuleBoundary moduleName="Provider Intelligence Center" lang={lang}>
+        <ProviderIntelligenceCenter
+          lang={lang}
+          initialSelection={providerSelection}
+          initialView={tab}
+        />
+      </StudioModuleBoundary>
     </div>
   );
 }

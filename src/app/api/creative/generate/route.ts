@@ -11,6 +11,10 @@ import {
   type AutonomousResearchOutput,
 } from "@/lib/research";
 import { checkApiRouteRateLimit, STUDIO_RATE_LIMITS } from "@/lib/security/rate-limit";
+import {
+  classifyStudioError,
+  sanitizeStudioErrorText,
+} from "@/lib/studio/error-classification";
 import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { assertNoClientUserIdOverride } from "@/lib/voice";
@@ -360,23 +364,50 @@ export async function POST(request: NextRequest) {
       const status =
         err.code === "VALIDATION_ERROR"
           ? 400
-          : err.code === "CONFIG_ERROR"
-            ? 503
-            : err.code === "RATE_LIMITED"
-              ? 429
-              : 500;
+          : err.code === "AUTH_ERROR"
+            ? 401
+            : err.code === "CONFIG_ERROR"
+              ? 503
+              : err.code === "RATE_LIMITED"
+                ? 429
+                : err.code === "TIMEOUT"
+                  ? 504
+                  : err.code === "UPSTREAM_UNAVAILABLE" || err.code === "NETWORK_ERROR"
+                    ? 502
+                    : 500;
+      const safeMsg = sanitizeStudioErrorText(err.message);
+      const classified = classifyStudioError({
+        error: safeMsg,
+        httpStatus: status,
+        code: err.code,
+        provider: err.provider,
+        context: "deepseek_generation",
+        lang: "id",
+      });
       return NextResponse.json(
         {
-          error: err.message,
+          error: safeMsg,
           code: err.code,
+          errorCategory: classified.category,
+          provider: err.provider,
+          modelId: err.modelId ?? "deepseek-v4-flash",
           upstreamCode: err.upstreamCode ?? null,
           responseOrigin: err.responseOrigin ?? null,
         },
         { status, headers: SECURITY_HEADERS }
       );
     }
+    const safeInternal = sanitizeStudioErrorText(
+      err instanceof Error ? err.message : "Failed to generate creative story bundle."
+    );
     return NextResponse.json(
-      { error: "Failed to generate creative story bundle.", code: "UNKNOWN_ERROR" },
+      {
+        error: safeInternal || "Failed to generate creative story bundle.",
+        code: "UNKNOWN_ERROR",
+        errorCategory: "server_internal_error",
+        provider: "sumopod",
+        modelId: "deepseek-v4-flash",
+      },
       { status: 500, headers: SECURITY_HEADERS }
     );
   }

@@ -72,8 +72,20 @@ import {
 import { ManualVideoProviderSelector } from "./ManualVideoProviderSelector";
 import { ProductionRunLifecycleControls } from "./ProductionRunLifecycleControls";
 import { SocialMediaMetadataPanel } from "./SocialMediaMetadataPanel";
+import { StudioModuleBoundary } from "./StudioModuleBoundary";
+import { loadDynamicModuleWithRetry } from "@/lib/studio/error-classification";
 const TimelineEditor = dynamic(
-  () => import("./TimelineEditor").then((mod) => mod.TimelineEditor),
+  () =>
+    loadDynamicModuleWithRetry(() =>
+      import("./TimelineEditor").then((mod) => {
+        if (!mod?.TimelineEditor) {
+          const err = new Error("TimelineEditor export missing from chunk.");
+          err.name = "ChunkLoadError";
+          throw err;
+        }
+        return mod.TimelineEditor;
+      })
+    ),
   {
     ssr: false,
     loading: () => (
@@ -88,7 +100,16 @@ const TimelineEditor = dynamic(
 );
 const ProductionVoiceTtsPanel = dynamic(
   () =>
-    import("./ProductionVoiceTtsPanel").then((mod) => mod.ProductionVoiceTtsPanel),
+    loadDynamicModuleWithRetry(() =>
+      import("./ProductionVoiceTtsPanel").then((mod) => {
+        if (!mod?.ProductionVoiceTtsPanel) {
+          const err = new Error("ProductionVoiceTtsPanel export missing from chunk.");
+          err.name = "ChunkLoadError";
+          throw err;
+        }
+        return mod.ProductionVoiceTtsPanel;
+      })
+    ),
   {
     ssr: false,
     loading: () => (
@@ -2609,21 +2630,23 @@ export function ProductionRoomClient({
           )}
 
           {/* Stage 6 — Production Dialogue TTS Pipeline (Independent Manual Voice Provider & Model Selection) */}
-          <ProductionVoiceTtsPanel
-            lang={lang}
-            snapshot={snapshot}
-            voiceProviders={voiceProviders}
-            selectedVoiceProvider={selectedVoiceProvider}
-            selectedVoiceModel={selectedVoiceModel}
-            onVoiceSelectionChange={(prov, modelId) => {
-              setSelectedVoiceProvider(prov);
-              setSelectedVoiceModel(modelId);
-            }}
-            onVerifyVoiceProviders={handleVerifyVoiceProviders}
-            verifyingVoiceProviders={verifyingVoiceProviders}
-            onTakePersisted={handleVoiceTakePersisted}
-            onRefreshSnapshot={refreshProductionSnapshot}
-          />
+          <StudioModuleBoundary moduleName="Production Voice TTS Panel" lang={lang}>
+            <ProductionVoiceTtsPanel
+              lang={lang}
+              snapshot={snapshot}
+              voiceProviders={voiceProviders}
+              selectedVoiceProvider={selectedVoiceProvider}
+              selectedVoiceModel={selectedVoiceModel}
+              onVoiceSelectionChange={(prov, modelId) => {
+                setSelectedVoiceProvider(prov);
+                setSelectedVoiceModel(modelId);
+              }}
+              onVerifyVoiceProviders={handleVerifyVoiceProviders}
+              verifyingVoiceProviders={verifyingVoiceProviders}
+              onTakePersisted={handleVoiceTakePersisted}
+              onRefreshSnapshot={refreshProductionSnapshot}
+            />
+          </StudioModuleBoundary>
 
           {/* Stage 6 — Anime Compositing Profile & Motion Engine Controls (Phase 1–3) */}
           {snapshot.project && (
@@ -2843,14 +2866,16 @@ export function ProductionRoomClient({
       {/* TAB 3: PERSISTENT 6-TRACK TIMELINE EDITOR                             */}
       {/* ===================================================================== */}
       {activeTab === "timeline" && (
-        <TimelineEditor
-          lang={lang}
-          initialTimeline={snapshot.timeline}
-          canPersist={Boolean(snapshot.phase4TablesReady && snapshot.activeRun)}
-          onSaved={(saved) =>
-            setSnapshot((prev) => ({ ...prev, timeline: saved }))
-          }
-        />
+        <StudioModuleBoundary moduleName="Timeline Editor" lang={lang}>
+          <TimelineEditor
+            lang={lang}
+            initialTimeline={snapshot.timeline}
+            canPersist={Boolean(snapshot.phase4TablesReady && snapshot.activeRun)}
+            onSaved={(saved) =>
+              setSnapshot((prev) => ({ ...prev, timeline: saved }))
+            }
+          />
+        </StudioModuleBoundary>
       )}
 
       {/* ===================================================================== */}

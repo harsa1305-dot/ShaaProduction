@@ -10,6 +10,8 @@ import {
   listOwnerSeriesWithEpisodes,
 } from "@/lib/studio/draft-series-repository";
 import { listOwnerFinalVideoLibrary } from "@/lib/studio/final-video-library";
+import { safeStudioLoad } from "@/lib/studio/safe-loader";
+import { StudioModuleBoundary } from "@/components/StudioModuleBoundary";
 import {
   getOwnerStudioSettings,
   requireOwnerSession,
@@ -31,12 +33,19 @@ export default async function ProjectsPage({ searchParams }: ProjectsPageProps) 
   const owner = await requireOwnerSession();
   const params = await searchParams;
   const view = resolveView(params.view);
-  const [settings, drafts, seriesWithEpisodes, finalVideos] = await Promise.all([
+  const [settings, draftsRes, seriesRes, finalVideosRes] = await Promise.all([
     getOwnerStudioSettings(owner.id),
-    listOwnerProjectDrafts(owner.id, { includeArchived: true, includeTrashed: true }),
-    listOwnerSeriesWithEpisodes(owner.id),
-    listOwnerFinalVideoLibrary(owner.id),
+    safeStudioLoad(
+      "project_drafts",
+      () => listOwnerProjectDrafts(owner.id, { includeArchived: true, includeTrashed: true }),
+      []
+    ),
+    safeStudioLoad("series_list", () => listOwnerSeriesWithEpisodes(owner.id), []),
+    safeStudioLoad("final_video_library", () => listOwnerFinalVideoLibrary(owner.id), []),
   ]);
+  const drafts = draftsRes.data;
+  const seriesWithEpisodes = seriesRes.data;
+  const finalVideos = finalVideosRes.data;
   const { lang } = await getServerI18n(settings.uiLanguage);
   const isId = lang === "id";
 
@@ -83,12 +92,14 @@ export default async function ProjectsPage({ searchParams }: ProjectsPageProps) 
         <FinalVideoLibraryPanel lang={lang} initialVideos={finalVideos} />
       )}
 
-      <DraftAndSeriesManager
-        lang={lang}
-        initialDrafts={drafts}
-        initialSeries={seriesWithEpisodes}
-        initialView={view}
-      />
+      <StudioModuleBoundary moduleName="Draft & Series Manager" lang={lang}>
+        <DraftAndSeriesManager
+          lang={lang}
+          initialDrafts={drafts}
+          initialSeries={seriesWithEpisodes}
+          initialView={view}
+        />
+      </StudioModuleBoundary>
     </div>
   );
 }

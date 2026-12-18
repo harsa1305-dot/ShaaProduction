@@ -22,17 +22,24 @@ import {
 } from "@/lib/supabase/studio-service";
 import { MascotShowcaseCard } from "@/components/MascotShowcaseCard";
 import { loadOwnerProviderSelection } from "@/lib/providers/owner-selection-repository";
+import { buildClientSafeDefaultSelection } from "@/lib/providers/owner-selection-types";
+import { safeStudioLoad } from "@/lib/studio/safe-loader";
 
 export const dynamic = "force-dynamic";
 
 export default async function DashboardPage() {
   const owner = await requireOwnerSession();
-  const [settings, summary, mascots, providerSelection] = await Promise.all([
+  const [settings, summary, mascots, providerSelectionRes] = await Promise.all([
     getOwnerStudioSettings(owner.id),
     getStudioDashboardSummary(owner.id, { includeCostTotal: false }),
     getOfficialMascotsWithReferences(owner.id),
-    loadOwnerProviderSelection(owner.id),
+    safeStudioLoad(
+      "owner_provider_selection",
+      () => loadOwnerProviderSelection(owner.id),
+      buildClientSafeDefaultSelection(owner.id, "kiosapi", "kiosapi_id")
+    ),
   ]);
+  const providerSelection = providerSelectionRes.data;
 
   const { lang, t } = await getServerI18n(
     summary.infra.schemaMigrated ? settings.uiLanguage : undefined

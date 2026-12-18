@@ -302,10 +302,42 @@ function mapProjectRow(
     ? pkg.motionMode
     : undefined;
   const providerConfigSnapshot = parsePersistedProviderSnapshot(pkg.providerConfigSnapshot);
-  const researchRecord: InformationalResearchRecord | null =
-    pkg.researchRecord && typeof pkg.researchRecord === "object" && !Array.isArray(pkg.researchRecord)
-      ? (pkg.researchRecord as InformationalResearchRecord)
+  const rawResearch =
+    pkg.researchRecord &&
+    typeof pkg.researchRecord === "object" &&
+    !Array.isArray(pkg.researchRecord)
+      ? (pkg.researchRecord as Record<string, unknown>)
       : null;
+  const researchRecord: InformationalResearchRecord | null = rawResearch
+    ? {
+        researchTopic:
+          typeof rawResearch.researchTopic === "string" ? rawResearch.researchTopic : "",
+        mainFindings: Array.isArray(rawResearch.mainFindings)
+          ? rawResearch.mainFindings.map((item) => String(item ?? "")).filter(Boolean)
+          : [],
+        importantClaims: Array.isArray(rawResearch.importantClaims)
+          ? rawResearch.importantClaims
+              .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === "object"))
+              .map((c) => {
+                const rawStatus = String(c.verificationStatus ?? "verified");
+                const verificationStatus: "verified" | "interpretation" | "uncertain" =
+                  rawStatus === "interpretation" || rawStatus === "uncertain"
+                    ? rawStatus
+                    : "verified";
+                return {
+                  claim: String(c.claim ?? ""),
+                  sourceTitle: String(c.sourceTitle ?? ""),
+                  verificationStatus,
+                };
+              })
+              .filter((c) => c.claim.length > 0)
+          : [],
+        uncertaintyNotes:
+          typeof rawResearch.uncertaintyNotes === "string"
+            ? rawResearch.uncertaintyNotes
+            : "",
+      }
+    : null;
   const sourceMetadataByUrl =
     pkg.sourceMetadataByUrl &&
     typeof pkg.sourceMetadataByUrl === "object" &&
@@ -2551,8 +2583,39 @@ export async function loadCreativeReviewSnapshot(
                 }))
                 .filter((a) => a.characterSlug.length > 0)
             : [];
-          const dialogueLines = Array.isArray(s.dialogue_lines)
-            ? (s.dialogue_lines as SceneWithStoryboardsRecord["dialogueLines"])
+          const dialogueLines: SceneWithStoryboardsRecord["dialogueLines"] = Array.isArray(
+            s.dialogue_lines
+          )
+            ? (s.dialogue_lines as Array<unknown>)
+                .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === "object"))
+                .map((d, dIdx) => ({
+                  id:
+                    typeof d.id === "string" && d.id.trim().length > 0
+                      ? d.id
+                      : `${id}-line-${dIdx + 1}`,
+                  speakerSlug: String(d.speakerSlug ?? d.speaker_slug ?? "neoz")
+                    .trim()
+                    .toLowerCase(),
+                  speakerName: String(d.speakerName ?? d.speaker_name ?? "Neoz"),
+                  text: String(d.text ?? ""),
+                  emotion: String(d.emotion ?? "calm"),
+                  startSec: Math.max(0, toNum(d.startSec ?? d.start_sec, 0)),
+                  endSec: Math.max(0, toNum(d.endSec ?? d.end_sec, 0)),
+                  ...(d.faceSafeZone === "lower_occupied" || d.faceSafeZone === "bottom_safe"
+                    ? { faceSafeZone: d.faceSafeZone }
+                    : {}),
+                  ...(d.pauseBeforeMs !== undefined
+                    ? { pauseBeforeMs: Math.max(0, Math.round(toNum(d.pauseBeforeMs, 0))) }
+                    : {}),
+                  ...(d.pauseAfterMs !== undefined
+                    ? { pauseAfterMs: Math.max(0, Math.round(toNum(d.pauseAfterMs, 0))) }
+                    : {}),
+                  ...(d.interruptionMode === "none" ||
+                  d.interruptionMode === "tight_turn" ||
+                  d.interruptionMode === "overlap_interrupt"
+                    ? { interruptionMode: d.interruptionMode }
+                    : {}),
+                }))
             : [];
           const { mainCastSlugs: projCast, presenterSlug: projPres } =
             resolveEffectiveCastSelection({

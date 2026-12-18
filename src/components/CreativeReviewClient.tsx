@@ -1,6 +1,6 @@
 "use client";
 
-import { startTransition, useMemo, useState } from "react";
+import { startTransition, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -55,6 +55,11 @@ import {
   type VideoGenerationResolution,
 } from "@/lib/providers/cost-calculator";
 import { resolveVideoProviderLabels } from "@/lib/video/provider-labels";
+import {
+  classifyStudioError,
+  parseApiResponseSafely,
+  type ClassifiedStudioError,
+} from "@/lib/studio/error-classification";
 
 interface CreativeReviewClientProps {
   lang: UiLanguage;
@@ -102,6 +107,12 @@ export function CreativeReviewClient({
   const [revisionFeedback, setRevisionFeedback] = useState("");
   const [generating, setGenerating] = useState(false);
   const [runningAutonomousResearch, setRunningAutonomousResearch] = useState(false);
+  const generatingInFlightRef = useRef(false);
+  const researchInFlightRef = useRef(false);
+  const [llmError, setLlmError] = useState<{
+    source: "story_generation" | "autonomous_research";
+    classified: ClassifiedStudioError;
+  } | null>(null);
   const [latestAutonomousResearch, setLatestAutonomousResearch] =
     useState<AutonomousResearchOutput | null>(null);
   const [latestAiBrainReport, setLatestAiBrainReport] = useState<{
@@ -508,9 +519,11 @@ export function CreativeReviewClient({
   } | null>(null);
 
   const handleRunAutonomousResearch = async () => {
-    if (!project) return;
+    if (!project || researchInFlightRef.current) return;
+    researchInFlightRef.current = true;
     setRunningAutonomousResearch(true);
     setBanner(null);
+    setLlmError(null);
     try {
       const res = await fetch("/api/research/autonomous", {
         method: "POST",
@@ -520,21 +533,32 @@ export function CreativeReviewClient({
           forceResearch: true,
         }),
       });
-      const data = (await res.json()) as {
+      const parsed = await parseApiResponseSafely<{
         ok?: boolean;
         research?: AutonomousResearchOutput;
         persisted?: { sourcesSaved: number; researchRecordUpdated: boolean } | null;
         error?: string;
-      };
-      if (!res.ok || !data.ok || !data.research) {
-        setBanner({
-          tone: "err",
-          text:
-            data.error ??
-            (isId
-              ? "Gagal menjalankan riset internet otonom DeepSeek."
-              : "Failed to run autonomous DeepSeek internet research."),
+        code?: string;
+        errorCategory?: string;
+        provider?: string;
+      }>(res);
+      const data = parsed.data;
+      if (!parsed.ok || !data?.ok || !data.research) {
+        const classified = classifyStudioError({
+          error:
+            data?.error ??
+            (parsed.rawText ||
+              (isId
+                ? `HTTP ${parsed.status} saat menjalankan riset internet otonom DeepSeek.`
+                : `HTTP ${parsed.status} while running autonomous DeepSeek internet research.`)),
+          httpStatus: parsed.status,
+          code: data?.code ?? null,
+          errorCategory: data?.errorCategory ?? null,
+          provider: data?.provider ?? "sumopod",
+          context: "autonomous_research",
+          lang,
         });
+        setLlmError({ source: "autonomous_research", classified });
         return;
       }
       setLatestAutonomousResearch(data.research);
@@ -549,17 +573,21 @@ export function CreativeReviewClient({
         router.refresh();
       });
     } catch (err) {
-      setBanner({
-        tone: "err",
-        text: err instanceof Error ? err.message : "Network error.",
+      const classified = classifyStudioError({
+        error: err,
+        provider: "sumopod",
+        context: "autonomous_research",
+        lang,
       });
+      setLlmError({ source: "autonomous_research", classified });
     } finally {
+      researchInFlightRef.current = false;
       setRunningAutonomousResearch(false);
     }
   };
 
   const handleGenerateStory = async () => {
-    if (!project) return;
+    if (!project || generatingInFlightRef.current) return;
     if (executionMode === "live_deepseek" && !confirmDeepSeekCall) {
       setBanner({
         tone: "warn",
@@ -570,8 +598,10 @@ export function CreativeReviewClient({
       return;
     }
 
+    generatingInFlightRef.current = true;
     setGenerating(true);
     setBanner(null);
+    setLlmError(null);
     try {
       const res = await fetch("/api/creative/generate", {
         method: "POST",
@@ -589,7 +619,7 @@ export function CreativeReviewClient({
         }),
       });
 
-      const data = (await res.json()) as {
+      const parsed = await parseApiResponseSafely<{
         generated?: boolean;
         generationSource?: "deepseek" | "draft_template";
         strippedOfficialSlugs?: string[];
@@ -641,17 +671,30 @@ export function CreativeReviewClient({
           newCharactersSaved: number;
         };
         error?: string;
-      };
+        code?: string;
+        errorCategory?: string;
+        provider?: string;
+      }>(res);
+      const data = parsed.data;
 
-      if (!res.ok || !data.generated || !data.saved) {
-        setBanner({
-          tone: "err",
-          text:
-            data.error ??
-            (isId
-              ? "Gagal menghasilkan cerita & storyboard."
-              : "Failed to generate story & storyboard."),
+      if (!parsed.ok || !data?.generated || !data.saved) {
+        const classified = classifyStudioError({
+          error:
+            data?.error ??
+            (parsed.rawText ||
+              (isId
+                ? `HTTP ${parsed.status} saat menghasilkan cerita & storyboard via DeepSeek V4 Flash.`
+                : `HTTP ${parsed.status} while generating story & storyboard via DeepSeek V4 Flash.`)),
+          httpStatus: parsed.status,
+          code: data?.code ?? null,
+          errorCategory: data?.errorCategory ?? null,
+          provider:
+            data?.provider ??
+            (executionMode === "live_deepseek" ? "sumopod" : null),
+          context: "deepseek_generation",
+          lang,
         });
+        setLlmError({ source: "story_generation", classified });
         return;
       }
 
@@ -690,11 +733,15 @@ export function CreativeReviewClient({
         router.refresh();
       });
     } catch (err) {
-      setBanner({
-        tone: "err",
-        text: err instanceof Error ? err.message : "Network error.",
+      const classified = classifyStudioError({
+        error: err,
+        provider: executionMode === "live_deepseek" ? "sumopod" : null,
+        context: "deepseek_generation",
+        lang,
       });
+      setLlmError({ source: "story_generation", classified });
     } finally {
+      generatingInFlightRef.current = false;
       setGenerating(false);
     }
   };
@@ -895,6 +942,75 @@ export function CreativeReviewClient({
             })}
           </div>
         </section>
+      )}
+
+      {/* Structured DeepSeek / AI Brain Error Panel (Distinct from Studio Module Loading Errors) */}
+      {llmError && (
+        <div
+          role="alert"
+          data-error-category={llmError.classified.category}
+          className="rounded-2xl bg-rose-500/10 border border-rose-500/40 p-4 space-y-2.5 text-xs"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <XCircle className="h-4 w-4 text-rose-400 shrink-0" />
+              <span className="font-bold text-white">{llmError.classified.title}</span>
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-rose-500/20 text-rose-200 border border-rose-500/40">
+                {llmError.classified.badge}
+              </span>
+            </div>
+            <span className="font-mono text-[10px] text-gray-300">
+              Sumopod · deepseek-v4-flash
+              {llmError.classified.httpStatus ? ` · HTTP ${llmError.classified.httpStatus}` : ""}
+            </span>
+          </div>
+          <p className="text-rose-100/90 leading-relaxed">{llmError.classified.message}</p>
+          <p className="text-[11px] text-gray-300 leading-relaxed">
+            {llmError.classified.actionHint}
+          </p>
+          {llmError.classified.safeDetail && (
+            <p className="rounded-lg bg-[#090A0F] border border-white/10 px-3 py-2 font-mono text-[10px] text-gray-300 break-words">
+              {llmError.classified.safeDetail}
+            </p>
+          )}
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+            {llmError.classified.requiresReauth ? (
+              <Link
+                href="/login"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#E11D48] hover:bg-[#F43F5E] px-3 py-1.5 text-[11px] font-bold text-white"
+              >
+                {isId ? "Masuk Kembali (Login)" : "Sign In Again"}
+              </Link>
+            ) : llmError.classified.retryable ? (
+              <button
+                type="button"
+                disabled={generating || runningAutonomousResearch}
+                onClick={() =>
+                  void (llmError.source === "autonomous_research"
+                    ? handleRunAutonomousResearch()
+                    : handleGenerateStory())
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#E11D48] hover:bg-[#F43F5E] disabled:opacity-45 px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer"
+              >
+                <RefreshCw className="h-3 w-3" />
+                <span>{isId ? "Coba Lagi" : "Retry"}</span>
+              </button>
+            ) : null}
+            <Link
+              href="/settings"
+              className="inline-flex items-center rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/12 px-3 py-1.5 text-[11px] font-semibold text-gray-200"
+            >
+              {isId ? "Periksa Koneksi di Settings" : "Check Settings"}
+            </Link>
+            <button
+              type="button"
+              onClick={() => setLlmError(null)}
+              className="ml-auto text-[11px] text-gray-400 hover:text-white cursor-pointer"
+            >
+              {isId ? "Tutup" : "Dismiss"}
+            </button>
+          </div>
+        </div>
       )}
 
       {/* Feedback Banner */}
@@ -1789,34 +1905,34 @@ export function CreativeReviewClient({
                             </span>
                           </p>
                         )}
-                        {project.researchRecord.mainFindings.length > 0 && (
+                        {(project.researchRecord.mainFindings ?? []).length > 0 && (
                           <div className="space-y-1">
                             <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-300">
                               {isId ? "Temuan Utama" : "Main Findings"}
                             </p>
                             <ul className="list-disc pl-4 text-gray-300 space-y-0.5">
-                              {project.researchRecord.mainFindings.map((finding, idx) => (
+                              {(project.researchRecord.mainFindings ?? []).map((finding, idx) => (
                                 <li key={`finding-${idx}`}>{finding}</li>
                               ))}
                             </ul>
                           </div>
                         )}
-                        {project.researchRecord.importantClaims.length > 0 && (
+                        {(project.researchRecord.importantClaims ?? []).length > 0 && (
                           <div className="space-y-1">
                             <p className="text-[10px] font-bold uppercase tracking-wider text-sky-300">
                               {isId
-                                ? `Klaim Didukung Sumber (${project.researchRecord.importantClaims.length})`
-                                : `Supported Claims (${project.researchRecord.importantClaims.length})`}
+                                ? `Klaim Didukung Sumber (${(project.researchRecord.importantClaims ?? []).length})`
+                                : `Supported Claims (${(project.researchRecord.importantClaims ?? []).length})`}
                             </p>
                             <div className="space-y-1">
-                              {project.researchRecord.importantClaims.map((cl, idx) => (
+                              {(project.researchRecord.importantClaims ?? []).map((cl, idx) => (
                                 <div
                                   key={`claim-${idx}`}
                                   className="rounded-md bg-[#090A0F] border border-white/6 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2"
                                 >
                                   <span className="text-gray-200">{cl.claim}</span>
                                   <span className="font-mono text-[10px] text-[#FBBF24]">
-                                    [{cl.verificationStatus.toUpperCase()}]
+                                    [{String(cl.verificationStatus ?? "verified").toUpperCase()}]
                                     {cl.sourceTitle ? ` · ${cl.sourceTitle}` : ""}
                                   </span>
                                 </div>
@@ -1906,14 +2022,16 @@ export function CreativeReviewClient({
 
                   <div className="space-y-3 text-xs">
                     {initialSnapshot.scenes.map((scene) => {
-                      const expr = String(scene.actingDirection.expression ?? "");
-                      const posture = String(scene.actingDirection.posture ?? "");
-                      const pacing = String(scene.actingDirection.pacing ?? "");
-                      const mood = String(scene.audioDirection.mood ?? "cinematic");
-                      const bgm = String(scene.audioDirection.bgmCue ?? "");
-                      const ambient = String(scene.audioDirection.ambientCue ?? "");
-                      const sfxList = Array.isArray(scene.audioDirection.sfxCues)
-                        ? scene.audioDirection.sfxCues.map(String)
+                      const actingDir = scene.actingDirection ?? {};
+                      const audioDir = scene.audioDirection ?? {};
+                      const expr = String(actingDir.expression ?? "");
+                      const posture = String(actingDir.posture ?? "");
+                      const pacing = String(actingDir.pacing ?? "");
+                      const mood = String(audioDir.mood ?? "cinematic");
+                      const bgm = String(audioDir.bgmCue ?? "");
+                      const ambient = String(audioDir.ambientCue ?? "");
+                      const sfxList = Array.isArray(audioDir.sfxCues)
+                        ? audioDir.sfxCues.map(String)
                         : [];
 
                       return (
@@ -2057,7 +2175,8 @@ export function CreativeReviewClient({
                                       </span>
                                     </div>
                                     <span className="font-mono text-[10px] text-gray-500">
-                                      {line.startSec.toFixed(1)}s–{line.endSec.toFixed(1)}s
+                                      {Number(line.startSec ?? 0).toFixed(1)}s–
+                                      {Number(line.endSec ?? 0).toFixed(1)}s
                                     </span>
                                   </div>
                                 ))}

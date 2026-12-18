@@ -1,10 +1,14 @@
 import { ProductionRoomClient } from "@/components/ProductionRoomClient";
+import { StudioModuleBoundary } from "@/components/StudioModuleBoundary";
 import { getServerI18n } from "@/lib/i18n/server";
 import { loadProductionRoomSnapshot } from "@/lib/production/production-repository";
 import { loadOwnerProviderSelection } from "@/lib/providers/owner-selection-repository";
+import { buildClientSafeDefaultSelection } from "@/lib/providers/owner-selection-types";
+import { safeStudioLoad } from "@/lib/studio/safe-loader";
 import {
   getOwnerStudioSettings,
   requireOwnerSession,
+  type StudioSettingsRecord,
 } from "@/lib/supabase/studio-service";
 
 export const dynamic = "force-dynamic";
@@ -12,6 +16,15 @@ export const dynamic = "force-dynamic";
 interface ProductionRoomPageProps {
   searchParams: Promise<{ project?: string }>;
 }
+
+const DEFAULT_SETTINGS_FALLBACK: StudioSettingsRecord = {
+  uiLanguage: "id",
+  defaultVideoLanguage: "id",
+  defaultResolution: "1080p",
+  defaultAspectRatio: "16:9",
+  defaultPresenterSlug: "neoz",
+  renderWorkerMode: "local",
+};
 
 export default async function ProductionRoomPage({
   searchParams,
@@ -25,11 +38,21 @@ export default async function ProductionRoomPage({
       ? resolvedParams.project.trim()
       : null;
 
-  const [settings, snapshot, providerSelection] = await Promise.all([
-    getOwnerStudioSettings(owner.id),
+  const [settingsRes, snapshot, providerSelectionRes] = await Promise.all([
+    safeStudioLoad(
+      "studio_settings",
+      () => getOwnerStudioSettings(owner.id),
+      DEFAULT_SETTINGS_FALLBACK
+    ),
     loadProductionRoomSnapshot(owner.id, requestedProjectId),
-    loadOwnerProviderSelection(owner.id),
+    safeStudioLoad(
+      "owner_provider_selection",
+      () => loadOwnerProviderSelection(owner.id),
+      buildClientSafeDefaultSelection(owner.id, "kiosapi", "kiosapi_id")
+    ),
   ]);
+  const settings = settingsRes.data;
+  const providerSelection = providerSelectionRes.data;
   const { lang, t } = await getServerI18n(settings.uiLanguage);
 
   return (
@@ -44,12 +67,14 @@ export default async function ProductionRoomPage({
         <p className="text-sm text-gray-400 max-w-3xl">{t.production.subtitle}</p>
       </header>
 
-      <ProductionRoomClient
-        key={snapshot.project?.id ?? "no-project"}
-        lang={lang}
-        initialSnapshot={snapshot}
-        initialProviderSelection={providerSelection}
-      />
+      <StudioModuleBoundary moduleName="Production Room" lang={lang}>
+        <ProductionRoomClient
+          key={snapshot.project?.id ?? "no-project"}
+          lang={lang}
+          initialSnapshot={snapshot}
+          initialProviderSelection={providerSelection}
+        />
+      </StudioModuleBoundary>
     </div>
   );
 }

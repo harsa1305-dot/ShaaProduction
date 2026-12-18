@@ -3,11 +3,20 @@
 import dynamic from "next/dynamic";
 import type { ProviderBalanceMonitorSnapshot } from "@/lib/billing/balance-monitor";
 import type { UiLanguage } from "@/lib/i18n/types";
+import { loadDynamicModuleWithRetry } from "@/lib/studio/error-classification";
+import { StudioModuleBoundary } from "./StudioModuleBoundary";
 
 const ProviderBalanceMonitorDynamic = dynamic(
   () =>
-    import("./ProviderBalanceMonitorCard").then(
-      (mod) => mod.ProviderBalanceMonitorCard
+    loadDynamicModuleWithRetry(() =>
+      import("./ProviderBalanceMonitorCard").then((mod) => {
+        if (!mod?.ProviderBalanceMonitorCard) {
+          const err = new Error("ProviderBalanceMonitorCard export missing from chunk.");
+          err.name = "ChunkLoadError";
+          throw err;
+        }
+        return mod.ProviderBalanceMonitorCard;
+      })
     ),
   {
     ssr: false,
@@ -34,16 +43,18 @@ interface ProviderBalanceMonitorLazyProps {
 
 /**
  * Splits the 39 KB ProviderBalanceMonitorCard chunk out of initial `/settings`
- * and `/usage` entry bundles while rendering automatically with identical UX.
+ * and `/usage` entry bundles while isolating chunk/runtime failures locally.
  */
 export function ProviderBalanceMonitorLazy({
   lang,
   initialSnapshot,
 }: ProviderBalanceMonitorLazyProps) {
   return (
-    <ProviderBalanceMonitorDynamic
-      lang={lang}
-      initialSnapshot={initialSnapshot}
-    />
+    <StudioModuleBoundary moduleName="Provider Balance Monitor" lang={lang}>
+      <ProviderBalanceMonitorDynamic
+        lang={lang}
+        initialSnapshot={initialSnapshot}
+      />
+    </StudioModuleBoundary>
   );
 }

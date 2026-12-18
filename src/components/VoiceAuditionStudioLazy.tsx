@@ -4,7 +4,9 @@ import dynamic from "next/dynamic";
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown, Mic } from "lucide-react";
 import type { UiLanguage } from "@/lib/i18n/types";
+import { loadDynamicModuleWithRetry } from "@/lib/studio/error-classification";
 import type { VoiceStudioSnapshot } from "@/lib/voice/voice-repository";
+import { StudioModuleBoundary } from "./StudioModuleBoundary";
 
 function VoiceAuditionStudioSkeleton({ lang }: { lang: UiLanguage }) {
   return (
@@ -34,7 +36,17 @@ function VoiceAuditionStudioSkeleton({ lang }: { lang: UiLanguage }) {
 }
 
 const VoiceAuditionStudioDynamic = dynamic(
-  () => import("./VoiceAuditionStudio").then((mod) => mod.VoiceAuditionStudio),
+  () =>
+    loadDynamicModuleWithRetry(() =>
+      import("./VoiceAuditionStudio").then((mod) => {
+        if (!mod?.VoiceAuditionStudio) {
+          const err = new Error("VoiceAuditionStudio export missing from chunk.");
+          err.name = "ChunkLoadError";
+          throw err;
+        }
+        return mod.VoiceAuditionStudio;
+      })
+    ),
   {
     ssr: false,
     loading: () => <VoiceAuditionStudioSkeleton lang="id" />,
@@ -49,8 +61,8 @@ interface VoiceAuditionStudioLazyProps {
 
 /**
  * Defers downloading and hydrating the VoiceAuditionStudio chunk on `/review` ONLY when all
- * official mascots are already Approved & Locked. Whenever any mascot still requires owner
- * Voice Identity approval, loads immediately so the Approval & Lock controls are directly visible.
+ * official mascots are already Approved & Locked. Isolated inside `StudioModuleBoundary`
+ * with bounded chunk retry so a lazy chunk error NEVER crashes `/review` or blocks DeepSeek.
  */
 export function VoiceAuditionStudioLazy({
   lang,
@@ -87,11 +99,13 @@ export function VoiceAuditionStudioLazy({
   if (shouldLoad) {
     return (
       <div id="voice-audition-studio" className="scroll-mt-6">
-        <VoiceAuditionStudioDynamic
-          lang={lang}
-          initialSnapshot={initialSnapshot}
-          projectId={projectId}
-        />
+        <StudioModuleBoundary moduleName="Voice Audition Studio" lang={lang}>
+          <VoiceAuditionStudioDynamic
+            lang={lang}
+            initialSnapshot={initialSnapshot}
+            projectId={projectId}
+          />
+        </StudioModuleBoundary>
       </div>
     );
   }

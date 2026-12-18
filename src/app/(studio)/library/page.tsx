@@ -1,6 +1,8 @@
 import { VideoLibraryClient } from "@/components/VideoLibraryClient";
+import { StudioModuleBoundary } from "@/components/StudioModuleBoundary";
 import { getServerI18n } from "@/lib/i18n/server";
 import { listOwnerVideoLibrarySnapshot } from "@/lib/studio/final-video-library";
+import { safeStudioLoad } from "@/lib/studio/safe-loader";
 import {
   getOwnerStudioSettings,
   requireOwnerSession,
@@ -33,22 +35,30 @@ function resolveTab(
 export default async function VideoLibraryPage({ searchParams }: LibraryPageProps) {
   const owner = await requireOwnerSession();
   const params = await searchParams;
-  const [settings, snapshot] = await Promise.all([
+  const [settings, snapshotRes] = await Promise.all([
     getOwnerStudioSettings(owner.id),
-    listOwnerVideoLibrarySnapshot(owner.id),
+    safeStudioLoad("video_library", () => listOwnerVideoLibrarySnapshot(owner.id), {
+      videos: [],
+      trashedVideos: [],
+      seriesList: [],
+      trashedSeries: [],
+    }),
   ]);
+  const snapshot = snapshotRes.data;
   const { lang } = await getServerI18n(settings.uiLanguage);
   const initialVideo = Array.isArray(params.video) ? params.video[0] : params.video;
 
   return (
-    <VideoLibraryClient
-      lang={lang}
-      initialVideos={snapshot.videos}
-      initialTrashedVideos={snapshot.trashedVideos}
-      initialSeries={snapshot.seriesList}
-      initialTrashedSeries={snapshot.trashedSeries}
-      initialTab={resolveTab(params.tab)}
-      initialSelectedVideoId={initialVideo ?? null}
-    />
+    <StudioModuleBoundary moduleName="Video Library & Series Manager" lang={lang}>
+      <VideoLibraryClient
+        lang={lang}
+        initialVideos={snapshot.videos}
+        initialTrashedVideos={snapshot.trashedVideos}
+        initialSeries={snapshot.seriesList}
+        initialTrashedSeries={snapshot.trashedSeries}
+        initialTab={resolveTab(params.tab)}
+        initialSelectedVideoId={initialVideo ?? null}
+      />
+    </StudioModuleBoundary>
   );
 }

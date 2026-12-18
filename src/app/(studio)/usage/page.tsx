@@ -10,6 +10,8 @@ import {
 } from "@/lib/billing";
 import { getServerI18n } from "@/lib/i18n/server";
 import { loadOwnerProviderSelection } from "@/lib/providers/owner-selection-repository";
+import { buildClientSafeDefaultSelection } from "@/lib/providers/owner-selection-types";
+import { safeStudioLoad } from "@/lib/studio/safe-loader";
 import {
   getOwnerStudioSettings,
   loadOwnerCostLedgerSummary,
@@ -48,15 +50,20 @@ export default async function UsageAndCostPage() {
     videoRouterSnapshot,
     balanceSnapshot,
     spendingControls,
-    providerSelection,
+    providerSelectionRes,
   ] = await Promise.all([
     getOwnerStudioSettings(owner.id),
     loadOwnerCostLedgerSummary(owner.id),
     loadVideoProviderDashboardSnapshot(owner.id),
     loadProviderBalanceMonitorSnapshot(owner.id),
     loadOwnerSpendingControls(owner.id),
-    loadOwnerProviderSelection(owner.id),
+    safeStudioLoad(
+      "owner_provider_selection",
+      () => loadOwnerProviderSelection(owner.id),
+      buildClientSafeDefaultSelection(owner.id, "kiosapi", "kiosapi_id")
+    ),
   ]);
+  const providerSelection = providerSelectionRes.data;
   const costs = summarizeUsdActualCostsByCategory(ledgerSummary);
   const paymentReadiness = getOwnerPaymentReadinessReport();
   const isPartial = costs.isTruncated || !costs.isComplete;
