@@ -5,7 +5,11 @@ import { ProviderError } from "@/lib/providers/errors";
 import { recordProviderLog } from "@/lib/providers/provider-logger";
 import { syncProjectLifecycleAfterRunCompletion } from "@/lib/studio/project-lifecycle";
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
-import type { ClaimedAssemblyJob, WorkerQueuePort } from "./types";
+import type {
+  AssemblyDurationValidationReport,
+  ClaimedAssemblyJob,
+  WorkerQueuePort,
+} from "./types";
 
 /**
  * Server-only Supabase persistent queue adapter implementing optimistic lease-locking
@@ -159,6 +163,7 @@ export class SupabaseWorkerQueue implements WorkerQueuePort {
       durationSeconds: number;
       brandingApplied: boolean;
       engine: "local_ffmpeg" | "mock_fixture";
+      durationValidation?: AssemblyDurationValidationReport;
     };
     completedAt: string;
   }): Promise<{ videoAssetId: string }> {
@@ -270,6 +275,13 @@ export class SupabaseWorkerQueue implements WorkerQueuePort {
           storagePath: params.asset.storagePath,
           sha256Checksum: params.asset.sha256Checksum,
           engine: params.asset.engine,
+          actualDurationSeconds: params.asset.durationSeconds,
+          requestedVideoCount: params.job.payload.requestedVideoCount ?? 1,
+          actualFinalVideoCount: 1,
+          sceneCount: params.job.payload.clipPaths.length,
+          ...(params.asset.durationValidation
+            ? { durationValidation: params.asset.durationValidation }
+            : {}),
         },
       })
       .eq("id", params.job.id)

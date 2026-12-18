@@ -227,6 +227,11 @@ export function buildFinalVideoLibraryItems(params: {
   const items: FinalVideoLibraryItem[] = [];
   const seenAssetIds = new Set<string>();
   const seenStoragePaths = new Set<string>();
+  // Logical final-output deduplication for ACTIVE (non-trashed) items:
+  // Prevents retried/re-run completed runs of the SAME single-video project or episode from
+  // showing duplicate ~30s final videos with identical story/title in the active Library,
+  // while NEVER hiding individual Trashed items (so Trash tab always shows every trashed export!).
+  const seenActiveLogicalOutputs = new Set<string>();
 
   const pushLinkedAsset = (run: RawLibraryRunRow, assetId: string | null) => {
     if (!assetId) return;
@@ -235,9 +240,6 @@ export function buildFinalVideoLibraryItems(params: {
     if (!asset) return;
     const normPath = asset.storage_path.trim();
     if (seenStoragePaths.has(normPath)) return;
-
-    seenAssetIds.add(assetId);
-    seenStoragePaths.add(normPath);
 
     const project = projectMap.get(run.project_id) ?? projectMap.get(asset.project_id) ?? null;
     const trashedMap = readTrashedVideoMap(project?.packaging);
@@ -257,6 +259,21 @@ export function buildFinalVideoLibraryItems(params: {
       (asset.episode_id ? episodeById.get(asset.episode_id) : null) ??
       (projectEpisodes.length === 1 ? projectEpisodes[0] : null) ??
       null;
+
+    // Deduplicate active (non-trashed) runs by logical output identity so 1 project/episode = 1 active final video
+    // (newest completed run wins because runs are sorted newest-first below!).
+    if (!trashedAt) {
+      const logicalSlot = asset.asset_type === "teaser_clip" ? "teaser_clip" : "main_final";
+      const logicalKey = `${run.project_id}::${resolvedEp?.id ?? "standalone"}::${logicalSlot}`;
+      if (seenActiveLogicalOutputs.has(logicalKey)) {
+        return;
+      }
+      seenActiveLogicalOutputs.add(logicalKey);
+    }
+
+    seenAssetIds.add(assetId);
+    seenStoragePaths.add(normPath);
+
     const seriesId = project?.series_id ?? resolvedEp?.series_id ?? null;
     const seriesRow = seriesId ? seriesMap.get(seriesId) ?? null : null;
 
@@ -338,11 +355,16 @@ export function buildFinalVideoLibraryItems(params: {
     });
   };
 
-  for (const run of params.runs) {
-    // STRICT GATE: Only truly completed production runs enter the Final Video Library!
-    if (String(run.status ?? "").trim().toLowerCase() !== "completed") {
-      continue;
-    }
+  // Sort completed runs newest-first so logical deduplication always keeps the latest verified final render
+  const sortedCompletedRuns = [...params.runs]
+    .filter((run) => String(run.status ?? "").trim().toLowerCase() === "completed")
+    .sort((a, b) =>
+      String(b.completed_at ?? b.created_at ?? "").localeCompare(
+        String(a.completed_at ?? a.created_at ?? "")
+      )
+    );
+
+  for (const run of sortedCompletedRuns) {
     pushLinkedAsset(run, run.final_video_asset_id);
     pushLinkedAsset(run, run.teaser_video_asset_id);
   }

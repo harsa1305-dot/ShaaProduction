@@ -710,7 +710,7 @@ describe("Phase 24 — AI Social Media Metadata Generator & Video Library / Seri
             }),
           };
         }
-        if (table === "subtitle_assets") {
+        if (table === "subtitles") {
           return {
             select: () => ({
               eq: () => ({

@@ -126,24 +126,34 @@ export function validateScriptQualityBeforeStoryboard(
   );
   const fullScriptText = allLines.map((l) => l.text).join(" ");
 
-  // 1. Hook Quality
+  // 1. Hook Quality (allows intentional visual-only cinematic opening beat in entertainment)
   const firstScene = input.scenes[0];
   const hookLines = allLines.filter((l) => l.sceneNumber === firstScene?.sceneNumber);
   const hookText = hookLines.map((l) => l.text).join(" ").trim();
   const hasBloatedIntro = BLOATED_INTRO_PATTERN.test(hookText);
   const hookWords = countSpokenWords(hookText);
+  const isIntentionalVisualOnlyOpening =
+    input.contentType === "entertainment" &&
+    firstScene != null &&
+    firstScene.dialogueLines.length === 0 &&
+    firstScene.beatObjective.trim().length >= 16;
   const hookTooLongForShort =
     input.targetDurationSeconds <= 60 &&
     firstScene &&
-    firstScene.allocatedSeconds > input.targetDurationSeconds * 0.35;
-  const hookPassed = hookWords >= 4 && !hasBloatedIntro && !hookTooLongForShort;
+    firstScene.allocatedSeconds > input.targetDurationSeconds * 0.45;
+  const hookPassed =
+    (hookWords >= 4 || isIntentionalVisualOnlyOpening) &&
+    !hasBloatedIntro &&
+    !hookTooLongForShort;
   const hookCheck: ScriptQualityCheckResult = {
     id: "hookQuality",
     passed: hookPassed,
     severity: "blocking",
     score: hookPassed ? 100 : hasBloatedIntro ? 30 : 40,
     finding: hookPassed
-      ? `Opening hook is immediate and focused (${hookWords} words in Scene 1).`
+      ? isIntentionalVisualOnlyOpening
+        ? "Opening uses an intentional visual-storytelling beat with concrete cinematic objective."
+        : `Opening hook is immediate and focused (${hookWords} words in Scene 1).`
       : hasBloatedIntro
         ? "Opening wastes time on a generic greeting/channel intro instead of an immediate hook."
         : hookWords < 4
@@ -151,7 +161,7 @@ export function validateScriptQualityBeforeStoryboard(
           : "Opening hook takes too large a share of total short-form duration.",
     fixInstruction: hookPassed
       ? null
-      : "Rewrite Scene 1 to open directly with an intriguing question, striking fact, or visual tension in <= 15 concise words.",
+      : "Rewrite Scene 1 to open directly with an intriguing question, striking fact, or vivid visual tension in <= 15 concise words.",
   };
 
   // 2. Logical Flow
@@ -178,18 +188,25 @@ export function validateScriptQualityBeforeStoryboard(
       : "Organize scenes cleanly into Hook -> logical step-by-step Main Body -> Closing with explicit causal beat objectives for every scene.",
   };
 
-  // 3. Sentence Value Density (no generic boilerplate/filler)
+  // 3. Sentence Value Density (no generic boilerplate/filler; visual-only scenes are valid!)
+  const visualOnlyScenes = input.scenes.filter(
+    (s) => s.dialogueLines.length === 0 && s.beatObjective.trim().length >= 12
+  );
   const fillerHits = allLines.filter(
     (l) => GENERIC_FILLER_LINE_PATTERN.test(l.text) || l.words < 2
   );
-  const valuePassed = allLines.length > 0 && fillerHits.length === 0;
+  const hasNarrativeSubstance =
+    allLines.length > 0 || (input.contentType === "entertainment" && visualOnlyScenes.length > 0);
+  const valuePassed = hasNarrativeSubstance && fillerHits.length === 0;
   const valueCheck: ScriptQualityCheckResult = {
     id: "sentenceValueDensity",
     passed: valuePassed,
     severity: "blocking",
     score: valuePassed ? 100 : Math.max(20, 100 - fillerHits.length * 30),
     finding: valuePassed
-      ? `All ${allLines.length} dialogue/narration lines contribute meaningful topic/story value.`
+      ? visualOnlyScenes.length > 0
+        ? `All ${allLines.length} spoken line(s) plus ${visualOnlyScenes.length} visual-only cinematic scene(s) contribute meaningful narrative value.`
+        : `All ${allLines.length} dialogue/narration lines contribute meaningful topic/story value.`
       : `Detected ${fillerHits.length} generic template/filler line(s) that add zero topic value.`,
     fixInstruction: valuePassed
       ? null
@@ -231,21 +248,30 @@ export function validateScriptQualityBeforeStoryboard(
       : "Eliminate repeated phrasing; ensure every scene advances a fresh point, counter-reaction, or synthesis.",
   };
 
-  // 5. Conclusion Alignment
+  // 5. Conclusion Alignment (allows intentional silent visual closing beat in entertainment when objective aligns!)
   const lastScene = input.scenes[input.scenes.length - 1];
   const closingText = allLines
     .filter((l) => l.sceneNumber === lastScene?.sceneNumber || l.section === "closing")
     .map((l) => l.text)
     .join(" ");
+  const isVisualOnlyClosing =
+    input.contentType === "entertainment" &&
+    lastScene != null &&
+    lastScene.dialogueLines.length === 0 &&
+    lastScene.beatObjective.trim().length >= 16;
+  const closingCombinedForAlignment = isVisualOnlyClosing
+    ? `${closingText} ${lastScene?.beatObjective ?? ""} ${lastScene?.title ?? ""}`
+    : closingText;
   const thesisTokens = new Set(
     extractContentTokens(
       `${input.topicTitle} ${input.coreThesis} ${input.conclusionSummary} ${input.keyTakeaways.join(" ")}`
     )
   );
-  const closingTokens = extractContentTokens(closingText);
+  const closingTokens = extractContentTokens(closingCombinedForAlignment);
   const closingOverlap = closingTokens.filter((t) => thesisTokens.has(t)).length;
   const conclusionPassed =
-    countSpokenWords(closingText) >= 4 && (thesisTokens.size === 0 || closingOverlap >= 1);
+    (countSpokenWords(closingText) >= 4 || isVisualOnlyClosing) &&
+    (thesisTokens.size === 0 || closingOverlap >= 1);
   const conclusionCheck: ScriptQualityCheckResult = {
     id: "conclusionAlignment",
     passed: conclusionPassed,

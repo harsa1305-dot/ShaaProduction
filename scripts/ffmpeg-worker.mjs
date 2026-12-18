@@ -2734,7 +2734,7 @@ export function createRealFfmpegAssembler(options = {}) {
         expectedWidth: width,
         expectedHeight: height,
         expectedFps: safeFps,
-        expectedMinDurationSeconds: Math.max(0.5, totalDurationSeconds * 0.5),
+        expectedMinDurationSeconds: Math.max(0.5, totalDurationSeconds * 0.85),
         expectAudioStream,
         ffprobeBinary: ffprobePath,
       });
@@ -2931,6 +2931,31 @@ export async function runWorkerTick({
     if (clipEntries.length === 0) {
       const err = new Error("Assembly job request_payload contains zero clips.");
       err.code = "VALIDATION_ERROR";
+      err.retryable = false;
+      throw err;
+    }
+    const seenOrders = new Set();
+    for (const c of clipEntries) {
+      const ord = Number(c?.clipOrder);
+      if (Number.isFinite(ord)) {
+        if (seenOrders.has(ord)) {
+          const err = new Error(`Duplicate clipOrder ${ord} detected in assembly job payload.`);
+          err.code = "VALIDATION_ERROR";
+          err.retryable = false;
+          throw err;
+        }
+        seenOrders.add(ord);
+      }
+    }
+    if (
+      typeof payload.expectedClipCount === "number" &&
+      payload.expectedClipCount > 0 &&
+      clipEntries.length < payload.expectedClipCount
+    ) {
+      const err = new Error(
+        `Incomplete assembly job payload: ${clipEntries.length}/${payload.expectedClipCount} clips present.`
+      );
+      err.code = "TASK_NOT_READY";
       err.retryable = false;
       throw err;
     }

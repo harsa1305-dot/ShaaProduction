@@ -33,6 +33,11 @@ import type {
   SeriesDeletionImpactSummary,
   StudioSeriesWithEpisodes,
 } from "@/lib/studio/draft-series-repository";
+import type {
+  EmptyTrashResult,
+  TrashDeletionPreview,
+  TrashedSeriesPreviewItem,
+} from "@/lib/studio/trash-permanent-delete";
 import {
   buildVideoLibraryGroups,
   type FinalVideoLibraryItem,
@@ -150,6 +155,25 @@ export function VideoLibraryClient({
   const [confirmSeriesTitle, setConfirmSeriesTitle] = useState("");
   const [submittingSeriesTrash, setSubmittingSeriesTrash] = useState(false);
   const [restoringId, setRestoringId] = useState<string | null>(null);
+
+  // Permanent Delete & Empty Trash modal states (strictly for items already in Trash!)
+  const [permDeleteVideoTarget, setPermDeleteVideoTarget] =
+    useState<FinalVideoLibraryItem | null>(null);
+  const [submittingPermDeleteVideo, setSubmittingPermDeleteVideo] = useState(false);
+
+  const [permDeleteSeriesTarget, setPermDeleteSeriesTarget] =
+    useState<StudioSeriesWithEpisodes | null>(null);
+  const [permSeriesPreview, setPermSeriesPreview] =
+    useState<TrashedSeriesPreviewItem | null>(null);
+  const [loadingPermSeriesPreview, setLoadingPermSeriesPreview] = useState(false);
+  const [confirmPermSeriesTitle, setConfirmPermSeriesTitle] = useState("");
+  const [submittingPermDeleteSeries, setSubmittingPermDeleteSeries] = useState(false);
+
+  const [emptyTrashModalOpen, setEmptyTrashModalOpen] = useState(false);
+  const [emptyTrashPreview, setEmptyTrashPreview] = useState<TrashDeletionPreview | null>(null);
+  const [loadingEmptyTrashPreview, setLoadingEmptyTrashPreview] = useState(false);
+  const [confirmEmptyTrashPhrase, setConfirmEmptyTrashPhrase] = useState("");
+  const [submittingEmptyTrash, setSubmittingEmptyTrash] = useState(false);
 
   const allVideosCombined = useMemo(
     () => [...videos, ...trashedVideos],
@@ -551,6 +575,244 @@ export function VideoLibraryClient({
     },
     [isId, refreshLibrary]
   );
+
+  const confirmPermanentDeleteVideo = useCallback(async () => {
+    if (!permDeleteVideoTarget) return;
+    setSubmittingPermDeleteVideo(true);
+    setBanner(null);
+    try {
+      const res = await fetch("/api/studio/trash", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          action: "delete_video_permanently",
+          videoAssetId: permDeleteVideoTarget.videoAssetId,
+          confirmPermanentDelete: true,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        deleted?: boolean;
+        storageDeletedPaths?: string[];
+        storagePreservedPaths?: string[];
+        error?: string;
+      };
+      if (!res.ok || !data.deleted) {
+        throw new Error(
+          data.error ??
+            (isId
+              ? "Gagal menghapus video secara permanen. Item tetap aman di Trash."
+              : "Failed to permanently delete video. Item remains safely in Trash.")
+        );
+      }
+      const deletedTitle = permDeleteVideoTarget.title;
+      setPermDeleteVideoTarget(null);
+      await refreshLibrary();
+      setBanner({
+        tone: "ok",
+        text: isId
+          ? `Video "${deletedTitle}" berhasil dihapus permanen. Proyek induk, serial, episode lain, audio, subtitle, dan referensi maskot tetap aman.`
+          : `Video "${deletedTitle}" permanently deleted. Parent project, series, sibling episodes, audio, subtitles, and shared mascot references remain preserved.`,
+      });
+    } catch (err) {
+      setBanner({
+        tone: "err",
+        text:
+          err instanceof Error
+            ? err.message
+            : isId
+              ? "Penghapusan permanen gagal; item tetap di Trash."
+              : "Permanent deletion failed; item kept in Trash.",
+      });
+    } finally {
+      setSubmittingPermDeleteVideo(false);
+    }
+  }, [isId, permDeleteVideoTarget, refreshLibrary]);
+
+  const openPermanentDeleteSeriesModal = useCallback(
+    async (series: StudioSeriesWithEpisodes) => {
+      setPermDeleteSeriesTarget(series);
+      setPermSeriesPreview(null);
+      setConfirmPermSeriesTitle("");
+      setLoadingPermSeriesPreview(true);
+      setBanner(null);
+      try {
+        const res = await fetch("/api/studio/trash", {
+          headers: { Accept: "application/json" },
+          cache: "no-store",
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          preview?: TrashDeletionPreview;
+          error?: string;
+        };
+        if (!res.ok || !data.preview) {
+          throw new Error(data.error ?? "Failed to inspect permanent deletion impact.");
+        }
+        const matched =
+          data.preview.trashedSeries.find((s) => s.seriesId === series.id) ?? null;
+        if (!matched) {
+          throw new Error(
+            isId
+              ? "Serial tidak ditemukan di Trash. Muat ulang halaman dan coba lagi."
+              : "Series was not found in Trash. Refresh and try again."
+          );
+        }
+        setPermSeriesPreview(matched);
+      } catch (err) {
+        setBanner({
+          tone: "err",
+          text: err instanceof Error ? err.message : "Failed to inspect series Trash impact.",
+        });
+        setPermDeleteSeriesTarget(null);
+      } finally {
+        setLoadingPermSeriesPreview(false);
+      }
+    },
+    [isId]
+  );
+
+  const confirmPermanentDeleteSeries = useCallback(async () => {
+    if (!permDeleteSeriesTarget) return;
+    setSubmittingPermDeleteSeries(true);
+    setBanner(null);
+    try {
+      const res = await fetch("/api/studio/trash", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          action: "delete_series_permanently",
+          seriesId: permDeleteSeriesTarget.id,
+          confirmPermanentDelete: true,
+          confirmSeriesTitle: confirmPermSeriesTitle.trim(),
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        deleted?: boolean;
+        seriesTitle?: string;
+        deletedEpisodeCount?: number;
+        storageDeletedPaths?: string[];
+        error?: string;
+      };
+      if (!res.ok || !data.deleted) {
+        throw new Error(
+          data.error ??
+            (isId
+              ? "Gagal menghapus serial secara permanen. Serial tetap aman di Trash."
+              : "Failed to permanently delete series. Series remains safely in Trash.")
+        );
+      }
+      const deletedTitle = data.seriesTitle ?? permDeleteSeriesTarget.title;
+      setPermDeleteSeriesTarget(null);
+      setPermSeriesPreview(null);
+      setConfirmPermSeriesTitle("");
+      await refreshLibrary();
+      setBanner({
+        tone: "ok",
+        text: isId
+          ? `Serial "${deletedTitle}" (${data.deletedEpisodeCount ?? 0} episode) berhasil dihapus permanen. Aset bersama, referensi maskot, serial lain, dan riwayat biaya tetap aman.`
+          : `Series "${deletedTitle}" (${data.deletedEpisodeCount ?? 0} episodes) permanently deleted. Shared assets, mascot references, other series, and cost history remain preserved.`,
+      });
+    } catch (err) {
+      setBanner({
+        tone: "err",
+        text:
+          err instanceof Error
+            ? err.message
+            : isId
+              ? "Penghapusan permanen serial gagal; item tetap di Trash."
+              : "Series permanent deletion failed; item kept in Trash.",
+      });
+    } finally {
+      setSubmittingPermDeleteSeries(false);
+    }
+  }, [confirmPermSeriesTitle, isId, permDeleteSeriesTarget, refreshLibrary]);
+
+  const openEmptyTrashModal = useCallback(async () => {
+    setEmptyTrashModalOpen(true);
+    setEmptyTrashPreview(null);
+    setConfirmEmptyTrashPhrase("");
+    setLoadingEmptyTrashPreview(true);
+    setBanner(null);
+    try {
+      const res = await fetch("/api/studio/trash", {
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        preview?: TrashDeletionPreview;
+        error?: string;
+      };
+      if (!res.ok || !data.preview) {
+        throw new Error(data.error ?? "Failed to load Trash preview.");
+      }
+      setEmptyTrashPreview(data.preview);
+    } catch (err) {
+      setBanner({
+        tone: "err",
+        text: err instanceof Error ? err.message : "Failed to load Trash preview.",
+      });
+      setEmptyTrashModalOpen(false);
+    } finally {
+      setLoadingEmptyTrashPreview(false);
+    }
+  }, []);
+
+  const confirmEmptyTrash = useCallback(async () => {
+    setSubmittingEmptyTrash(true);
+    setBanner(null);
+    try {
+      const res = await fetch("/api/studio/trash", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          action: "empty_trash",
+          confirmEmptyTrash: true,
+          confirmPhrase: confirmEmptyTrashPhrase.trim(),
+        }),
+      });
+      const data = (await res.json()) as Partial<EmptyTrashResult> & { error?: string };
+      if (!res.ok && res.status !== 207) {
+        throw new Error(
+          data.error ??
+            (isId
+              ? "Gagal mengosongkan Trash. Item yang gagal tetap aman di Trash."
+              : "Failed to empty Trash. Failed items remain safely in Trash.")
+        );
+      }
+      setEmptyTrashModalOpen(false);
+      setEmptyTrashPreview(null);
+      setConfirmEmptyTrashPhrase("");
+      await refreshLibrary();
+      const deletedCount = data.totalDeleted ?? 0;
+      const skippedCount = data.totalSkipped ?? 0;
+      const failedCount = data.totalFailed ?? 0;
+      if (failedCount > 0) {
+        setBanner({
+          tone: "err",
+          text: isId
+            ? `Empty Trash selesai sebagian: ${deletedCount} dihapus permanen, ${skippedCount} dilewati (aktif/tidak aman), ${failedCount} gagal dan tetap dipertahankan di Trash untuk dicoba ulang.`
+            : `Empty Trash partially completed: ${deletedCount} permanently deleted, ${skippedCount} skipped (active/unsafe), ${failedCount} failed and kept safely in Trash for retry.`,
+        });
+      } else {
+        setBanner({
+          tone: "ok",
+          text: isId
+            ? `Trash selesai dibersihkan: ${deletedCount} item dihapus permanen${skippedCount > 0 ? `, ${skippedCount} item aktif dilewati demi keamanan` : ""}. Referensi maskot & aset bersama tetap aman.`
+            : `Trash emptied safely: ${deletedCount} item(s) permanently deleted${skippedCount > 0 ? `, ${skippedCount} active item(s) safely skipped` : ""}. Shared assets & mascot references preserved.`,
+        });
+      }
+    } catch (err) {
+      setBanner({
+        tone: "err",
+        text: err instanceof Error ? err.message : "Failed to empty Trash.",
+      });
+    } finally {
+      setSubmittingEmptyTrash(false);
+    }
+  }, [confirmEmptyTrashPhrase, isId, refreshLibrary]);
 
   const aiMetadataReadyCount = useMemo(
     () =>
@@ -1420,13 +1682,25 @@ export function VideoLibraryClient({
 
       {tab === "trash" && (
         <section className="studio-card rounded-2xl p-5 space-y-5">
-          <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/25 p-3.5 text-xs text-emerald-200 flex items-start gap-2.5">
-            <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5 text-emerald-400" />
-            <p>
-              {isId
-                ? "Kebijakan Retensi Aman (Soft-Delete): Video dan serial di Trash tidak langsung di-hard-delete. File MP4 final, audio, subtitle, dan referensi maskot bersama tetap aman di Storage & database sehingga dapat dipulihkan kapan saja."
-                : "Safe Retention Policy (Soft-Delete): Trashed videos and series are never automatically hard-deleted. Final MP4s, audio, subtitles, and shared mascot references remain preserved and restorable anytime."}
-            </p>
+          <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+            <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/25 p-3.5 text-xs text-emerald-200 flex items-start gap-2.5 flex-1">
+              <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5 text-emerald-400" />
+              <p>
+                {isId
+                  ? "Trash Aman (Two-Step Deletion): Video & serial di sini dapat dipulihkan kapan saja atau dihapus permanen secara sadar oleh owner. Penghapusan permanen memverifikasi dependensi, memblokir produksi aktif, dan TIDAK PERNAH menyentuh maskot, referensi bersama, maupun riwayat biaya."
+                  : "Safe Trash (Two-Step Deletion): Items here can be restored anytime or permanently deleted with explicit owner confirmation. Permanent deletion verifies dependencies, blocks active jobs, and NEVER touches mascots, shared references, or cost records."}
+              </p>
+            </div>
+            {trashTotalCount > 0 && (
+              <button
+                type="button"
+                onClick={() => void openEmptyTrashModal()}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/45 px-4 py-2.5 text-xs font-bold text-rose-200 cursor-pointer shrink-0"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>{isId ? "Kosongkan Trash" : "Empty Trash"}</span>
+              </button>
+            )}
           </div>
 
           {trashTotalCount === 0 ? (
@@ -1452,18 +1726,30 @@ export function VideoLibraryClient({
                             {vid.projectTitle}
                             {vid.seriesTitle ? ` · ${vid.seriesTitle}` : ""} ·{" "}
                             {formatDuration(vid.durationSeconds)} ·{" "}
+                            {formatBytes(vid.fileSizeBytes)} ·{" "}
                             {vid.trashedAt ? formatDate(vid.trashedAt, lang) : ""}
                           </p>
                         </div>
-                        <button
-                          type="button"
-                          disabled={restoringId === vid.videoAssetId}
-                          onClick={() => void handleRestoreVideo(vid.videoAssetId)}
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-3.5 py-2 text-xs font-bold text-white cursor-pointer disabled:opacity-55"
-                        >
-                          <RotateCcw className="h-3.5 w-3.5" />
-                          <span>{isId ? "Pulihkan Video" : "Restore Video"}</span>
-                        </button>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={restoringId === vid.videoAssetId}
+                            onClick={() => void handleRestoreVideo(vid.videoAssetId)}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-3.5 py-2 text-xs font-bold text-white cursor-pointer disabled:opacity-55"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            <span>{isId ? "Pulihkan Video" : "Restore Video"}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={vid.isProcessing}
+                            onClick={() => setPermDeleteVideoTarget(vid)}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/45 px-3.5 py-2 text-xs font-bold text-rose-200 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            <span>{isId ? "Hapus Permanen" : "Delete Permanently"}</span>
+                          </button>
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -1488,15 +1774,25 @@ export function VideoLibraryClient({
                             {ser.trashedAt ? formatDate(ser.trashedAt, lang) : ""}
                           </p>
                         </div>
-                        <button
-                          type="button"
-                          disabled={restoringId === ser.id}
-                          onClick={() => void handleRestoreSeries(ser.id)}
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-3.5 py-2 text-xs font-bold text-white cursor-pointer disabled:opacity-55"
-                        >
-                          <RotateCcw className="h-3.5 w-3.5" />
-                          <span>{isId ? "Pulihkan Serial" : "Restore Series"}</span>
-                        </button>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={restoringId === ser.id}
+                            onClick={() => void handleRestoreSeries(ser.id)}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-3.5 py-2 text-xs font-bold text-white cursor-pointer disabled:opacity-55"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            <span>{isId ? "Pulihkan Serial" : "Restore Series"}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void openPermanentDeleteSeriesModal(ser)}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/45 px-3.5 py-2 text-xs font-bold text-rose-200 cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            <span>{isId ? "Hapus Permanen" : "Delete Permanently"}</span>
+                          </button>
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -1675,6 +1971,363 @@ export function VideoLibraryClient({
                   <Trash2 className="h-3.5 w-3.5" />
                 )}
                 <span>{isId ? "Pindahkan Serial ke Trash" : "Move Series to Trash"}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* INDIVIDUAL VIDEO PERMANENT DELETE MODAL */}
+      {permDeleteVideoTarget && (
+        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
+          <div className="studio-card rounded-2xl max-w-md w-full p-6 space-y-4 border border-rose-500/60">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="h-5 w-5 text-rose-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <h3 className="text-base font-bold text-white">
+                  {isId ? "Hapus Video Secara Permanen?" : "Delete Video Permanently?"}
+                </h3>
+                <p className="text-xs font-semibold text-rose-200">
+                  {permDeleteVideoTarget.title}
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-rose-500/10 border border-rose-500/35 p-3.5 text-xs text-rose-100 space-y-1.5">
+              <p className="font-bold">
+                {isId
+                  ? "Peringatan: Tindakan ini TIDAK DAPAT DIBATALKAN."
+                  : "Warning: This action is PERMANENT and CANNOT BE UNDONE."}
+              </p>
+              <p>
+                •{" "}
+                {isId
+                  ? "File MP4 ekspor eksklusif dan metadata video ini akan dihapus permanen dari Storage & database."
+                  : "This video's exclusive exported MP4 file and video record will be permanently removed from Storage & database."}
+              </p>
+              <p>
+                •{" "}
+                {isId
+                  ? "Tetap AMAN & TIDAK DIHAPUS: proyek induk, serial induk, episode lain, audio, subtitle, file bersama, maskot (`mascots`/`references`), dan riwayat biaya."
+                  : "PRESERVED & UNTOUCHED: parent project, parent series, sibling episodes, audio, subtitles, shared files, mascots (`mascots`/`references`), and cost records."}
+              </p>
+            </div>
+
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={submittingPermDeleteVideo}
+                onClick={() => setPermDeleteVideoTarget(null)}
+                className="rounded-xl bg-white/[0.06] hover:bg-white/[0.12] px-4 py-2 text-xs font-semibold text-gray-200 cursor-pointer"
+              >
+                {isId ? "Batal" : "Cancel"}
+              </button>
+              <button
+                type="button"
+                disabled={submittingPermDeleteVideo}
+                onClick={() => void confirmPermanentDeleteVideo()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 px-4 py-2 text-xs font-bold text-white cursor-pointer disabled:opacity-55"
+              >
+                {submittingPermDeleteVideo ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                <span>{isId ? "Hapus Permanen Sekarang" : "Delete Permanently"}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SERIES PERMANENT DELETE MODAL WITH FULL IMPACT & EXACT TITLE CONFIRMATION */}
+      {permDeleteSeriesTarget && (
+        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
+          <div className="studio-card rounded-2xl max-w-lg w-full p-6 space-y-4 border border-rose-500/60">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="h-5 w-5 text-rose-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <h3 className="text-base font-bold text-white">
+                  {isId ? "Hapus Serial Secara Permanen?" : "Delete Series Permanently?"}
+                </h3>
+                <p className="text-xs font-semibold text-rose-200">
+                  {permDeleteSeriesTarget.title}
+                </p>
+              </div>
+            </div>
+
+            {loadingPermSeriesPreview || !permSeriesPreview ? (
+              <div className="py-6 flex items-center justify-center gap-2 text-xs text-gray-300">
+                <Loader2 className="h-4 w-4 animate-spin text-[#E11D48]" />
+                <span>
+                  {isId
+                    ? "Memeriksa dependensi aset eksklusif vs bersama..."
+                    : "Inspecting exclusive vs shared asset dependencies..."}
+                </span>
+              </div>
+            ) : (
+              <div className="space-y-3 text-xs">
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  {[
+                    { label: isId ? "Episode" : "Episodes", val: permSeriesPreview.episodeCount },
+                    { label: isId ? "Proyek" : "Projects", val: permSeriesPreview.projectCount },
+                    {
+                      label: isId ? "Video Final" : "Final Videos",
+                      val: permSeriesPreview.finalVideoCount,
+                    },
+                    { label: isId ? "Aset Audio" : "Audio Assets", val: permSeriesPreview.audioAssetCount },
+                    {
+                      label: isId ? "Aset Subtitle" : "Subtitles",
+                      val: permSeriesPreview.subtitleAssetCount,
+                    },
+                    {
+                      label: isId ? "File Eksklusif" : "Exclusive Files",
+                      val: permSeriesPreview.exclusiveStorageObjectCount,
+                    },
+                  ].map((item) => (
+                    <div
+                      key={item.label}
+                      className="rounded-xl bg-[#090A0F] border border-white/10 p-3"
+                    >
+                      <p className="text-[10px] text-gray-400">{item.label}</p>
+                      <p className="text-base font-extrabold text-white">{item.val}</p>
+                    </div>
+                  ))}
+                </div>
+
+                {!permSeriesPreview.safeToDelete && permSeriesPreview.skipReason && (
+                  <div className="rounded-xl bg-rose-500/20 border border-rose-500/50 p-3 text-rose-100">
+                    {permSeriesPreview.skipReason}
+                  </div>
+                )}
+
+                <div className="rounded-xl bg-rose-500/10 border border-rose-500/35 p-3 text-[11px] text-rose-100 space-y-1">
+                  <p className="font-bold">
+                    {isId
+                      ? "Tindakan ini PERMANEN dan TIDAK DAPAT DIBATALKAN."
+                      : "This action is PERMANENT and CANNOT BE UNDONE."}
+                  </p>
+                  <p>
+                    {isId
+                      ? `File eksklusif (${permSeriesPreview.exclusiveStorageObjectCount}) akan dihapus terlebih dahulu; ${permSeriesPreview.sharedProtectedAssetCount} aset bersama/terlindungi, seluruh bucket mascots & references, serial lain, serta riwayat biaya tetap aman.`
+                      : `${permSeriesPreview.exclusiveStorageObjectCount} exclusive file(s) will be removed first; ${permSeriesPreview.sharedProtectedAssetCount} shared/protected asset(s), mascots & references buckets, other series, and cost history remain untouched.`}
+                  </p>
+                </div>
+
+                {permSeriesPreview.safeToDelete && (
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-gray-300">
+                      {isId
+                        ? `Ketik persis judul serial "${permSeriesPreview.title}" untuk menghapus permanen:`
+                        : `Type exact series title "${permSeriesPreview.title}" to permanently delete:`}
+                    </span>
+                    <input
+                      type="text"
+                      value={confirmPermSeriesTitle}
+                      onChange={(e) => setConfirmPermSeriesTitle(e.target.value)}
+                      placeholder={permSeriesPreview.title}
+                      className="w-full rounded-xl bg-[#090A0F] border border-rose-500/40 px-3 py-2 text-xs text-white focus:border-rose-500 focus:outline-none"
+                    />
+                  </label>
+                )}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={submittingPermDeleteSeries}
+                onClick={() => {
+                  setPermDeleteSeriesTarget(null);
+                  setPermSeriesPreview(null);
+                  setConfirmPermSeriesTitle("");
+                }}
+                className="rounded-xl bg-white/[0.06] hover:bg-white/[0.12] px-4 py-2 text-xs font-semibold text-gray-200 cursor-pointer"
+              >
+                {isId ? "Batal" : "Cancel"}
+              </button>
+              <button
+                type="button"
+                disabled={
+                  submittingPermDeleteSeries ||
+                  loadingPermSeriesPreview ||
+                  !permSeriesPreview?.safeToDelete ||
+                  confirmPermSeriesTitle.trim() !== permSeriesPreview.title.trim()
+                }
+                onClick={() => void confirmPermanentDeleteSeries()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 px-4 py-2 text-xs font-bold text-white cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                {submittingPermDeleteSeries ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                <span>{isId ? "Hapus Serial Permanen" : "Delete Series Permanently"}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* EMPTY TRASH PREVIEW & CONFIRMATION MODAL ("EMPTY TRASH") */}
+      {emptyTrashModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
+          <div className="studio-card rounded-2xl max-w-xl w-full p-6 space-y-4 border border-rose-500/60 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="h-5 w-5 text-rose-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <h3 className="text-base font-bold text-white">
+                  {isId ? "Kosongkan Trash (Hapus Permanen Massal)" : "Empty Trash (Permanent Bulk Delete)"}
+                </h3>
+                <p className="text-xs text-gray-300">
+                  {isId
+                    ? "Hanya item yang sudah berada di Trash milik akun owner yang akan diproses."
+                    : "Only verified owner items currently in Trash will be processed."}
+                </p>
+              </div>
+            </div>
+
+            {loadingEmptyTrashPreview || !emptyTrashPreview ? (
+              <div className="py-6 flex items-center justify-center gap-2 text-xs text-gray-300">
+                <Loader2 className="h-4 w-4 animate-spin text-[#E11D48]" />
+                <span>
+                  {isId
+                    ? "Memindai seluruh item Trash dan pemeriksaan keamanan..."
+                    : "Scanning Trash items and running safety checks..."}
+                </span>
+              </div>
+            ) : (
+              <div className="space-y-3 text-xs">
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="rounded-xl bg-[#090A0F] border border-white/10 p-3">
+                    <p className="text-[10px] text-gray-400">
+                      {isId ? "Video Siap Dihapus" : "Videos to Delete"}
+                    </p>
+                    <p className="text-base font-extrabold text-white">
+                      {emptyTrashPreview.safeVideoCount}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-[#090A0F] border border-white/10 p-3">
+                    <p className="text-[10px] text-gray-400">
+                      {isId ? "Serial Siap Dihapus" : "Series to Delete"}
+                    </p>
+                    <p className="text-base font-extrabold text-white">
+                      {emptyTrashPreview.safeSeriesCount}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-[#090A0F] border border-white/10 p-3">
+                    <p className="text-[10px] text-gray-400">
+                      {isId ? "Dilewati (Aktif)" : "Skipped (Active)"}
+                    </p>
+                    <p className="text-base font-extrabold text-amber-300">
+                      {emptyTrashPreview.skippedCount}
+                    </p>
+                  </div>
+                </div>
+
+                {emptyTrashPreview.trashedSeries.length > 0 && (
+                  <div className="rounded-xl bg-[#090A0F] border border-white/10 p-3 space-y-1.5">
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                      {isId ? "Daftar Serial di Trash" : "Trashed Series"}
+                    </p>
+                    {emptyTrashPreview.trashedSeries.map((ser) => (
+                      <div key={ser.seriesId} className="flex items-start justify-between gap-2 text-[11px]">
+                        <span className="text-white font-semibold">{ser.title}</span>
+                        <span className={ser.safeToDelete ? "text-rose-300" : "text-amber-300"}>
+                          {ser.safeToDelete
+                            ? `${ser.episodeCount} ep · ${ser.exclusiveStorageObjectCount} file`
+                            : ser.skipReason ?? (isId ? "Dilewati" : "Skipped")}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {emptyTrashPreview.trashedVideos.length > 0 && (
+                  <div className="rounded-xl bg-[#090A0F] border border-white/10 p-3 space-y-1.5">
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                      {isId ? "Daftar Video di Trash" : "Trashed Videos"}
+                    </p>
+                    {emptyTrashPreview.trashedVideos.map((vid) => (
+                      <div key={vid.videoAssetId} className="flex items-start justify-between gap-2 text-[11px]">
+                        <span className="text-white font-semibold">{vid.title}</span>
+                        <span className={vid.safeToDelete ? "text-rose-300" : "text-amber-300"}>
+                          {vid.safeToDelete
+                            ? vid.storageAction === "delete_exclusive_export"
+                              ? formatBytes(vid.fileSizeBytes)
+                              : isId
+                                ? "File bersama dilindungi"
+                                : "Shared file preserved"
+                            : vid.skipReason ?? (isId ? "Dilewati" : "Skipped")}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="rounded-xl bg-rose-500/10 border border-rose-500/35 p-3 text-[11px] text-rose-100 space-y-1">
+                  <p className="font-bold">
+                    {isId
+                      ? "Tindakan ini PERMANEN dan TIDAK DAPAT DIBATALKAN."
+                      : "This action is PERMANENT and CANNOT BE UNDONE."}
+                  </p>
+                  <p>
+                    {isId
+                      ? "Sistem memproses per-item secara aman (tidak pernah menghapus seluruh folder/bucket). Bucket mascots, references, aset bersama, item aktif, dan riwayat biaya tetap terlindungi."
+                      : "Items are processed individually with dependency checks (never wipes buckets/folders). Mascots, references, shared assets, active items, and cost records remain protected."}
+                  </p>
+                </div>
+
+                {emptyTrashPreview.totalDeletableItems > 0 && (
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-gray-300">
+                      {isId
+                        ? 'Ketik persis "EMPTY TRASH" untuk konfirmasi:'
+                        : 'Type exact phrase "EMPTY TRASH" to confirm:'}
+                    </span>
+                    <input
+                      type="text"
+                      value={confirmEmptyTrashPhrase}
+                      onChange={(e) => setConfirmEmptyTrashPhrase(e.target.value)}
+                      placeholder="EMPTY TRASH"
+                      className="w-full rounded-xl bg-[#090A0F] border border-rose-500/40 px-3 py-2 text-xs text-white font-mono focus:border-rose-500 focus:outline-none"
+                    />
+                  </label>
+                )}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={submittingEmptyTrash}
+                onClick={() => {
+                  setEmptyTrashModalOpen(false);
+                  setEmptyTrashPreview(null);
+                  setConfirmEmptyTrashPhrase("");
+                }}
+                className="rounded-xl bg-white/[0.06] hover:bg-white/[0.12] px-4 py-2 text-xs font-semibold text-gray-200 cursor-pointer"
+              >
+                {isId ? "Batal" : "Cancel"}
+              </button>
+              <button
+                type="button"
+                disabled={
+                  submittingEmptyTrash ||
+                  loadingEmptyTrashPreview ||
+                  !emptyTrashPreview ||
+                  emptyTrashPreview.totalDeletableItems === 0 ||
+                  confirmEmptyTrashPhrase.trim() !== "EMPTY TRASH"
+                }
+                onClick={() => void confirmEmptyTrash()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 px-4 py-2 text-xs font-bold text-white cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                {submittingEmptyTrash ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                <span>{isId ? "Kosongkan Trash Permanen" : "Empty Trash Permanently"}</span>
               </button>
             </div>
           </div>

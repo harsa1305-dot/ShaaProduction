@@ -140,10 +140,30 @@ export interface WorkerResourcePreflightResult {
   blockers: string[];
 }
 
+export interface AssemblyDurationValidationReport {
+  requestedDurationSeconds: number;
+  plannedDurationSeconds: number;
+  actualDurationSeconds: number;
+  deltaSeconds: number;
+  withinOneSecond: boolean;
+  expectedClipCount: number;
+  assembledClipCount: number;
+  requestedVideoCount: number;
+  actualFinalVideoCount: 1;
+  passed: boolean;
+  issues: string[];
+}
+
 export interface AssemblyRequest {
   workDir: string;
   outputPath: string;
   clips: AssemblyClipInputFile[];
+  /** Authoritative requested duration target for end-to-end validation (seconds). */
+  requestedTargetDurationSeconds?: number;
+  /** Expected total clips in this run so incomplete clip sets NEVER pass as completed! */
+  expectedClipCount?: number;
+  /** Expected final video count (default 1 — clips assemble into ONE final video). */
+  requestedVideoCount?: number;
   audioTracks?: AssemblyAudioInputFile[];
   /** Explicit opt-in required to burn `.ass` subtitles (STRICTLY `false` by default). */
   includeSubtitles?: boolean;
@@ -205,6 +225,7 @@ export interface AssemblyResult {
   encodingProfile?: FfmpegEncodingProfile;
   compositingReport?: AssemblyCompositingReport;
   outputVerification?: AssembledOutputVerification;
+  durationValidation?: AssemblyDurationValidationReport;
   performanceMetrics?: AssemblyPerformanceMetrics;
 }
 
@@ -262,6 +283,10 @@ export interface ClaimedAssemblyJob {
     visualProfile?: ResolvedVisualProfileConfig | null;
     motionConfig?: Partial<AnimeMotionConfig> | null;
     branding?: Partial<VideoBrandingSpec>;
+    /** End-to-end duration & output-count contract carried inside existing JSONB payload. */
+    requestedTargetDurationSeconds?: number;
+    expectedClipCount?: number;
+    requestedVideoCount?: number;
   };
 }
 
@@ -297,6 +322,7 @@ export interface WorkerQueuePort {
       durationSeconds: number;
       brandingApplied: boolean;
       engine: "local_ffmpeg" | "mock_fixture";
+      durationValidation?: AssemblyDurationValidationReport;
     };
     completedAt: string;
   }): Promise<{ videoAssetId: string }>;

@@ -59,6 +59,7 @@ import {
   buildIntelligentDurationPlan,
   type IntelligentDurationPlan,
 } from "./duration-planner";
+import { reconcileSceneDurationsToTarget } from "./duration-intent-parser";
 import {
   createFixedModelGuardedAdapter,
   resolveFixedBrainModelIdentity,
@@ -234,11 +235,11 @@ export const brainScriptDraftSchema = z.object({
                 .optional(),
             })
           )
-          .min(1)
+          .min(0)
           .max(6),
       })
     )
-    .min(2)
+    .min(1)
     .max(120),
 });
 
@@ -608,15 +609,11 @@ function normalizeAndSanitizeDirectedStory(params: {
     };
   });
 
-  const currentTotal = clampedScenes.reduce((acc, s) => acc + s.durationSeconds, 0);
-  const delta = params.project.targetDurationSeconds - currentTotal;
-  if (delta !== 0 && clampedScenes.length > 0) {
-    const last = clampedScenes[clampedScenes.length - 1]!;
-    const adj = last.durationSeconds + delta;
-    if (adj >= 4 && adj <= 12) {
-      last.durationSeconds = adj;
-    }
-  }
+  const reconciled = reconcileSceneDurationsToTarget(
+    clampedScenes,
+    params.project.targetDurationSeconds,
+    { minClipSeconds: 4, maxClipSeconds: 12 }
+  );
 
   const mergedSources =
     params.rawStory.researchSources.length > 0
@@ -634,7 +631,7 @@ function normalizeAndSanitizeDirectedStory(params: {
     ...params.rawStory,
     newCharacters: allowedNewChars,
     researchSources: mergedSources,
-    scenes: clampedScenes,
+    scenes: reconciled.scenes,
   };
 
   const safeMainCast = Array.isArray(params.project.mainCastSlugs)
@@ -908,8 +905,10 @@ export async function runDeepSeekAiBrain(
     .join(" | ");
 
   const planPrompt = [
-    "STAGE 1-4 (SHAA AI BRAIN: UNDERSTAND -> RESEARCH -> REASON -> PLAN)",
-    "Do NOT write full dialogue or storyboards yet. Separate verifiedFacts, assumptions, and unverifiedPoints clearly, and prioritize key takeaways fitting naturally inside target duration.",
+    "STAGE 1-4 (SHAA AI BRAIN: CREATIVE DIRECTOR + STORY WRITER + PRODUCTION DIRECTOR — UNDERSTAND -> RESEARCH -> REASON -> PLAN)",
+    "Act as Creative Director, Story Writer, and Production Director. Do NOT write full dialogue or storyboards yet.",
+    `PRODUCTION QUANTITY & DURATION INTENT: outputMode=${durationPlan.outputIntent.outputMode} | requestedFinalVideos=${durationPlan.outputIntent.requestedVideoCount} | targetDurationPerVideo=${project.targetDurationSeconds}s | scale=${durationPlan.outputIntent.creativeScaleProfile}. ${durationPlan.outputIntent.creativeScaleGuidance}`,
+    "ORIGINALITY & ANTI-TEMPLATE RULE: Design the story concept organically FOR the requested duration from scratch (NEVER write a sprawling story and cut it, NEVER copy existing works or swap character names onto recycled plots, and NEVER force artificial twists/cliffhangers when the genre/concept calls for quiet atmosphere, humor, slice-of-life, or focused drama). Separate verifiedFacts, assumptions, and unverifiedPoints cleanly.",
     `PROJECT: Title="${project.title}" | Ep="${project.episodeTitle ?? project.title}" | Type=${project.contentType} | Platform=${project.platform} (${project.aspectRatio}) | Lang=${project.dialogueLanguage} | Target=${project.targetDurationSeconds}s | Ending=${project.endingType}`,
     `OWNER IDEA: ${project.ideaPrompt.trim()}`,
     input.revisionFeedback
@@ -920,7 +919,7 @@ export async function runDeepSeekAiBrain(
       : "",
     `ADAPTIVE STRATEGY (${adaptiveStrategy.strategyFingerprint}): Domain=${adaptiveStrategy.domainDirective.reasoningPattern} | Arc=${adaptiveStrategy.domainDirective.narrativeArcBlueprint} | Format=${adaptiveStrategy.formatDirective.reasoningPattern}`,
     `PERMANENT ANIME STYLE LOCK (${styleLock.referenceInspiration}): ${styleLock.copyrightSafetyRule}`,
-    `DURATION CONTRACT (${durationPlan.sceneCount} scenes, ${durationPlan.totalTargetWordRange[0]}-${durationPlan.totalTargetWordRange[1]}w total, realism=${durationPlan.realism.status}): ${compactSceneSlots}`,
+    `DURATION CONTRACT (${durationPlan.sceneCount} internal scenes summing to ${project.targetDurationSeconds}s for 1 final video; recommended range ${durationPlan.recommendedSceneRange[0]}-${durationPlan.recommendedSceneRange[1]} scenes; ${durationPlan.totalTargetWordRange[0]}-${durationPlan.totalTargetWordRange[1]}w total, realism=${durationPlan.realism.status}): ${compactSceneSlots}`,
     `ACTIVE CAST (ONLY ALLOWED OFFICIAL MASCOTS: ${castCtx.allowedSlugs.join(", ")}):\n${castCtx.castBlock}\nDynamics: ${castCtx.dynamicsBlock}`,
     `RESEARCH (${researchPlan.depthTier}):\n${researchContext}`,
     memoryContextUsed.formattedMemoryBlock,
@@ -960,13 +959,13 @@ export async function runDeepSeekAiBrain(
     narrativePlan: plan.narrativePlan,
   });
   const writePrompt = [
-    "STAGE 5 (SHAA AI BRAIN: WRITE SPOKEN SCRIPT)",
+    "STAGE 5 (SHAA AI BRAIN: DIALOGUE WRITER & STORY WRITER)",
     `LANGUAGE: ${project.dialogueLanguage === "id" ? "Natural spoken Bahasa Indonesia" : "Natural spoken English"} | ALLOWED CAST: ${castCtx.allowedSlugs.join(", ")}`,
     castCtx.castBlock,
     `LOCALIZATION:\n${castCtx.localizationBlock}`,
     `APPROVED PLAN:\n${compactPlanForWriting}`,
     `DURATION BUDGETS (${durationPlan.totalTargetWordRange[0]}-${durationPlan.totalTargetWordRange[1]}w total @ ~${Math.round(durationPlan.speakingRate.naturalWordsPerSec * 60)} WPM — NEVER force sped-up speech): ${compactSceneSlots}`,
-    `WRITING RULES: 1) Immediate hook in Scene 1 (ZERO greetings/channel intros). 2) Zero boilerplate/repetition. 3) Closing matches coreThesis & conclusionSummary. 4) Clean spoken text only (no URLs/markdown/SSML, <=30w/cue). 5) Emotions: ${CANONICAL_DIALOGUE_EMOTIONS.join(",")}.`,
+    `DIALOGUE & CREATIVE INTELLIGENCE RULES: 1) Every spoken line MUST serve a concrete narrative/emotional purpose, reflect each character's canonical persona (Neoz cold/mysterious/firm, Vara warm/gentle/mature/expressive, Yuji energetic/cheerful/playful; Neoz+Vara strictly platonic), and include authentic pauseBeforeMs/pauseAfterMs + reaction rhythm. 2) Visual-only scenes (dialogueLines: []) are ALLOWED whenever silent acting, pause, tension, or reveal communicates stronger than dialogue — NEVER force unnecessary talking in every scene. 3) Immediate compelling opening (ZERO greetings/channel intros). 4) Zero boilerplate/repetition. 5) Closing fulfills the concept/thesis organically. 6) Clean spoken text only (no URLs/markdown/SSML, <=30w/cue). 7) Emotions: ${CANONICAL_DIALOGUE_EMOTIONS.join(",")}.`,
     SCRIPT_DRAFT_JSON_CONTRACT,
     CONCISE_REASONING_JSON_REMINDER,
   ].join("\n\n");
@@ -1146,7 +1145,7 @@ export async function runDeepSeekAiBrain(
     "STAGE 8 (SHAA AI BRAIN: VISUAL & ANIME STORYBOARD DIRECTION)",
     `PERMANENT ANIME STYLE LOCK (${styleLock.referenceInspiration}): Storyboard=${styleLock.artDirection.storyboardRule} | Animation=${styleLock.artDirection.animationRule} | Camera=${styleLock.artDirection.cameraRule} | Lighting=${styleLock.artDirection.lightingAndBackgroundRule} | Safety=${styleLock.copyrightSafetyRule}`,
     `VISUAL STRATEGY (${adaptiveStrategy.strategyFingerprint}): ${adaptiveStrategy.domainDirective.visualStorytellingRule} | ${adaptiveStrategy.formatDirective.visualStorytellingRule}`,
-    `DIRECTION RULES: 1) Keep EXACT validated dialogue & scene durations (4-12s). 2) Direct living 24 FPS 2D Japanese TV anime acting, blinking, gestures, hair/clothing motion, and topic-authentic settings (NO 3D CGI/photoreal/slideshow/generic dark observatory). 3) Vary shot types across consecutive scenes. 4) Allowed cast ONLY (${castCtx.allowedSlugs.join(",")}); NEVER put neoz/vara/yuji in newCharacters; keep Neoz+Vara strictly platonic. 5) Register every scene environmentName in environments[]. 6) Keep subtitleDirection.speakerStyled=false (subtitles disabled by default).`,
+    `DIRECTION RULES: 1) Keep EXACT validated dialogue & scene durations (4-12s) whose sum strictly equals ${project.targetDurationSeconds}s for ONE cohesive final video. 2) Direct living 24 FPS 2D Japanese TV anime acting, blinking, gestures, hair/clothing motion, visual-only silent beats where planned, and topic-authentic settings (NO 3D CGI/photoreal/slideshow/generic dark observatory). 3) Vary shot types, framing, and transitions across consecutive scenes with clear visual continuity. 4) Allowed cast ONLY (${castCtx.allowedSlugs.join(",")}); NEVER put neoz/vara/yuji in newCharacters; keep Neoz+Vara strictly platonic. 5) Register every scene environmentName in environments[]. 6) Keep subtitleDirection.speakerStyled=false (subtitles disabled by default).`,
     `VALIDATED SCRIPT:\n${JSON.stringify({
       title: project.episodeTitle ?? project.title,
       coreThesis: plan.reasoning.coreThesis,

@@ -1,4 +1,8 @@
 import { splitDurationIntoDualProviderClips } from "@/lib/production/clip-planner";
+import {
+  parseProductionDurationAndQuantityIntent,
+  type ProductionOutputIntent,
+} from "./duration-intent-parser";
 
 export type DurationLanguage = "id" | "en";
 
@@ -81,6 +85,12 @@ export interface IntelligentDurationPlan {
   speakingRate: NaturalSpeakingRateSpec;
   sceneCount: number;
   clipDurations: number[];
+  /** Story-driven dynamic scene count envelope for this target duration (not a rigid fixed template). */
+  recommendedSceneRange: readonly [number, number];
+  /** Intentional visual-only scenes (0 spoken dialogue lines) are allowed when cinema speaks stronger. */
+  allowVisualOnlyScenes: true;
+  /** Parsed owner production quantity & duration intent (default strictly 1 final video). */
+  outputIntent: ProductionOutputIntent;
   /** Total natural spoken words budget across the entire episode (NEVER forces sped-up TTS). */
   totalTargetWordRange: readonly [number, number];
   /** Reserve at end of final scene for clean breathing + 3.5s ShaaProduction end-branding. */
@@ -209,9 +219,18 @@ export function buildIntelligentDurationPlan(input: {
   language: DurationLanguage;
   contentType: "entertainment" | "informational";
   ideaPrompt: string;
+  title?: string;
+  targetEpisodes?: number | null;
   verifiedFactCount?: number;
 }): IntelligentDurationPlan {
   const targetSec = Math.max(12, Math.min(900, Math.round(input.targetDurationSeconds)));
+  const outputIntent = parseProductionDurationAndQuantityIntent({
+    ideaPrompt: input.ideaPrompt,
+    title: input.title,
+    targetDurationSeconds: targetSec,
+    targetEpisodes: input.targetEpisodes ?? null,
+    contentType: input.contentType,
+  });
   const rate = NATURAL_SPEAKING_RATES[input.language];
   const preferredClipSec = targetSec <= 45 ? 6 : targetSec <= 120 ? 8 : 10;
   const clipDurations = splitDurationIntoDualProviderClips(targetSec, preferredClipSec);
@@ -379,10 +398,12 @@ export function buildIntelligentDurationPlan(input: {
   };
 
   const durationPromptDirectives = [
-    `HARD DURATION CONTRACT: Total target = ${targetSec}s across ${sceneCount} scenes [${clipDurations.join(", ")}]s.`,
-    `SECTION BUDGETS: Hook=${hookBudget.allocatedSeconds}s (${hookBudget.targetWordRange[0]}–${hookBudget.targetWordRange[1]} words) | Main Body=${mainBodyBudget.allocatedSeconds}s (${mainBodyBudget.targetWordRange[0]}–${mainBodyBudget.targetWordRange[1]} words) | Closing=${closingBudget.allocatedSeconds}s (${closingBudget.targetWordRange[0]}–${closingBudget.targetWordRange[1]} words).`,
+    `OUTPUT QUANTITY CONTRACT: Produce EXACTLY ${outputIntent.requestedVideoCount} final video(s) (${outputIntent.outputMode}) of ${targetSec}s each. Internal scenes/clips (${sceneCount} clips totaling ${targetSec}s) are assembled into ONE final video — NEVER split one requested video into multiple final videos or auto-convert into a series unless explicitly requested.`,
+    `CREATIVE DURATION DESIGN (${outputIntent.creativeScaleProfile}): ${outputIntent.creativeScaleGuidance} Shape the story concept organically FOR ${targetSec}s from the very start — NEVER write a long sprawling story and mechanically cut/truncate it.`,
+    `HARD DURATION CONTRACT: Total target = ${targetSec}s across ${sceneCount} internal scenes [${clipDurations.join(", ")}]s (story-driven range ${outputIntent.recommendedSceneRange[0]}–${outputIntent.recommendedSceneRange[1]} scenes; every clip strictly 4..12s summing to ${targetSec}s).`,
+    `SECTION BUDGETS: Opening/Hook=${hookBudget.allocatedSeconds}s (${hookBudget.targetWordRange[0]}–${hookBudget.targetWordRange[1]} words) | Core Progression=${mainBodyBudget.allocatedSeconds}s (${mainBodyBudget.targetWordRange[0]}–${mainBodyBudget.targetWordRange[1]} words) | Resolution/Closing=${closingBudget.allocatedSeconds}s (${closingBudget.targetWordRange[0]}–${closingBudget.targetWordRange[1]} words). Visual-only scenes (0 spoken dialogue lines) are explicitly allowed whenever silent acting, atmosphere, or reveal hits stronger than talking.`,
     `NATURAL SPEAKING PACE LOCK (${input.language.toUpperCase()}): ~${Math.round(rate.naturalWordsPerSec * 60)} WPM (${rate.naturalWordsPerSec} words/sec). Total spoken words MUST stay within ${totalMinWords}–${totalMaxWords} words so dialogue NEVER requires unnatural speed-up.`,
-    `PRIORITIZATION RULE: Prioritize max ${maxRecommendedKeyPoints} core takeaway(s). Zero filler openings ("Halo semuanya..."), zero repeated sentences, zero irrelevant tangents.`,
+    `PRIORITIZATION RULE: Prioritize max ${maxRecommendedKeyPoints} core takeaway(s)/beat(s). Zero filler openings ("Halo semuanya..."), zero repeated sentences, zero irrelevant tangents, and NEVER force artificial twists/cliffhangers when the genre/concept does not need them.`,
   ];
 
   return {
@@ -391,6 +412,9 @@ export function buildIntelligentDurationPlan(input: {
     speakingRate: rate,
     sceneCount,
     clipDurations,
+    recommendedSceneRange: outputIntent.recommendedSceneRange,
+    allowVisualOnlyScenes: true,
+    outputIntent,
     totalTargetWordRange: [totalMinWords, totalMaxWords] as const,
     endingBrandingBreathingSeconds: 3.5,
     sections: {

@@ -1572,7 +1572,7 @@ export async function getSeriesDeletionImpact(
         .eq("user_id", verifiedOwnerId)
         .in("project_id", projectIds),
       admin
-        .from("subtitle_assets")
+        .from("subtitles")
         .select("id")
         .eq("user_id", verifiedOwnerId)
         .in("project_id", projectIds),

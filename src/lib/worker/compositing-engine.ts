@@ -553,12 +553,93 @@ function parseFrameRateFraction(raw: unknown): number {
  * inspects actual file existence, size, MP4 readability, video codec (`h264`),
  * exact width/height, FPS, duration, audio codec (`aac`), and A/V sync drift.
  */
+export interface DurationValidationInput {
+  requestedDurationSeconds: number;
+  plannedDurationSeconds: number;
+  actualDurationSeconds: number;
+  expectedClipCount: number;
+  assembledClipCount: number;
+  requestedVideoCount?: number;
+}
+
+export interface DurationValidationOutcome {
+  requestedDurationSeconds: number;
+  plannedDurationSeconds: number;
+  actualDurationSeconds: number;
+  deltaSeconds: number;
+  withinOneSecond: boolean;
+  expectedClipCount: number;
+  assembledClipCount: number;
+  requestedVideoCount: number;
+  actualFinalVideoCount: 1;
+  passed: boolean;
+  issues: string[];
+}
+
+/**
+ * Deterministic end-to-end output duration validator.
+ *
+ * Enforces:
+ *   - NEVER marks an incomplete render (missing/failed clip) as completed.
+ *   - NEVER fakes duration metadata or pads with black screens/silence.
+ *   - Rejects truncated or wildly drifted renders (`actual < planned * 0.85` or
+ *     `|actual - planned| > max(1.5s, planned * 0.12)`).
+ *   - Records exact `deltaSeconds` and whether actual duration hit `<= 1.0s` tolerance.
+ */
+export function validateAssembledOutputDuration(
+  params: DurationValidationInput
+): DurationValidationOutcome {
+  const issues: string[] = [];
+  const requested = Math.max(1, Math.round(params.requestedDurationSeconds * 100) / 100);
+  const planned = Math.max(1, Math.round(params.plannedDurationSeconds * 100) / 100);
+  const actual = Math.max(0, Math.round(params.actualDurationSeconds * 100) / 100);
+  const expectedClips = Math.max(1, Math.round(params.expectedClipCount));
+  const assembledClips = Math.max(0, Math.round(params.assembledClipCount));
+  const requestedVideoCount = Math.max(1, Math.round(params.requestedVideoCount ?? 1));
+
+  if (assembledClips < expectedClips) {
+    issues.push(
+      `Incomplete clip assembly: only ${assembledClips}/${expectedClips} clip(s) were assembled. Missing/failed clips cannot be marked completed.`
+    );
+  }
+  if (actual <= 0) {
+    issues.push("Assembled output reports 0s duration from ffprobe.");
+  }
+
+  const deltaSeconds = Math.round((actual - planned) * 100) / 100;
+  const maxAllowedDeviation = Math.max(1.5, Math.round(planned * 0.12 * 100) / 100);
+  if (actual > 0 && actual < planned * 0.85) {
+    issues.push(
+      `Assembled duration ${actual}s is severely truncated vs planned ${planned}s (requested=${requested}s, min acceptable=${Math.round(planned * 0.85 * 100) / 100}s).`
+    );
+  } else if (actual > 0 && Math.abs(deltaSeconds) > maxAllowedDeviation) {
+    issues.push(
+      `Assembled duration ${actual}s deviates by ${deltaSeconds}s from planned ${planned}s (max tolerance ±${maxAllowedDeviation}s).`
+    );
+  }
+
+  return {
+    requestedDurationSeconds: requested,
+    plannedDurationSeconds: planned,
+    actualDurationSeconds: actual,
+    deltaSeconds,
+    withinOneSecond: Math.abs(actual - requested) <= 1.0,
+    expectedClipCount: expectedClips,
+    assembledClipCount: assembledClips,
+    requestedVideoCount,
+    actualFinalVideoCount: 1,
+    passed: issues.length === 0,
+    issues,
+  };
+}
+
 export async function verifyAssembledVideoOutputWithFfprobe(params: {
   outputPath: string;
   expectedWidth: number;
   expectedHeight: number;
   expectedFps: number;
   expectedMinDurationSeconds?: number;
+  expectedMaxDurationSeconds?: number;
   expectAudioStream: boolean;
   ffprobeBinary?: string;
 }): Promise<AssembledOutputVerification> {
@@ -683,6 +764,16 @@ export async function verifyAssembledVideoOutputWithFfprobe(params: {
   if (durationSeconds < minDur) {
     issues.push(
       `Output duration ${durationSeconds}s is shorter than minimum expected ${minDur}s.`
+    );
+  }
+  if (
+    typeof params.expectedMaxDurationSeconds === "number" &&
+    Number.isFinite(params.expectedMaxDurationSeconds) &&
+    params.expectedMaxDurationSeconds > minDur &&
+    durationSeconds > params.expectedMaxDurationSeconds
+  ) {
+    issues.push(
+      `Output duration ${durationSeconds}s exceeds maximum expected ${params.expectedMaxDurationSeconds}s.`
     );
   }
 

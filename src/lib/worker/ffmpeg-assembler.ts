@@ -25,6 +25,7 @@ import {
   buildModularCompositingFilterGraph,
   DEFAULT_ASSUMED_FFMPEG_FILTERS,
   probeFfmpegAvailableFilters,
+  validateAssembledOutputDuration,
   verifyAssembledVideoOutputWithFfprobe,
 } from "./compositing-engine";
 import { ensurePaperTextureAssetsInDir } from "./paper-textures";
@@ -1135,8 +1136,32 @@ export class LocalFfmpegAssembler implements MediaAssembler {
       });
     }
 
-    // Validate every input path stays inside workDir & enforce temp size ceiling
+    // Validate every input path stays inside workDir, reject duplicate clip orders, & verify clip completeness
     const sortedClips = [...request.clips].sort((a, b) => a.clipOrder - b.clipOrder);
+    const seenOrders = new Set<number>();
+    for (const clip of sortedClips) {
+      if (seenOrders.has(clip.clipOrder)) {
+        throw new ProviderError({
+          provider: "ffmpeg",
+          code: "VALIDATION_ERROR",
+          retryable: false,
+          message: `Duplicate clipOrder ${clip.clipOrder} detected in assembly input clips.`,
+        });
+      }
+      seenOrders.add(clip.clipOrder);
+    }
+    if (
+      typeof request.expectedClipCount === "number" &&
+      request.expectedClipCount > 0 &&
+      sortedClips.length < request.expectedClipCount
+    ) {
+      throw new ProviderError({
+        provider: "ffmpeg",
+        code: "TASK_NOT_READY",
+        retryable: false,
+        message: `Incomplete assembly input: received ${sortedClips.length}/${request.expectedClipCount} clip(s). Cannot mark incomplete render completed.`,
+      });
+    }
     let totalInputBytes = 0;
     const validatedPaths: string[] = [];
     for (const clip of sortedClips) {
@@ -1459,8 +1484,8 @@ export class LocalFfmpegAssembler implements MediaAssembler {
 
     const outChecked = await validateLocalMediaFile(request.workDir, safeOutputPath);
 
-    // Mandatory post-render ffprobe verification (Section 11.2):
-    // NEVER treat FFmpeg exit code 0 as success without verifying actual streams, codec, dimensions, FPS & sync!
+    // Mandatory post-render ffprobe verification (Section 11.2 + End-to-End Duration Validation):
+    // NEVER treat FFmpeg exit code 0 as success without verifying actual streams, codec, dimensions, FPS, duration & sync!
     const expectAudioStream =
       validatedAudioTracks.length > 0 ||
       (effectiveHasNativeClipAudio && request.includeNativeClipAudio !== false);
@@ -1469,7 +1494,11 @@ export class LocalFfmpegAssembler implements MediaAssembler {
       expectedWidth: width,
       expectedHeight: height,
       expectedFps: Math.max(1, Math.min(60, Math.round(request.fps || 24))),
-      expectedMinDurationSeconds: Math.max(0.5, totalDurationSeconds * 0.5),
+      expectedMinDurationSeconds: Math.max(0.5, totalDurationSeconds * 0.85),
+      expectedMaxDurationSeconds: Math.max(
+        totalDurationSeconds + 2.5,
+        totalDurationSeconds * 1.15
+      ),
       expectAudioStream,
       ffprobeBinary: this.ffprobePath,
     });
@@ -1480,6 +1509,28 @@ export class LocalFfmpegAssembler implements MediaAssembler {
         code: "TASK_FAILED",
         retryable: true,
         message: `Assembled output failed ffprobe verification: ${outputVerification.issues.join("; ")}`,
+      });
+    }
+
+    const durationValidation = validateAssembledOutputDuration({
+      requestedDurationSeconds:
+        typeof request.requestedTargetDurationSeconds === "number" &&
+        request.requestedTargetDurationSeconds > 0
+          ? request.requestedTargetDurationSeconds
+          : totalDurationSeconds,
+      plannedDurationSeconds: totalDurationSeconds,
+      actualDurationSeconds: outputVerification.durationSeconds,
+      expectedClipCount: request.expectedClipCount ?? sortedClips.length,
+      assembledClipCount: sortedClips.length,
+      requestedVideoCount: request.requestedVideoCount ?? 1,
+    });
+
+    if (!durationValidation.passed) {
+      throw new ProviderError({
+        provider: "ffmpeg",
+        code: "TASK_FAILED",
+        retryable: true,
+        message: `Assembled output failed duration validation: ${durationValidation.issues.join("; ")}`,
       });
     }
 
@@ -1556,6 +1607,7 @@ export class LocalFfmpegAssembler implements MediaAssembler {
       encodingProfile: built.encodingProfile,
       compositingReport,
       outputVerification,
+      durationValidation,
       performanceMetrics: {
         renderDurationMs,
         secondsPerVideoMinute,

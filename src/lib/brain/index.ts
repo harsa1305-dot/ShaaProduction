@@ -158,6 +158,18 @@ export {
 } from "./permanent-style-lock";
 
 export {
+  parseDurationTextToSeconds,
+  parseProductionDurationAndQuantityIntent,
+  reconcileSceneDurationsToTarget,
+  type CreativeScaleProfile,
+  type ParseProductionIntentInput,
+  type ProductionOutputIntent,
+  type ProductionOutputMode,
+  type ProviderClipCompatibilitySummary,
+  type ReconcileSceneDurationsResult,
+} from "./duration-intent-parser";
+
+export {
   NATURAL_SPEAKING_RATES,
   countSpokenWords,
   estimateRequestedTopicScopePoints,

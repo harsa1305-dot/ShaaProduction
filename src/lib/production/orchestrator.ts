@@ -1573,6 +1573,26 @@ export class ProductionOrchestrator {
         message: `Cannot enqueue assembly: ${incomplete.length} clip(s) are not completed and archived in private Storage yet.`,
       });
     }
+    if (run.totalClips > 0 && clips.length < run.totalClips) {
+      throw new ProviderError({
+        provider: "ffmpeg",
+        code: "TASK_NOT_READY",
+        retryable: false,
+        message: `Cannot enqueue assembly: only ${clips.length}/${run.totalClips} planned clips exist for run '${run.id}'.`,
+      });
+    }
+    const seenOrders = new Set<number>();
+    for (const clip of clips) {
+      if (seenOrders.has(clip.clipOrder)) {
+        throw new ProviderError({
+          provider: "ffmpeg",
+          code: "VALIDATION_ERROR",
+          retryable: false,
+          message: `Cannot enqueue assembly: duplicate clipOrder ${clip.clipOrder} detected on run '${run.id}'.`,
+        });
+      }
+      seenOrders.add(clip.clipOrder);
+    }
 
     let uploadedSubPath: string | null = null;
     let subtitleCueCount = 0;
@@ -1695,6 +1715,9 @@ export class ProductionOrchestrator {
         aspectRatio: run.aspectRatio,
         framingMode: options?.framingMode === "crop_fill" ? "crop_fill" : "pad",
         fps: run.fps,
+        requestedTargetDurationSeconds: run.targetDurationSeconds,
+        expectedClipCount: Math.max(run.totalClips || 0, clips.length),
+        requestedVideoCount: 1,
         includeNativeClipAudio: options?.includeNativeClipAudio ?? true,
         nativeAudioVolume: options?.nativeAudioVolume ?? defaultNativeVol,
         ...(options?.visualProfile ? { visualProfile: options.visualProfile } : {}),

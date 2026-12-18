@@ -345,10 +345,34 @@ export class ProductionWorkerRunner {
 
         await renew(10);
 
-        // 1. Download source clips strictly under jobDir with temp byte cap
+        // 1. Validate unique clip ordering & download source clips strictly under jobDir with temp byte cap
         let downloadedTotalBytes = 0;
         const localClips: AssemblyClipInputFile[] = [];
         const ordered = [...job.payload.clipPaths].sort((a, b) => a.clipOrder - b.clipOrder);
+        const seenClipOrders = new Set<number>();
+        for (const item of ordered) {
+          if (seenClipOrders.has(item.clipOrder)) {
+            throw new ProviderError({
+              provider: "ffmpeg",
+              code: "VALIDATION_ERROR",
+              retryable: false,
+              message: `Duplicate clipOrder ${item.clipOrder} rejected before FFmpeg assembly.`,
+            });
+          }
+          seenClipOrders.add(item.clipOrder);
+        }
+        if (
+          typeof job.payload.expectedClipCount === "number" &&
+          job.payload.expectedClipCount > 0 &&
+          ordered.length < job.payload.expectedClipCount
+        ) {
+          throw new ProviderError({
+            provider: "ffmpeg",
+            code: "TASK_NOT_READY",
+            retryable: false,
+            message: `Incomplete assembly payload: ${ordered.length}/${job.payload.expectedClipCount} clip(s) present.`,
+          });
+        }
 
         for (const item of ordered) {
           const dl = await this.storage.download({
@@ -449,6 +473,10 @@ export class ProductionWorkerRunner {
           workDir: jobDir,
           outputPath: outputLocalPath,
           clips: localClips,
+          requestedTargetDurationSeconds:
+            job.payload.requestedTargetDurationSeconds ?? estimatedDurationSeconds,
+          expectedClipCount: job.payload.expectedClipCount ?? localClips.length,
+          requestedVideoCount: job.payload.requestedVideoCount ?? 1,
           audioTracks: localAudioTracks,
           includeSubtitles: shouldUseSubtitles,
           subtitleLocalPath,
@@ -621,6 +649,7 @@ export class ProductionWorkerRunner {
             durationSeconds: assemblyResult.totalDurationSeconds,
             brandingApplied: assemblyResult.brandingApplied,
             engine: assemblyResult.engine,
+            durationValidation: assemblyResult.durationValidation,
           },
           completedAt: this.now().toISOString(),
         });

@@ -296,6 +296,9 @@ export async function POST(request: NextRequest) {
           durationPlan: {
             targetDurationSeconds: generated.durationPlan.targetDurationSeconds,
             sceneCount: generated.durationPlan.sceneCount,
+            recommendedSceneRange: generated.durationPlan.recommendedSceneRange,
+            allowVisualOnlyScenes: generated.durationPlan.allowVisualOnlyScenes,
+            outputIntent: generated.durationPlan.outputIntent,
             totalTargetWordRange: generated.durationPlan.totalTargetWordRange,
             realism: generated.durationPlan.realism,
           },

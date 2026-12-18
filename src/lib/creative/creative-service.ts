@@ -4,6 +4,7 @@ import {
   enforcePermanentStyleLockOnStory,
   HybridLearningEngine,
   KnowledgeEngine,
+  reconcileSceneDurationsToTarget,
   resolveAdaptiveBrainStrategy,
   resolveFixedBrainModelIdentity,
   resolvePermanentStyleLockForProject,
@@ -193,18 +194,13 @@ export function normalizeStorySceneDurations(
     };
   });
 
-  // Gently adjust last scene or split if caller generated a scene delta inside ±4s
-  const currentTotal = clampedScenes.reduce((acc, s) => acc + s.durationSeconds, 0);
-  const delta = targetDurationSeconds - currentTotal;
-  if (delta !== 0 && clampedScenes.length > 0) {
-    const last = clampedScenes[clampedScenes.length - 1]!;
-    const adjusted = last.durationSeconds + delta;
-    if (adjusted >= 4 && adjusted <= 12) {
-      last.durationSeconds = adjusted;
-    }
-  }
+  // Reconcile durations smoothly across ALL scenes so sum matches targetDurationSeconds cleanly
+  const reconciled = reconcileSceneDurationsToTarget(clampedScenes, targetDurationSeconds, {
+    minClipSeconds: 4,
+    maxClipSeconds: 12,
+  });
 
-  return { ...story, scenes: clampedScenes };
+  return { ...story, scenes: reconciled.scenes };
 }
 
 /**
@@ -390,7 +386,7 @@ export function buildCreativeStoryMessages(params: {
         ]
           .filter(Boolean)
           .join("\n")
-      : "ENTERTAINMENT MODE: Craft compelling hook, authentic conflict, plot twist, emotional climax, and satisfying ending (standalone or episodic continuity without filler padding; respect TikTok <= 5 episode cap).",
+      : "ENTERTAINMENT MODE (ADAPTIVE CREATIVE DIRECTION): Shape an original, engaging anime narrative organically tailored to the requested duration and genre — never force artificial plot twists, melodrama, or cliffhangers if quiet emotion, humor, slice-of-life, suspense, or slice-of-action serves the concept better. Visual-only scenes (0 spoken dialogue lines) are encouraged when silent acting or visual payoff lands stronger. Produce ONE cohesive video unless the owner explicitly requested a series/multi-episode run.",
     `ALL dialogue lines MUST be written strictly in ${params.project.dialogueLanguage === "id" ? "natural Indonesian (Bahasa Indonesia)" : "natural English"}.`,
     `VOICE & EXPRESSIVE DIALOGUE DIRECTION (KiosAPI.id MiniMax Speech 2.8 compatible): For EVERY dialogueLines item, set \`emotion\` strictly to one of the 17 canonical emotions [${CANONICAL_DIALOGUE_EMOTIONS.join(", ")}], set \`pauseBeforeMs\` (integer 0..5000) and \`pauseAfterMs\` (integer 0..5000) for conversational breath timing, and set \`interruptionMode\` to "none", "tight_turn" (quick banter reply), or "overlap_interrupt" (energetic cutoff/interruption such as Yuji cutting in). Shape natural TTS cadence using clean natural dialogue punctuation (commas, ellipses "...", em-dashes "—", exclamation/question marks) — NEVER write SSML tags or unsupported pitch/intonation markup.`,
     "PERSONALITY & ACTING CONTINUITY (OWNER-APPROVED FINAL): Keep every selected character's personality, speaking cadence, and physical acting tendencies unmistakably distinct and consistent across every scene, episode, genre, and language. Never flatten dialogue into interchangeable lines. Keep all official mascot bonds strictly platonic friendship/teamwork — NEVER add romance, couple framing, flirting, romantic jealousy, love confessions, or romantic subtext, and NEVER invent unapproved trauma, fears, or backstory.",

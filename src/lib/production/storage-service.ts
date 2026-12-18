@@ -20,6 +20,12 @@ export const ALLOWED_PRODUCTION_BUCKETS = new Set<ProductionStorageBucket>([
   "references",
 ]);
 
+/** Protected shared buckets that Trash permanent deletion is STRICTLY FORBIDDEN from touching. */
+export const PROTECTED_SHARED_STORAGE_BUCKETS = new Set<ProductionStorageBucket>([
+  "mascots",
+  "references",
+]);
+
 export const DEFAULT_SIGNED_URL_TTL_SECONDS = 300; // 5 minutes
 export const MIN_SIGNED_URL_TTL_SECONDS = 60;
 export const MAX_SIGNED_URL_TTL_SECONDS = 900; // 15 minutes
@@ -111,6 +117,12 @@ export interface StorageSignedUrlResult {
   expiresAt: string;
 }
 
+export interface StorageRemoveResult {
+  bucket: ProductionStorageBucket;
+  deletedPaths: string[];
+  alreadyMissingPaths: string[];
+}
+
 /**
  * Decoupled Storage Port so ProductionOrchestrator and WorkerRunner can run identically
  * against Supabase Private Storage in production and deterministic mocks in tests.
@@ -165,6 +177,16 @@ export interface ProductionStoragePort {
     bucket: ProductionStorageBucket;
     path: string;
   }): Promise<boolean>;
+  /**
+   * Safely deletes specific verified owner-scoped object paths from non-protected buckets.
+   * STRICTLY rejects protected shared buckets (`mascots`, `references`), folder-wide paths,
+   * traversal paths, and cross-owner paths. Treats already-missing objects as idempotent success.
+   */
+  removeObjects?(params: {
+    ownerId: string;
+    bucket: ProductionStorageBucket;
+    paths: ReadonlyArray<string>;
+  }): Promise<StorageRemoveResult>;
 }
 
 /**
@@ -397,6 +419,90 @@ export class SupabaseProductionStorage implements ProductionStoragePort {
     });
     if (error || !Array.isArray(data)) return false;
     return data.some((entry) => entry.name === fileName);
+  }
+
+  async removeObjects(params: {
+    ownerId: string;
+    bucket: ProductionStorageBucket;
+    paths: ReadonlyArray<string>;
+  }): Promise<StorageRemoveResult> {
+    const bucket = assertAllowedStorageBucket(params.bucket);
+    if (PROTECTED_SHARED_STORAGE_BUCKETS.has(bucket)) {
+      throw new ProviderError({
+        provider: "supabase",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: `Protected shared storage bucket '${bucket}' cannot be deleted through Trash cleanup.`,
+      });
+    }
+
+    const dedupedPaths: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of params.paths) {
+      const safePath = assertSafeStoragePath(params.ownerId, raw);
+      // Require an explicit file segment below ownerId/ (NEVER allow deleting a folder or bucket root)
+      const segments = safePath.split("/").filter(Boolean);
+      if (segments.length < 2 || safePath.endsWith("/") || safePath.includes("*")) {
+        throw new ProviderError({
+          provider: "supabase",
+          code: "VALIDATION_ERROR",
+          retryable: false,
+          message: `Refusing non-file or wildcard storage deletion path: '${safePath}'.`,
+        });
+      }
+      if (!seen.has(safePath)) {
+        seen.add(safePath);
+        dedupedPaths.push(safePath);
+      }
+    }
+
+    if (dedupedPaths.length === 0) {
+      return { bucket, deletedPaths: [], alreadyMissingPaths: [] };
+    }
+
+    const admin = this.requireAdmin();
+    const deletedPaths: string[] = [];
+    const alreadyMissingPaths: string[] = [];
+
+    // Delete in controlled batches of up to 25 specific object paths (never folder/bucket wipe)
+    const BATCH_SIZE = 25;
+    for (let i = 0; i < dedupedPaths.length; i += BATCH_SIZE) {
+      const batch = dedupedPaths.slice(i, i + BATCH_SIZE);
+      const { data, error } = await admin.storage.from(bucket).remove(batch);
+      if (error) {
+        const msg = sanitizeSecrets(error.message || "");
+        if (/not\s+found|404|no\s+such\s+object/i.test(msg)) {
+          alreadyMissingPaths.push(...batch);
+          continue;
+        }
+        throw new ProviderError({
+          provider: "supabase",
+          code: "UNKNOWN_ERROR",
+          retryable: true,
+          message: `Storage object deletion failed (${bucket}): ${msg}`,
+        });
+      }
+      const removedNames = new Set(
+        Array.isArray(data)
+          ? data
+              .map((entry) =>
+                entry && typeof entry === "object" && "name" in entry
+                  ? String((entry as { name?: unknown }).name ?? "")
+                  : ""
+              )
+              .filter(Boolean)
+          : []
+      );
+      for (const p of batch) {
+        if (removedNames.size === 0 || removedNames.has(p)) {
+          deletedPaths.push(p);
+        } else {
+          alreadyMissingPaths.push(p);
+        }
+      }
+    }
+
+    return { bucket, deletedPaths, alreadyMissingPaths };
   }
 }
 
