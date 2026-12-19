@@ -9,6 +9,7 @@ import {
 import type { ProductionStorageBucket } from "@/lib/production/types";
 import { ProviderError } from "@/lib/providers/errors";
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
+import { isLocalExportStoragePath } from "./video-library-types";
 
 const ACTIVE_PROCESSING_STATUSES = [
   "queued",
@@ -225,6 +226,10 @@ function normalizeDeletableStorageRef(
     return null;
   }
   if (!DELETABLE_TRASH_BUCKETS.has(bucket as ProductionStorageBucket)) {
+    return null;
+  }
+  // Local-direct exports live only on the owner's PC, never in Supabase Storage
+  if (isLocalExportStoragePath(rawPath)) {
     return null;
   }
   try {

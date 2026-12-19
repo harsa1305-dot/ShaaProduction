@@ -64,7 +64,17 @@ async function importFfmpegWorkerScript() {
       healthPort: number | null;
       workerId: string;
       tempDir: string;
+      exportDeliveryMode: "local_direct" | "cloud_storage";
+      localExportsDir: string;
+      cleanupCloudTempMedia: boolean;
     };
+    buildCleanLocalExportFileName: (opts?: {
+      title?: string;
+      jobType?: string;
+      exportResolution?: string;
+      runId?: string;
+      jobId?: string;
+    }) => string;
     startLocalHealthServer: (opts: {
       port: number;
       getStatus: () => Record<string, unknown>;
@@ -72,6 +82,11 @@ async function importFfmpegWorkerScript() {
     runWorkerTick: (opts: Record<string, unknown>) => Promise<{
       status: string;
       jobId: string | null;
+      exportStoragePath?: string;
+      deliveryMode?: "local_direct" | "cloud_storage";
+      localFilePath?: string | null;
+      cleanedClipCount?: number;
+      cleanedAudioCount?: number;
       errorCode?: string;
       nextRetryAt?: string | null;
       workDir?: string;
@@ -1237,5 +1252,257 @@ describe("SHAA Productions — Cross-OS FFmpeg Worker, Multi-Track Audio Mixing 
     expect(prodClient).toContain("/api/production/snapshot?project=");
     expect(prodClient).toContain("document.visibilityState");
     expect(prodClient).toContain("window.clearInterval");
+  });
+
+  it("9. delivers full-quality MP4 straight to local Downloads in local_direct mode (zero 50 MB cloud upload) and cleans temporary clips ONLY after verified save", async () => {
+    const worker = await importFfmpegWorkerScript();
+    const { buildFinalVideoLibraryItems, isLocalExportStoragePath } = await import(
+      "@/lib/studio/final-video-library"
+    );
+
+    // Default CLI mode is local_direct; cloud_storage remains opt-in
+    const defArgs = worker.parseCliArgs(["--once"], {});
+    expect(defArgs.exportDeliveryMode).toBe("local_direct");
+    expect(defArgs.cleanupCloudTempMedia).toBe(true);
+    const cloudArgs = worker.parseCliArgs(["--once", "--export-mode=cloud_storage"], {});
+    expect(cloudArgs.exportDeliveryMode).toBe("cloud_storage");
+
+    const fileName = worker.buildCleanLocalExportFileName({
+      title: "Mitologi Yunani: Awal Semesta",
+      jobType: "video_assembly",
+      exportResolution: "1080p",
+      runId: RUN_ID,
+    });
+    expect(fileName).toBe(`mitologi-yunani-awal-semesta-episode-final-1080p-${RUN_ID.slice(0, 8)}.mp4`);
+
+    const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "shaa-local-direct-tmp-"));
+    const localExportsDir = await fsp.mkdtemp(path.join(os.tmpdir(), "shaa-local-direct-out-"));
+    try {
+      const fixedNow = new Date("2026-12-19T14:30:00.000Z");
+      const uploadCalls: string[] = [];
+      const removedByBucket: Record<string, string[]> = {};
+      let completedAsset: Record<string, unknown> | null = null;
+      let cleanupRecorded = null as Record<string, unknown> | null;
+
+      const tickRes = await worker.runWorkerTick({
+        workerId: "shaa-local-01",
+        tempRootDir: tempRoot,
+        exportDeliveryMode: "local_direct",
+        localExportsDir,
+        cleanupCloudTempMedia: true,
+        nowFn: () => fixedNow,
+        resourcePreflightFn: async () => ({
+          ok: true,
+          warnings: [],
+          blockers: [],
+          freeMemBytes: 4 * 1024 * 1024 * 1024,
+          totalMemBytes: 8 * 1024 * 1024 * 1024,
+          freeDiskBytes: 20 * 1024 * 1024 * 1024,
+        }),
+        queue: {
+          async claimNextAssemblyJob() {
+            return {
+              id: "job-local-direct-1",
+              userId: OWNER_ID,
+              projectId: PROJECT_ID,
+              episodeId: null,
+              productionRunId: RUN_ID,
+              jobType: "video_assembly",
+              attemptCount: 1,
+              maxAttempts: 3,
+              workerId: "shaa-local-01",
+              leaseToken: "lease-local-1",
+              leaseExpiresAt: new Date(fixedNow.getTime() + 300_000).toISOString(),
+              payload: {
+                title: "Mitologi Yunani",
+                exportResolution: "1080p",
+                nativeResolution: "2K",
+                aspectRatio: "16:9",
+                clipPaths: [
+                  {
+                    clipOrder: 1,
+                    bucket: "clips",
+                    path: `${OWNER_ID}/runs/${RUN_ID}/clip-001-kiosapi.mp4`,
+                    durationSeconds: 8,
+                  },
+                  {
+                    clipOrder: 2,
+                    bucket: "clips",
+                    path: `${OWNER_ID}/runs/${RUN_ID}/clip-002-kiosapi.mp4`,
+                    durationSeconds: 7,
+                  },
+                ],
+                audioPaths: [
+                  {
+                    id: "aud-1",
+                    kind: "voice",
+                    bucket: "audio",
+                    path: `${OWNER_ID}/projects/${PROJECT_ID}/dialogue-line-1.mp3`,
+                    startOffsetSeconds: 0,
+                    durationSeconds: 3,
+                  },
+                  {
+                    id: "aud-bible-should-never-delete",
+                    kind: "voice",
+                    bucket: "audio",
+                    path: `${OWNER_ID}/auditions/neoz-leo.mp3`,
+                    startOffsetSeconds: 3,
+                    durationSeconds: 2,
+                  },
+                ],
+              },
+            };
+          },
+          async renewLeaseAndProgress() {
+            return true;
+          },
+          async completeAssemblyJob({ asset }: { asset: Record<string, unknown> }) {
+            completedAsset = asset;
+            return { videoAssetId: "asset-local-1" };
+          },
+          async recordRunLocalExportCleanup({
+            cleanupPatch,
+          }: {
+            cleanupPatch: Record<string, unknown>;
+          }) {
+            cleanupRecorded = cleanupPatch;
+          },
+          async failAssemblyJob() {
+            throw new Error("Should not fail in local_direct mode");
+          },
+        },
+        storage: {
+          async download() {
+            return new Uint8Array(Buffer.from("MOCK_MEDIA_BYTES_FOR_LOCAL_DIRECT"));
+          },
+          async upload() {
+            uploadCalls.push("upload");
+            throw new Error("Cloud upload must NEVER be called in local_direct mode!");
+          },
+          async uploadFromFile() {
+            uploadCalls.push("uploadFromFile");
+            throw new Error("Cloud TUS upload must NEVER be called in local_direct mode!");
+          },
+          async removeObjects({ bucket, paths }: { bucket: string; paths: string[] }) {
+            removedByBucket[bucket] = [...(removedByBucket[bucket] ?? []), ...paths];
+            return { removed: paths, skipped: [] };
+          },
+        },
+        assembler: {
+          id: "mock_local_direct",
+          realFfmpegExecuted: false,
+          async assemble({ workDir, outputFileName }: { workDir: string; outputFileName: string }) {
+            const outPath = path.join(workDir, outputFileName);
+            const payloadBytes = Buffer.from("VERIFIED_FULL_QUALITY_CRF18_MP4_DATA");
+            await fsp.writeFile(outPath, payloadBytes);
+            const cryptoMod = await import("node:crypto");
+            const sha = cryptoMod.createHash("sha256").update(payloadBytes).digest("hex");
+            return {
+              engine: "mock_local_direct",
+              realFfmpegExecuted: false,
+              outputPath: outPath,
+              outputBytes: null,
+              fileSizeBytes: payloadBytes.byteLength,
+              sha256Checksum: sha,
+              width: 1920,
+              height: 1080,
+              fps: 24,
+              totalDurationSeconds: 15,
+              brandingApplied: true,
+              resolutionDisclosure: "2K -> 1080p @ 24 FPS",
+              ffmpegArgs: [],
+            };
+          },
+        },
+      });
+
+      expect(tickRes.status).toBe("completed");
+      expect(tickRes.deliveryMode).toBe("local_direct");
+      expect(uploadCalls).toEqual([]);
+      expect(tickRes.localFilePath).toBeTruthy();
+      expect(fsSync.existsSync(tickRes.localFilePath as string)).toBe(true);
+      expect(isLocalExportStoragePath(tickRes.exportStoragePath)).toBe(true);
+      expect(tickRes.cleanedClipCount).toBe(2);
+      expect(tickRes.cleanedAudioCount).toBe(1);
+      expect(removedByBucket.clips).toEqual([
+        `${OWNER_ID}/runs/${RUN_ID}/clip-001-kiosapi.mp4`,
+        `${OWNER_ID}/runs/${RUN_ID}/clip-002-kiosapi.mp4`,
+      ]);
+      // Voice Bible `/auditions/` path MUST NEVER be deleted!
+      expect(removedByBucket.audio).toEqual([
+        `${OWNER_ID}/projects/${PROJECT_ID}/dialogue-line-1.mp3`,
+      ]);
+      expect(completedAsset).not.toBeNull();
+      expect(cleanupRecorded?.storageCleanedUp).toBe(true);
+
+      // Library builder preserves local_direct exports even when cloud `verifiedStoragePaths` is empty
+      const localExportPath = tickRes.exportStoragePath ?? "";
+      const libItems = buildFinalVideoLibraryItems({
+        runs: [
+          {
+            id: RUN_ID,
+            project_id: PROJECT_ID,
+            episode_id: null,
+            title: "Mitologi Yunani",
+            status: "completed",
+            final_video_asset_id: "asset-local-1",
+            teaser_video_asset_id: null,
+            diagnostics: {
+              localExport: {
+                deliveryMode: "local_direct",
+                localFilePath: tickRes.localFilePath,
+                storageCleanedUp: true,
+              },
+            },
+            completed_at: fixedNow.toISOString(),
+            created_at: fixedNow.toISOString(),
+          },
+        ],
+        assets: [
+          {
+            id: "asset-local-1",
+            project_id: PROJECT_ID,
+            episode_id: null,
+            asset_type: "assembled_episode",
+            storage_bucket: "exports",
+            storage_path: localExportPath,
+            native_resolution: "2K",
+            export_resolution: "1080p",
+            resolution_disclosure: "2K -> 1080p",
+            aspect_ratio: "16:9",
+            fps: 24,
+            duration_seconds: 15,
+            file_size_bytes: 36,
+            has_native_audio: true,
+            branding_applied: true,
+            archived_at: fixedNow.toISOString(),
+            created_at: fixedNow.toISOString(),
+          },
+        ],
+        projects: [
+          {
+            id: PROJECT_ID,
+            series_id: null,
+            title: "Mitologi Yunani",
+            content_type: "informational",
+            genres: ["mythology"],
+            dialogue_language: "id",
+            platform: "youtube",
+            packaging: {},
+          },
+        ],
+        episodes: [],
+        series: [],
+        verifiedStoragePaths: new Set<string>(),
+      });
+
+      expect(libItems).toHaveLength(1);
+      expect(libItems[0]?.deliveryMode).toBe("local_direct");
+      expect(libItems[0]?.localFilePath).toBe(tickRes.localFilePath);
+      expect(libItems[0]?.storageCleanedUp).toBe(true);
+    } finally {
+      await fsp.rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+      await fsp.rm(localExportsDir, { recursive: true, force: true }).catch(() => {});
+    }
   });
 });

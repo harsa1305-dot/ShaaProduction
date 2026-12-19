@@ -14,8 +14,10 @@ import {
 } from "./draft-series-repository";
 import {
   buildVideoLibraryGroups,
+  isLocalExportStoragePath,
   type FinalLibraryAssetType,
   type FinalVideoLibraryItem,
+  type VideoExportDeliveryMode,
   type VideoLibraryGroupedView,
   type VideoLibraryProjectGroup,
   type VideoLibrarySeriesGroup,
@@ -24,8 +26,10 @@ import {
 
 export {
   buildVideoLibraryGroups,
+  isLocalExportStoragePath,
   type FinalLibraryAssetType,
   type FinalVideoLibraryItem,
+  type VideoExportDeliveryMode,
   type VideoLibraryGroupedView,
   type VideoLibraryProjectGroup,
   type VideoLibrarySeriesGroup,
@@ -216,6 +220,7 @@ export function buildFinalVideoLibraryItems(params: {
     ) {
       if (
         params.verifiedStoragePaths &&
+        !isLocalExportStoragePath(asset.storage_path) &&
         !params.verifiedStoragePaths.has(asset.storage_path.trim())
       ) {
         continue;
@@ -295,8 +300,22 @@ export function buildFinalVideoLibraryItems(params: {
       (pubRow as Record<string, unknown> | null) ?? null
     );
     const thumbTypo = asObj(pubRow?.thumbnail_typography_json);
+    const runDiag = asObj(run.diagnostics);
+    const localExportObj = asObj(
+      asset.asset_type === "teaser_clip"
+        ? runDiag.localTeaserExport ?? runDiag.localExport
+        : runDiag.localExport
+    );
+    const isLocalDirect =
+      isLocalExportStoragePath(normPath) ||
+      localExportObj.deliveryMode === "local_direct";
+    const localFilePath =
+      typeof localExportObj.localFilePath === "string" && localExportObj.localFilePath.trim()
+        ? localExportObj.localFilePath.trim()
+        : null;
+    const storageCleanedUp = localExportObj.storageCleanedUp === true;
     const runProviderSnap =
-      parsePersistedProviderSnapshot(asObj(run.diagnostics).providerSnapshot) ??
+      parsePersistedProviderSnapshot(runDiag.providerSnapshot) ??
       parsePersistedProviderSnapshot(asObj(project?.packaging).providerConfigSnapshot);
 
     items.push({
@@ -354,6 +373,9 @@ export function buildFinalVideoLibraryItems(params: {
       voiceModel: runProviderSnap?.ttsModel ?? null,
       isProcessing: activeProcProjects.has(run.project_id),
       trashedAt,
+      deliveryMode: isLocalDirect ? "local_direct" : "cloud_storage",
+      localFilePath,
+      storageCleanedUp,
     });
   };
 

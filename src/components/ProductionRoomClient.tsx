@@ -74,6 +74,7 @@ import { ProductionRunLifecycleControls } from "./ProductionRunLifecycleControls
 import { SocialMediaMetadataPanel } from "./SocialMediaMetadataPanel";
 import { StudioModuleBoundary } from "./StudioModuleBoundary";
 import { loadDynamicModuleWithRetry } from "@/lib/studio/error-classification";
+import { isLocalExportStoragePath } from "@/lib/studio/video-library-types";
 const TimelineEditor = dynamic(
   () =>
     loadDynamicModuleWithRetry(() =>
@@ -489,10 +490,17 @@ export function ProductionRoomClient({
   );
 
   // Auto-load private signed URL for the final rendered video once FFmpeg worker completes
+  // (skipped for `local_direct` exports saved straight to owner's Downloads folder!)
   const autoLoadedFinalAssetIdRef = useRef<string | null>(null);
   useEffect(() => {
     const finalAssetId = snapshot.finalVideoAsset?.id ?? null;
-    if (!finalAssetId || autoLoadedFinalAssetIdRef.current === finalAssetId) return;
+    if (
+      !finalAssetId ||
+      isLocalExportStoragePath(snapshot.finalVideoAsset?.storagePath) ||
+      autoLoadedFinalAssetIdRef.current === finalAssetId
+    ) {
+      return;
+    }
     autoLoadedFinalAssetIdRef.current = finalAssetId;
     let cancelled = false;
     void (async () => {
@@ -514,7 +522,7 @@ export function ProductionRoomClient({
     return () => {
       cancelled = true;
     };
-  }, [snapshot.finalVideoAsset?.id]);
+  }, [snapshot.finalVideoAsset?.id, snapshot.finalVideoAsset?.storagePath]);
 
   // Always-current snapshot for the polling loop (avoids stale closure without re-creating the timer).
   const latestSnapshotRef = useRef(snapshot);
@@ -2581,56 +2589,86 @@ export function ProductionRoomClient({
 
                 {(snapshot.activeRun.errorMessage ||
                   snapshot.activeRun.failedClips > 0 ||
-                  snapshot.activeRun.status === "failed") && (
-                  <div className="rounded-xl bg-rose-500/15 border border-rose-500/35 px-4 py-3.5 text-xs text-rose-200 space-y-2.5">
-                    <div>
-                      <strong>
-                        {snapshot.activeRun.errorCode ?? "PROVIDER_ERROR"} (
-                        {(snapshot.activeRunVideoProvider ?? selectedVideoProvider) ===
-                        "kiosapi_id"
-                          ? "Kiosapi.id"
-                          : "KiosAPI.com"}{" "}
-                        · {snapshot.activeRunVideoModel ?? selectedVideoModel}):
-                      </strong>{" "}
-                      {snapshot.activeRun.errorMessage ??
-                        (isId
-                          ? `${snapshot.activeRun.failedClips} klip gagal pada provider terpilih. Sistem TIDAK melakukan auto-failover ke provider lain.`
-                          : `${snapshot.activeRun.failedClips} clip(s) failed on the selected provider. Automatic provider failover is disabled.`)}
-                    </div>
-                    <p className="text-[11px] text-rose-200/85">
-                      {isId
-                        ? "Pilih tindakan secara eksplisit: coba ulang hanya klip yang gagal pada provider yang sama (klip selesai tidak ditagih ulang), atau pindah ke Stage 5 untuk mengganti provider secara manual pada Production Run baru."
-                        : "Choose explicitly: retry failed clips on the same provider (completed clips are never re-billed), or open Stage 5 to switch providers manually on a new Production Run."}
-                    </p>
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        disabled={dispatchingMode !== null}
-                        onClick={() => void handleDispatchLiveAttempt("retry_failed")}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600/30 hover:bg-rose-600/45 border border-rose-400/50 px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer disabled:opacity-45"
-                      >
-                        <RefreshCw className="h-3 w-3" />
-                        <span>
-                          {isId
-                            ? "Coba Lagi dengan Provider Sama"
-                            : "Retry Same Provider"}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => startTransition(() => setActiveTab("plan"))}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] border border-white/20 px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer"
-                      >
-                        <Cpu className="h-3 w-3 text-[#F59E0B]" />
-                        <span>
-                          {isId
-                            ? "Ganti Provider Secara Manual (Stage 5)"
-                            : "Switch Provider Manually (Stage 5)"}
-                        </span>
-                      </button>
-                    </div>
-                  </div>
-                )}
+                  snapshot.activeRun.status === "failed") &&
+                  (() => {
+                    const errCode = snapshot.activeRun.errorCode ?? "PROVIDER_ERROR";
+                    const isWorkerOrStorageErr =
+                      errCode === "PAYLOAD_TOO_LARGE" ||
+                      errCode === "WORKER_ERROR" ||
+                      errCode === "FFMPEG_FAILED" ||
+                      errCode === "INSUFFICIENT_RESOURCES" ||
+                      errCode === "LOCAL_EXPORT_VERIFY_FAILED" ||
+                      errCode === "DB_TRANSIENT_ERROR" ||
+                      (snapshot.activeRun.failedClips === 0 &&
+                        snapshot.activeRun.completedClips === snapshot.activeRun.totalClips &&
+                        snapshot.activeRun.totalClips > 0);
+                    return (
+                      <div className="rounded-xl bg-rose-500/15 border border-rose-500/35 px-4 py-3.5 text-xs text-rose-200 space-y-2.5">
+                        <div>
+                          <strong>
+                            {errCode} (
+                            {isWorkerOrStorageErr
+                              ? isId
+                                ? "FFmpeg Worker Lokal / Storage"
+                                : "Local FFmpeg Worker / Storage"
+                              : `${
+                                  (snapshot.activeRunVideoProvider ?? selectedVideoProvider) ===
+                                  "kiosapi_id"
+                                    ? "Kiosapi.id"
+                                    : "KiosAPI.com"
+                                } · ${snapshot.activeRunVideoModel ?? selectedVideoModel}`}
+                            ):
+                          </strong>{" "}
+                          {snapshot.activeRun.errorMessage ??
+                            (isId
+                              ? `${snapshot.activeRun.failedClips} klip gagal pada provider terpilih. Sistem TIDAK melakukan auto-failover ke provider lain.`
+                              : `${snapshot.activeRun.failedClips} clip(s) failed on the selected provider. Automatic provider failover is disabled.`)}
+                        </div>
+                        {isWorkerOrStorageErr ? (
+                          <p className="text-[11px] text-rose-200/85">
+                            {isId
+                              ? "Seluruh klip video yang sudah selesai tetap aman (tidak ada biaya AI tambahan). Jalankan ulang FFmpeg Worker lokal (`npm run worker:ffmpeg:once` atau `:poll`) — mode default menyimpan video kualitas penuh langsung ke folder Downloads\\ShaaProduction tanpa batas 50 MB."
+                              : "All completed video clips remain safe (zero extra AI cost). Restart the Local FFmpeg Worker (`npm run worker:ffmpeg:once` or `:poll`) — default mode saves full-quality MP4s straight to Downloads\\ShaaProduction with zero 50 MB limit."}
+                          </p>
+                        ) : (
+                          <>
+                            <p className="text-[11px] text-rose-200/85">
+                              {isId
+                                ? "Pilih tindakan secara eksplisit: coba ulang hanya klip yang gagal pada provider yang sama (klip selesai tidak ditagih ulang), atau pindah ke Stage 5 untuk mengganti provider secara manual pada Production Run baru."
+                                : "Choose explicitly: retry failed clips on the same provider (completed clips are never re-billed), or open Stage 5 to switch providers manually on a new Production Run."}
+                            </p>
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                disabled={dispatchingMode !== null}
+                                onClick={() => void handleDispatchLiveAttempt("retry_failed")}
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600/30 hover:bg-rose-600/45 border border-rose-400/50 px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer disabled:opacity-45"
+                              >
+                                <RefreshCw className="h-3 w-3" />
+                                <span>
+                                  {isId
+                                    ? "Coba Lagi dengan Provider Sama"
+                                    : "Retry Same Provider"}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => startTransition(() => setActiveTab("plan"))}
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] border border-white/20 px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer"
+                              >
+                                <Cpu className="h-3 w-3 text-[#F59E0B]" />
+                                <span>
+                                  {isId
+                                    ? "Ganti Provider Secara Manual (Stage 5)"
+                                    : "Switch Provider Manually (Stage 5)"}
+                                </span>
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
                   <div className="rounded-xl bg-[#090A0F] border border-white/8 p-3">
@@ -3034,16 +3072,15 @@ export function ProductionRoomClient({
                 : snapshot.ffmpegInstallHint}
             </p>
             <div className="rounded-xl bg-[#090A0F] border border-white/8 p-3.5 font-mono text-[11px] text-gray-300 space-y-1">
-              <p># 1. Jalankan worker manual di terminal Windows (otomatis ambil antrean Supabase &amp; unggah hasil ke Storage):</p>
+              <p># 1. Jalankan worker manual di terminal Windows (simpan video final kualitas penuh langsung ke Downloads\ShaaProduction &amp; bersihkan klip sementara di Supabase):</p>
               <p className="text-sky-300 font-bold">npm run worker:ffmpeg:poll</p>
               <p className="pt-1"># 2. Cek FFmpeg 9.1, font drawtext &amp; konfigurasi lokal ($0.00):</p>
               <p className="text-[#FBBF24]">npm run worker:ffmpeg</p>
               <p className="pt-1"># 3. Opsi lain — proses 1 job saja atau self-test tanpa DB ($0.00):</p>
               <p className="text-emerald-300">npm run worker:ffmpeg:once   # atau: npm run worker:ffmpeg:test</p>
               <p className="pt-1 text-gray-500">
-                Mode aktif: Local Manual Worker ($0.00/bln, tanpa Cloud Worker berbayar) · Output: 24 FPS ·
-                -14 LUFS (multi-track voice/BGM/SFX + video native/silent) · Watermark sudut ShaaProduction ·
-                Teks tengah 2–5s akhir (tanpa end card) · Bucket privat exports
+                Mode aktif: Local-Direct Export (Downloads\ShaaProduction · kualitas penuh CRF 18 · bebas batas 50 MB) ·
+                24 FPS · -14 LUFS · Watermark sudut ShaaProduction · Teks tengah 2–5s akhir · Cerita &amp; metadata tetap tersimpan di Supabase
               </p>
             </div>
           </section>
@@ -3099,7 +3136,60 @@ export function ProductionRoomClient({
 
             {snapshot.finalVideoAsset ? (
               <div className="space-y-4">
-                {signedVideoUrl ? (
+                {isLocalExportStoragePath(snapshot.finalVideoAsset.storagePath) ? (() => {
+                  const localDiag =
+                    snapshot.activeRun?.diagnostics?.localExport &&
+                    typeof snapshot.activeRun.diagnostics.localExport === "object"
+                      ? (snapshot.activeRun.diagnostics.localExport as Record<string, unknown>)
+                      : null;
+                  const savedLocalPath =
+                    typeof localDiag?.localFilePath === "string" && localDiag.localFilePath.trim()
+                      ? localDiag.localFilePath.trim()
+                      : snapshot.finalVideoAsset.storagePath;
+                  const cleanedClips =
+                    typeof localDiag?.cleanedClipCount === "number"
+                      ? localDiag.cleanedClipCount
+                      : 0;
+                  return (
+                    <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/35 p-5 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-2 text-xs font-bold text-emerald-200">
+                          <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                          {isId
+                            ? "Video Final Tersimpan Langsung di Laptop (Kualitas Penuh · Bebas Batas 50 MB)"
+                            : "Final Video Saved Directly to PC (Full Quality · Zero 50 MB Cloud Limit)"}
+                        </span>
+                        <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-emerald-500/20 text-emerald-200 border border-emerald-400/35">
+                          LOCAL DIRECT · {(snapshot.finalVideoAsset.fileSizeBytes / (1024 * 1024)).toFixed(2)} MB
+                        </span>
+                      </div>
+                      <div className="rounded-lg bg-[#090A0F] border border-white/10 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <code className="text-[11px] text-sky-300 break-all">{savedLocalPath}</code>
+                        <button
+                          type="button"
+                          onClick={() => void copyText("local-export-path", savedLocalPath)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer shrink-0"
+                        >
+                          <Copy className="h-3 w-3" />
+                          <span>
+                            {copiedKey === "local-export-path"
+                              ? isId
+                                ? "Tersalin!"
+                                : "Copied!"
+                              : isId
+                                ? "Copy Lokasi File"
+                                : "Copy File Path"}
+                          </span>
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-gray-300 leading-relaxed">
+                        {isId
+                          ? `File MP4 final tidak disimpan di Supabase Storage${cleanedClips > 0 ? ` (${cleanedClips} klip mentah sementara sudah dibersihkan otomatis dari cloud)` : ""}. Seluruh cerita, naskah, serial, dan metadata TikTok/YouTube tetap tersimpan di Supabase untuk kelanjutan serial — dan tetap bisa kamu hapus kapan saja lewat Video Library / Trash.`
+                          : `Final MP4 is not stored in Supabase Storage${cleanedClips > 0 ? ` (${cleanedClips} temporary raw cloud clips automatically cleaned up)` : ""}. Story, script, series continuity, and TikTok/YouTube metadata remain saved in Supabase and can be deleted anytime via Video Library / Trash.`}
+                      </p>
+                    </div>
+                  );
+                })() : signedVideoUrl ? (
                   <div className="space-y-3">
                     <video
                       ref={videoRef}

@@ -5,6 +5,20 @@ import type { StudioSeriesWithEpisodes } from "./draft-series-repository";
 
 export type FinalLibraryAssetType = "assembled_episode" | "teaser_clip" | "short_export";
 
+export type VideoExportDeliveryMode = "local_direct" | "cloud_storage";
+
+/**
+ * Identifies video exports delivered directly to the owner's local Downloads folder
+ * (`<userId>/local-exports/<runId>/<file>.mp4`) so cloud Storage signed URLs & bucket
+ * lookups are bypassed cleanly while preserving story/series/metadata records in Supabase.
+ */
+export function isLocalExportStoragePath(
+  storagePath: string | null | undefined
+): boolean {
+  if (typeof storagePath !== "string" || !storagePath.trim()) return false;
+  return /(?:^|\/)local-exports\//i.test(storagePath.trim());
+}
+
 export type VideoPublishingStatus =
   | "ai_ready"
   | "owner_edited"
@@ -61,6 +75,12 @@ export interface FinalVideoLibraryItem {
   isProcessing?: boolean;
   /** Soft-delete timestamp (stored in project packaging; files & DB relations preserved). */
   trashedAt?: string | null;
+  /** Delivery mode: `local_direct` saves full-quality MP4 straight to PC Downloads without 50 MB cloud limit. */
+  deliveryMode?: VideoExportDeliveryMode;
+  /** Exact local file path recorded when delivered directly to owner's PC. */
+  localFilePath?: string | null;
+  /** Whether temporary raw cloud clips for this run were automatically cleaned after local save verification. */
+  storageCleanedUp?: boolean;
 }
 
 export interface VideoLibrarySeriesGroup {

@@ -10,6 +10,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Copy,
   Download,
   ExternalLink,
   Film,
@@ -40,6 +41,7 @@ import type {
 } from "@/lib/studio/trash-permanent-delete";
 import {
   buildVideoLibraryGroups,
+  isLocalExportStoragePath,
   type FinalVideoLibraryItem,
   type VideoPublishingStatus,
 } from "@/lib/studio/video-library-types";
@@ -139,6 +141,7 @@ export function VideoLibraryClient({
   const [selectedVideoId, setSelectedVideoId] = useState<string | null>(initialSelectedVideoId);
   const [signedUrls, setSignedUrls] = useState<Record<string, string>>({});
   const [loadingAssetId, setLoadingAssetId] = useState<string | null>(null);
+  const [copiedLocalPathId, setCopiedLocalPathId] = useState<string | null>(null);
   const [errorByAssetId, setErrorByAssetId] = useState<Record<string, string>>({});
   const [refreshing, setRefreshing] = useState(false);
   const [banner, setBanner] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
@@ -317,8 +320,28 @@ export function VideoLibraryClient({
     }
   }, [isId]);
 
+  const isLocalDirectVideo = useCallback(
+    (video: FinalVideoLibraryItem) =>
+      video.deliveryMode === "local_direct" || isLocalExportStoragePath(video.storagePath),
+    []
+  );
+
+  const handleCopyLocalPath = useCallback(async (video: FinalVideoLibraryItem) => {
+    const targetPath = video.localFilePath || video.storagePath;
+    try {
+      await navigator.clipboard.writeText(targetPath);
+      setCopiedLocalPathId(video.videoAssetId);
+      setTimeout(() => setCopiedLocalPathId(null), 1800);
+    } catch {
+      // Clipboard blocked in non-HTTPS context
+    }
+  }, []);
+
   const loadSignedUrl = useCallback(
     async (video: FinalVideoLibraryItem, download = false) => {
+      if (isLocalDirectVideo(video)) {
+        return;
+      }
       setLoadingAssetId(video.videoAssetId);
       setErrorByAssetId((prev) => {
         const next = { ...prev };
@@ -358,17 +381,17 @@ export function VideoLibraryClient({
         setLoadingAssetId(null);
       }
     },
-    [isId]
+    [isId, isLocalDirectVideo]
   );
 
   const handleOpenDetail = useCallback(
     (video: FinalVideoLibraryItem) => {
       setSelectedVideoId(video.videoAssetId);
-      if (!signedUrls[video.videoAssetId]) {
+      if (!isLocalDirectVideo(video) && !signedUrls[video.videoAssetId]) {
         void loadSignedUrl(video, false);
       }
     },
-    [loadSignedUrl, signedUrls]
+    [isLocalDirectVideo, loadSignedUrl, signedUrls]
   );
 
   const handleMetadataUpdated = useCallback(
@@ -978,15 +1001,34 @@ export function VideoLibraryClient({
               <Play className="h-3 w-3" />
               <span>{isId ? "Buka & Metadata" : "Open & Metadata"}</span>
             </button>
-            <button
-              type="button"
-              disabled={isLoading}
-              onClick={() => void loadSignedUrl(video, true)}
-              className="inline-flex items-center gap-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] px-2.5 py-1.5 text-[11px] font-semibold text-white cursor-pointer disabled:opacity-50"
-            >
-              <Download className="h-3 w-3" />
-              <span>MP4</span>
-            </button>
+            {isLocalDirectVideo(video) ? (
+              <button
+                type="button"
+                onClick={() => void handleCopyLocalPath(video)}
+                className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-200 cursor-pointer"
+              >
+                <Copy className="h-3 w-3" />
+                <span>
+                  {copiedLocalPathId === video.videoAssetId
+                    ? isId
+                      ? "Tersalin"
+                      : "Copied"
+                    : isId
+                      ? "Lokal PC"
+                      : "Local PC"}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={isLoading}
+                onClick={() => void loadSignedUrl(video, true)}
+                className="inline-flex items-center gap-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] px-2.5 py-1.5 text-[11px] font-semibold text-white cursor-pointer disabled:opacity-50"
+              >
+                <Download className="h-3 w-3" />
+                <span>MP4</span>
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
@@ -1297,15 +1339,34 @@ export function VideoLibraryClient({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={loadingAssetId === selectedVideo.videoAssetId}
-                onClick={() => void loadSignedUrl(selectedVideo, true)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-3.5 py-2 text-xs font-bold text-white cursor-pointer disabled:opacity-55"
-              >
-                <Download className="h-3.5 w-3.5" />
-                <span>{isId ? "Unduh MP4" : "Download MP4"}</span>
-              </button>
+              {isLocalDirectVideo(selectedVideo) ? (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyLocalPath(selectedVideo)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-3.5 py-2 text-xs font-bold text-white cursor-pointer"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  <span>
+                    {copiedLocalPathId === selectedVideo.videoAssetId
+                      ? isId
+                        ? "Lokasi Tersalin!"
+                        : "Path Copied!"
+                      : isId
+                        ? "Copy Lokasi File PC"
+                        : "Copy Local File Path"}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={loadingAssetId === selectedVideo.videoAssetId}
+                  onClick={() => void loadSignedUrl(selectedVideo, true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-3.5 py-2 text-xs font-bold text-white cursor-pointer disabled:opacity-55"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>{isId ? "Unduh MP4" : "Download MP4"}</span>
+                </button>
+              )}
               <Link
                 href={selectedVideo.productionRoomUrl}
                 prefetch={false}
@@ -1381,9 +1442,49 @@ export function VideoLibraryClient({
             </div>
           )}
 
-          {/* Player */}
+          {/* Player / Local-Direct File Card */}
           <div className="rounded-2xl overflow-hidden bg-black border border-white/10">
-            {signedUrls[selectedVideo.videoAssetId] ? (
+            {isLocalDirectVideo(selectedVideo) ? (
+              <div className="p-6 bg-emerald-950/25 space-y-3 text-left">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-2 text-xs font-bold text-emerald-200">
+                    <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                    {isId
+                      ? "Video Final Disimpan Langsung di Laptop (Bebas Batas 50 MB Supabase)"
+                      : "Final Video Saved Directly on PC (Zero 50 MB Supabase Limit)"}
+                  </span>
+                  <span className="text-[11px] font-mono text-emerald-300">
+                    {formatBytes(selectedVideo.fileSizeBytes)} · {selectedVideo.exportResolution}
+                  </span>
+                </div>
+                <div className="rounded-xl bg-[#090A0F] border border-white/10 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <code className="text-[11px] text-sky-300 break-all">
+                    {selectedVideo.localFilePath || selectedVideo.storagePath}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyLocalPath(selectedVideo)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer shrink-0"
+                  >
+                    <Copy className="h-3 w-3" />
+                    <span>
+                      {copiedLocalPathId === selectedVideo.videoAssetId
+                        ? isId
+                          ? "Tersalin!"
+                          : "Copied!"
+                        : isId
+                          ? "Copy Path"
+                          : "Copy Path"}
+                    </span>
+                  </button>
+                </div>
+                <p className="text-[11px] text-gray-300">
+                  {isId
+                    ? "Cerita, naskah, serial, dan metadata publikasi TikTok/YouTube tetap tersimpan aman di Supabase agar kamu mudah melanjutkan serialnya — dan tetap bisa dihapus kapan saja lewat tombol Hapus (Trash)."
+                    : "Story, script, series continuity, and TikTok/YouTube publishing metadata remain stored in Supabase for future episodes — and can be deleted anytime via Move to Trash."}
+                </p>
+              </div>
+            ) : signedUrls[selectedVideo.videoAssetId] ? (
               <video
                 key={signedUrls[selectedVideo.videoAssetId]}
                 src={signedUrls[selectedVideo.videoAssetId]}

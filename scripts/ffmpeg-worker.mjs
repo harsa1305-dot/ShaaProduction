@@ -70,7 +70,38 @@ export const DEFAULT_LEASE_SECONDS = 300;
 export const DEFAULT_POLL_SECONDS = 10;
 export const DEFAULT_SHUTDOWN_GRACE_SECONDS = 25;
 export const DEFAULT_FFMPEG_TIMEOUT_MS = 30 * 60 * 1000; // 30 min ceiling for 10-min 1080p renders
+export const DEFAULT_LOCAL_EXPORTS_DIR = path.join(os.homedir(), "Downloads", "ShaaProduction");
+const PROTECTED_CLOUD_CLEANUP_BUCKETS = new Set(["mascots", "references"]);
+const CLEANABLE_TEMP_CLOUD_BUCKETS = new Set(["clips", "audio", "subtitles"]);
 const LONG_FORM_SAFE_TARGET_BUDGET_MIB = 460; // Leaves 52 MiB margin under 512 MiB MAX_FILE_BYTES
+
+/**
+ * Builds a clean, collision-safe, human-readable filename for direct local exports
+ * (e.g. `mitologi-yunani-episode-final-1080p-d2402847.mp4`).
+ */
+export function buildCleanLocalExportFileName({
+  title = "",
+  jobType = "video_assembly",
+  exportResolution = "1080p",
+  runId = "",
+  jobId = "",
+} = {}) {
+  const slug =
+    String(title ?? "")
+      .toLowerCase()
+      .normalize("NFKD")
+      .replace(/[^\x00-\x7F]/g, "")
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 48) || "shaa-anime";
+  const kind = jobType === "teaser_assembly" ? "teaser-30s" : "episode-final";
+  const res = exportResolution === "720p" ? "720p" : "1080p";
+  const shortId =
+    String(runId || jobId || "export")
+      .replace(/[^a-zA-Z0-9]/g, "")
+      .slice(0, 8) || "export";
+  return `${slug}-${kind}-${res}-${shortId}.mp4`;
+}
 
 /**
  * Duration-aware H.264 VBV + AAC audio profile — 100% parity with
@@ -936,11 +967,27 @@ export function parseCliArgs(argv, env = process.env) {
   const envHealthPort = Number(env?.WORKER_HEALTH_PORT);
   const envWorkerId = typeof env?.WORKER_ID === "string" ? env.WORKER_ID.trim() : "";
   const envTempDir = typeof env?.WORKER_TEMP_DIR === "string" ? env.WORKER_TEMP_DIR.trim() : "";
+  const envExportModeRaw =
+    typeof env?.SHAA_EXPORT_DELIVERY_MODE === "string"
+      ? env.SHAA_EXPORT_DELIVERY_MODE.trim().toLowerCase()
+      : "";
+  const envLocalExportsDir =
+    typeof env?.SHAA_LOCAL_EXPORTS_DIR === "string" ? env.SHAA_LOCAL_EXPORTS_DIR.trim() : "";
+  const envCleanupTempRaw =
+    typeof env?.SHAA_CLEANUP_TEMP_CLOUD_MEDIA === "string"
+      ? env.SHAA_CLEANUP_TEMP_CLOUD_MEDIA.trim().toLowerCase()
+      : "";
 
   const opts = {
     mode: "check",
     envFile: null,
     envFileError: null,
+    exportDeliveryMode:
+      envExportModeRaw === "cloud_storage" ? "cloud_storage" : "local_direct",
+    localExportsDir: envLocalExportsDir
+      ? path.resolve(envLocalExportsDir)
+      : DEFAULT_LOCAL_EXPORTS_DIR,
+    cleanupCloudTempMedia: !(envCleanupTempRaw === "false" || envCleanupTempRaw === "0"),
     pollSeconds:
       Number.isFinite(envPoll) && envPoll > 0
         ? Math.max(2, Math.min(300, Math.round(envPoll)))
@@ -1036,6 +1083,16 @@ export function parseCliArgs(argv, env = process.env) {
       if (Number.isFinite(parsed) && parsed >= 1024 && parsed <= 65535) {
         opts.healthPort = Math.round(parsed);
       }
+    } else if (arg.startsWith("--export-mode=")) {
+      const val = arg.slice("--export-mode=".length).trim().toLowerCase();
+      if (val === "local_direct" || val === "cloud_storage") {
+        opts.exportDeliveryMode = val;
+      }
+    } else if (arg.startsWith("--exports-dir=")) {
+      const val = arg.slice("--exports-dir=".length).trim();
+      if (val) opts.localExportsDir = path.resolve(val);
+    } else if (arg === "--keep-temp-cloud-media") {
+      opts.cleanupCloudTempMedia = false;
     }
   }
 
@@ -2026,6 +2083,7 @@ export function createSupabaseQueueAdapter(supabaseClient) {
             sha256Checksum: asset.sha256Checksum,
             engine: asset.engine,
             realFfmpegExecuted: asset.realFfmpegExecuted,
+            ...(asset.localExport ? { localExport: asset.localExport } : {}),
             ...(typeof asset.trailingSilenceTrimmedSeconds === "number"
               ? { trailingSilenceTrimmedSeconds: asset.trailingSilenceTrimmedSeconds }
               : {}),
@@ -2058,7 +2116,7 @@ export function createSupabaseQueueAdapter(supabaseClient) {
       if (job.productionRunId) {
         const { data: currentRun, error: readRunErr } = await supabaseClient
           .from("production_runs")
-          .select("id, status, completed_at, final_video_asset_id, teaser_video_asset_id")
+          .select("id, status, completed_at, final_video_asset_id, teaser_video_asset_id, diagnostics")
           .eq("user_id", job.userId)
           .eq("id", job.productionRunId)
           .maybeSingle();
@@ -2088,9 +2146,21 @@ export function createSupabaseQueueAdapter(supabaseClient) {
             : null;
 
         if (isTeaser) {
+          const prevDiag =
+            currentRun.diagnostics &&
+            typeof currentRun.diagnostics === "object" &&
+            !Array.isArray(currentRun.diagnostics)
+              ? currentRun.diagnostics
+              : {};
+          const teaserUpdate = {
+            teaser_video_asset_id: videoAssetId,
+            ...(asset.localExport
+              ? { diagnostics: { ...prevDiag, localTeaserExport: asset.localExport } }
+              : {}),
+          };
           const { data: updatedTeaserRun, error: runErr } = await supabaseClient
             .from("production_runs")
-            .update({ teaser_video_asset_id: videoAssetId })
+            .update(teaserUpdate)
             .eq("user_id", job.userId)
             .eq("id", job.productionRunId)
             .select("id")
@@ -2122,15 +2192,27 @@ export function createSupabaseQueueAdapter(supabaseClient) {
           });
           return { videoAssetId: existingFinalAssetId ?? videoAssetId };
         } else {
+          const prevDiag =
+            currentRun.diagnostics &&
+            typeof currentRun.diagnostics === "object" &&
+            !Array.isArray(currentRun.diagnostics)
+              ? currentRun.diagnostics
+              : {};
+          const runUpdatePayload = {
+            final_video_asset_id: videoAssetId,
+            status: "completed",
+            stage: "completed",
+            progress: 100,
+            completed_at: completedAt,
+            error_code: null,
+            error_message: null,
+            ...(asset.localExport
+              ? { diagnostics: { ...prevDiag, localExport: asset.localExport } }
+              : {}),
+          };
           const { data: updatedRun, error: runErr } = await supabaseClient
             .from("production_runs")
-            .update({
-              final_video_asset_id: videoAssetId,
-              status: "completed",
-              stage: "completed",
-              progress: 100,
-              completed_at: completedAt,
-            })
+            .update(runUpdatePayload)
             .eq("user_id", job.userId)
             .eq("id", job.productionRunId)
             .neq("status", "completed")
@@ -2208,6 +2290,46 @@ export function createSupabaseQueueAdapter(supabaseClient) {
       }
 
       return { videoAssetId };
+    },
+
+    async recordRunLocalExportCleanup({ userId, productionRunId, cleanupPatch }) {
+      if (!productionRunId || !cleanupPatch) return;
+      try {
+        const { data: row } = await supabaseClient
+          .from("production_runs")
+          .select("diagnostics")
+          .eq("user_id", userId)
+          .eq("id", productionRunId)
+          .maybeSingle();
+        const prevDiag =
+          row?.diagnostics &&
+          typeof row.diagnostics === "object" &&
+          !Array.isArray(row.diagnostics)
+            ? row.diagnostics
+            : {};
+        const prevLocal =
+          prevDiag.localExport &&
+          typeof prevDiag.localExport === "object" &&
+          !Array.isArray(prevDiag.localExport)
+            ? prevDiag.localExport
+            : {};
+        // Only updates `diagnostics` (never alters `status`, `completed_at`, or `final_video_asset_id`)
+        await supabaseClient
+          .from("production_runs")
+          .update({
+            diagnostics: {
+              ...prevDiag,
+              localExport: {
+                ...prevLocal,
+                ...cleanupPatch,
+              },
+            },
+          })
+          .eq("user_id", userId)
+          .eq("id", productionRunId);
+      } catch {
+        // Non-fatal operational diagnostic update; completed run & saved local MP4 remain safe.
+      }
     },
 
     async failAssemblyJob({ job, nextStatus, nextRetryAt, errorCode, errorMessage }) {
@@ -2436,6 +2558,44 @@ export function createSupabaseStorageAdapter(supabaseClient, tusOptions = {}) {
       });
       if (error || !Array.isArray(data)) return false;
       return data.some((entry) => entry?.name === fileName);
+    },
+
+    /**
+     * Safely removes ONLY temporary per-run cloud media objects (e.g. `clips` / episode dialogue
+     * `audio`) after a final MP4 is verified saved locally.
+     * STRICTLY forbids `mascots`, `references`, and Voice Bible `/auditions/` paths!
+     */
+    async removeObjects({ ownerId, bucket, paths }) {
+      if (
+        PROTECTED_CLOUD_CLEANUP_BUCKETS.has(bucket) ||
+        !CLEANABLE_TEMP_CLOUD_BUCKETS.has(bucket)
+      ) {
+        return { removed: [], skipped: Array.isArray(paths) ? paths : [] };
+      }
+      const uniqueSafe = [];
+      const seen = new Set();
+      for (const raw of Array.isArray(paths) ? paths : []) {
+        if (typeof raw !== "string" || !raw.trim()) continue;
+        // Never remove Voice Bible auditions or mascot/reference paths
+        if (/\/(?:auditions|voice-bible|mascots|references)\//i.test(raw)) continue;
+        try {
+          const safe = validateStorageObjectPath(ownerId, raw.trim());
+          if (!seen.has(safe)) {
+            seen.add(safe);
+            uniqueSafe.push(safe);
+          }
+        } catch {
+          // Skip invalid or cross-owner paths defensively
+        }
+      }
+      if (uniqueSafe.length === 0) return { removed: [], skipped: [] };
+      const { error } = await supabaseClient.storage.from(bucket).remove(uniqueSafe);
+      if (error) {
+        throw new Error(
+          `Storage cleanup failed (${bucket}): ${sanitizeSecrets(error.message)}`
+        );
+      }
+      return { removed: uniqueSafe, skipped: [] };
     },
   };
 }
@@ -2987,6 +3147,9 @@ export async function runWorkerTick({
   workerId,
   tempRootDir,
   preservedExportsDir,
+  exportDeliveryMode = "cloud_storage",
+  localExportsDir = DEFAULT_LOCAL_EXPORTS_DIR,
+  cleanupCloudTempMedia = true,
   leaseDurationMs = DEFAULT_LEASE_SECONDS * 1000,
   nowFn = () => new Date(),
   heartbeatIntervalMs = 0,
@@ -3129,10 +3292,24 @@ export async function runWorkerTick({
       0
     );
 
-    const defaultExportPath = `${job.userId}/${job.projectId}/${job.productionRunId || job.id}/${outputFileName}`;
+    const isLocalDirectExport = exportDeliveryMode === "local_direct";
+    const cleanLocalFileName = buildCleanLocalExportFileName({
+      title: payload.title ?? payload.projectTitle ?? "",
+      jobType: job.jobType,
+      exportResolution,
+      runId: job.productionRunId,
+      jobId: job.id,
+    });
+    const safeRunSegment =
+      String(job.productionRunId || job.id).replace(/[^A-Za-z0-9_-]/g, "_") || "run";
+    const defaultExportPath = isLocalDirectExport
+      ? `${job.userId}/local-exports/${safeRunSegment}/${cleanLocalFileName}`
+      : `${job.userId}/${job.projectId}/${job.productionRunId || job.id}/${outputFileName}`;
     const exportStoragePath = validateStorageObjectPath(
       job.userId,
-      typeof payload.outputStoragePath === "string" && payload.outputStoragePath.trim()
+      !isLocalDirectExport &&
+        typeof payload.outputStoragePath === "string" &&
+        payload.outputStoragePath.trim()
         ? payload.outputStoragePath.trim()
         : defaultExportPath
     );
@@ -3452,7 +3629,78 @@ export async function runWorkerTick({
     };
 
     let uploadResult = null;
-    if (reusedCompletedUpload && preservedUploadResult) {
+    let savedLocalExportMeta = null;
+
+    if (isLocalDirectExport) {
+      // LOCAL-DIRECT MODE: Save full-quality MP4 straight to owner's Downloads folder
+      // (zero Supabase Storage `exports` upload -> zero 50 MB Free Tier limit, full CRF 18 quality!).
+      const resolvedLocalDir = path.resolve(localExportsDir || DEFAULT_LOCAL_EXPORTS_DIR);
+      await fsp.mkdir(resolvedLocalDir, { recursive: true });
+      const finalLocalPath = ensureSafeChildPath(resolvedLocalDir, cleanLocalFileName);
+      const stagingLocalPath = ensureSafeChildPath(
+        resolvedLocalDir,
+        `${cleanLocalFileName}.tmp-${crypto.randomBytes(4).toString("hex")}`
+      );
+      try {
+        if (assembled.outputPath && fs.existsSync(assembled.outputPath)) {
+          await fsp.copyFile(assembled.outputPath, stagingLocalPath);
+        } else if (assembled.outputBytes) {
+          await fsp.writeFile(stagingLocalPath, assembled.outputBytes);
+        } else {
+          const fallbackPath = ensureSafeChildPath(workDir, outputFileName);
+          await fsp.copyFile(fallbackPath, stagingLocalPath);
+        }
+        await fsp.rename(stagingLocalPath, finalLocalPath);
+      } catch (localSaveErr) {
+        await fsp.unlink(stagingLocalPath).catch(() => {});
+        await persistPreservedLocalRender({
+          uploadCompleted: false,
+          uploadedStoragePath: null,
+          uploadedByteLength: 0,
+          uploadMode: "local_direct",
+        });
+        throw localSaveErr;
+      }
+
+      // Mandatory integrity verification on final disk file BEFORE DB completion or cloud clip cleanup!
+      const savedStat = await fsp.stat(finalLocalPath);
+      const savedSha = await computeFileSha256Stream(finalLocalPath);
+      if (
+        !savedStat.isFile() ||
+        savedStat.size <= 0 ||
+        savedStat.size !== assembled.fileSizeBytes ||
+        savedSha !== assembled.sha256Checksum
+      ) {
+        await fsp.unlink(finalLocalPath).catch(() => {});
+        const err = new Error(
+          `Local export verification failed for '${finalLocalPath}' (size=${savedStat.size}, expected=${assembled.fileSizeBytes}).`
+        );
+        err.code = "LOCAL_EXPORT_VERIFY_FAILED";
+        err.retryable = true;
+        throw err;
+      }
+
+      await pushProgress(92);
+      uploadResult = {
+        bucket: "exports",
+        storagePath: exportStoragePath,
+        byteLength: savedStat.size,
+        uploadMode: "local_direct",
+        tusUploadUrl: null,
+        resumedFromOffset: 0,
+      };
+      savedLocalExportMeta = {
+        deliveryMode: "local_direct",
+        localFilePath: finalLocalPath,
+        fileName: cleanLocalFileName,
+        fileSizeBytes: savedStat.size,
+        sha256Checksum: savedSha,
+        savedAt: nowFn().toISOString(),
+        storageCleanedUp: false,
+        cleanedClipCount: 0,
+        cleanedAudioCount: 0,
+      };
+    } else if (reusedCompletedUpload && preservedUploadResult) {
       uploadResult = preservedUploadResult;
     } else {
       try {
@@ -3532,6 +3780,7 @@ export async function runWorkerTick({
           brandingApplied: assembled.brandingApplied,
           engine: assembled.engine,
           realFfmpegExecuted: assembled.realFfmpegExecuted,
+          ...(savedLocalExportMeta ? { localExport: savedLocalExportMeta } : {}),
           ...(typeof assembled.trailingSilenceTrimmedSeconds === "number"
             ? { trailingSilenceTrimmedSeconds: assembled.trailingSilenceTrimmedSeconds }
             : {}),
@@ -3558,7 +3807,96 @@ export async function runWorkerTick({
       throw completeErr;
     }
 
-    // Clean preserved local copy ONLY after both Storage upload and DB completion succeeded
+    // Post-completion cloud temp media cleanup (ONLY in `local_direct` mode, ONLY after local MP4
+    // checksum & DB completion succeeded, NEVER touches mascots/references/auditions or other runs!).
+    let cleanedClipCount = 0;
+    let cleanedAudioCount = 0;
+    if (
+      isLocalDirectExport &&
+      cleanupCloudTempMedia &&
+      job.jobType !== "teaser_assembly" &&
+      typeof storage.removeObjects === "function"
+    ) {
+      try {
+        const tempClipPaths = [];
+        for (const c of clipEntries) {
+          const bucket =
+            typeof c?.bucket === "string" && c.bucket
+              ? c.bucket
+              : typeof c?.storageBucket === "string" && c.storageBucket
+                ? c.storageBucket
+                : "clips";
+          const rawPath = typeof c?.path === "string" && c.path ? c.path : c?.storagePath;
+          if (bucket === "clips" && typeof rawPath === "string" && rawPath.trim()) {
+            tempClipPaths.push(rawPath.trim());
+          }
+        }
+        if (tempClipPaths.length > 0) {
+          const clipRes = await storage.removeObjects({
+            ownerId: job.userId,
+            bucket: "clips",
+            paths: tempClipPaths,
+          });
+          cleanedClipCount = Array.isArray(clipRes?.removed) ? clipRes.removed.length : 0;
+        }
+
+        const rawAudioEntries = Array.isArray(payload.audioPaths) ? payload.audioPaths : [];
+        const tempAudioPaths = [];
+        for (const a of rawAudioEntries) {
+          const bucket =
+            typeof a?.bucket === "string" && a.bucket
+              ? a.bucket
+              : typeof a?.storageBucket === "string" && a.storageBucket
+                ? a.storageBucket
+                : "audio";
+          const rawPath = typeof a?.path === "string" && a.path ? a.path : a?.storagePath;
+          if (
+            bucket === "audio" &&
+            typeof rawPath === "string" &&
+            rawPath.trim() &&
+            !/\/(?:auditions|voice-bible|mascots|references)\//i.test(rawPath)
+          ) {
+            tempAudioPaths.push(rawPath.trim());
+          }
+        }
+        if (tempAudioPaths.length > 0) {
+          const audioRes = await storage.removeObjects({
+            ownerId: job.userId,
+            bucket: "audio",
+            paths: tempAudioPaths,
+          });
+          cleanedAudioCount = Array.isArray(audioRes?.removed) ? audioRes.removed.length : 0;
+        }
+
+        if (savedLocalExportMeta) {
+          savedLocalExportMeta = {
+            ...savedLocalExportMeta,
+            storageCleanedUp: true,
+            cleanedClipCount,
+            cleanedAudioCount,
+            cleanedAt: nowFn().toISOString(),
+          };
+          if (typeof queue.recordRunLocalExportCleanup === "function" && job.productionRunId) {
+            await queue.recordRunLocalExportCleanup({
+              userId: job.userId,
+              productionRunId: job.productionRunId,
+              cleanupPatch: {
+                storageCleanedUp: true,
+                cleanedClipCount,
+                cleanedAudioCount,
+                cleanedAt: savedLocalExportMeta.cleanedAt,
+              },
+            });
+          }
+        }
+      } catch (cleanupErr) {
+        warn?.(
+          `[SHAA FFmpeg Worker] [WARN] Non-fatal temp cloud media cleanup issue (local MP4 safely saved): ${sanitizeSecrets(cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr))}`
+        );
+      }
+    }
+
+    // Clean preserved local copy ONLY after both delivery (local save or Storage upload) and DB completion succeeded
     if (preservedLocalOutputPath) {
       await fsp.unlink(preservedLocalOutputPath).catch(() => {});
     }
@@ -3571,6 +3909,10 @@ export async function runWorkerTick({
       jobId: job.id,
       videoAssetId,
       exportStoragePath,
+      deliveryMode: isLocalDirectExport ? "local_direct" : "cloud_storage",
+      localFilePath: savedLocalExportMeta?.localFilePath ?? null,
+      cleanedClipCount,
+      cleanedAudioCount,
       uploadMode: uploadResult?.uploadMode ?? "stream_direct",
       resumedFromOffset: uploadResult?.resumedFromOffset ?? 0,
       preservedLocalOutputPath: null,
@@ -4128,6 +4470,9 @@ export async function runWorkerStartup({
   log(`  - Env source     : ${envSourceLabel}`);
   log(`  - Temp Root      : ${opts.tempDir}`);
   log(
+    `  - Export Delivery: ${opts.exportDeliveryMode === "local_direct" ? `LOCAL_DIRECT -> ${opts.localExportsDir} (full CRF 18, bebas batas 50 MB; temp cloud cleanup=${opts.cleanupCloudTempMedia ? "ON" : "OFF"})` : "CLOUD_STORAGE (Supabase exports bucket)"}`
+  );
+  log(
     `  - Host Resources : RAM free ${startupFreeRamGb} / ${startupTotalRamGb} GB | TEMP disk free ${startupFreeDiskGb !== null ? `${startupFreeDiskGb} GB` : "unknown"}`
   );
   log(
@@ -4239,11 +4584,14 @@ export async function runWorkerStartup({
       assembler,
       workerId: opts.workerId,
       tempRootDir: opts.tempDir,
+      exportDeliveryMode: opts.exportDeliveryMode,
+      localExportsDir: opts.localExportsDir,
+      cleanupCloudTempMedia: opts.cleanupCloudTempMedia,
       leaseDurationMs,
       heartbeatIntervalMs,
     });
     log(
-      `[SHAA FFmpeg Worker] --once result: ${res.status}${res.jobId ? ` (job=${res.jobId})` : ""}`
+      `[SHAA FFmpeg Worker] --once result: ${res.status}${res.jobId ? ` (job=${res.jobId})` : ""}${res.localFilePath ? ` | SAVED LOCAL: ${res.localFilePath}` : ""}${res.cleanedClipCount ? ` | cloud clips cleaned=${res.cleanedClipCount}` : ""}`
     );
     return {
       exitCode: res.status === "failed" ? 1 : 0,
@@ -4323,6 +4671,9 @@ export async function runWorkerStartup({
           assembler,
           workerId: opts.workerId,
           tempRootDir: opts.tempDir,
+          exportDeliveryMode: opts.exportDeliveryMode,
+          localExportsDir: opts.localExportsDir,
+          cleanupCloudTempMedia: opts.cleanupCloudTempMedia,
           leaseDurationMs,
           heartbeatIntervalMs,
           abortSignal: activeAbortController.signal,
@@ -4333,7 +4684,7 @@ export async function runWorkerStartup({
         if (res.status !== "idle") {
           initialPollLogged = true;
           log(
-            `[SHAA FFmpeg Worker] job=${res.jobId} status=${res.status}${res.exportStoragePath ? ` path=${res.exportStoragePath}` : ""}`
+            `[SHAA FFmpeg Worker] job=${res.jobId} status=${res.status}${res.localFilePath ? ` saved=${res.localFilePath}` : res.exportStoragePath ? ` path=${res.exportStoragePath}` : ""}${res.cleanedClipCount ? ` cleanedClips=${res.cleanedClipCount}` : ""}`
           );
           if (!stopping) continue; // Immediately check for next queued job when busy
         } else if (!initialPollLogged) {

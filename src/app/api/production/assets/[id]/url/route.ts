@@ -5,6 +5,7 @@ import {
   SupabaseProductionStorage,
 } from "@/lib/production/storage-service";
 import { ProviderError } from "@/lib/providers/errors";
+import { isLocalExportStoragePath } from "@/lib/studio/video-library-types";
 import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
 
 const SECURITY_HEADERS = {
@@ -45,6 +46,35 @@ export async function GET(
       return NextResponse.json(
         { error: "Video asset not found for verified studio owner.", code: "NOT_FOUND" },
         { status: 404, headers: SECURITY_HEADERS }
+      );
+    }
+
+    if (isLocalExportStoragePath(asset.storagePath)) {
+      return NextResponse.json(
+        {
+          assetId: asset.id,
+          assetType: asset.assetType,
+          bucket: asset.storageBucket,
+          deliveryMode: "local_direct",
+          localExport: true,
+          signedUrl: null,
+          expiresInSeconds: 0,
+          expiresAt: null,
+          download: downloadMode,
+          message:
+            "Video final ini disimpan langsung di folder Downloads laptop owner (bebas batas 50 MB Supabase Storage). Buka langsung dari PC Anda.",
+          metadata: {
+            nativeResolution: asset.nativeResolution,
+            exportResolution: asset.exportResolution,
+            resolutionDisclosure: asset.resolutionDisclosure,
+            aspectRatio: asset.aspectRatio,
+            fps: asset.fps,
+            durationSeconds: asset.durationSeconds,
+            fileSizeBytes: asset.fileSizeBytes,
+            brandingApplied: asset.brandingApplied,
+          },
+        },
+        { status: 200, headers: SECURITY_HEADERS }
       );
     }
 
