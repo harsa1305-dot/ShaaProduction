@@ -167,43 +167,79 @@ export const BRAIN_STAGE_OUTPUT_BUDGETS = {
 // Structured Schemas for Intermediate AI Brain Reasoning Stages (1..7)
 // ============================================================================
 
+function truncateAtWordBoundary(value: string, maxLen: number): string {
+  const trimmed = value.trim();
+  if (trimmed.length <= maxLen) return trimmed;
+  const slice = trimmed.slice(0, maxLen);
+  const lastSpace = slice.lastIndexOf(" ");
+  if (lastSpace >= Math.floor(maxLen * 0.65)) {
+    return slice.slice(0, lastSpace).trim();
+  }
+  return slice.trim();
+}
+
+/**
+ * Word-safe string field for AI-generated JSON outputs:
+ * enforces non-empty minimum length & string type strictly, while gracefully
+ * trimming overly verbose model prose to `maxLen` instead of discarding a
+ * valid paid DeepSeek completion.
+ */
+function boundedAiString(minLen: number, maxLen: number) {
+  return z.preprocess(
+    (raw) => (typeof raw === "string" ? truncateAtWordBoundary(raw, maxLen) : raw),
+    z.string().min(minLen).max(maxLen)
+  );
+}
+
+function boundedAiStringArray(
+  itemMinLen: number,
+  itemMaxLen: number,
+  minItems: number,
+  maxItems: number
+) {
+  return z.preprocess(
+    (raw) => (Array.isArray(raw) ? raw.slice(0, maxItems) : raw),
+    z.array(boundedAiString(itemMinLen, itemMaxLen)).min(minItems).max(maxItems)
+  );
+}
+
 export const brainUnderstandReasonPlanSchema = z.object({
   understanding: z.object({
-    goal: z.string().min(4).max(320),
-    topic: z.string().min(2).max(200),
-    targetAudience: z.string().min(3).max(240),
+    goal: boundedAiString(4, 800),
+    topic: boundedAiString(2, 400),
+    targetAudience: boundedAiString(3, 500),
     contentType: z.enum(["entertainment", "informational"]),
-    narrativeTone: z.string().min(3).max(200),
+    narrativeTone: boundedAiString(3, 400),
   }),
   researchSeparation: z.object({
     researchNeeded: z.boolean(),
-    verifiedFacts: z.array(z.string().min(3).max(320)).max(20).default([]),
-    assumptions: z.array(z.string().min(3).max(280)).max(12).default([]),
-    unverifiedPoints: z.array(z.string().min(3).max(280)).max(12).default([]),
+    verifiedFacts: boundedAiStringArray(3, 800, 0, 30).default([]),
+    assumptions: boundedAiStringArray(3, 800, 0, 20).default([]),
+    unverifiedPoints: boundedAiStringArray(3, 800, 0, 20).default([]),
   }),
   reasoning: z.object({
-    coreThesis: z.string().min(6).max(360),
-    keyTakeaways: z.array(z.string().min(4).max(260)).min(1).max(12),
-    causalChain: z.array(z.string().min(4).max(260)).min(1).max(12),
-    deliveryOrder: z.array(z.string().min(3).max(220)).min(2).max(16),
-    conclusionSummary: z.string().min(6).max(340),
+    coreThesis: boundedAiString(6, 800),
+    keyTakeaways: boundedAiStringArray(4, 600, 1, 20),
+    causalChain: boundedAiStringArray(4, 600, 1, 20),
+    deliveryOrder: boundedAiStringArray(3, 500, 1, 24),
+    conclusionSummary: boundedAiString(6, 800),
   }),
   narrativePlan: z.object({
-    hookSummary: z.string().min(5).max(300),
-    bodyChapters: z.array(z.string().min(4).max(260)).min(1).max(12),
-    closingSummary: z.string().min(5).max(300),
+    hookSummary: boundedAiString(5, 800),
+    bodyChapters: boundedAiStringArray(4, 600, 1, 20),
+    closingSummary: boundedAiString(5, 800),
     sceneBlueprints: z
       .array(
         z.object({
           sceneNumber: z.number().int().min(1).max(120),
           section: z.enum(["hook", "main_body", "closing"]),
           allocatedSeconds: z.number().int().min(4).max(12),
-          beatObjective: z.string().min(6).max(280),
-          keyPointDelivered: z.string().min(4).max(260),
-          environmentIdea: z.string().min(3).max(180),
+          beatObjective: boundedAiString(6, 800),
+          keyPointDelivered: boundedAiString(4, 800),
+          environmentIdea: boundedAiString(3, 800),
         })
       )
-      .min(2)
+      .min(1)
       .max(120),
   }),
 });
@@ -217,19 +253,19 @@ export const brainScriptDraftSchema = z.object({
     .array(
       z.object({
         sceneNumber: z.number().int().min(1).max(120),
-        title: z.string().min(2).max(160),
+        title: boundedAiString(2, 240),
         section: z.enum(["hook", "main_body", "closing"]),
         allocatedSeconds: z.number().int().min(4).max(12),
-        beatObjective: z.string().min(6).max(280),
-        actionBeatSeconds: z.number().min(0.2).max(8).optional(),
+        beatObjective: boundedAiString(6, 800),
+        actionBeatSeconds: z.number().min(0.2).max(10).optional(),
         dialogueLines: z
           .array(
             z.object({
-              id: z.string().min(1).max(64),
-              speakerSlug: z.string().min(1).max(64),
-              speakerName: z.string().min(1).max(80),
-              text: z.string().min(2).max(400),
-              emotion: z.string().min(1).max(40).default("neutral"),
+              id: boundedAiString(1, 64),
+              speakerSlug: boundedAiString(1, 64),
+              speakerName: boundedAiString(1, 100),
+              text: boundedAiString(2, 800),
+              emotion: boundedAiString(1, 80).default("neutral"),
               pauseBeforeMs: z.number().int().min(0).max(5000).optional(),
               pauseAfterMs: z.number().int().min(0).max(5000).optional(),
               interruptionMode: z
@@ -238,7 +274,7 @@ export const brainScriptDraftSchema = z.object({
             })
           )
           .min(0)
-          .max(6),
+          .max(12),
       })
     )
     .min(1)
@@ -255,26 +291,28 @@ export const brainSelfCritiqueSchema = z.object({
   isApproved: z.boolean(),
   durationAssessment: z.enum(["optimal", "too_long", "too_short"]),
   issuesFound: z
-    .array(
-      z.object({
-        category: z.enum([
-          "logic",
-          "accuracy",
-          "relevance",
-          "repetition",
-          "completeness",
-          "duration",
-          "naturalness",
-        ]),
-        severity: z.enum(["blocking", "warning"]),
-        sceneNumber: z.number().int().min(1).max(120).optional(),
-        description: z.string().min(4).max(280),
-        fixInstruction: z.string().min(4).max(280),
-      })
+    .preprocess(
+      (raw) => (Array.isArray(raw) ? raw.slice(0, 24) : raw),
+      z.array(
+        z.object({
+          category: z.enum([
+            "logic",
+            "accuracy",
+            "relevance",
+            "repetition",
+            "completeness",
+            "duration",
+            "naturalness",
+          ]),
+          severity: z.enum(["blocking", "warning"]),
+          sceneNumber: z.number().int().min(1).max(120).optional(),
+          description: boundedAiString(4, 800),
+          fixInstruction: boundedAiString(4, 800),
+        })
+      )
     )
-    .max(16)
     .default([]),
-  summary: z.string().min(4).max(400),
+  summary: boundedAiString(4, 1200),
 });
 
 export type BrainSelfCritique = z.infer<typeof brainSelfCritiqueSchema>;

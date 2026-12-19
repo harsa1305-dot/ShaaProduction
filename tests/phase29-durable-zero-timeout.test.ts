@@ -3,9 +3,14 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   advanceDeepSeekAiBrainStage,
+  brainUnderstandReasonPlanSchema,
   createInitialAiBrainCheckpoint,
+  socialMediaMetadataOutputSchema,
 } from "@/lib/brain";
-import type { ProjectSummaryRecord } from "@/lib/creative/types";
+import {
+  structuredStoryOutputSchema,
+  type ProjectSummaryRecord,
+} from "@/lib/creative/types";
 import {
   AI_SOCKET_TIMEOUT_MS,
   ProviderError,
@@ -729,5 +734,165 @@ describe("Phase 29 — All-AI-Model Zero-Timeout Durable Architecture", () => {
     expect(wfRes.ok).toBe(true);
     expect(pollCalls).toBe(2);
     expect(wfRes.job?.status).toBe("completed");
+  });
+
+  it("accepts verbose DeepSeek environmentIdea (>180 chars) and rich anime prose while preserving strict structural rules", () => {
+    const richEnvIdea =
+      "Peron stasiun kereta kayu klasik era retro di tepi kota pegunungan saat hujan malam deras, diterangi lentera kuning hangat bergaya painterly Kyoto Animation dengan refleksi cahaya lembut di genangan air, kabut tipis di atas rel besi, dan papan jadwal kayu tua yang sedikit basah oleh cipratan hujan.".repeat(
+        4
+      );
+    expect(richEnvIdea.length).toBeGreaterThan(800);
+
+    const parsedPlan = brainUnderstandReasonPlanSchema.parse({
+      understanding: {
+        goal: "Menyajikan drama anime 2D atmosferik yang sangat kaya detail visual dan emosi hangat.",
+        topic: "Misteri Jam Tua di Stasiun Hujan",
+        targetAudience: "Penonton anime 2D Indonesia pecinta cerita atmosferik",
+        contentType: "entertainment",
+        narrativeTone: "melankolis hangat penuh ketenangan visual",
+      },
+      researchSeparation: {
+        researchNeeded: false,
+        verifiedFacts: [],
+        assumptions: ["Stasiun kayu tua di pinggir kota saat hujan malam."],
+        unverifiedPoints: [],
+      },
+      reasoning: {
+        coreThesis: "Jam saku tua yang berhenti berdetak mengajarkan nilai waktu yang tak terulang.",
+        keyTakeaways: ["Detail visual hujan memperdalam emosi karakter."],
+        causalChain: ["Hujan menunda kereta", "Penemuan jam saku"],
+        deliveryOrder: ["Hook visual", "Inti cerita", "Resolusi hangat"],
+        conclusionSummary: "Kereta datang tepat ketika jam kembali berdetak lembut.",
+      },
+      narrativePlan: {
+        hookSummary: "Neoz menemukan jam saku kuningan berkilau di bangku basah stasiun.",
+        bodyChapters: ["Vara membuka tutup jam dan menemukan ukiran nama lama."],
+        closingSummary: "Lampu kereta terakhir menerangi peron saat mereka menitipkan jam.",
+        sceneBlueprints: [
+          {
+            sceneNumber: 1,
+            section: "hook",
+            allocatedSeconds: 6,
+            beatObjective: "Neoz memungut jam saku di bawah rintik hujan deras dengan gestur tenang.",
+            keyPointDelivered: "Memperkenalkan misteri jam saku yang masih terasa hangat.",
+            environmentIdea: richEnvIdea,
+          },
+          {
+            sceneNumber: 2,
+            section: "closing",
+            allocatedSeconds: 6,
+            beatObjective: "Vara mengamati ukiran jam dengan lembut sebelum kereta datang.",
+            keyPointDelivered: "Menutup cerita dengan kehangatan tanpa romantisme.",
+            environmentIdea: richEnvIdea,
+          },
+        ],
+      },
+    });
+
+    expect(parsedPlan.narrativePlan.sceneBlueprints[0].environmentIdea.length).toBeLessThanOrEqual(
+      800
+    );
+    expect(parsedPlan.narrativePlan.sceneBlueprints[0].environmentIdea.length).toBeGreaterThan(200);
+
+    // Still strictly rejects invalid scene durations (<4s or >12s) and missing required fields
+    const badDuration = brainUnderstandReasonPlanSchema.safeParse({
+      ...parsedPlan,
+      narrativePlan: {
+        ...parsedPlan.narrativePlan,
+        sceneBlueprints: [
+          {
+            ...parsedPlan.narrativePlan.sceneBlueprints[0],
+            allocatedSeconds: 25,
+          },
+        ],
+      },
+    });
+    expect(badDuration.success).toBe(false);
+
+    // Also verifies rich storyboard + social metadata word-safe bounds
+    const richStory = structuredStoryOutputSchema.safeParse({
+      title: "Misteri Jam Tua di Stasiun Hujan",
+      synopsis: "Neoz dan Vara menemukan jam saku tua di peron kayu saat hujan malam.",
+      hook: "Jam saku tua berkilau di bangku basah stasiun.",
+      storyOutline: "Penemuan jam saku dan kembalinya detak saat kereta tiba.",
+      conflict: "Jam berhenti berdetak tanpa diketahui pemiliknya.",
+      plotTwist: "Kehangatan tangan Vara membuat pegas jam kembali berdetak pelan.",
+      climax: "Cahaya lampu kereta menyapu hujan saat detak jam terdengar.",
+      ending: "Neoz dan Vara menitipkan jam ke petugas stasiun.",
+      environments: [
+        {
+          name: "Peron Stasiun Kayu Hujan",
+          architectureSpec: richEnvIdea,
+          layoutSpec: richEnvIdea,
+          propsSpec: richEnvIdea,
+          lightingSpec: richEnvIdea,
+          colorPalette: richEnvIdea,
+          cameraOrientationRules: richEnvIdea,
+        },
+      ],
+      scenes: [
+        {
+          sceneNumber: 1,
+          title: "Kilau Jam di Bangku Basah",
+          durationSeconds: 6,
+          environmentName: "Peron Stasiun Kayu Hujan",
+          promptVisual: richEnvIdea,
+          cameraDirection: richEnvIdea,
+          actingDirection: {
+            expression: richEnvIdea,
+            posture: richEnvIdea,
+            pacing: richEnvIdea,
+          },
+          dialogueLines: [],
+          audioDirection: {
+            mood: "atmospheric gentle mystery",
+            bgmCue: richEnvIdea,
+            sfxCues: ["soft rain"],
+            ambientCue: richEnvIdea,
+            nativeAudioEnabled: true,
+          },
+          subtitleDirection: {
+            position: "bottom_safe",
+            speakerStyled: false,
+            notes: richEnvIdea,
+          },
+          continuityNotes: richEnvIdea,
+          characterSlugs: ["neoz"],
+          characterAssignments: [
+            {
+              characterSlug: "neoz",
+              role: "lead",
+              actingNotes: richEnvIdea,
+              interactionNotes: richEnvIdea,
+              extraModelHint: "ignored safely instead of failing strict parse",
+            },
+          ],
+          inputMode: "images",
+          storyboards: [
+            {
+              panelOrder: 1,
+              shotType: "medium_close_up cinematic painterly anime shot",
+              framingNotes: richEnvIdea,
+              actionDescription: richEnvIdea,
+            },
+          ],
+        },
+      ],
+    });
+    expect(richStory.success).toBe(true);
+
+    const richSocial = socialMediaMetadataOutputSchema.safeParse({
+      videoTitle: "Misteri Jam Tua di Stasiun Hujan — Anime 2D SHAA Productions yang sangat panjang sekali untuk memastikan pemotongan rapi pada batas kata otomatis",
+      videoDescription: richEnvIdea,
+      tiktokCaption: richEnvIdea,
+      youtubeDescription: richEnvIdea,
+      youtubeShortsDescription: richEnvIdea,
+      hashtags: ["#ShaaProduction", "#AnimeIndonesia", "#VioletEvergardenVibes"],
+      youtubeTags: ["anime indonesia", "shaa productions", "animasi 2d"],
+      callToAction: richEnvIdea,
+      seriesTitle: "Kisah Stasiun Hujan",
+      episodeDescription: richEnvIdea,
+    });
+    expect(richSocial.success).toBe(true);
   });
 });

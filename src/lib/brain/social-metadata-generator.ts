@@ -94,17 +94,46 @@ export interface SocialMediaMetadataContext {
   } | null;
 }
 
+function boundMetaString(minLen: number, maxLen: number) {
+  return z.preprocess((raw) => {
+    if (typeof raw !== "string") return raw;
+    const t = raw.trim();
+    if (t.length <= maxLen) return t;
+    const s = t.slice(0, maxLen);
+    const sp = s.lastIndexOf(" ");
+    return (sp >= Math.floor(maxLen * 0.65) ? s.slice(0, sp) : s).trim();
+  }, z.string().min(minLen).max(maxLen));
+}
+
+function boundOptionalMetaString(maxLen: number) {
+  return z.preprocess((raw) => {
+    if (raw === null || raw === undefined) return raw;
+    if (typeof raw !== "string") return raw;
+    const t = raw.trim();
+    if (t.length <= maxLen) return t;
+    const s = t.slice(0, maxLen);
+    const sp = s.lastIndexOf(" ");
+    return (sp >= Math.floor(maxLen * 0.65) ? s.slice(0, sp) : s).trim();
+  }, z.string().max(maxLen).nullable().optional());
+}
+
 export const socialMediaMetadataOutputSchema = z.object({
-  videoTitle: z.string().trim().min(3).max(120),
-  videoDescription: z.string().trim().min(10).max(1000),
-  tiktokCaption: z.string().trim().min(10).max(2200),
-  youtubeDescription: z.string().trim().min(20).max(5000),
-  youtubeShortsDescription: z.string().trim().min(10).max(1000),
-  hashtags: z.array(z.string().trim().min(2).max(40)).min(2).max(16),
-  youtubeTags: z.array(z.string().trim().min(2).max(60)).min(3).max(24),
-  callToAction: z.string().trim().min(5).max(300),
-  seriesTitle: z.string().trim().max(160).nullable().optional(),
-  episodeDescription: z.string().trim().max(1000).nullable().optional(),
+  videoTitle: boundMetaString(3, 140),
+  videoDescription: boundMetaString(10, 1500),
+  tiktokCaption: boundMetaString(10, 2200),
+  youtubeDescription: boundMetaString(20, 5000),
+  youtubeShortsDescription: boundMetaString(10, 1500),
+  hashtags: z.preprocess(
+    (raw) => (Array.isArray(raw) ? raw.slice(0, 16) : raw),
+    z.array(boundMetaString(2, 60)).min(2).max(16)
+  ),
+  youtubeTags: z.preprocess(
+    (raw) => (Array.isArray(raw) ? raw.slice(0, 24) : raw),
+    z.array(boundMetaString(2, 80)).min(3).max(24)
+  ),
+  callToAction: boundMetaString(5, 400),
+  seriesTitle: boundOptionalMetaString(180),
+  episodeDescription: boundOptionalMetaString(1500),
 });
 
 export type RawSocialMediaMetadataOutput = z.infer<typeof socialMediaMetadataOutputSchema>;

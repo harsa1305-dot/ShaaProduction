@@ -443,71 +443,130 @@ export const createProjectInputSchema = z
 
 export type CreateProjectInput = z.infer<typeof createProjectInputSchema>;
 
+function trimAiStringAtWordBoundary(value: string, maxLen: number): string {
+  const trimmed = value.trim();
+  if (trimmed.length <= maxLen) return trimmed;
+  const slice = trimmed.slice(0, maxLen);
+  const lastSpace = slice.lastIndexOf(" ");
+  if (lastSpace >= Math.floor(maxLen * 0.65)) {
+    return slice.slice(0, lastSpace).trim();
+  }
+  return slice.trim();
+}
+
+function aiBoundedString(minLen: number, maxLen: number) {
+  return z.preprocess(
+    (raw) => (typeof raw === "string" ? trimAiStringAtWordBoundary(raw, maxLen) : raw),
+    z.string().min(minLen).max(maxLen)
+  );
+}
+
+function aiOptionalBoundedString(maxLen: number) {
+  return z.preprocess(
+    (raw) =>
+      raw === null || raw === undefined
+        ? ""
+        : typeof raw === "string"
+          ? trimAiStringAtWordBoundary(raw, maxLen)
+          : raw,
+    z.string().max(maxLen)
+  );
+}
+
 /**
  * Strictly validated Zod schema for Stage 2 DeepSeek V4.1 Flash structured JSON output.
- * Enforces 4–12s dual-provider scene duration compatibility and canonical storyboard shape.
+ * Enforces 4–12s dual-provider scene duration compatibility and canonical storyboard shape,
+ * while applying word-safe bounds to rich descriptive anime text fields so valid paid model
+ * prose is never discarded solely for verbosity.
  */
 export const structuredStoryboardPanelSchema = z.object({
   panelOrder: z.number().int().min(1).max(12),
-  shotType: z.string().trim().min(2).max(80),
-  framingNotes: z.string().trim().min(2).max(300),
-  actionDescription: z.string().trim().min(4).max(500),
+  shotType: aiBoundedString(2, 160),
+  framingNotes: aiBoundedString(2, 800),
+  actionDescription: aiBoundedString(4, 1200),
 });
 
 export const structuredDialogueLineSchema = z.object({
-  id: z.string().trim().min(1).max(60),
-  speakerSlug: z.string().trim().min(1).max(60),
-  speakerName: z.string().trim().min(1).max(80),
-  text: z.string().trim().min(1).max(600),
+  id: aiBoundedString(1, 64),
+  speakerSlug: aiBoundedString(1, 64),
+  speakerName: aiBoundedString(1, 100),
+  text: aiBoundedString(1, 1000),
   startSec: z.number().min(0).max(15),
   endSec: z.number().min(0.2).max(15),
-  emotion: z.string().trim().max(60).optional().default("neutral"),
+  emotion: aiOptionalBoundedString(100).default("neutral"),
   pauseBeforeMs: z.number().int().min(0).max(5000).optional(),
   pauseAfterMs: z.number().int().min(0).max(5000).optional(),
   interruptionMode: z
     .enum(["none", "tight_turn", "overlap_interrupt"])
     .optional(),
-  emotionNormalizationWarning: z.string().trim().max(400).optional(),
+  emotionNormalizationWarning: aiOptionalBoundedString(600).optional(),
   faceSafeZone: z
     .enum(["bottom_safe", "lower_occupied"])
     .optional()
     .default("bottom_safe"),
 });
 
+const aiSceneCharacterAssignmentSchema = z.object({
+  characterSlug: z
+    .string()
+    .trim()
+    .min(1)
+    .max(60)
+    .regex(/^[a-z0-9_-]+$/i, "Slug karakter hanya boleh huruf, angka, _ atau -"),
+  characterId: z.string().uuid().nullable().optional(),
+  role: z
+    .enum(["lead", "supporting", "cameo", "presenter", "narrator"])
+    .optional()
+    .default("supporting"),
+  actingNotes: aiOptionalBoundedString(800).default(""),
+  interactionNotes: aiOptionalBoundedString(800).default(""),
+  voiceProfileId: z.string().trim().max(120).nullable().optional(),
+  referencePath: z.string().trim().max(400).nullable().optional(),
+});
+
 export const structuredSceneSchema = z.object({
   sceneNumber: z.number().int().min(1).max(200),
-  title: z.string().trim().min(2).max(140),
+  title: aiBoundedString(2, 240),
   durationSeconds: z.number().int().min(4).max(12),
-  environmentName: z.string().trim().min(2).max(120),
-  promptVisual: z.string().trim().min(10).max(2000),
-  cameraDirection: z.string().trim().min(3).max(400),
+  environmentName: aiBoundedString(2, 200),
+  promptVisual: aiBoundedString(10, 4000),
+  cameraDirection: aiBoundedString(3, 1000),
   actingDirection: z.object({
-    expression: z.string().trim().min(2).max(240),
-    posture: z.string().trim().min(2).max(240),
-    pacing: z.string().trim().min(2).max(160),
+    expression: aiBoundedString(2, 600),
+    posture: aiBoundedString(2, 600),
+    pacing: aiBoundedString(2, 400),
   }),
-  dialogueLines: z.array(structuredDialogueLineSchema).max(10),
+  dialogueLines: z.array(structuredDialogueLineSchema).max(15),
   audioDirection: z.object({
-    mood: z.string().trim().min(2).max(80),
-    bgmCue: z.string().trim().max(240).default(""),
-    sfxCues: z.array(z.string().trim().max(120)).max(8).default([]),
-    ambientCue: z.string().trim().max(240).default(""),
+    mood: aiBoundedString(2, 200),
+    bgmCue: aiOptionalBoundedString(600).default(""),
+    sfxCues: z
+      .preprocess(
+        (raw) => (Array.isArray(raw) ? raw.slice(0, 12) : raw),
+        z.array(aiOptionalBoundedString(240)).max(12)
+      )
+      .default([]),
+    ambientCue: aiOptionalBoundedString(600).default(""),
     nativeAudioEnabled: z.boolean().default(true),
   }),
   subtitleDirection: z.object({
     position: z.enum(["bottom_safe", "top_safe"]).default("bottom_safe"),
     speakerStyled: z.boolean().default(true),
-    notes: z.string().trim().max(240).default(""),
+    notes: aiOptionalBoundedString(500).default(""),
   }),
-  continuityNotes: z.string().trim().max(600).default(""),
-  characterSlugs: z.array(z.string().trim().min(1).max(60)).min(1).max(10),
+  continuityNotes: aiOptionalBoundedString(1200).default(""),
+  characterSlugs: z.array(aiBoundedString(1, 64)).min(1).max(12),
   characterAssignments: z
-    .array(sceneCharacterAssignmentSchema)
+    .array(aiSceneCharacterAssignmentSchema)
     .max(12)
     .optional()
     .default([]),
   inputMode: z.enum(["images", "input_reference", "text"]).default("images"),
-  storyboards: z.array(structuredStoryboardPanelSchema).min(1).max(6),
+  storyboards: z
+    .preprocess(
+      (raw) => (Array.isArray(raw) ? raw.slice(0, 10) : raw),
+      z.array(structuredStoryboardPanelSchema).min(1).max(10)
+    ),
 });
 
 export const structuredCharacterSpecSchema = z.object({
@@ -517,16 +576,16 @@ export const structuredCharacterSpecSchema = z.object({
     .min(2)
     .max(50)
     .regex(/^[a-z0-9_-]+$/i),
-  name: z.string().trim().min(2).max(80),
+  name: aiBoundedString(2, 100),
   role: z.enum(["protagonist", "supporting", "antagonist", "narrator"]),
-  description: z.string().trim().min(5).max(500),
-  faceSpec: z.string().trim().min(3).max(300),
-  hairSpec: z.string().trim().min(3).max(300),
-  eyeSpec: z.string().trim().min(3).max(300),
-  bodyProportions: z.string().trim().min(3).max(240),
-  outfitSpec: z.string().trim().min(3).max(300),
-  accessoriesSpec: z.string().trim().max(240).default("Minimal"),
-  personalitySpec: z.string().trim().min(3).max(400),
+  description: aiBoundedString(5, 1200),
+  faceSpec: aiBoundedString(3, 800),
+  hairSpec: aiBoundedString(3, 800),
+  eyeSpec: aiBoundedString(3, 800),
+  bodyProportions: aiBoundedString(3, 600),
+  outfitSpec: aiBoundedString(3, 800),
+  accessoriesSpec: aiOptionalBoundedString(600).default("Minimal"),
+  personalitySpec: aiBoundedString(3, 1000),
   accentColor: z
     .string()
     .trim()
@@ -535,36 +594,55 @@ export const structuredCharacterSpecSchema = z.object({
 });
 
 export const structuredEnvironmentSpecSchema = z.object({
-  name: z.string().trim().min(2).max(120),
-  architectureSpec: z.string().trim().min(3).max(400),
-  layoutSpec: z.string().trim().min(3).max(400),
-  propsSpec: z.string().trim().max(400).default(""),
-  lightingSpec: z.string().trim().min(3).max(300),
-  colorPalette: z.string().trim().min(3).max(240),
-  cameraOrientationRules: z.string().trim().max(300).default("180-degree rule enforced"),
+  name: aiBoundedString(2, 200),
+  architectureSpec: aiBoundedString(3, 1000),
+  layoutSpec: aiBoundedString(3, 1000),
+  propsSpec: aiOptionalBoundedString(1000).default(""),
+  lightingSpec: aiBoundedString(3, 800),
+  colorPalette: aiBoundedString(3, 600),
+  cameraOrientationRules: aiOptionalBoundedString(800).default("180-degree rule enforced"),
 });
 
 export const structuredResearchSourceSchema = z.object({
-  title: z.string().trim().min(2).max(200),
+  title: aiBoundedString(2, 300),
   sourceUrl: z.string().trim().url().max(600),
-  publisher: z.string().trim().max(120).default(""),
-  summary: z.string().trim().min(4).max(1000),
-  keyFacts: z.array(z.string().trim().min(2).max(400)).max(10).default([]),
+  publisher: aiOptionalBoundedString(200).default(""),
+  summary: aiBoundedString(4, 2000),
+  keyFacts: z
+    .preprocess(
+      (raw) => (Array.isArray(raw) ? raw.slice(0, 15) : raw),
+      z.array(aiBoundedString(2, 800)).max(15)
+    )
+    .default([]),
   verified: z.boolean().default(false),
 });
 
 export const structuredStoryOutputSchema = z.object({
-  title: z.string().trim().min(2).max(160),
-  synopsis: z.string().trim().min(10).max(1200),
-  hook: z.string().trim().min(5).max(600),
-  storyOutline: z.string().trim().min(10).max(3000),
-  conflict: z.string().trim().min(5).max(1000),
-  plotTwist: z.string().trim().min(3).max(1000),
-  climax: z.string().trim().min(5).max(1000),
-  ending: z.string().trim().min(5).max(1000),
-  researchSources: z.array(structuredResearchSourceSchema).max(15).default([]),
-  newCharacters: z.array(structuredCharacterSpecSchema).max(8).default([]),
-  environments: z.array(structuredEnvironmentSpecSchema).min(1).max(8),
+  title: aiBoundedString(2, 240),
+  synopsis: aiBoundedString(10, 2400),
+  hook: aiBoundedString(5, 1200),
+  storyOutline: aiBoundedString(10, 6000),
+  conflict: aiBoundedString(5, 2000),
+  plotTwist: aiBoundedString(3, 2000),
+  climax: aiBoundedString(5, 2000),
+  ending: aiBoundedString(5, 2000),
+  researchSources: z
+    .preprocess(
+      (raw) => (Array.isArray(raw) ? raw.slice(0, 25) : raw),
+      z.array(structuredResearchSourceSchema).max(25)
+    )
+    .default([]),
+  newCharacters: z
+    .preprocess(
+      (raw) => (Array.isArray(raw) ? raw.slice(0, 12) : raw),
+      z.array(structuredCharacterSpecSchema).max(12)
+    )
+    .default([]),
+  environments: z
+    .preprocess(
+      (raw) => (Array.isArray(raw) ? raw.slice(0, 16) : raw),
+      z.array(structuredEnvironmentSpecSchema).min(1).max(16)
+    ),
   scenes: z.array(structuredSceneSchema).min(1).max(120),
 });
 
