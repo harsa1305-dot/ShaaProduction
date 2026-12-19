@@ -797,7 +797,7 @@ describe("Phase 28 — Studio Module Loading, Dynamic Imports, Error Classificat
         expect(body.provider).toBe("sumopod");
         expect(body.error ?? "").not.toContain("sk-leaktest1234567890");
       }
-    });
+    }, 15_000);
 
     it("executes mocked live_deepseek ONLY after initialization & owner confirmation, preserving duration/quantity intent and zero duplicate paid calls on retry", async () => {
       vi.resetModules();

@@ -105,26 +105,53 @@ export async function GET(request: NextRequest) {
         if (exists) {
           const wfStatus = await wfRun.status;
           if (wfStatus === "failed" || wfStatus === "cancelled") {
-            // Re-read once to avoid racing a just-finished step write
+            // Re-read once to avoid racing a just-finished step write or newly resumed workflowRunId
             const latest = await jobStore.readJob<PersistedAiBrainJob>(
               auth.ownerId,
               projectId,
               "aiBrainJob"
             );
-            if (latest && latest.jobId === job.jobId && latest.status === "running") {
+            if (
+              latest &&
+              latest.jobId === job.jobId &&
+              latest.status === "running" &&
+              latest.workflowRunId === job.workflowRunId
+            ) {
+              let realFailureMessage = "";
+              if (wfStatus === "failed") {
+                try {
+                  await wfRun.returnValue;
+                } catch (wfErr) {
+                  if (wfErr instanceof Error && wfErr.message.trim()) {
+                    realFailureMessage = sanitizeStudioErrorText(wfErr.message.trim());
+                  }
+                }
+              }
+              const fallbackMessage =
+                wfStatus === "cancelled"
+                  ? "Workflow generasi dibatalkan sebelum selesai. Tahap yang sudah selesai tersimpan di checkpoint."
+                  : realFailureMessage ||
+                    "Workflow generasi terhenti sebelum selesai. Tahap yang sudah selesai tersimpan di checkpoint — klik Lanjutkan tanpa membayar ulang tahap sebelumnya.";
+              const classified = realFailureMessage
+                ? classifyStudioError({
+                    error: realFailureMessage,
+                    httpStatus: 400,
+                    code: "VALIDATION_ERROR",
+                    provider: "sumopod",
+                    context: "deepseek_generation",
+                    lang: "id",
+                  })
+                : null;
               const reconciled: PersistedAiBrainJob = {
                 ...latest,
                 status: "failed",
                 error: latest.error ?? {
-                  message:
-                    wfStatus === "cancelled"
-                      ? "Workflow generasi dibatalkan sebelum selesai. Tahap yang sudah selesai tersimpan di checkpoint."
-                      : "Workflow generasi terhenti sebelum selesai. Tahap yang sudah selesai tersimpan di checkpoint — lanjutkan tanpa membayar ulang tahap sebelumnya.",
-                  code: "UPSTREAM_UNAVAILABLE",
-                  errorCategory: "deepseek_connection_error",
+                  message: fallbackMessage,
+                  code: realFailureMessage ? "VALIDATION_ERROR" : "WORKFLOW_INTERRUPTED",
+                  errorCategory: classified?.category ?? "server_internal_error",
                   provider: "sumopod",
                   modelId: "deepseek-v4-flash",
-                  httpStatus: 502,
+                  httpStatus: realFailureMessage ? 400 : 500,
                   failedStage: latest.currentStage,
                   resumable: true,
                 },
@@ -296,8 +323,11 @@ export async function POST(request: NextRequest) {
         );
       }
 
+      const latestAfterStart =
+        (await jobStore.readJob<PersistedAiBrainJob>(auth.ownerId, project.id, "aiBrainJob")) ??
+        job;
       job = {
-        ...job,
+        ...(latestAfterStart.jobId === job.jobId ? latestAfterStart : job),
         executionEngine,
         workflowRunId,
         updatedAt: new Date().toISOString(),
@@ -329,9 +359,12 @@ export async function POST(request: NextRequest) {
         );
       }
 
+      // Clear stale workflowRunId BEFORE launching a new run so concurrent GET polls
+      // NEVER inspect the previously failed workflowRunId and falsely mark this resume as failed!
       let resumedJob: PersistedAiBrainJob = {
         ...existing,
         status: "running",
+        workflowRunId: null,
         error: null,
         updatedAt: new Date().toISOString(),
       };
@@ -356,8 +389,14 @@ export async function POST(request: NextRequest) {
         );
       }
 
+      const latestAfterResume =
+        (await jobStore.readJob<PersistedAiBrainJob>(
+          auth.ownerId,
+          body.projectId,
+          "aiBrainJob"
+        )) ?? resumedJob;
       resumedJob = {
-        ...resumedJob,
+        ...(latestAfterResume.jobId === resumedJob.jobId ? latestAfterResume : resumedJob),
         executionEngine,
         workflowRunId,
         updatedAt: new Date().toISOString(),

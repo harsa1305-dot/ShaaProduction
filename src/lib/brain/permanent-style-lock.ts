@@ -132,8 +132,21 @@ const INFO_DRIFT_INTO_ENTERTAINMENT_PATTERN =
 const GENERIC_OBSERVATORY_HIJACK_PATTERN =
   /\b(shaa\s+dark\s+observatory\s+studio|generic\s+dark\s+sci[\s-]?fi\s+studio|spaceship\s+control\s+room)\b/i;
 
-const ROMANTIC_NEOZ_VARA_PATTERN =
-  /\b(neoz[^.!?\n]{0,80}(kiss(?:es|ing|ed)?|romanc(?:e|ing)|romantic(?:ally)?|blush(?:es|ing)?\s+at\s+vara|confess(?:es|ing)?\s+love|couple|flirt(?:s|ing)?|pacaran|berciuman|jatuh\s+cinta)|vara[^.!?\n]{0,80}(kiss(?:es|ing|ed)?|romanc(?:e|ing)|romantic(?:ally)?|blush(?:es|ing)?\s+at\s+neoz|confess(?:es|ing)?\s+love|couple|flirt(?:s|ing)?|pacaran|berciuman|jatuh\s+cinta))\b/i;
+// Strictly enforces platonic canon BETWEEN Neoz and Vara (never false-triggers on
+// unrelated historical/mythological topics presented by one mascot or "a couple of steps").
+const ROMANTIC_TERM_FRAGMENT =
+  "(?:kiss(?:es|ing|ed)?|romanc(?:e|ing)|romantic(?:ally)?|blush(?:es|ing)?|confess(?:es|ing)?\\s+(?:his|her|their\\s+)?love|romantic\\s+couple|as\\s+a\\s+couple|lovers?|dating|flirt(?:s|ing)?|pacaran|berciuman|jatuh\\s+cinta|bermesraan)";
+
+const ROMANTIC_NEOZ_VARA_PATTERN = new RegExp(
+  `\\b(?:` +
+    `neoz[^.!?\\n]{0,80}${ROMANTIC_TERM_FRAGMENT}[^.!?\\n]{0,80}vara|` +
+    `vara[^.!?\\n]{0,80}${ROMANTIC_TERM_FRAGMENT}[^.!?\\n]{0,80}neoz|` +
+    `(?:neoz\\s*(?:and|&|dan|\\+)\\s*vara|vara\\s*(?:and|&|dan|\\+)\\s*neoz)[^.!?\\n]{0,80}${ROMANTIC_TERM_FRAGMENT}|` +
+    `neoz[^.!?\\n]{0,40}vara[^.!?\\n]{0,60}${ROMANTIC_TERM_FRAGMENT}|` +
+    `vara[^.!?\\n]{0,40}neoz[^.!?\\n]{0,60}${ROMANTIC_TERM_FRAGMENT}` +
+    `)\\b`,
+  "i"
+);
 
 const SCI_FI_TOPIC_PATTERN =
   /\b(sci[\s-]?fi|space|astronomy|observatory|planet|galaxy|spaceship|rocket|antariksa|luar\s+angkasa|planetarium|nasa)\b/i;
@@ -245,11 +258,17 @@ export function resolvePermanentStyleLockForProject(
 }
 
 function stripNegativeClause(text: string): string {
-  // Remove explicit "(NO 3D CGI, NO photorealistic, ...)" parentheticals or "Strict Negative Constraints: ..."
+  // Remove explicit negative/guardrail clauses in both English and Indonesian
+  // (e.g. "(NO 3D CGI)", "(strictly platonic, no romance)", "without romantic subtext", "tanpa romansa")
+  // and benign quantifier phrases ("a couple of steps") so obedient prompts never false-trigger validators.
   return text
-    .replace(/\((?:no|without|zero)\s+[^)]{3,200}\)/gi, " ")
+    .replace(/\((?:[^)]{0,80}\b(?:no|without|zero|never|non|tanpa|bukan|tidak\s+ada)\b[^)]{0,160})\)/gi, " ")
     .replace(/Strict Negative Constraints:[\s\S]*$/i, " ")
-    .replace(/\bNO\s+[A-Za-z0-9/ -]{3,60}[.,;]?/g, " ");
+    .replace(
+      /\b(?:no|without|zero|never|avoid|not|tanpa|bukan|tidak\s+ada)\s+[A-Za-z0-9/_ -]{2,60}[.,;]?/gi,
+      " "
+    )
+    .replace(/\ba\s+couple\s+of\b/gi, "a few");
 }
 
 /**
@@ -392,7 +411,7 @@ export function validatePermanentAnimeStyleLock(
       });
     }
 
-    if (ROMANTIC_NEOZ_VARA_PATTERN.test(fullSceneText)) {
+    if (ROMANTIC_NEOZ_VARA_PATTERN.test(positiveText)) {
       violations.push({
         category: "platonic_canon_violation",
         severity: "blocking",

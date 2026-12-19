@@ -9,7 +9,9 @@ import {
   brainScriptDraftSchema,
   brainSelfCritiqueSchema,
   brainUnderstandReasonPlanSchema,
-} from "@/lib/brain/deepseek-ai-brain";
+  resolvePermanentAnimeStyleLock,
+  validatePermanentAnimeStyleLock,
+} from "@/lib/brain";
 import {
   normalizeAiInterruptionMode,
   normalizeAiSceneCharacterRole,
@@ -865,5 +867,121 @@ describe("Phase 30 — Anime Animation Quality, 24 FPS Default, Silence Gap Anal
         role: "listener",
       }).success
     ).toBe(false);
+  });
+
+  it("8. eliminates platonic Neoz+Vara false positives on negative guardrails & benign phrases while still blocking genuine romance", () => {
+    const lock = resolvePermanentAnimeStyleLock({
+      contentType: "informational",
+      genres: ["History"],
+      ideaPrompt: "Mitologi Yunani kuno",
+      aspectRatio: "9:16",
+    });
+
+    const makeStoryWithPrompt = (promptVisual: string) =>
+      structuredStoryOutputSchema.parse({
+        title: "Mitologi Yunani Kuno",
+        synopsis: "Mengulas mitologi Yunani secara dramatis dan faktual.",
+        hook: "Awan senja menyelimuti pilar marmer Olympus.",
+        storyOutline: "Sejarah mitologi Yunani dan para dewa Olympus.",
+        conflict: "Berbagai versi mitos sering membingungkan pembaca modern.",
+        plotTwist: "Banyak simbol mitologi bertahan sampai budaya modern.",
+        climax: "Cahaya emas membelah awan di puncak gunung.",
+        ending: "Penutup yang jernih dan berkesan.",
+        environments: [
+          {
+            name: "Teras Pilar Olympus",
+            architectureSpec: "Pilar marmer klasik di tepi tebing berkabut.",
+            layoutSpec: "Pelataran batu terbuka.",
+            lightingSpec: "Cahaya dramatis dengan rim light emas.",
+            colorPalette: "Emas senja, batu abu, biru tua.",
+          },
+        ],
+        scenes: [
+          {
+            sceneNumber: 7,
+            title: "Penjelasan Mitologi",
+            durationSeconds: 6,
+            environmentName: "Teras Pilar Olympus",
+            promptVisual,
+            cameraDirection: "Over-the-shoulder medium",
+            actingDirection: {
+              expression: "Fokus dan hangat",
+              posture: "Berdiri tegak sambil menggerakkan tangan",
+              pacing: "Natural 24 FPS",
+            },
+            dialogueLines: [
+              {
+                id: "s7_l1",
+                speakerSlug: "vara",
+                speakerName: "Vara",
+                text: "Kisah ini tetap dikenang sepanjang sejarah.",
+                startSec: 0.2,
+                endSec: 5.0,
+              },
+            ],
+            audioDirection: {
+              mood: "dramatic",
+              bgmCue: "orchestral strings",
+              sfxCues: [],
+              ambientCue: "wind",
+              nativeAudioEnabled: false,
+            },
+            subtitleDirection: {
+              position: "bottom_safe",
+              speakerStyled: false,
+              notes: "OFF by default",
+            },
+            continuityNotes: "Maintain consistent lighting.",
+            characterSlugs: ["neoz", "vara"],
+            characterAssignments: [
+              { characterSlug: "vara", role: "presenter" },
+              { characterSlug: "neoz", role: "supporting" },
+            ],
+            inputMode: "images",
+            storyboards: [
+              {
+                panelOrder: 1,
+                shotType: "Over-the-shoulder",
+                framingNotes: "Vara di kiri, Neoz di kanan.",
+                actionDescription: "Vara menjelaskan sementara Neoz mengangguk.",
+              },
+            ],
+          },
+        ],
+      });
+
+    // Benign / obedient prompts MUST NOT false-trigger platonic_canon_violation
+    const benignPrompts = [
+      "Neoz and Vara stand across the stone terrace (strictly platonic, no romance) while discussing history.",
+      "Neoz dan Vara tetap platonik tanpa romansa saat menatap langit senja.",
+      "Neoz takes a couple of steps behind Vara and gestures toward the marble columns.",
+      "Vara explains the ancient Greek legend of Aphrodite, goddess of romance, with calm authority.",
+    ];
+    for (const p of benignPrompts) {
+      const report = validatePermanentAnimeStyleLock(makeStoryWithPrompt(p), lock, {
+        topicText: "Mitologi Yunani",
+      });
+      const hasPlatonicViolation = report.violations.some(
+        (v) => v.category === "platonic_canon_violation"
+      );
+      expect(hasPlatonicViolation).toBe(false);
+    }
+
+    // Genuine romantic violations between Neoz & Vara MUST STILL BE BLOCKED
+    const forbiddenPrompts = [
+      "Neoz kisses Vara romantically under the sunset.",
+      "Neoz dan Vara pacaran dan berjalan berpegangan tangan.",
+      "Vara flirts with Neoz while blushing deeply.",
+      "Neoz and Vara are portrayed as a romantic couple.",
+    ];
+    for (const p of forbiddenPrompts) {
+      const report = validatePermanentAnimeStyleLock(makeStoryWithPrompt(p), lock, {
+        topicText: "Mitologi Yunani",
+      });
+      const hasPlatonicViolation = report.violations.some(
+        (v) => v.category === "platonic_canon_violation"
+      );
+      expect(hasPlatonicViolation).toBe(true);
+    }
   });
 });

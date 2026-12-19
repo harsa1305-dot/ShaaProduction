@@ -133,7 +133,12 @@ export async function GET(request: NextRequest) {
               projectId,
               "voiceBatchJob"
             );
-            if (latest && latest.jobId === job.jobId && latest.status === "running") {
+            if (
+              latest &&
+              latest.jobId === job.jobId &&
+              latest.status === "running" &&
+              latest.workflowRunId === job.workflowRunId
+            ) {
               const reconciled: PersistedVoiceBatchJob = {
                 ...latest,
                 status: "failed",
@@ -335,8 +340,14 @@ export async function POST(request: NextRequest) {
         );
       }
 
+      const latestAfterStart =
+        (await jobStore.readJob<PersistedVoiceBatchJob>(
+          auth.ownerId,
+          body.projectId,
+          "voiceBatchJob"
+        )) ?? job;
       job = {
-        ...job,
+        ...(latestAfterStart.jobId === job.jobId ? latestAfterStart : job),
         executionEngine,
         workflowRunId,
         updatedAt: new Date().toISOString(),
@@ -371,6 +382,7 @@ export async function POST(request: NextRequest) {
       let resumed: PersistedVoiceBatchJob = {
         ...existing,
         status: "running",
+        workflowRunId: null,
         error: null,
         updatedAt: new Date().toISOString(),
       };
@@ -396,8 +408,14 @@ export async function POST(request: NextRequest) {
         );
       }
 
+      const latestAfterResume =
+        (await jobStore.readJob<PersistedVoiceBatchJob>(
+          auth.ownerId,
+          body.projectId,
+          "voiceBatchJob"
+        )) ?? resumed;
       resumed = {
-        ...resumed,
+        ...(latestAfterResume.jobId === resumed.jobId ? latestAfterResume : resumed),
         executionEngine,
         workflowRunId,
         updatedAt: new Date().toISOString(),

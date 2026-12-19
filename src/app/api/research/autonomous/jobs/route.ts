@@ -86,7 +86,12 @@ export async function GET(request: NextRequest) {
               projectId,
               "autonomousResearchJob"
             );
-            if (latest && latest.jobId === job.jobId && latest.status === "running") {
+            if (
+              latest &&
+              latest.jobId === job.jobId &&
+              latest.status === "running" &&
+              latest.workflowRunId === job.workflowRunId
+            ) {
               const reconciled: PersistedAutonomousResearchJob = {
                 ...latest,
                 status: "failed",
@@ -95,11 +100,11 @@ export async function GET(request: NextRequest) {
                 error: latest.error ?? {
                   message:
                     "Workflow riset otonom terhenti sebelum selesai. Coba jalankan ulang secara aman.",
-                  code: "UPSTREAM_UNAVAILABLE",
-                  errorCategory: "deepseek_connection_error",
+                  code: "WORKFLOW_INTERRUPTED",
+                  errorCategory: "server_internal_error",
                   provider: "sumopod",
                   modelId: "deepseek-v4-flash",
-                  httpStatus: 502,
+                  httpStatus: 500,
                   failedStage: "autonomous_research",
                   resumable: true,
                 },
@@ -252,8 +257,14 @@ export async function POST(request: NextRequest) {
         );
       }
 
+      const latestAfterStart =
+        (await jobStore.readJob<PersistedAutonomousResearchJob>(
+          auth.ownerId,
+          project.id,
+          "autonomousResearchJob"
+        )) ?? job;
       job = {
-        ...job,
+        ...(latestAfterStart.jobId === job.jobId ? latestAfterStart : job),
         executionEngine,
         workflowRunId,
         updatedAt: new Date().toISOString(),
