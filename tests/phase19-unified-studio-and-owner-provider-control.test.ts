@@ -115,6 +115,9 @@ function makeInMemoryLifecycleStore(seed: {
       for (const c of state.clips) {
         if (set.has(c.id) && c.status !== "completed") {
           c.status = "queued";
+          if (!c.videoProviderJobId && !c.boundProvider) {
+            c.attemptCount = 0;
+          }
           count += 1;
         }
       }
@@ -525,6 +528,103 @@ describe("Phase 19 — Unified Studio & Owner-Controlled Independent Provider Se
       expect(state.clips[1]?.status).toBe("queued");
       expect(state.clips[2]?.status).toBe("queued");
       expect(state.jobs[0]?.status).toBe("queued");
+    });
+
+    it("rescues queued unsubmitted clips stuck at attemptCount=3, clears stale halt markers, and keeps completed clips untouched", async () => {
+      const { store, state } = makeInMemoryLifecycleStore({
+        run: {
+          id: RUN_ID,
+          userId: OWNER_ID,
+          projectId: PROJECT_ID,
+          status: "queued",
+          stage: "approved",
+          approvalId: "44444444-4444-4444-8444-444444444444",
+          totalClips: 3,
+          completedClips: 1,
+          failedClips: 0,
+          reconcilingClips: 0,
+          completedAt: null,
+          errorCode: null,
+          errorMessage: null,
+          diagnostics: {
+            haltReason: "Halted dispatch after 3 consecutive clip failure(s).",
+            haltAction: "halted_stop_condition",
+          },
+        },
+        clips: [
+          {
+            id: "clip-stuck-1",
+            status: "queued",
+            storagePath: null,
+            videoAssetId: null,
+            videoProviderJobId: null,
+            boundProvider: null,
+            attemptCount: 3,
+          },
+          {
+            id: "clip-stuck-2",
+            status: "failed",
+            storagePath: null,
+            videoAssetId: null,
+            videoProviderJobId: null,
+            boundProvider: null,
+            attemptCount: 3,
+          },
+          {
+            id: "clip-done-7",
+            status: "completed",
+            storagePath: `${OWNER_ID}/runs/${RUN_ID}/clip-007-kiosapi.mp4`,
+            videoAssetId: "asset-7",
+            videoProviderJobId: "vpj-7",
+            boundProvider: "kiosapi",
+            attemptCount: 1,
+          },
+        ],
+        jobs: [],
+      });
+
+      const res = await recoverProductionRun(
+        store,
+        OWNER_ID,
+        { productionRunId: RUN_ID, action: "resume_incomplete" },
+        "2026-12-19T14:00:00.000Z"
+      );
+
+      expect(res.requeuedClipsCount).toBe(2);
+      expect(res.preservedCompletedClipsCount).toBe(1);
+      expect(state.clips[0]?.attemptCount).toBe(0);
+      expect(state.clips[1]?.attemptCount).toBe(0);
+      expect(state.clips[2]?.status).toBe("completed");
+      expect(state.clips[2]?.attemptCount).toBe(1);
+      expect(state.run.diagnostics.haltReason).toBeUndefined();
+      expect(state.run.diagnostics.haltAction).toBeUndefined();
+    });
+
+    it("accepts projectId & productionRunId on owner selection updates and keeps Production Control Center synced with Stage 5/6", () => {
+      const parsed = updateOwnerProviderSelectionSchema.safeParse({
+        videoProvider: "kiosapi",
+        videoModel: "MiniMax-H3",
+        ttsProvider: "kiosapi_id",
+        ttsModel: "xai/grok-tts",
+        projectId: PROJECT_ID,
+        productionRunId: RUN_ID,
+        ownerConfirmed: true,
+      });
+      expect(parsed.success).toBe(true);
+
+      const badProj = updateOwnerProviderSelectionSchema.safeParse({
+        videoProvider: "kiosapi",
+        projectId: "not-a-uuid",
+      });
+      expect(badProj.success).toBe(false);
+
+      const roomSource = fs.readFileSync(
+        path.join(process.cwd(), "src/components/ProductionRoomClient.tsx"),
+        "utf8"
+      );
+      expect(roomSource).toContain("onSelectionApplied=");
+      expect(roomSource).toContain("syncedVideoProvider={selectedVideoProvider}");
+      expect(roomSource).toContain("max_attempts_reached");
     });
   });
 

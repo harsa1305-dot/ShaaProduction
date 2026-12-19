@@ -994,6 +994,12 @@ export function ProductionRoomClient({
         error?: string;
         selectedVideoProvider?: VideoProviderId;
         selectedVideoModel?: string;
+        outcomes?: Array<{
+          clipOrder?: number;
+          action?: string;
+          errorCode?: string | null;
+          errorMessage?: string | null;
+        }>;
       };
       if (res.status === 409 && data.code === "PAID_GENERATION_DISABLED") {
         setActionBanner({
@@ -1014,12 +1020,57 @@ export function ProductionRoomClient({
             ? "Kiosapi.id"
             : "KiosAPI.com";
         const modelLabel = data.selectedVideoModel ?? dispatchModel;
-        setActionBanner({
-          tone: "ok",
-          text: isId
-            ? `Klip dikirim melalui ${provLabel} (${modelLabel}) secara asynchronous. Tidak ada auto-failover; polling otomatis & auto-assembly FFmpeg aktif.`
-            : `Clips submitted asynchronously via ${provLabel} (${modelLabel}). No auto-failover; automatic polling & FFmpeg auto-assembly active.`,
-        });
+        const outcomes = Array.isArray(data.outcomes) ? data.outcomes : [];
+        const submittedCount = outcomes.filter((o) => o.action === "submitted").length;
+        const maxAttemptsCount = outcomes.filter(
+          (o) => o.action === "max_attempts_reached"
+        ).length;
+        const failedOutcomes = outcomes.filter((o) => o.action === "failed");
+        const inFlightCount = outcomes.filter(
+          (o) => o.action === "deduplicated_in_flight"
+        ).length;
+
+        if (outcomes.length > 0 && submittedCount === 0) {
+          if (failedOutcomes.length > 0) {
+            const firstErr =
+              failedOutcomes[0]?.errorMessage ??
+              (isId ? "Gagal mengirim klip ke provider terpilih." : "Failed to submit clips.");
+            setActionBanner({
+              tone: "err",
+              text: isId
+                ? `0 klip berhasil dikirim via ${provLabel} (${modelLabel}); ${failedOutcomes.length} klip gagal: ${firstErr}`
+                : `0 clips submitted via ${provLabel} (${modelLabel}); ${failedOutcomes.length} failed: ${firstErr}`,
+            });
+          } else if (maxAttemptsCount > 0) {
+            setActionBanner({
+              tone: "warn",
+              text: isId
+                ? `0 klip dikirim karena ${maxAttemptsCount} klip sudah mencapai batas percobaan (3/3). Klik "Pulihkan Klip Gagal ($0)" di bagian atas terlebih dahulu untuk mereset hitungan percobaan klip yang belum terkirim, lalu klik Dispatch lagi.`
+                : `0 clips submitted because ${maxAttemptsCount} clip(s) reached the 3/3 attempt limit. Click "Recover Incomplete Clips ($0)" at the top first to reset unsubmitted attempts, then click Dispatch again.`,
+            });
+          } else if (mode === "retry_failed" && inFlightCount > 0) {
+            setActionBanner({
+              tone: "warn",
+              text: isId
+                ? `0 klip berstatus "failed" untuk dicoba ulang. Untuk mengirim klip berstatus "queued", gunakan tombol "Dispatch Live Clips (${provLabel} · ${modelLabel})".`
+                : `0 clips in "failed" state to retry. To dispatch "queued" clips, click "Dispatch Live Clips (${provLabel} · ${modelLabel})".`,
+            });
+          } else {
+            setActionBanner({
+              tone: "warn",
+              text: isId
+                ? `Tidak ada klip baru yang perlu dikirim melalui ${provLabel} (${modelLabel}) — seluruh klip yang tersisa sudah selesai atau sedang diproses.`
+                : `No new clips submitted via ${provLabel} (${modelLabel}) — remaining clips are already completed or in flight.`,
+            });
+          }
+        } else {
+          setActionBanner({
+            tone: "ok",
+            text: isId
+              ? `${submittedCount > 0 ? `${submittedCount} klip` : "Klip"} dikirim melalui ${provLabel} (${modelLabel}) secara asynchronous. Tidak ada auto-failover; polling otomatis & auto-assembly FFmpeg aktif.`
+              : `${submittedCount > 0 ? `${submittedCount} clip(s)` : "Clips"} submitted asynchronously via ${provLabel} (${modelLabel}). No auto-failover; automatic polling & FFmpeg auto-assembly active.`,
+          });
+        }
         await refreshProductionSnapshot();
       }
     } catch (err) {
@@ -1133,6 +1184,14 @@ export function ProductionRoomClient({
       }
 
       // 3) Dispatch asynchronous video generation STRICTLY via owner-selected provider & model (zero auto-failover!)
+      const effectiveDispatchProvider =
+        hasBoundClipsOnActiveRun && snapshot.activeRunVideoProvider
+          ? snapshot.activeRunVideoProvider
+          : selectedVideoProvider;
+      const effectiveDispatchModel =
+        hasBoundClipsOnActiveRun && snapshot.activeRunVideoModel
+          ? snapshot.activeRunVideoModel
+          : selectedVideoModel;
       const dispatchRes = await fetch("/api/production/start", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -1141,13 +1200,17 @@ export function ProductionRoomClient({
           productionRunId: targetRunId,
           mode: "dispatch_live",
           audioMode: snapshot.activeRun?.audioMode ?? selectedAudioMode,
-          videoProvider: selectedVideoProvider,
-          videoModel: selectedVideoModel,
+          videoProvider: effectiveDispatchProvider,
+          videoModel: effectiveDispatchModel,
         }),
       });
       const dispatchData = (await dispatchRes.json()) as {
         code?: string;
         error?: string;
+        outcomes?: Array<{
+          action?: string;
+          errorMessage?: string | null;
+        }>;
       };
       if (dispatchRes.status === 409 && dispatchData.code === "PAID_GENERATION_DISABLED") {
         setActionBanner({
@@ -1167,12 +1230,41 @@ export function ProductionRoomClient({
         return;
       }
 
-      setActionBanner({
-        tone: "ok",
-        text: isId
-          ? "Produksi anime MiniMax H3 dimulai otomatis! Sistem melakukan polling klip, pengarsipan Storage, subtitle .ass, dan auto-enqueue FFmpeg worker."
-          : "Automated MiniMax H3 anime production started! Polling, Storage archival, .ass subtitles, and FFmpeg assembly enqueue are now running.",
-      });
+      const dispatchOutcomes = Array.isArray(dispatchData.outcomes)
+        ? dispatchData.outcomes
+        : [];
+      const submittedNow = dispatchOutcomes.filter((o) => o.action === "submitted").length;
+      const maxAttNow = dispatchOutcomes.filter(
+        (o) => o.action === "max_attempts_reached"
+      ).length;
+      const failedNow = dispatchOutcomes.filter((o) => o.action === "failed");
+      const provDisplay =
+        effectiveDispatchProvider === "kiosapi_id" ? "Kiosapi.id" : "KiosAPI.com";
+
+      if (dispatchOutcomes.length > 0 && submittedNow === 0) {
+        setActionBanner({
+          tone: failedNow.length > 0 ? "err" : "warn",
+          text:
+            failedNow.length > 0
+              ? isId
+                ? `0 klip dikirim melalui ${provDisplay} (${effectiveDispatchModel}); ${failedNow.length} klip gagal: ${failedNow[0]?.errorMessage ?? "Provider error"}`
+                : `0 clips submitted via ${provDisplay} (${effectiveDispatchModel}); ${failedNow.length} failed: ${failedNow[0]?.errorMessage ?? "Provider error"}`
+              : maxAttNow > 0
+                ? isId
+                  ? `0 klip dikirim karena ${maxAttNow} klip mencapai batas percobaan (3/3). Klik "Pulihkan Klip Gagal ($0)" terlebih dahulu lalu Dispatch ulang.`
+                  : `0 clips submitted because ${maxAttNow} clip(s) hit the 3/3 attempt limit. Click "Recover Incomplete Clips ($0)" first, then dispatch again.`
+                : isId
+                  ? `Tidak ada klip baru yang perlu dikirim melalui ${provDisplay} (${effectiveDispatchModel}).`
+                  : `No new clips needed submission via ${provDisplay} (${effectiveDispatchModel}).`,
+        });
+      } else {
+        setActionBanner({
+          tone: "ok",
+          text: isId
+            ? `Produksi anime via ${provDisplay} (${effectiveDispatchModel}) dimulai (${submittedNow > 0 ? `${submittedNow} klip dikirim` : "aktif"})! Polling klip, pengarsipan Storage, dan auto-enqueue FFmpeg berjalan otomatis.`
+            : `Anime production via ${provDisplay} (${effectiveDispatchModel}) started (${submittedNow > 0 ? `${submittedNow} clips submitted` : "active"})! Polling, Storage archival, and FFmpeg assembly enqueue are now running.`,
+        });
+      }
       await refreshProductionSnapshot();
       startTransition(() => setActiveTab("orchestrator"));
     } catch (err) {
@@ -1364,6 +1456,7 @@ export function ProductionRoomClient({
       {/* Production Control Center: Owner-Controlled Provider Selection, Safe Cancellation & Recovery */}
       <ProductionRunLifecycleControls
         lang={lang}
+        projectId={snapshot.project?.id ?? null}
         activeRun={
           snapshot.activeRun
             ? {
@@ -1380,6 +1473,35 @@ export function ProductionRoomClient({
             : null
         }
         initialSelection={resolvedProviderSelection}
+        syncedVideoProvider={selectedVideoProvider}
+        syncedVideoModel={selectedVideoModel}
+        syncedVoiceProvider={selectedVoiceProvider}
+        syncedVoiceModel={selectedVoiceModel}
+        videoSelectionLocked={hasBoundClipsOnActiveRun}
+        hasExhaustedQueuedClips={snapshot.clips.some(
+          (c) => c.status === "queued" && c.attemptCount > 0 && !c.videoProviderJobId
+        )}
+        onSelectionApplied={(sel) => {
+          if (!hasBoundClipsOnActiveRun) {
+            setSelectedVideoProvider(sel.videoProvider);
+            setSelectedVideoModel(sel.videoModel);
+          }
+          setSelectedVoiceProvider(sel.ttsProvider);
+          setSelectedVoiceModel(sel.ttsModel);
+          setSnapshot((prev) => ({
+            ...prev,
+            activeVideoProvider: sel.videoProvider,
+            activeRunVideoProvider: hasBoundClipsOnActiveRun
+              ? prev.activeRunVideoProvider
+              : sel.videoProvider,
+            activeRunVideoModel: hasBoundClipsOnActiveRun
+              ? prev.activeRunVideoModel
+              : sel.videoModel,
+            activeVoiceProvider: sel.ttsProvider,
+            activeRunVoiceProvider: sel.ttsProvider,
+            activeRunVoiceModel: sel.ttsModel,
+          }));
+        }}
         onRefreshSnapshot={refreshProductionSnapshot}
       />
 

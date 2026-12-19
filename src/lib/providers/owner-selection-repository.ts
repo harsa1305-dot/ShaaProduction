@@ -19,8 +19,10 @@ import { PRIMARY_TTS_MODEL_ID } from "./cost-calculator";
 import { ProviderError } from "./errors";
 import {
   buildClientSafeDefaultSelection,
+  parsePersistedProviderSnapshot,
   resolveDefaultTtsModelForProvider,
   resolveDefaultVideoModelForProvider,
+  toImmutableProjectProviderSnapshot,
   updateOwnerProviderSelectionSchema,
   type ImageProviderId,
   type LlmProviderId,
@@ -579,34 +581,125 @@ export async function saveOwnerProviderSelection(
     }
   }
 
+  const savedSelection: OwnerProviderSelectionRecord = {
+    userId: verifiedOwnerId,
+    videoProvider: nextVideoProvider,
+    videoModel: nextVideoModel,
+    videoCompositeId: formatCompositeModelId(nextVideoProvider, nextVideoModel),
+    videoVerificationStatus: videoCheck.verificationStatus,
+    videoExecutableNow: videoCheck.executableForPaidProduction,
+    ttsProvider: nextTtsProvider,
+    ttsModel: nextTtsModel,
+    ttsCompositeId: formatCompositeModelId(nextTtsProvider, nextTtsModel),
+    ttsVerificationStatus: ttsCheck.verificationStatus,
+    ttsExecutableNow: ttsCheck.executableForPaidProduction,
+    voiceCloningProvider: nextVoiceCloningModel ? nextVoiceCloningProvider : null,
+    voiceCloningModel: nextVoiceCloningModel,
+    voiceCloningVerificationStatus: voiceCloningCheck?.verificationStatus ?? null,
+    voiceCloningExecutableNow: false,
+    imageProvider: nextImageModel ? nextImageProvider : null,
+    imageModel: nextImageModel,
+    llmProvider: nextLlmProvider,
+    llmModel: nextLlmModel,
+    autoFallbackEnabled: false,
+    primaryBackupHierarchy: "none",
+    preferencesTableReady,
+    persistenceSource,
+    snapshottedAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  // Best-effort sync to active project & un-dispatched production run so switching provider
+  // in Production Control Center immediately stays consistent with Stage 5 & Stage 6!
+  if (admin && input.projectId) {
+    const projectSnap = toImmutableProjectProviderSnapshot(savedSelection, nowIso);
+    const { data: projRow } = await admin
+      .from("projects")
+      .select("packaging")
+      .eq("user_id", verifiedOwnerId)
+      .eq("id", input.projectId)
+      .maybeSingle();
+    if (projRow) {
+      const currentPkg =
+        projRow.packaging &&
+        typeof projRow.packaging === "object" &&
+        !Array.isArray(projRow.packaging)
+          ? (projRow.packaging as Record<string, unknown>)
+          : {};
+      await admin
+        .from("projects")
+        .update({
+          packaging: {
+            ...currentPkg,
+            providerConfigSnapshot: projectSnap,
+          },
+        })
+        .eq("user_id", verifiedOwnerId)
+        .eq("id", input.projectId);
+    }
+  }
+
+  if (admin && input.productionRunId) {
+    const [runRes, clipsRes] = await Promise.all([
+      admin
+        .from("production_runs")
+        .select("id, status, diagnostics")
+        .eq("user_id", verifiedOwnerId)
+        .eq("id", input.productionRunId)
+        .maybeSingle(),
+      admin
+        .from("production_clip_plans")
+        .select("bound_provider, status")
+        .eq("user_id", verifiedOwnerId)
+        .eq("production_run_id", input.productionRunId),
+    ]);
+    if (runRes.data && runRes.data.status !== "completed") {
+      const runRow = runRes.data as Record<string, unknown>;
+      const prevDiag =
+        runRow.diagnostics &&
+        typeof runRow.diagnostics === "object" &&
+        !Array.isArray(runRow.diagnostics)
+          ? (runRow.diagnostics as Record<string, unknown>)
+          : {};
+      const boundClips = Array.isArray(clipsRes.data)
+        ? (clipsRes.data as Array<Record<string, unknown>>).filter(
+            (c) =>
+              Boolean(c.bound_provider) &&
+              (c.status === "completed" ||
+                c.status === "processing" ||
+                c.status === "needs_reconciliation")
+          )
+        : [];
+      const existingSnap = parsePersistedProviderSnapshot(prevDiag.providerSnapshot);
+      // Never switch videoProvider mid-run if clips are already bound/completed on a provider;
+      // otherwise sync the full snapshot cleanly so dispatch strictly obeys the owner's new choice.
+      const nextRunSnap =
+        boundClips.length > 0 && existingSnap
+          ? toImmutableProjectProviderSnapshot(
+              {
+                ...savedSelection,
+                videoProvider: existingSnap.videoProvider,
+                videoModel: existingSnap.videoModel,
+              },
+              nowIso
+            )
+          : toImmutableProjectProviderSnapshot(savedSelection, nowIso);
+      await admin
+        .from("production_runs")
+        .update({
+          diagnostics: {
+            ...prevDiag,
+            providerSnapshot: nextRunSnap,
+          },
+        })
+        .eq("user_id", verifiedOwnerId)
+        .eq("id", input.productionRunId)
+        .neq("status", "completed");
+    }
+  }
+
   return {
-    selection: {
-      userId: verifiedOwnerId,
-      videoProvider: nextVideoProvider,
-      videoModel: nextVideoModel,
-      videoCompositeId: formatCompositeModelId(nextVideoProvider, nextVideoModel),
-      videoVerificationStatus: videoCheck.verificationStatus,
-      videoExecutableNow: videoCheck.executableForPaidProduction,
-      ttsProvider: nextTtsProvider,
-      ttsModel: nextTtsModel,
-      ttsCompositeId: formatCompositeModelId(nextTtsProvider, nextTtsModel),
-      ttsVerificationStatus: ttsCheck.verificationStatus,
-      ttsExecutableNow: ttsCheck.executableForPaidProduction,
-      voiceCloningProvider: nextVoiceCloningModel ? nextVoiceCloningProvider : null,
-      voiceCloningModel: nextVoiceCloningModel,
-      voiceCloningVerificationStatus: voiceCloningCheck?.verificationStatus ?? null,
-      voiceCloningExecutableNow: false,
-      imageProvider: nextImageModel ? nextImageProvider : null,
-      imageModel: nextImageModel,
-      llmProvider: nextLlmProvider,
-      llmModel: nextLlmModel,
-      autoFallbackEnabled: false,
-      primaryBackupHierarchy: "none",
-      preferencesTableReady,
-      persistenceSource,
-      snapshottedAt: nowIso,
-      updatedAt: nowIso,
-    },
+    selection: savedSelection,
     videoVerificationFailure: null,
     billedCostUsd: 0,
     billedCostIdr: 0,

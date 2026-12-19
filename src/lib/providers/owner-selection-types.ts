@@ -54,6 +54,8 @@ export const updateOwnerProviderSelectionSchema = z
     imageModel: z.string().trim().min(1).max(120).nullable().optional(),
     llmProvider: z.enum(["sumopod", "kiosapi", "kiosapi_id"]).optional(),
     llmModel: z.string().trim().min(1).max(120).optional(),
+    projectId: z.string().uuid().nullable().optional(),
+    productionRunId: z.string().uuid().nullable().optional(),
     verifyVideoProviderFirst: z.boolean().optional().default(false),
     ownerConfirmed: z.boolean().optional().default(true),
   })

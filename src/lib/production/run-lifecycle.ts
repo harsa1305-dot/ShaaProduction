@@ -44,6 +44,8 @@ export interface LifecycleClipSnapshot {
   storagePath: string | null;
   videoAssetId: string | null;
   videoProviderJobId: string | null;
+  boundProvider?: string | null;
+  attemptCount?: number;
 }
 
 export interface LifecycleJobSnapshot {
@@ -170,7 +172,9 @@ export class SupabaseProductionLifecycleStore implements ProductionLifecycleStor
     const admin = this.requireAdmin();
     const { data, error } = await admin
       .from("production_clip_plans")
-      .select("id, status, storage_path, video_asset_id, video_provider_job_id")
+      .select(
+        "id, status, storage_path, video_asset_id, video_provider_job_id, bound_provider, attempt_count"
+      )
       .eq("production_run_id", runId)
       .eq("user_id", ownerId);
 
@@ -182,6 +186,12 @@ export class SupabaseProductionLifecycleStore implements ProductionLifecycleStor
       videoAssetId: typeof r.video_asset_id === "string" ? r.video_asset_id : null,
       videoProviderJobId:
         typeof r.video_provider_job_id === "string" ? r.video_provider_job_id : null,
+      boundProvider:
+        typeof r.bound_provider === "string" ? r.bound_provider : null,
+      attemptCount:
+        typeof r.attempt_count === "number" && Number.isFinite(r.attempt_count)
+          ? Math.max(0, Math.round(r.attempt_count))
+          : 0,
     }));
   }
 
@@ -338,6 +348,19 @@ export class SupabaseProductionLifecycleStore implements ProductionLifecycleStor
         message: `Failed to requeue clips for recovery: ${sanitizeSecrets(error.message)}`,
       });
     }
+
+    // For unsubmitted clips (never assigned an upstream provider job or bound provider -> $0 / Rp 0),
+    // also reset `attempt_count = 0` so recovery actually unlocks dispatch instead of staying stuck at 3/3.
+    await admin
+      .from("production_clip_plans")
+      .update({ attempt_count: 0 })
+      .eq("production_run_id", runId)
+      .eq("user_id", ownerId)
+      .in("id", clipIds)
+      .neq("status", "completed")
+      .is("video_provider_job_id", null)
+      .is("bound_provider", null);
+
     return Array.isArray(data) ? data.length : 0;
   }
 
@@ -518,7 +541,9 @@ export async function recoverProductionRun(
 
   let requeuedClipsCount = 0;
   if (input.action === "resume_incomplete") {
-    // ONLY reset clips that are NOT completed and have NO archived asset yet (zero double billing!)
+    // ONLY reset clips that are NOT completed and have NO archived asset yet (zero double billing!).
+    // Also includes queued unsubmitted clips whose `attemptCount > 0` so previously exhausted
+    // pre-submission validation failures (e.g. before switching provider) can be dispatched cleanly.
     const recoverableIds = clips
       .filter(
         (c) =>
@@ -527,7 +552,10 @@ export async function recoverProductionRun(
           !c.videoAssetId &&
           (c.status === "failed" ||
             c.status === "retrying" ||
-            c.status === "needs_reconciliation")
+            c.status === "needs_reconciliation" ||
+            (c.status === "queued" &&
+              !c.videoProviderJobId &&
+              (c.attemptCount ?? 0) > 0))
       )
       .map((c) => c.id);
 
@@ -544,8 +572,12 @@ export async function recoverProductionRun(
     ? run.diagnostics.recoveryHistory
     : [];
 
+  const cleanedDiagnostics: Record<string, unknown> = { ...run.diagnostics };
+  delete cleanedDiagnostics.haltReason;
+  delete cleanedDiagnostics.haltAction;
+
   const nextDiagnostics: Record<string, unknown> = {
-    ...run.diagnostics,
+    ...cleanedDiagnostics,
     recoveryHistory: [
       ...prevHistory.slice(-9),
       {

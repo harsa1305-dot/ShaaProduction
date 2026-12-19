@@ -565,6 +565,33 @@ export async function POST(request: NextRequest) {
         .eq("user_id", auth.ownerId)
         .eq("id", productionRunId)
         .neq("status", "completed");
+
+      // Also keep project-level `packaging.providerConfigSnapshot` synchronized so future loads
+      // and Stage 5 never revert to an outdated provider (e.g. stale `kiosapi_id`).
+      const { data: projRow } = await admin
+        .from("projects")
+        .select("packaging")
+        .eq("user_id", auth.ownerId)
+        .eq("id", projectId)
+        .maybeSingle();
+      if (projRow) {
+        const currentPkg =
+          projRow.packaging &&
+          typeof projRow.packaging === "object" &&
+          !Array.isArray(projRow.packaging)
+            ? (projRow.packaging as Record<string, unknown>)
+            : {};
+        await admin
+          .from("projects")
+          .update({
+            packaging: {
+              ...currentPkg,
+              providerConfigSnapshot: updatedSnapshot,
+            },
+          })
+          .eq("user_id", auth.ownerId)
+          .eq("id", projectId);
+      }
     }
 
     const result = await orchestrator.dispatchClips(auth.ownerId, productionRunId, {

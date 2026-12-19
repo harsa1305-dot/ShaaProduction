@@ -19,6 +19,7 @@ import type { VideoProviderId } from "@/lib/video/types";
 
 interface ProductionRunLifecycleControlsProps {
   lang: UiLanguage;
+  projectId?: string | null;
   activeRun: {
     id: string;
     status: string;
@@ -31,24 +32,50 @@ interface ProductionRunLifecycleControlsProps {
     errorMessage: string | null;
   } | null;
   initialSelection: OwnerProviderSelectionRecord;
+  syncedVideoProvider?: VideoProviderId;
+  syncedVideoModel?: string;
+  syncedVoiceProvider?: TtsProviderId;
+  syncedVoiceModel?: string;
+  videoSelectionLocked?: boolean;
+  hasExhaustedQueuedClips?: boolean;
+  onSelectionApplied?: (selection: OwnerProviderSelectionRecord) => void;
   onRefreshSnapshot?: () => Promise<void> | void;
 }
 
 export function ProductionRunLifecycleControls({
   lang,
+  projectId = null,
   activeRun,
   initialSelection,
+  syncedVideoProvider,
+  syncedVideoModel,
+  syncedVoiceProvider,
+  syncedVoiceModel,
+  videoSelectionLocked = false,
+  hasExhaustedQueuedClips = false,
+  onSelectionApplied,
   onRefreshSnapshot,
 }: ProductionRunLifecycleControlsProps) {
   const isId = lang === "id";
   const [selection, setSelection] =
     useState<OwnerProviderSelectionRecord>(initialSelection);
-  const [videoProvider, setVideoProvider] = useState<VideoProviderId>(
-    initialSelection.videoProvider
-  );
-  const [videoModel, setVideoModel] = useState<string>(initialSelection.videoModel);
-  const [ttsProvider, setTtsProvider] = useState<TtsProviderId>(initialSelection.ttsProvider);
-  const [ttsModel, setTtsModel] = useState<string>(initialSelection.ttsModel);
+  const syncedKey = `${syncedVideoProvider ?? ""}|${syncedVideoModel ?? ""}|${syncedVoiceProvider ?? ""}|${syncedVoiceModel ?? ""}`;
+  const [draftOverride, setDraftOverride] = useState<{
+    forKey: string;
+    videoProvider?: VideoProviderId;
+    videoModel?: string;
+    ttsProvider?: TtsProviderId;
+    ttsModel?: string;
+  } | null>(null);
+  const activeDraft = draftOverride?.forKey === syncedKey ? draftOverride : null;
+  const videoProvider: VideoProviderId =
+    activeDraft?.videoProvider ?? syncedVideoProvider ?? selection.videoProvider;
+  const videoModel: string =
+    activeDraft?.videoModel ?? syncedVideoModel ?? selection.videoModel;
+  const ttsProvider: TtsProviderId =
+    activeDraft?.ttsProvider ?? syncedVoiceProvider ?? selection.ttsProvider;
+  const ttsModel: string =
+    activeDraft?.ttsModel ?? syncedVoiceModel ?? selection.ttsModel;
   const [savingProvider, setSavingProvider] = useState(false);
 
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
@@ -69,7 +96,8 @@ export function ProductionRunLifecycleControls({
         activeRun.status === "retrying" ||
         activeRun.status === "needs_reconciliation" ||
         activeRun.failedClips > 0 ||
-        activeRun.reconcilingClips > 0)
+        activeRun.reconcilingClips > 0 ||
+        hasExhaustedQueuedClips)
   );
 
   const handleSwitchProvider = async () => {
@@ -84,6 +112,8 @@ export function ProductionRunLifecycleControls({
           videoModel,
           ttsProvider,
           ttsModel,
+          ...(projectId ? { projectId } : {}),
+          ...(activeRun?.id ? { productionRunId: activeRun.id } : {}),
           verifyVideoProviderFirst: false,
           ownerConfirmed: true,
         }),
@@ -96,11 +126,13 @@ export function ProductionRunLifecycleControls({
         throw new Error(data.error ?? "Gagal memperbarui pilihan provider.");
       }
       setSelection(data.selection);
+      setDraftOverride(null);
+      onSelectionApplied?.(data.selection);
       setFeedback({
         tone: "ok",
         text: isId
-          ? `Pilihan provider diperbarui ($0): Video ${data.selection.videoProvider} (${data.selection.videoModel}) · TTS ${data.selection.ttsModel}. Tidak ada auto-fallback.`
-          : `Provider selection updated ($0): Video ${data.selection.videoProvider} (${data.selection.videoModel}) · TTS ${data.selection.ttsModel}. Auto-fallback is OFF.`,
+          ? `Pilihan provider diperbarui ($0): Video ${data.selection.videoProvider === "kiosapi_id" ? "Kiosapi.id" : "KiosAPI.com"} (${data.selection.videoModel}) · TTS ${data.selection.ttsModel}. Stage 5 & Stage 6 tersinkronisasi; tidak ada auto-fallback.`
+          : `Provider selection updated ($0): Video ${data.selection.videoProvider === "kiosapi_id" ? "Kiosapi.id" : "KiosAPI.com"} (${data.selection.videoModel}) · TTS ${data.selection.ttsModel}. Stage 5 & Stage 6 synced; auto-fallback is OFF.`,
       });
       await onRefreshSnapshot?.();
     } catch (err) {
@@ -233,16 +265,21 @@ export function ProductionRunLifecycleControls({
       <div className="grid grid-cols-1 md:grid-cols-5 gap-2.5 text-xs">
         <div className="space-y-1">
           <label className="text-[10px] uppercase tracking-wider text-gray-400 font-semibold">
-            Video Provider
+            Video Provider {videoSelectionLocked ? (isId ? "(Terkunci Run)" : "(Run Locked)") : ""}
           </label>
           <select
+            disabled={videoSelectionLocked}
             value={videoProvider}
             onChange={(e) => {
               const p = e.target.value as VideoProviderId;
-              setVideoProvider(p);
-              setVideoModel(p === "kiosapi_id" ? "minimax/h3" : "MiniMax-H3");
+              setDraftOverride({
+                ...(activeDraft ?? {}),
+                forKey: syncedKey,
+                videoProvider: p,
+                videoModel: p === "kiosapi_id" ? "minimax/h3" : "MiniMax-H3",
+              });
             }}
-            className="w-full rounded-lg bg-[#090A0F] border border-white/15 px-3 py-2 text-white"
+            className="w-full rounded-lg bg-[#090A0F] border border-white/15 px-3 py-2 text-white disabled:opacity-60 disabled:cursor-not-allowed"
           >
             <option value="kiosapi">KiosAPI.com (USD)</option>
             <option value="kiosapi_id">Kiosapi.id (IDR)</option>
@@ -254,9 +291,16 @@ export function ProductionRunLifecycleControls({
             Video Model
           </label>
           <select
+            disabled={videoSelectionLocked}
             value={videoModel}
-            onChange={(e) => setVideoModel(e.target.value)}
-            className="w-full rounded-lg bg-[#090A0F] border border-white/15 px-3 py-2 text-white font-mono"
+            onChange={(e) =>
+              setDraftOverride({
+                ...(activeDraft ?? {}),
+                forKey: syncedKey,
+                videoModel: e.target.value,
+              })
+            }
+            className="w-full rounded-lg bg-[#090A0F] border border-white/15 px-3 py-2 text-white font-mono disabled:opacity-60 disabled:cursor-not-allowed"
           >
             {videoProvider === "kiosapi" ? (
               <option value="MiniMax-H3">MiniMax-H3</option>
@@ -277,8 +321,12 @@ export function ProductionRunLifecycleControls({
             value={ttsProvider}
             onChange={(e) => {
               const p = e.target.value as TtsProviderId;
-              setTtsProvider(p);
-              setTtsModel(resolveDefaultTtsModelForProvider(p));
+              setDraftOverride({
+                ...(activeDraft ?? {}),
+                forKey: syncedKey,
+                ttsProvider: p,
+                ttsModel: resolveDefaultTtsModelForProvider(p),
+              });
             }}
             className="w-full rounded-lg bg-[#090A0F] border border-white/15 px-3 py-2 text-white"
           >
@@ -293,7 +341,13 @@ export function ProductionRunLifecycleControls({
           </label>
           <select
             value={ttsModel}
-            onChange={(e) => setTtsModel(e.target.value)}
+            onChange={(e) =>
+              setDraftOverride({
+                ...(activeDraft ?? {}),
+                forKey: syncedKey,
+                ttsModel: e.target.value,
+              })
+            }
             className="w-full rounded-lg bg-[#090A0F] border border-white/15 px-3 py-2 text-white font-mono"
           >
             {ttsProvider === "kiosapi_id" ? (
