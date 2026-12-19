@@ -1459,4 +1459,116 @@ describe("Phase 15 — Completed Production Run Protection", () => {
     expect(callArg.runKey).toMatch(/^plan-3d8d0ff7-v2-[a-z0-9]+$/);
     expect(callArg.runKey).not.toBe(`plan-${PROJECT_ID.slice(0, 8)}-v1`);
   });
+
+  it("8. POST /api/production/start blocks accidental duplicate paid dispatch_live on an already-completed project unless confirmDuplicatePaidRun=true", async () => {
+    const prevPaid = process.env.SHAA_ENABLE_PAID_VIDEO_GENERATION;
+    const prevKey = process.env.MINIMAX_API_KEY;
+    process.env.SHAA_ENABLE_PAID_VIDEO_GENERATION = "true";
+    process.env.MINIMAX_API_KEY = "test-minimax-key";
+
+    try {
+      vi.doMock("@/lib/production/production-repository", async (importOriginal) => {
+        const actual = (await importOriginal()) as Record<string, unknown>;
+        return {
+          ...actual,
+          loadProductionRoomSnapshot: (...args: unknown[]) =>
+            mockLoadProductionRoomSnapshot(...args),
+          createServerProductionOrchestrator: () => ({
+            createPlannedRun: (...args: unknown[]) => mockCreatePlannedRun(...args),
+            assertServerApprovalGate: (...args: unknown[]) => mockAssertServerApprovalGate(...args),
+            dispatchClips: (...args: unknown[]) => mockDispatchClips(...args),
+          }),
+        };
+      });
+
+      vi.resetModules();
+      const { POST } = await import("@/app/api/production/start/route");
+
+      mockRequireVerifiedOwnerApi.mockResolvedValue({
+        ok: true,
+        ownerId: OWNER_ID,
+        email: "owner@shaaproduction.local",
+      });
+      mockAssertServerApprovalGate.mockResolvedValue({ id: "appr-1" });
+      mockDispatchClips.mockClear();
+      mockDispatchClips.mockResolvedValue({ run: { id: "new-run-v2" }, outcomes: [] });
+      mockLoadProductionRoomSnapshot.mockResolvedValue({
+        project: {
+          id: PROJECT_ID,
+          title: "mitologi yunani",
+          storySummary: "Ringkasan",
+          targetDurationSeconds: 30,
+          targetResolution: "720p",
+          generationResolution: "768P",
+          aspectRatio: "16:9",
+          dialogueLanguage: "id",
+          informationalSelection: null,
+        },
+        scenes: makeScenes(),
+        characters: makeRegistry(),
+        clips: [],
+        activeRun: {
+          id: COMPLETED_RUN_ID,
+          idempotencyKey: `plan-${PROJECT_ID.slice(0, 8)}-v1`,
+          status: "completed",
+          completedAt: COMPLETED_AT,
+          finalVideoAssetId: COMPLETED_ASSET_ID,
+        },
+      });
+
+      // Without explicit confirmDuplicatePaidRun=true -> HTTP 409 & ZERO dispatchClips calls!
+      const blocked = await POST(
+        new NextRequest("http://localhost/api/production/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            projectId: PROJECT_ID,
+            productionRunId: "55555555-5555-4555-8555-555555555555",
+            mode: "dispatch_live",
+            audioMode: "minimax_h3_native",
+            videoProvider: "kiosapi",
+            videoModel: "MiniMax-H3",
+          }),
+        })
+      );
+      expect(blocked.status).toBe(409);
+      const blockedBody = (await blocked.json()) as { code?: string };
+      expect(blockedBody.code).toBe("PROJECT_ALREADY_COMPLETED");
+      expect(mockDispatchClips).not.toHaveBeenCalled();
+
+      // With explicit confirmDuplicatePaidRun=true -> allowed intentionally
+      const allowed = await POST(
+        new NextRequest("http://localhost/api/production/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            projectId: PROJECT_ID,
+            productionRunId: "55555555-5555-4555-8555-555555555555",
+            mode: "dispatch_live",
+            audioMode: "minimax_h3_native",
+            videoProvider: "kiosapi",
+            videoModel: "MiniMax-H3",
+            confirmDuplicatePaidRun: true,
+          }),
+        })
+      );
+      expect(allowed.status).toBe(200);
+      expect(mockDispatchClips).toHaveBeenCalledTimes(1);
+
+      const fsMod = await import("node:fs");
+      const pathMod = await import("node:path");
+      const roomSrc = fsMod.readFileSync(
+        pathMod.join(process.cwd(), "src/components/ProductionRoomClient.tsx"),
+        "utf8"
+      );
+      expect(roomSrc).toContain('if (initialSnapshot.activeRun?.status === "completed") return "player"');
+      expect(roomSrc).toContain("confirmDuplicatePaidRun: true");
+      expect(roomSrc).toContain("confirmRegenerateCompletedRun");
+    } finally {
+      if (prevPaid === undefined) delete process.env.SHAA_ENABLE_PAID_VIDEO_GENERATION;
+      else process.env.SHAA_ENABLE_PAID_VIDEO_GENERATION = prevPaid;
+      if (prevKey === undefined) delete process.env.MINIMAX_API_KEY;
+      else process.env.MINIMAX_API_KEY = prevKey;
+    }
+  });
 });

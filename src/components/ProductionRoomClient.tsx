@@ -171,7 +171,25 @@ export function ProductionRoomClient({
       "kiosapi_id"
     );
   }, [initialProviderSelection, initialSnapshot.activeVideoProvider]);
-  const [activeTab, setActiveTab] = useState<ActiveTab>("plan");
+  // Smart initial tab: open Stage 7 if project already completed, Stage 6 if a run is active, Stage 5 for new plans.
+  const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
+    if (initialSnapshot.activeRun?.status === "completed") return "player";
+    if (initialSnapshot.activeRun) return "orchestrator";
+    return "plan";
+  });
+  const [confirmRegenForRunId, setConfirmRegenForRunId] = useState<string | null>(null);
+  const activeRunIdKey = snapshot.activeRun?.id ?? "__none__";
+  const isActiveRunCompleted = snapshot.activeRun?.status === "completed";
+  const isRunCurrentlyInProgress = Boolean(
+    snapshot.activeRun &&
+      snapshot.activeRun.status !== "completed" &&
+      (snapshot.activeRun.status === "processing" ||
+        snapshot.activeRun.stage === "assembling" ||
+        (snapshot.activeRun.totalClips > 0 &&
+          snapshot.activeRun.completedClips >= snapshot.activeRun.totalClips))
+  );
+  const confirmRegenerateCompletedRun =
+    isActiveRunCompleted && confirmRegenForRunId === activeRunIdKey;
 
   // Manual AI Video Provider & Model Selection state (owner-controlled, zero automatic switching)
   const [videoProviders, setVideoProviders] = useState<ConfiguredVideoProviderOption[]>(
@@ -1100,6 +1118,28 @@ export function ProductionRoomClient({
    */
   const handleApproveAndGenerateAnime = async () => {
     if (!snapshot.project || !allFiveChecked) return;
+    if (isActiveRunCompleted && !confirmRegenerateCompletedRun) {
+      setActionBanner({
+        tone: "warn",
+        text: isId
+          ? "Episode ini sudah selesai (completed). Buka Stage 7 untuk melihat hasil, atau centang konfirmasi versi baru berbayar terlebih dahulu jika memang ingin generate ulang."
+          : "This episode is already completed. Open Stage 7 to view results, or tick the explicit paid re-generation checkbox first.",
+      });
+      return;
+    }
+    if (isRunCurrentlyInProgress) {
+      setActionBanner({
+        tone: "warn",
+        text: isId
+          ? "Produksi sedang berjalan atau menunggu perakitan FFmpeg. Pantau progresnya di Stage 6 agar tidak mengirim klip ganda."
+          : "Production is already in progress or assembling. Monitor progress in Stage 6 to avoid duplicate clip dispatch.",
+      });
+      startTransition(() => setActiveTab("orchestrator"));
+      return;
+    }
+    const confirmedDuplicatePaid = Boolean(
+      isActiveRunCompleted && confirmRegenerateCompletedRun
+    );
     setDispatchingMode("dispatch_live");
     setActionBanner(null);
     try {
@@ -1210,6 +1250,7 @@ export function ProductionRoomClient({
           audioMode: snapshot.activeRun?.audioMode ?? selectedAudioMode,
           videoProvider: effectiveDispatchProvider,
           videoModel: effectiveDispatchModel,
+          ...(confirmedDuplicatePaid ? { confirmDuplicatePaidRun: true } : {}),
         }),
       });
       const dispatchData = (await dispatchRes.json()) as {
@@ -2442,6 +2483,65 @@ export function ProductionRoomClient({
               className="w-full rounded-xl bg-[#090A0F] border border-white/12 px-3.5 py-2 text-xs text-white placeholder:text-gray-500"
             />
 
+            {isActiveRunCompleted && (
+              <div className="rounded-xl bg-emerald-500/12 border border-emerald-500/40 p-4 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-2 font-bold text-emerald-200">
+                    <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                    {isId
+                      ? "Episode Ini Sudah Selesai (Completed) — Tombol Generate Dikunci!"
+                      : "This Episode Is Already Completed — Generate Button Locked!"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => startTransition(() => setActiveTab("player"))}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer"
+                  >
+                    <Video className="h-3.5 w-3.5" />
+                    <span>{isId ? "Buka Hasil di Stage 7 →" : "Open Results in Stage 7 →"}</span>
+                  </button>
+                </div>
+                <p className="text-[11px] text-emerald-100/85">
+                  {isId
+                    ? "Untuk mencegah tagihan ganda tanpa sengaja, Anda tidak bisa langsung menekan Generate pada proyek yang sudah selesai. Jika memang sengaja ingin merender versi BARU berbayar, centang konfirmasi di bawah ini:"
+                    : "To prevent accidental double billing, Generate is locked on completed projects. If you intentionally want to render a brand-new paid version, check the explicit confirmation below:"}
+                </p>
+                <label className="flex items-start gap-2.5 rounded-lg bg-[#090A0F] border border-[#F59E0B]/40 px-3 py-2 text-[11px] text-[#FBBF24] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={confirmRegenerateCompletedRun}
+                    onChange={(e) =>
+                      setConfirmRegenForRunId(e.target.checked ? activeRunIdKey : null)
+                    }
+                    className="mt-0.5 accent-[#F59E0B]"
+                  />
+                  <span>
+                    {isId
+                      ? "Saya sadar episode ini SUDAH SELESAI dan saya sengaja ingin membuat Production Run versi BARU berbayar di provider video."
+                      : "I understand this episode is ALREADY COMPLETED and I intentionally want to start a brand-new paid Production Run."}
+                  </span>
+                </label>
+              </div>
+            )}
+
+            {isRunCurrentlyInProgress && (
+              <div className="rounded-xl bg-sky-500/12 border border-sky-500/40 p-4 flex flex-wrap items-center justify-between gap-2 text-xs text-sky-200">
+                <span>
+                  {isId
+                    ? "Produksi sedang berjalan atau menunggu perakitan FFmpeg. Tombol Generate dikunci agar tidak terjadi pengiriman ganda."
+                    : "Production is currently running or awaiting FFmpeg assembly. Generate is locked to prevent duplicate dispatch."}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => startTransition(() => setActiveTab("orchestrator"))}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer"
+                >
+                  <Cpu className="h-3.5 w-3.5" />
+                  <span>{isId ? "Pantau di Stage 6 →" : "Monitor in Stage 6 →"}</span>
+                </button>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center gap-3">
               <button
                 type="button"
@@ -2473,7 +2573,9 @@ export function ProductionRoomClient({
                   !snapshot.phase4TablesReady ||
                   !isApprovedPersisted ||
                   snapshot.scenes.length === 0 ||
-                  creatingPlan
+                  creatingPlan ||
+                  (isActiveRunCompleted && !confirmRegenerateCompletedRun) ||
+                  isRunCurrentlyInProgress
                 }
                 onClick={() => void handleCreatePersistentPlan(false)}
                 className="inline-flex items-center gap-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] disabled:opacity-40 disabled:cursor-not-allowed px-4 py-2.5 text-xs font-bold text-white cursor-pointer"
@@ -2498,7 +2600,9 @@ export function ProductionRoomClient({
                   snapshot.scenes.length === 0 ||
                   videoProviders.length === 0 ||
                   (selectedProviderEstimate?.compatibilityErrors.length ?? 0) > 0 ||
-                  dispatchingMode !== null
+                  dispatchingMode !== null ||
+                  (isActiveRunCompleted && !confirmRegenerateCompletedRun) ||
+                  isRunCurrentlyInProgress
                 }
                 onClick={() => void handleApproveAndGenerateAnime()}
                 className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed px-4 py-2.5 text-xs font-bold text-white cursor-pointer"
@@ -2509,13 +2613,21 @@ export function ProductionRoomClient({
                     ? isId
                       ? "Memulai Produksi Anime..."
                       : "Starting Anime Production..."
-                    : snapshot.paidVideoGenerationEnabled
+                    : isActiveRunCompleted && !confirmRegenerateCompletedRun
                       ? isId
-                        ? `Setujui & Generate via ${selectedVideoProvider === "kiosapi_id" ? "Kiosapi.id" : "KiosAPI.com"} (${selectedVideoModel})${selectedProviderEstimate ? ` · ${selectedProviderEstimate.formattedTotal}` : ""}`
-                        : `Approve & Generate via ${selectedVideoProvider === "kiosapi_id" ? "Kiosapi.id" : "KiosAPI.com"} (${selectedVideoModel})${selectedProviderEstimate ? ` · ${selectedProviderEstimate.formattedTotal}` : ""}`
-                      : isId
-                        ? "Setujui & Uji Gate Generate (Server OFF)"
-                        : "Approve & Test Generate Gate (Server OFF)"}
+                        ? "Terkunci — Episode Sudah Selesai"
+                        : "Locked — Episode Already Completed"
+                      : isRunCurrentlyInProgress
+                        ? isId
+                          ? "Terkunci — Produksi Sedang Berjalan"
+                          : "Locked — Production In Progress"
+                        : snapshot.paidVideoGenerationEnabled
+                          ? isId
+                            ? `Setujui & Generate via ${selectedVideoProvider === "kiosapi_id" ? "Kiosapi.id" : "KiosAPI.com"} (${selectedVideoModel})${selectedProviderEstimate ? ` · ${selectedProviderEstimate.formattedTotal}` : ""}`
+                            : `Approve & Generate via ${selectedVideoProvider === "kiosapi_id" ? "Kiosapi.id" : "KiosAPI.com"} (${selectedVideoModel})${selectedProviderEstimate ? ` · ${selectedProviderEstimate.formattedTotal}` : ""}`
+                          : isId
+                            ? "Setujui & Uji Gate Generate (Server OFF)"
+                            : "Approve & Test Generate Gate (Server OFF)"}
                 </span>
               </button>
             </div>

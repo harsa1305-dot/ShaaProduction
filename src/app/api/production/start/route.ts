@@ -52,6 +52,8 @@ const startRequestSchema = z
     /** Independent owner-selected AI voice provider & model (re-validated strictly on server). */
     voiceProvider: z.enum(["kiosapi_id", "kiosapi"]).optional(),
     voiceModel: z.string().trim().min(1).max(120).optional(),
+    /** Explicit owner confirmation required to dispatch a brand-new paid run on an already-completed project. */
+    confirmDuplicatePaidRun: z.boolean().optional(),
   })
   .strict();
 
@@ -125,6 +127,7 @@ export async function POST(request: NextRequest) {
     videoModel,
     voiceProvider,
     voiceModel,
+    confirmDuplicatePaidRun,
   } = parsed.data;
 
   const paidVideoEnabled = isPaidVideoGenerationEnabled();
@@ -404,9 +407,7 @@ export async function POST(request: NextRequest) {
     const hasExplicitDispatchSelection = Boolean(videoProvider || videoModel);
     const matchedSnapshotRun =
       snapshot.activeRun?.id === productionRunId ? snapshot.activeRun : null;
-    const admin = hasExplicitDispatchSelection || !matchedSnapshotRun
-      ? createSupabaseAdminClient()
-      : null;
+    const admin = createSupabaseAdminClient();
     let existingRunStatus: string | null = matchedSnapshotRun?.status ?? null;
     let existingRunDiagnostics: Record<string, unknown> =
       matchedSnapshotRun?.diagnostics ?? {};
@@ -442,6 +443,48 @@ export async function POST(request: NextRequest) {
               : null,
           status: String(c.status ?? "queued"),
         })) as typeof existingClips;
+      }
+    }
+
+    // Hard server-side anti-double-billing guard:
+    // If this project ALREADY has a completed production run, refuse starting a brand-new
+    // paid dispatch (`boundProviders.size === 0`) unless the owner explicitly passed `confirmDuplicatePaidRun: true`.
+    const existingHasBoundClips = existingClips.some(
+      (c) =>
+        Boolean(c.boundProvider) &&
+        (c.status === "completed" ||
+          c.status === "processing" ||
+          c.status === "needs_reconciliation")
+    );
+    if (
+      mode === "dispatch_live" &&
+      confirmDuplicatePaidRun !== true &&
+      !existingHasBoundClips
+    ) {
+      let hasPriorCompletedRunForProject =
+        snapshot.activeRun?.status === "completed";
+      if (!hasPriorCompletedRunForProject && admin) {
+        const { data: priorCompleted } = await admin
+          .from("production_runs")
+          .select("id")
+          .eq("user_id", auth.ownerId)
+          .eq("project_id", projectId)
+          .eq("status", "completed")
+          .limit(1);
+        hasPriorCompletedRunForProject =
+          Array.isArray(priorCompleted) && priorCompleted.length > 0;
+      }
+      if (hasPriorCompletedRunForProject) {
+        return NextResponse.json(
+          {
+            error:
+              "Proyek ini sudah memiliki Production Run yang selesai (completed). Untuk mencegah pembuatan & tagihan ganda tanpa sengaja, centang konfirmasi pembuatan versi baru berbayar sebelum mengirim ulang ke provider video.",
+            code: "PROJECT_ALREADY_COMPLETED",
+            billedCostUsd: 0,
+            billedCostIdr: 0,
+          },
+          { status: 409, headers: SECURITY_HEADERS }
+        );
       }
     }
 
