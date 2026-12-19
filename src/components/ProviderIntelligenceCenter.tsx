@@ -6,9 +6,7 @@ import {
   CheckCircle2,
   Cpu,
   Layers,
-  Mic,
   RefreshCw,
-  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Video,
@@ -20,11 +18,7 @@ import type {
   CatalogProviderId,
   DynamicProviderCatalogSnapshot,
 } from "@/lib/providers/catalog-service";
-import {
-  resolveDefaultTtsModelForProvider,
-  type OwnerProviderSelectionRecord,
-  type TtsProviderId,
-} from "@/lib/providers/owner-selection-types";
+import type { OwnerProviderSelectionRecord } from "@/lib/providers/owner-selection-types";
 import type {
   DataFreshnessKind,
   ModelVerificationStatus,
@@ -104,46 +98,6 @@ const VIDEO_MODELS_BY_PROVIDER: Record<
   ],
 };
 
-const TTS_MODELS_BY_PROVIDER: Record<
-  TtsProviderId,
-  ReadonlyArray<{ id: string; label: string; rateNote: string }>
-> = {
-  kiosapi: [
-    {
-      id: "grok-tts",
-      label: "grok-tts (KiosAPI.com · Audio group · schema unverified)",
-      rateNote: "USD · documentation_pending · fail-closed",
-    },
-    {
-      id: "minimax-speech-2.8-hd-tts",
-      label: "minimax-speech-2.8-hd-tts (KiosAPI.com · schema unverified)",
-      rateNote: "USD · documentation_pending · fail-closed",
-    },
-    {
-      id: "elevenlabs-v4-tts",
-      label: "elevenlabs-v4-tts (KiosAPI.com · schema unverified)",
-      rateNote: "USD · documentation_pending · fail-closed",
-    },
-  ],
-  kiosapi_id: [
-    {
-      id: "xai/grok-tts",
-      label: "xai/grok-tts (Grok TTS · leo/ara/rex/eve/sal · ID/EN)",
-      rateNote: "Rp 500 / 1.000 karakter · IDR",
-    },
-    {
-      id: "minimax/speech-2.8-turbo",
-      label: "minimax/speech-2.8-turbo (Legacy · temporarily_unavailable)",
-      rateNote: "Rp 2.500 / 1.000 karakter · IDR · non-executable (502 upstream)",
-    },
-    {
-      id: "minimax/speech-2.8-hd",
-      label: "minimax/speech-2.8-hd (Legacy HD · temporarily_unavailable)",
-      rateNote: "Rp 4.000 / 1.000 karakter · IDR · non-executable (502 upstream)",
-    },
-  ],
-};
-
 export function ProviderIntelligenceCenter({
   lang,
   initialSelection,
@@ -159,8 +113,6 @@ export function ProviderIntelligenceCenter({
     initialSelection.videoProvider
   );
   const [videoModel, setVideoModel] = useState<string>(initialSelection.videoModel);
-  const [ttsProvider, setTtsProvider] = useState<TtsProviderId>(initialSelection.ttsProvider);
-  const [ttsModel, setTtsModel] = useState<string>(initialSelection.ttsModel);
   const [verifyBeforeSave, setVerifyBeforeSave] = useState(false);
 
   const [catalog, setCatalog] = useState<DynamicProviderCatalogSnapshot | null>(
@@ -179,14 +131,6 @@ export function ProviderIntelligenceCenter({
     setVideoProvider(nextProvider);
     const defaultModel = VIDEO_MODELS_BY_PROVIDER[nextProvider][0]?.id ?? "MiniMax-H3";
     setVideoModel(defaultModel);
-  };
-
-  const handleTtsProviderChange = (nextProvider: TtsProviderId) => {
-    setTtsProvider(nextProvider);
-    setTtsModel(
-      TTS_MODELS_BY_PROVIDER[nextProvider][0]?.id ??
-        resolveDefaultTtsModelForProvider(nextProvider)
-    );
   };
 
   const handleFetchCatalog = async (forceRefresh: boolean) => {
@@ -243,8 +187,6 @@ export function ProviderIntelligenceCenter({
         body: JSON.stringify({
           videoProvider,
           videoModel,
-          ttsProvider,
-          ttsModel,
           verifyVideoProviderFirst: verifyBeforeSave,
           ownerConfirmed: true,
         }),
@@ -264,14 +206,12 @@ export function ProviderIntelligenceCenter({
       setSelection(data.selection);
       setVideoProvider(data.selection.videoProvider);
       setVideoModel(data.selection.videoModel);
-      setTtsProvider(data.selection.ttsProvider);
-      setTtsModel(data.selection.ttsModel);
       setFeedback({
         tone: data.selection.preferencesTableReady ? "ok" : "warn",
         text: data.selection.preferencesTableReady
           ? isId
-            ? `Pilihan independen owner tersimpan ($0.00 / Rp 0): Video ${data.selection.videoProvider} (${data.selection.videoModel}) · TTS ${data.selection.ttsProvider} (${data.selection.ttsModel}). Auto-fallback tetap OFF.`
-            : `Owner independent selection saved ($0.00 / Rp 0): Video ${data.selection.videoProvider} (${data.selection.videoModel}) · TTS ${data.selection.ttsProvider} (${data.selection.ttsModel}). Auto-fallback remains OFF.`
+            ? `Pilihan provider video owner tersimpan ($0.00 / Rp 0): Video ${data.selection.videoProvider} (${data.selection.videoModel}) · Standar 1 Native Audio. Auto-fallback tetap OFF.`
+            : `Owner video provider selection saved ($0.00 / Rp 0): Video ${data.selection.videoProvider} (${data.selection.videoModel}) · Standard 1 Native Audio. Auto-fallback remains OFF.`
           : isId
             ? `Video provider (${data.selection.videoProvider}) tersimpan ke media_provider_state ($0.00 / Rp 0). Untuk persistensi penuh preferensi model lintas restart, jalankan migrasi SQL 000013 setelah review owner.`
             : `Video provider (${data.selection.videoProvider}) persisted to media_provider_state ($0.00 / Rp 0). Apply SQL migration 000013 after owner review for full multi-modality model persistence.`,
@@ -294,6 +234,7 @@ export function ProviderIntelligenceCenter({
   const filteredModels = useMemo(() => {
     if (!catalog) return [];
     return catalog.models.filter((m) => {
+      if (m.modality === "tts" || m.modality === "voice_cloning") return false;
       if (modalityFilter !== "all" && m.modality !== modalityFilter) return false;
       if (providerFilter !== "all" && m.provider !== providerFilter) return false;
       return true;
@@ -330,8 +271,8 @@ export function ProviderIntelligenceCenter({
             </div>
             <p className="text-xs text-gray-400 mt-1 max-w-3xl leading-relaxed">
               {isId
-                ? "Owner memilih provider dan model Video serta TTS secara independen. Tidak ada primary provider, tidak ada backup provider, dan tidak ada perpindahan provider otomatis saat error atau saldo habis."
-                : "Owner independently selects Video and TTS providers and models. There is no primary provider, no backup provider, and zero automatic provider switching on errors or low balance."}
+                ? "Owner memilih provider dan model Video secara independen (Standar 1 · MiniMax-H3 Native Audio). Tidak ada primary provider, tidak ada backup provider, dan tidak ada perpindahan provider otomatis."
+                : "Owner independently selects Video providers and models (Standard 1 · MiniMax-H3 Native Audio). There is no primary provider, no backup provider, and zero automatic provider switching."}
             </p>
           </div>
         </div>
@@ -357,7 +298,7 @@ export function ProviderIntelligenceCenter({
 
       {/* Independent Owner-Controlled Selection Grid */}
       {showSelection && (
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 gap-4">
         {/* Video Provider + Model */}
         <div className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-3">
           <div className="flex items-center justify-between gap-2">
@@ -428,89 +369,6 @@ export function ProviderIntelligenceCenter({
             </div>
           </div>
         </div>
-
-        {/* TTS Provider + Model */}
-        <div className="rounded-xl bg-[#090A0F] border border-white/10 p-4 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-bold text-white">
-              <Mic className="h-4 w-4 text-[#F59E0B]" />
-              <span>{isId ? "Pilihan TTS Suara" : "Voice TTS Selection"}</span>
-            </div>
-            <span className="text-[11px] font-mono text-[#FBBF24]">
-              {ttsProvider === "kiosapi" ? "USD" : "IDR"}
-            </span>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2">
-            {(["kiosapi_id", "kiosapi"] as const).map((pid) => {
-              const active = ttsProvider === pid;
-              return (
-                <button
-                  key={pid}
-                  type="button"
-                  onClick={() => handleTtsProviderChange(pid)}
-                  className={`rounded-lg px-3 py-2.5 text-left border text-xs transition-colors cursor-pointer ${
-                    active
-                      ? "bg-[#E11D48]/18 border-[#E11D48]/60 text-white"
-                      : "bg-[#17181F] border-white/10 text-gray-300 hover:border-white/25"
-                  }`}
-                >
-                  <p className="font-bold">
-                    {pid === "kiosapi" ? "KiosAPI.com (Audio)" : "Kiosapi.id"}
-                  </p>
-                  <p
-                    className={`text-[11px] ${
-                      pid === "kiosapi" ? "text-amber-300" : "text-gray-300"
-                    }`}
-                  >
-                    {pid === "kiosapi"
-                      ? isId
-                        ? "Skema belum terverifikasi (fail-closed)"
-                        : "Schema unverified (fail-closed)"
-                      : "POST /v1/audio/speech · Verified"}
-                  </p>
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="space-y-1.5">
-            <label className="block text-[11px] font-semibold text-gray-400">
-              {isId ? "Model TTS" : "TTS Model"}
-            </label>
-            <select
-              value={ttsModel}
-              onChange={(e) => setTtsModel(e.target.value)}
-              className="w-full rounded-lg bg-[#17181F] border border-white/15 px-3 py-2 text-xs text-white focus:outline-none focus:border-[#E11D48]"
-            >
-              {TTS_MODELS_BY_PROVIDER[ttsProvider].map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.label}
-                </option>
-              ))}
-            </select>
-            <p className="text-[11px] font-mono text-gray-400">
-              {TTS_MODELS_BY_PROVIDER[ttsProvider].find((m) => m.id === ttsModel)?.rateNote ??
-                ""}
-            </p>
-            <div className="flex flex-wrap items-center gap-1.5 pt-1">
-              <StatusBadge
-                status={
-                  ttsProvider === "kiosapi_id" && ttsModel === "xai/grok-tts"
-                    ? "verified"
-                    : ttsProvider === "kiosapi_id" &&
-                        (ttsModel === "minimax/speech-2.8-turbo" ||
-                          ttsModel === "minimax/speech-2.8-hd")
-                      ? "temporarily_unavailable"
-                      : "documentation_pending"
-                }
-              />
-              <span className="text-[10px] font-mono text-gray-400">
-                {ttsProvider}:{ttsModel}
-              </span>
-            </div>
-          </div>
-        </div>
       </div>
       )}
 
@@ -560,9 +418,9 @@ export function ProviderIntelligenceCenter({
           </span>
         </span>
         <span>
-          <strong className="text-white">TTS:</strong>{" "}
+          <strong className="text-white">Audio:</strong>{" "}
           <span className="font-mono text-emerald-300">
-            {selection.ttsProvider} / {selection.ttsModel}
+            MiniMax-H3 Native Audio (Standar 1)
           </span>
         </span>
         <span>
@@ -599,34 +457,6 @@ export function ProviderIntelligenceCenter({
         </div>
       )}
 
-      {/* KiosAPI.com voice-clone-tts Honest Investigation Card */}
-      <div className="rounded-xl bg-[#090A0F] border border-[#F59E0B]/35 p-4 space-y-2.5 text-xs">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 font-bold text-[#FBBF24]">
-            <ShieldAlert className="h-4 w-4 shrink-0" />
-            <span>
-              {isId
-                ? "Audit KiosAPI.com `voice-clone-tts` — BELUM TERVERIFIKASI (Fail-Closed)"
-                : "KiosAPI.com `voice-clone-tts` Audit — UNVERIFIED (Fail-Closed)"}
-            </span>
-          </div>
-          <span className="px-2 py-0.5 rounded-full font-mono text-[10px] bg-[#F59E0B]/15 text-[#FBBF24] border border-[#F59E0B]/40">
-            Audio Group · Docs Missing
-          </span>
-        </div>
-        <p className="text-gray-300 leading-relaxed">
-          {catalog?.voiceCloningInvestigation.blockers[0] ??
-            (isId
-              ? "Model `voice-clone-tts` terdeteksi pada katalog publik `GET https://kiosapi.com/api/pricing` (grup `Audio`, `billing_expr: tier(\"base\", p * 1)`, `group_ratio: 0.5`), namun `docs.kiosapi.com` belum mendokumentasikan endpoint upload sampel, schema parameter, maupun dukungan persistent `voice_id`. Selain itu, API key KiosAPI.com aktif saat ini hanya memiliki akses grup `Video` (`MiniMax-H3`)."
-              : "Model `voice-clone-tts` is listed in public `GET https://kiosapi.com/api/pricing` (`Audio` group, `billing_expr: tier(\"base\", p * 1)`, `group_ratio: 0.5`), but `docs.kiosapi.com` has no documented endpoint, payload schema, or persistent `voice_id` specification, and the active KiosAPI.com key only covers the `Video` token group (`MiniMax-H3`).")}
-        </p>
-        <p className="text-[11px] text-gray-400">
-          {isId
-            ? "SHAA Productions TIDAK membuat endpoint cloning spekulatif dan TIDAK mengirim request cloning berbayar sebelum dokumentasi resmi & persetujuan owner tersedia."
-            : "SHAA Productions does NOT fabricate speculative cloning endpoints and sends ZERO paid cloning calls until verified docs & explicit owner approval exist."}
-        </p>
-      </div>
-
       {showCatalog && !catalog && (
         <div className="rounded-xl bg-[#090A0F] border border-white/8 p-4 text-xs text-gray-400">
           {isId
@@ -658,8 +488,6 @@ export function ProviderIntelligenceCenter({
               >
                 <option value="all">{isId ? "Semua Modalitas" : "All Modalities"}</option>
                 <option value="video">Video</option>
-                <option value="tts">TTS / Audio</option>
-                <option value="voice_cloning">Voice Cloning</option>
                 <option value="llm">LLM</option>
                 <option value="image">Image</option>
               </select>

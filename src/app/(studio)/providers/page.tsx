@@ -58,8 +58,8 @@ export default async function ProvidersPage({ searchParams }: ProvidersPageProps
         </h1>
         <p className="text-sm text-gray-400 max-w-3xl">
           {isId
-            ? "Pilih provider Video, Audio/TTS, dan lainnya secara independen. Tidak ada provider utama/cadangan dan tidak ada perpindahan otomatis."
-            : "Independently choose Video, Audio/TTS, and other providers. No primary/backup hierarchy and no automatic switching."}
+            ? "Pilih provider Video dan model secara independen (Standar 1 · MiniMax-H3 Native Audio). Tidak ada provider utama/cadangan dan tidak ada perpindahan otomatis."
+            : "Independently choose your Video provider and model (Standard 1 · MiniMax-H3 Native Audio). No primary/backup hierarchy and no automatic switching."}
         </p>
       </header>
 

@@ -1659,9 +1659,18 @@ export class ProductionOrchestrator {
       subRowId = subRow.id;
     }
 
-    const validAudioPaths = (options?.audioPaths ?? []).filter(
-      (a) => Boolean(a && !a.muted && typeof a.path === "string" && a.path.trim().length > 0)
-    );
+    const validAudioPaths = (options?.audioPaths ?? []).filter((a) => {
+      if (!a || a.muted || typeof a.path !== "string" || a.path.trim().length === 0) {
+        return false;
+      }
+      // In `minimax_h3_native` mode, MiniMax-H3 already renders synchronized dialogue + BGM + SFX
+      // directly inside each clip. Strictly exclude external Voice Studio `voice` tracks so they
+      // NEVER double-voice over native audio (and are never accidentally cleaned up).
+      if (run.audioMode === "minimax_h3_native" && a.kind === "voice") {
+        return false;
+      }
+      return true;
+    });
     const hasExternalVoiceTrack = validAudioPaths.some((a) => a.kind === "voice");
     // In `voice_bible_tts_mix` mode with external Grok TTS voice tracks, mute native clip audio
     // by default so garbled/mismatched MiniMax-H3 speech NEVER bleeds underneath clean Grok TTS!

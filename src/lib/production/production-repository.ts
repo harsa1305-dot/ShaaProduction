@@ -1917,8 +1917,9 @@ export async function loadProductionRoomSnapshot(
   const effectiveGenerationResolution: VideoGenerationResolution =
     activeRun?.nativeResolution ?? generationResolution;
   const audioMode: ProductionAudioMode =
-    activeRun?.audioMode ??
-    (isPaidVoiceGenerationEnabled() ? "voice_bible_tts_mix" : "minimax_h3_native");
+    activeRun && activeRun.status !== "completed"
+      ? activeRun.audioMode
+      : "minimax_h3_native";
   const plannedForEstimate: PlannedClipSpec[] =
     scenes.length > 0
       ? planEpisodeClips({

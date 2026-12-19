@@ -132,11 +132,20 @@ export async function POST(request: NextRequest) {
 
   const paidVideoEnabled = isPaidVideoGenerationEnabled();
   const paidVoiceEnabled = isPaidVoiceGenerationEnabled();
-  // Default cleanly to Voice Bible Grok TTS (`voice_bible_tts_mix`) whenever paid voice is enabled,
-  // preserving explicit owner selection and falling back to native audio when paid voice gate is OFF.
-  const audioMode =
-    requestedAudioMode ??
-    (paidVoiceEnabled ? "voice_bible_tts_mix" : "minimax_h3_native");
+  if (requestedAudioMode === "voice_bible_tts_mix") {
+    return NextResponse.json(
+      {
+        error:
+          "Fitur TTS (Voice Bible · Grok TTS) telah dinonaktifkan. Seluruh produksi kini menggunakan Standar 1 (MiniMax-H3 Native Audio).",
+        code: "TTS_REMOVED",
+        paidVideoGenerationEnabled: paidVideoEnabled,
+        paidVoiceGenerationEnabled: false,
+      },
+      { status: 410, headers: SECURITY_HEADERS }
+    );
+  }
+  // Standard 1: MiniMax-H3 Native Audio is the single active production audio pipeline.
+  const audioMode = "minimax_h3_native" as const;
 
   // Hard server-side execution boundary before dispatching any paid provider job
   if (mode !== "plan_only" && !paidVideoEnabled) {
@@ -144,23 +153,6 @@ export async function POST(request: NextRequest) {
       {
         error:
           "Paid video generation is locked OFF at the server execution boundary (PAID_VIDEO_GENERATION_ENABLED=false; set SHAA_ENABLE_PAID_VIDEO_GENERATION=true after owner approval to enable). No KiosAPI.com or Kiosapi.id call was made.",
-        code: "PAID_GENERATION_DISABLED",
-        paidVideoGenerationEnabled: paidVideoEnabled,
-        paidVoiceGenerationEnabled: paidVoiceEnabled,
-      },
-      { status: 409, headers: SECURITY_HEADERS }
-    );
-  }
-
-  if (
-    mode !== "plan_only" &&
-    audioMode === "voice_bible_tts_mix" &&
-    !paidVoiceEnabled
-  ) {
-    return NextResponse.json(
-      {
-        error:
-          "Paid voice TTS generation is locked OFF at the server execution boundary (PAID_VOICE_GENERATION_ENABLED=false; set SHAA_ENABLE_PAID_VOICE_GENERATION=true after owner approval to enable).",
         code: "PAID_GENERATION_DISABLED",
         paidVideoGenerationEnabled: paidVideoEnabled,
         paidVoiceGenerationEnabled: paidVoiceEnabled,

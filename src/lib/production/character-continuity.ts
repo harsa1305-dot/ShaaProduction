@@ -101,12 +101,38 @@ export function validateCharacterReferences(
  */
 export function buildSpokenDialogueCueSummary(params: {
   dialogueCues?: PlannedClipSpec["dialogueCues"];
+  audioDirection?: PlannedClipSpec["audioDirection"];
   generateAudio: boolean;
 }): string | null {
   const cues = (params.dialogueCues ?? []).filter(
     (c) => typeof c.text === "string" && c.text.trim().length > 0
   );
-  if (cues.length === 0) return null;
+
+  const soundscapeParts: string[] = [];
+  if (params.generateAudio && params.audioDirection) {
+    const mood = params.audioDirection.mood?.trim();
+    const bgm = params.audioDirection.bgmCue?.trim();
+    const sfx = (params.audioDirection.sfxCues ?? [])
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 3)
+      .join(", ");
+    const ambient = params.audioDirection.ambientCue?.trim();
+    if (mood) soundscapeParts.push(`mood=${mood}`);
+    if (bgm) soundscapeParts.push(`BGM=${bgm}`);
+    if (sfx) soundscapeParts.push(`SFX=${sfx}`);
+    if (ambient) soundscapeParts.push(`Ambient=${ambient}`);
+  }
+  const soundscapeSuffix =
+    soundscapeParts.length > 0
+      ? ` | Native Cinematic Soundscape (${soundscapeParts.join("; ")})`
+      : "";
+
+  if (cues.length === 0) {
+    return soundscapeParts.length > 0
+      ? `Native Cinematic Soundscape (${soundscapeParts.join("; ")})`
+      : null;
+  }
 
   const langLabel = cues[0]?.language === "en" ? "English" : "Indonesian (Bahasa Indonesia)";
   const linesSummary = cues
@@ -119,7 +145,7 @@ export function buildSpokenDialogueCueSummary(params: {
     .join(" -> ");
 
   if (params.generateAudio) {
-    return `Spoken dialogue strictly in clear ${langLabel} (NO gibberish or unintended languages) with synchronized 2D anime lip-sync, natural blinking, and reactive listener eye-line: ${linesSummary}`;
+    return `Spoken dialogue strictly in clear ${langLabel} (NO gibberish, mispronunciation, or unintended languages) with synchronized 2D anime lip-sync, natural blinking, and reactive listener eye-line: ${linesSummary}${soundscapeSuffix}`;
   }
 
   return `External voice-over lip-sync timing (prompt-guided mouth acting on silent video track; external Grok TTS voice-over mixed in FFmpeg — animate clear speaking mouth shapes, jaw/cheek movement, natural blinking, expressive hand gestures, and active listener reactions at these cues): ${linesSummary}`;
@@ -144,6 +170,7 @@ export function buildContinuityPromptDirective(params: {
     | "continuityFromClipOrder"
   > & {
     dialogueCues?: PlannedClipSpec["dialogueCues"];
+    audioDirection?: PlannedClipSpec["audioDirection"];
   };
   registry: CharacterReferenceSummary[];
   aspectRatio?: ProductionAspectRatio;
@@ -169,6 +196,7 @@ export function buildContinuityPromptDirective(params: {
 
   const spokenDialogueCueSummary = buildSpokenDialogueCueSummary({
     dialogueCues: params.clip.dialogueCues,
+    audioDirection: params.clip.audioDirection,
     generateAudio: params.generateAudio !== false,
   });
 

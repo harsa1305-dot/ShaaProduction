@@ -83,12 +83,13 @@ export async function loadAssemblyContextForRun(
 
   const { data: runRow } = await supabase
     .from("production_runs")
-    .select("project_id, aspect_ratio")
+    .select("project_id, aspect_ratio, audio_mode")
     .eq("id", runId)
     .eq("user_id", ownerId)
     .maybeSingle();
 
   const projectId = typeof runRow?.project_id === "string" ? runRow.project_id : null;
+  const isNativeAudioRun = runRow?.audio_mode === "minimax_h3_native";
   if (!projectId) {
     return {
       audioPaths: [],
@@ -237,6 +238,8 @@ export async function loadAssemblyContextForRun(
 
     const kind = mapAssetTypeToAudioKind(raw.asset_type, meta);
     if (!kind) continue;
+    // Never inject external Voice Studio dialogue tracks over MiniMax-H3 native clip audio
+    if (isNativeAudioRun && kind === "voice") continue;
 
     try {
       assertSafeStoragePath(ownerId, storagePath);

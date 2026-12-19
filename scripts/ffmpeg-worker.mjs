@@ -1256,6 +1256,52 @@ export function buildHonestResolutionDisclosure(nativeResolution, exportResoluti
   return `Source ${nativeResolution} converted to ${exportResolution} @ ${fps} FPS (honest resolution disclosure: source is ${nativeResolution}, not native ${exportResolution}).`;
 }
 
+const VOICE_NON_OVERLAP_GAP_SEC = 0.08;
+
+/**
+ * Resolves start offsets for external audio tracks while ensuring consecutive `voice` tracks
+ * never overlap when an actual TTS take exceeds the next cue's nominal offset.
+ * Non-voice layers (`bgm`, `music`, `sfx`, `ambient`) strictly keep their original offsets.
+ */
+export function computeNonOverlappingTrackStartSeconds(tracks = []) {
+  const resolved = new Map();
+  const voiceEntries = [];
+
+  (Array.isArray(tracks) ? tracks : []).forEach((track, idx) => {
+    const rawStartSec = Math.max(
+      0,
+      (Number.isFinite(Number(track?.startOffsetSeconds)) ? Number(track.startOffsetSeconds) : 0) +
+        (Number.isFinite(Number(track?.offsetMs)) ? Number(track.offsetMs) / 1000 : 0)
+    );
+    resolved.set(idx, rawStartSec);
+    if (track?.kind === "voice") {
+      const dur =
+        track.durationSeconds !== null &&
+        track.durationSeconds !== undefined &&
+        Number.isFinite(Number(track.durationSeconds)) &&
+        Number(track.durationSeconds) > 0
+          ? Number(track.durationSeconds)
+          : 0;
+      voiceEntries.push({ idx, rawStartSec, durationSec: dur });
+    }
+  });
+
+  voiceEntries.sort((a, b) => a.rawStartSec - b.rawStartSec || a.idx - b.idx);
+  let lastVoiceEndSec = null;
+  for (const entry of voiceEntries) {
+    const scheduledStart =
+      lastVoiceEndSec !== null && entry.rawStartSec < lastVoiceEndSec + VOICE_NON_OVERLAP_GAP_SEC
+        ? Math.round((lastVoiceEndSec + VOICE_NON_OVERLAP_GAP_SEC) * 1000) / 1000
+        : entry.rawStartSec;
+    resolved.set(entry.idx, scheduledStart);
+    if (entry.durationSec > 0) {
+      lastVoiceEndSec = scheduledStart + entry.durationSec;
+    }
+  }
+
+  return resolved;
+}
+
 /**
  * Builds deterministic, shell-free FFmpeg arguments matching `src/lib/worker/ffmpeg-assembler.ts`:
  *   - 24 FPS output
@@ -1454,13 +1500,13 @@ export function buildFfmpegArgs({
         mixInputs.push("[anative]");
       }
 
+      // Prevent consecutive external `voice` dialogue tracks from talking over each other
+      // when an actual TTS audio take runs longer than the next cue's nominal offset.
+      const resolvedTrackStartSec = computeNonOverlappingTrackStartSeconds(activeAudioTracks);
+
       activeAudioTracks.forEach((track, idx) => {
         const inputIdx = audioInputIndices[idx];
-        const startSec = Math.max(
-          0,
-          (Number.isFinite(Number(track.startOffsetSeconds)) ? Number(track.startOffsetSeconds) : 0) +
-            (Number.isFinite(Number(track.offsetMs)) ? Number(track.offsetMs) / 1000 : 0)
-        );
+        const startSec = resolvedTrackStartSec.get(idx) ?? 0;
         const delayMs = Math.max(0, Math.round(startSec * 1000));
         const vol = Math.max(
           0,
@@ -2876,22 +2922,21 @@ export function createRealFfmpegAssembler(options = {}) {
             ? []
             : verifiedAudioTracks.filter((t) => !t.loop);
           if (nonLoopingTracks.length > 0) {
-            const trackDurs = await Promise.all(
+            const probedTracks = await Promise.all(
               nonLoopingTracks.map(async (t) => {
                 const probed = await probeMediaDurationSeconds(t.localPath, ffprobePath);
-                const startSec = Math.max(
-                  0,
-                  (Number.isFinite(Number(t.startOffsetSeconds)) ? Number(t.startOffsetSeconds) : 0) +
-                    (Number.isFinite(Number(t.offsetMs)) ? Number(t.offsetMs) / 1000 : 0)
-                );
                 const dur =
                   typeof probed === "number" && probed > 0
                     ? probed
                     : Number.isFinite(Number(t.durationSeconds)) && Number(t.durationSeconds) > 0
                       ? Number(t.durationSeconds)
                       : 0;
-                return dur > 0 ? startSec + dur : 0;
+                return { ...t, durationSeconds: dur };
               })
+            );
+            const scheduledStarts = computeNonOverlappingTrackStartSeconds(probedTracks);
+            const trackDurs = probedTracks.map((t, idx) =>
+              t.durationSeconds > 0 ? (scheduledStarts.get(idx) ?? 0) + t.durationSeconds : 0
             );
             const lastAudibleEnd = Math.max(0, ...trackDurs);
             if (lastAudibleEnd >= 1.0 && totalDurationSeconds - lastAudibleEnd >= 0.75) {

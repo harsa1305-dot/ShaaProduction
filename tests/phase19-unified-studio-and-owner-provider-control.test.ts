@@ -727,7 +727,6 @@ describe("Phase 19 — Unified Studio & Owner-Controlled Independent Provider Se
       const { GET: selectionGet } = await import("@/app/api/providers/selection/route");
       const { GET: seriesGet } = await import("@/app/api/studio/series/route");
       const { GET: episodesGet } = await import("@/app/api/studio/episodes/route");
-      const { GET: libraryGet } = await import("@/app/api/voice/library/route");
       const { POST: cancelPost } = await import("@/app/api/production/cancel/route");
       const { POST: recoverPost } = await import("@/app/api/production/recover/route");
 
@@ -736,7 +735,6 @@ describe("Phase 19 — Unified Studio & Owner-Controlled Independent Provider Se
         () => selectionGet(),
         () => seriesGet(),
         () => episodesGet(new NextRequest("http://localhost/api/studio/episodes")),
-        () => libraryGet(new NextRequest("http://localhost/api/voice/library")),
         () =>
           cancelPost(
             new NextRequest("http://localhost/api/production/cancel", {

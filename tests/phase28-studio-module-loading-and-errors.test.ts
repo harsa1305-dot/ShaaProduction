@@ -42,26 +42,17 @@ import {
 } from "@/lib/studio/error-classification";
 import { isNextControlFlowError, safeStudioLoad } from "@/lib/studio/safe-loader";
 import { resolveFixedBrainModelIdentity } from "@/lib/brain/fixed-model-policy";
-import { buildInitialMascotVoiceBible } from "@/lib/voice/voice-service";
-import { buildVerifiedBuiltInPresetsCatalog } from "@/lib/voice/custom-voice-library";
 import type { CreativeReviewSnapshot } from "@/lib/creative/types";
-import type { VoiceStudioSnapshot } from "@/lib/voice/voice-repository";
 import { CreateProjectWizard } from "@/components/CreateProjectWizard";
 import { CreativeReviewClient } from "@/components/CreativeReviewClient";
-import { CustomVoiceLibraryPanel } from "@/components/CustomVoiceLibraryPanel";
 import { DraftAndSeriesManager } from "@/components/DraftAndSeriesManager";
 import { ManualVideoProviderSelector } from "@/components/ManualVideoProviderSelector";
-import { ManualVoiceProviderSelector } from "@/components/ManualVoiceProviderSelector";
 import { ProductionRoomClient } from "@/components/ProductionRoomClient";
-import { ProductionVoiceTtsPanel } from "@/components/ProductionVoiceTtsPanel";
 import { ProviderBalanceMonitorCard } from "@/components/ProviderBalanceMonitorCard";
 import { ProviderBalanceMonitorLazy } from "@/components/ProviderBalanceMonitorLazy";
 import { StudioModuleBoundary } from "@/components/StudioModuleBoundary";
 import { StudioShell } from "@/components/StudioShell";
 import { TimelineEditor } from "@/components/TimelineEditor";
-import { VoiceApprovalWorkflowBoard } from "@/components/VoiceApprovalWorkflowBoard";
-import { VoiceAuditionStudio } from "@/components/VoiceAuditionStudio";
-import { VoiceAuditionStudioLazy } from "@/components/VoiceAuditionStudioLazy";
 import StudioSegmentError from "@/app/(studio)/error";
 import GlobalError from "@/app/error";
 
@@ -151,32 +142,6 @@ function buildMockCreativeSnapshot(overrides?: Partial<CreativeReviewSnapshot>):
   };
 }
 
-function buildMockVoiceSnapshotWithLockedMiniMax(): VoiceStudioSnapshot {
-  const base = buildInitialMascotVoiceBible();
-  const lockedIds: Record<string, string> = {
-    neoz: "Indonesian_BossyLeader",
-    vara: "Indonesian_ConfidentWoman",
-    yuji: "Indonesian_CaringMan",
-  };
-  return {
-    paidVoiceGenerationEnabled: true,
-    voiceTablesReady: true,
-    audioBucketReady: true,
-    mascotBible: base.map((entry) => ({
-      ...entry,
-      isLocked: true,
-      approvedStatus: "approved",
-      approvedVoiceId: lockedIds[entry.characterSlug] as typeof entry.approvedVoiceId,
-      modelId: "minimax/speech-2.8-turbo",
-      approvedAt: "2026-12-18T09:00:00.000Z",
-    })),
-    auditions: [],
-    npcAssignments: [],
-    totalAuditionEstimatedCostIdr: 0,
-    totalAuditionActualCostIdr: 0,
-  };
-}
-
 describe("Phase 28 — Studio Module Loading, Dynamic Imports, Error Classification & DeepSeek Separation", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -189,14 +154,8 @@ describe("Phase 28 — Studio Module Loading, Dynamic Imports, Error Classificat
         CreateProjectWizard,
         DraftAndSeriesManager,
         CreativeReviewClient,
-        VoiceAuditionStudioLazy,
-        VoiceAuditionStudio,
-        VoiceApprovalWorkflowBoard,
-        CustomVoiceLibraryPanel,
         ManualVideoProviderSelector,
-        ManualVoiceProviderSelector,
         ProductionRoomClient,
-        ProductionVoiceTtsPanel,
         TimelineEditor,
         ProviderBalanceMonitorLazy,
         ProviderBalanceMonitorCard,
@@ -220,12 +179,12 @@ describe("Phase 28 — Studio Module Loading, Dynamic Imports, Error Classificat
             err.name = "ChunkLoadError";
             throw err;
           }
-          return { VoiceAuditionStudio };
+          return { TimelineEditor };
         },
         { maxRetries: 1, retryDelayMs: 1 }
       );
       expect(attempts).toBe(2);
-      expect(loaded.VoiceAuditionStudio).toBe(VoiceAuditionStudio);
+      expect(loaded.TimelineEditor).toBe(TimelineEditor);
     });
 
     it("rejects cleanly after bounded retries on persistent stale chunk mismatch (never infinite loading)", async () => {
@@ -341,7 +300,7 @@ describe("Phase 28 — Studio Module Loading, Dynamic Imports, Error Classificat
       ).not.toThrow();
     });
 
-    it("renders CreateProjectWizard, DraftAndSeriesManager, VoiceAuditionStudio (locked MiniMax Bible), and CustomVoiceLibraryPanel cleanly", () => {
+    it("renders CreateProjectWizard and DraftAndSeriesManager cleanly (Standard 1 native audio, zero TTS panels)", () => {
       const createHtml = renderToStaticMarkup(
         React.createElement(CreateProjectWizard, {
           lang: "id",
@@ -360,47 +319,6 @@ describe("Phase 28 — Studio Module Loading, Dynamic Imports, Error Classificat
         })
       );
       expect(draftsHtml.length).toBeGreaterThan(100);
-
-      const voiceSnap = buildMockVoiceSnapshotWithLockedMiniMax();
-      const voiceHtml = renderToStaticMarkup(
-        React.createElement(VoiceAuditionStudio, {
-          lang: "id",
-          initialSnapshot: voiceSnap,
-          projectId: "11111111-1111-4111-8111-111111111111",
-        })
-      );
-      expect(voiceHtml).toContain("Voice Audition Studio");
-      expect(voiceHtml).toContain("Indonesian_BossyLeader");
-      expect(voiceHtml).toContain("Grok TTS (xai/grok-tts) Siap Tanpa Unlock");
-
-      const lazyHtml = renderToStaticMarkup(
-        React.createElement(VoiceAuditionStudioLazy, {
-          lang: "id",
-          initialSnapshot: voiceSnap,
-        })
-      );
-      expect(lazyHtml).toContain("voice-audition-studio");
-
-      const customLibHtml = renderToStaticMarkup(
-        React.createElement(CustomVoiceLibraryPanel, {
-          lang: "id",
-          initialLibrary: {
-            tableReady: true,
-            entries: [],
-            verifiedBuiltInPresets: buildVerifiedBuiltInPresetsCatalog(),
-            voiceCloningStatus: {
-              modelId: "voice-clone-tts",
-              provider: "kiosapi",
-              compositeModelId: "kiosapi:voice-clone-tts",
-              verificationStatus: "documentation_pending",
-              executableNow: false,
-              persistentVoiceIdSupported: "not_verified",
-              summary: "Documentation pending",
-            },
-          },
-        })
-      );
-      expect(customLibHtml.length).toBeGreaterThan(100);
     });
   });
 

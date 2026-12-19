@@ -88,8 +88,23 @@ export interface CompileAnimePromptInput {
   maxLength?: number;
 }
 
+function trimAtWordBoundary(text: string, maxChars: number): string {
+  const clean = text.trim();
+  if (maxChars <= 0) return "";
+  if (clean.length <= maxChars) return clean;
+  if (maxChars <= 16) return clean.slice(0, maxChars).trimEnd();
+  const slice = clean.slice(0, maxChars - 1);
+  const lastSpace = slice.lastIndexOf(" ");
+  const cut = lastSpace >= Math.floor(maxChars * 0.65) ? slice.slice(0, lastSpace) : slice;
+  return `${cut.replace(/[,;:\-\s]+$/, "")}.`;
+}
+
 /**
  * Compiles a structured, style-locked 2D TV anime prompt reusing `ANIME_STYLE_BIBLE`.
+ *
+ * Guarantees that critical tail guardrails (`Character Identity Lock`, `Action Continuity`,
+ * and `Strict Negative Constraints` such as "NO stiff shoulder-to-shoulder standing lineup
+ * facing camera") are NEVER silently truncated off at the 6,900-character provider cap.
  */
 export function compileAnimeStyleLockedVideoPrompt(
   input: CompileAnimePromptInput
@@ -110,36 +125,33 @@ export function compileAnimeStyleLockedVideoPrompt(
         ? `[2D TV Anime Style Lock ${ANIME_STYLE_BIBLE.version} — Attack on Titan / Wit Studio-inspired Dramatic Cinematic 2D Anime] Dramatic 24 FPS Japanese TV anime with bold dark ink linework, intense directional key/rim lighting, deep atmosphere, and vivid cinematic storytelling.`
         : `[2D TV Anime Style Lock ${ANIME_STYLE_BIBLE.version}] High-budget 24 FPS cinematic Japanese TV anime style, consistent lineart & lighting. ${ANIME_STYLE_BIBLE.targetAesthetic}`;
 
-  // Front-load style, camera choreography, and concrete physical action so video diffusion
-  // models prioritize living character animation and visual storytelling over static standing poses.
-  const sections: string[] = [
+  // 1) Front-loaded core sections (style + concrete action + camera + environment + dialogue/audio)
+  const coreSections: string[] = [
     styleAnchorHeader,
     `Scene Action: ${input.sceneActionPrompt.trim()}`,
   ];
-
   if (input.cameraDirection.trim()) {
-    sections.push(`Camera Direction: ${input.cameraDirection.trim()}`);
+    coreSections.push(`Camera Direction: ${input.cameraDirection.trim()}`);
   }
-
   if (input.environmentLock.trim()) {
-    sections.push(`Environment Continuity Lock: ${input.environmentLock.trim()}`);
+    coreSections.push(`Environment Continuity Lock: ${input.environmentLock.trim()}`);
   }
-
   if (input.spokenDialogueCueSummary && input.spokenDialogueCueSummary.trim()) {
-    sections.push(
+    coreSections.push(
       `Dialogue Acting & Mouth Sync: ${input.spokenDialogueCueSummary.trim()}`
     );
   }
 
-  sections.push(
+  // 2) Middle supplementary style & motion directives (trimmed cleanly first if prompt nears maxLen)
+  const middleSections: string[] = [
     `Animation Motion (REQUIRED — sequential Start -> Mid -> End living 24 FPS character acting; camera zoom/pan MUST NEVER substitute for physical character movement): ${ANIME_STYLE_BIBLE.requiredAnimationMotionStandards[0]} ${ANIME_STYLE_BIBLE.requiredAnimationMotionStandards[1]} ${ANIME_STYLE_BIBLE.requiredAnimationMotionStandards[2]} Continuous natural blinking, expressive hand/arm acting, active listener reactions & eye-line between characters, and living environmental motion (wind, drifting light/clouds/particles).`,
     `Visual Direction: ${ANIME_STYLE_BIBLE.lineArtAndShadingRules[0]} ${ANIME_STYLE_BIBLE.lineArtAndShadingRules[1]}`,
     `Composition (${input.aspectRatio}): ${aspectRule}`,
-    refDirective
-  );
+    refDirective,
+  ];
 
   if (input.visualProfile) {
-    sections.push(buildVisualProfilePromptDirective(input.visualProfile));
+    middleSections.push(buildVisualProfilePromptDirective(input.visualProfile));
   }
 
   if (input.motionMode) {
@@ -147,11 +159,13 @@ export function compileAnimeStyleLockedVideoPrompt(
       input.motionMode === "smooth_24fps"
         ? "Motion Cadence: Smooth continuous 24 FPS Japanese TV anime cinematography."
         : "Motion Cadence: Authentic Japanese TV anime pose-to-pose character acting suited for 12-in-24 Animate-on-Twos timing, keeping rapid camera pans and close-up mouth lip-sync smooth at 24 FPS.";
-    sections.push(motionDirective);
+    middleSections.push(motionDirective);
   }
 
+  // 3) Guaranteed tail guardrails (NEVER truncated off when over budget!)
+  const guaranteedTailSections: string[] = [];
   if (input.characterLockLines.length > 0) {
-    sections.push(
+    guaranteedTailSections.push(
       `Character Identity Lock (DO NOT ALTER): ${input.characterLockLines.join(" | ")}`
     );
   }
@@ -160,7 +174,7 @@ export function compileAnimeStyleLockedVideoPrompt(
     typeof input.continuityFromClipOrder === "number" &&
     input.continuityFromClipOrder >= 1
   ) {
-    sections.push(
+    guaranteedTailSections.push(
       `Action Continuity: Seamlessly continue motion, pose, lighting, and framing directly from the final frame of Clip #${input.continuityFromClipOrder}.`
     );
   }
@@ -173,7 +187,7 @@ export function compileAnimeStyleLockedVideoPrompt(
           "NO garbled on-screen HUD gibberish or flat muddy talking-head lighting.",
         ]
       : [];
-  sections.push(
+  guaranteedTailSections.push(
     `Strict Negative Constraints: ${[
       ...ANIME_STYLE_BIBLE.negativeConstraints,
       "NO stiff shoulder-to-shoulder standing lineup facing camera.",
@@ -184,7 +198,60 @@ export function compileAnimeStyleLockedVideoPrompt(
   );
 
   const maxLen = Math.max(500, Math.min(7000, input.maxLength ?? 6900));
-  return sections.join("\n").slice(0, maxLen);
+  const fullJoined = [...coreSections, ...middleSections, ...guaranteedTailSections].join("\n");
+  if (fullJoined.length <= maxLen) {
+    return fullJoined;
+  }
+
+  // Budget cleanly while guaranteeing Character Identity Lock, Action Continuity, and Negative Constraints stay intact
+  const tailBlock = guaranteedTailSections.join("\n");
+  const reservedTailLen = tailBlock.length + 1; // +1 for leading newline
+  if (reservedTailLen >= maxLen - 120) {
+    const headFallback = trimAtWordBoundary(coreSections.join("\n"), Math.max(80, maxLen - reservedTailLen));
+    return `${headFallback}\n${tailBlock}`.slice(0, maxLen);
+  }
+
+  const availableForHeadAndMiddle = maxLen - reservedTailLen;
+  // Cap overly verbose Scene Action first if it alone crowds out directives
+  const sceneActionIdx = 1;
+  const nonSceneCoreLen = coreSections.reduce(
+    (sum, s, i) => sum + (i === sceneActionIdx ? 0 : s.length + 1),
+    0
+  );
+  const maxSceneActionBudget = Math.max(
+    600,
+    Math.min(2600, availableForHeadAndMiddle - nonSceneCoreLen - 900)
+  );
+  const budgetedCore = coreSections.map((s, i) =>
+    i === sceneActionIdx && s.length > maxSceneActionBudget
+      ? trimAtWordBoundary(s, maxSceneActionBudget)
+      : s
+  );
+
+  let coreBlock = budgetedCore.join("\n");
+  if (coreBlock.length > availableForHeadAndMiddle) {
+    coreBlock = trimAtWordBoundary(coreBlock, availableForHeadAndMiddle);
+    return `${coreBlock}\n${tailBlock}`;
+  }
+
+  const remainingForMiddle = availableForHeadAndMiddle - coreBlock.length - 1;
+  const fittedMiddle: string[] = [];
+  let usedMiddle = 0;
+  for (const section of middleSections) {
+    const sep = fittedMiddle.length > 0 ? 1 : 0;
+    if (usedMiddle + sep + section.length <= remainingForMiddle) {
+      fittedMiddle.push(section);
+      usedMiddle += sep + section.length;
+    } else {
+      const spaceLeft = remainingForMiddle - usedMiddle - sep;
+      if (spaceLeft >= 120) {
+        fittedMiddle.push(trimAtWordBoundary(section, spaceLeft));
+      }
+      break;
+    }
+  }
+
+  return [coreBlock, ...fittedMiddle, tailBlock].filter(Boolean).join("\n");
 }
 
 export interface ClipFrameInspectionInput {

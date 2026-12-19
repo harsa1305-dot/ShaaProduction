@@ -74,7 +74,6 @@ export default async function UsageAndCostPage() {
 
   const cards = [
     { label: t.usage.cards.videoCost, value: costs.video, highlight: false },
-    { label: t.usage.cards.voiceCost, value: costs.voice, highlight: false },
     { label: t.usage.cards.musicCost, value: costs.music, highlight: false },
     { label: t.usage.cards.sfxCost, value: costs.sfx, highlight: false },
     { label: t.usage.cards.processingCost, value: costs.processing, highlight: false },

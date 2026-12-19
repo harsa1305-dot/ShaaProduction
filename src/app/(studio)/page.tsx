@@ -139,24 +139,17 @@ export default async function DashboardPage() {
             Provider Center →
           </Link>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
           {[
-            {
-              label: "Audio / TTS",
-              id: providerSelection.ttsCompositeId,
-              status: providerSelection.ttsVerificationStatus,
-            },
             {
               label: "Video Generation",
               id: providerSelection.videoCompositeId,
               status: providerSelection.videoVerificationStatus,
             },
             {
-              label: "Voice Cloning",
-              id: providerSelection.voiceCloningProvider
-                ? `${providerSelection.voiceCloningProvider}:${providerSelection.voiceCloningModel ?? "—"}`
-                : "—",
-              status: providerSelection.voiceCloningVerificationStatus ?? "documentation_pending",
+              label: lang === "id" ? "Audio Pipeline (Standar 1)" : "Audio Pipeline (Standard 1)",
+              id: "MiniMax-H3 Native Audio (Dialog + BGM + SFX · Rp 0 TTS)",
+              status: "verified",
             },
           ].map((row) => (
             <div
@@ -181,8 +174,8 @@ export default async function DashboardPage() {
         </div>
         <p className="text-[11px] text-gray-400">
           {lang === "id"
-            ? "Audio dan Video dipilih independen. Tanpa provider utama/cadangan dan tanpa perpindahan otomatis."
-            : "Audio and Video are chosen independently. No primary/backup hierarchy and no automatic switching."}
+            ? "Mode produksi aktif: Standar 1 (MiniMax-H3 Native Audio). Tanpa provider utama/cadangan dan tanpa perpindahan otomatis."
+            : "Active production mode: Standard 1 (MiniMax-H3 Native Audio). No primary/backup hierarchy and no automatic switching."}
         </p>
       </section>
 

@@ -10,11 +10,7 @@ import {
   XCircle,
 } from "lucide-react";
 import type { UiLanguage } from "@/lib/i18n/types";
-import {
-  resolveDefaultTtsModelForProvider,
-  type OwnerProviderSelectionRecord,
-  type TtsProviderId,
-} from "@/lib/providers/owner-selection-types";
+import type { OwnerProviderSelectionRecord } from "@/lib/providers/owner-selection-types";
 import type { VideoProviderId } from "@/lib/video/types";
 
 interface ProductionRunLifecycleControlsProps {
@@ -34,8 +30,6 @@ interface ProductionRunLifecycleControlsProps {
   initialSelection: OwnerProviderSelectionRecord;
   syncedVideoProvider?: VideoProviderId;
   syncedVideoModel?: string;
-  syncedVoiceProvider?: TtsProviderId;
-  syncedVoiceModel?: string;
   videoSelectionLocked?: boolean;
   hasExhaustedQueuedClips?: boolean;
   onSelectionApplied?: (selection: OwnerProviderSelectionRecord) => void;
@@ -49,8 +43,6 @@ export function ProductionRunLifecycleControls({
   initialSelection,
   syncedVideoProvider,
   syncedVideoModel,
-  syncedVoiceProvider,
-  syncedVoiceModel,
   videoSelectionLocked = false,
   hasExhaustedQueuedClips = false,
   onSelectionApplied,
@@ -59,23 +51,17 @@ export function ProductionRunLifecycleControls({
   const isId = lang === "id";
   const [selection, setSelection] =
     useState<OwnerProviderSelectionRecord>(initialSelection);
-  const syncedKey = `${syncedVideoProvider ?? ""}|${syncedVideoModel ?? ""}|${syncedVoiceProvider ?? ""}|${syncedVoiceModel ?? ""}`;
+  const syncedKey = `${syncedVideoProvider ?? ""}|${syncedVideoModel ?? ""}`;
   const [draftOverride, setDraftOverride] = useState<{
     forKey: string;
     videoProvider?: VideoProviderId;
     videoModel?: string;
-    ttsProvider?: TtsProviderId;
-    ttsModel?: string;
   } | null>(null);
   const activeDraft = draftOverride?.forKey === syncedKey ? draftOverride : null;
   const videoProvider: VideoProviderId =
     activeDraft?.videoProvider ?? syncedVideoProvider ?? selection.videoProvider;
   const videoModel: string =
     activeDraft?.videoModel ?? syncedVideoModel ?? selection.videoModel;
-  const ttsProvider: TtsProviderId =
-    activeDraft?.ttsProvider ?? syncedVoiceProvider ?? selection.ttsProvider;
-  const ttsModel: string =
-    activeDraft?.ttsModel ?? syncedVoiceModel ?? selection.ttsModel;
   const [savingProvider, setSavingProvider] = useState(false);
 
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
@@ -110,8 +96,6 @@ export function ProductionRunLifecycleControls({
         body: JSON.stringify({
           videoProvider,
           videoModel,
-          ttsProvider,
-          ttsModel,
           ...(projectId ? { projectId } : {}),
           ...(activeRun?.id ? { productionRunId: activeRun.id } : {}),
           verifyVideoProviderFirst: false,
@@ -131,8 +115,8 @@ export function ProductionRunLifecycleControls({
       setFeedback({
         tone: "ok",
         text: isId
-          ? `Pilihan provider diperbarui ($0): Video ${data.selection.videoProvider === "kiosapi_id" ? "Kiosapi.id" : "KiosAPI.com"} (${data.selection.videoModel}) · TTS ${data.selection.ttsModel}. Stage 5 & Stage 6 tersinkronisasi; tidak ada auto-fallback.`
-          : `Provider selection updated ($0): Video ${data.selection.videoProvider === "kiosapi_id" ? "Kiosapi.id" : "KiosAPI.com"} (${data.selection.videoModel}) · TTS ${data.selection.ttsModel}. Stage 5 & Stage 6 synced; auto-fallback is OFF.`,
+          ? `Pilihan provider video diperbarui ($0): ${data.selection.videoProvider === "kiosapi_id" ? "Kiosapi.id" : "KiosAPI.com"} (${data.selection.videoModel}) · Standar 1 Native Audio. Stage 5 & Stage 6 tersinkronisasi; tidak ada auto-fallback.`
+          : `Video provider selection updated ($0): ${data.selection.videoProvider === "kiosapi_id" ? "Kiosapi.id" : "KiosAPI.com"} (${data.selection.videoModel}) · Standard 1 Native Audio. Stage 5 & Stage 6 synced; auto-fallback is OFF.`,
       });
       await onRefreshSnapshot?.();
     } catch (err) {
@@ -254,15 +238,15 @@ export function ProductionRunLifecycleControls({
             </div>
             <p className="text-[11px] text-gray-400 mt-0.5">
               {isId
-                ? "Pilih provider Video & TTS secara independen sebelum produksi. Run selesai dilindungi immutable (Completed Run Protection); klip selesai tidak pernah dihapus."
-                : "Select Video & TTS providers independently before dispatching. Completed runs remain immutable (Completed Run Protection); completed clips are never deleted."}
+                ? "Pilih provider Video secara independen sebelum produksi (Standar 1 · MiniMax-H3 Native Audio). Run selesai dilindungi immutable; klip selesai tidak pernah dihapus."
+                : "Select your Video provider independently before dispatching (Standard 1 · MiniMax-H3 Native Audio). Completed runs remain immutable; completed clips are never deleted."}
             </p>
           </div>
         </div>
       </div>
 
-      {/* Inline Independent Provider & Model Selector */}
-      <div className="grid grid-cols-1 md:grid-cols-5 gap-2.5 text-xs">
+      {/* Inline Independent Video Provider & Model Selector */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
         <div className="space-y-1">
           <label className="text-[10px] uppercase tracking-wider text-gray-400 font-semibold">
             Video Provider {videoSelectionLocked ? (isId ? "(Terkunci Run)" : "(Run Locked)") : ""}
@@ -308,67 +292,6 @@ export function ProductionRunLifecycleControls({
               <>
                 <option value="minimax/h3">minimax/h3</option>
                 <option value="minimax/h3-i2v">minimax/h3-i2v</option>
-              </>
-            )}
-          </select>
-        </div>
-
-        <div className="space-y-1">
-          <label className="text-[10px] uppercase tracking-wider text-gray-400 font-semibold">
-            Audio / TTS Provider
-          </label>
-          <select
-            value={ttsProvider}
-            onChange={(e) => {
-              const p = e.target.value as TtsProviderId;
-              setDraftOverride({
-                ...(activeDraft ?? {}),
-                forKey: syncedKey,
-                ttsProvider: p,
-                ttsModel: resolveDefaultTtsModelForProvider(p),
-              });
-            }}
-            className="w-full rounded-lg bg-[#090A0F] border border-white/15 px-3 py-2 text-white"
-          >
-            <option value="kiosapi_id">Kiosapi.id (IDR)</option>
-            <option value="kiosapi">KiosAPI.com (USD)</option>
-          </select>
-        </div>
-
-        <div className="space-y-1">
-          <label className="text-[10px] uppercase tracking-wider text-gray-400 font-semibold">
-            TTS Model
-          </label>
-          <select
-            value={ttsModel}
-            onChange={(e) =>
-              setDraftOverride({
-                ...(activeDraft ?? {}),
-                forKey: syncedKey,
-                ttsModel: e.target.value,
-              })
-            }
-            className="w-full rounded-lg bg-[#090A0F] border border-white/15 px-3 py-2 text-white font-mono"
-          >
-            {ttsProvider === "kiosapi_id" ? (
-              <>
-                <option value="xai/grok-tts">xai/grok-tts (Rp 500/1k)</option>
-                <option value="minimax/speech-2.8-turbo">
-                  minimax/speech-2.8-turbo (Rp 2.500/1k)
-                </option>
-                <option value="minimax/speech-2.8-hd">
-                  minimax/speech-2.8-hd (Rp 4.000/1k)
-                </option>
-              </>
-            ) : (
-              <>
-                <option value="grok-tts">grok-tts (schema unverified)</option>
-                <option value="minimax-speech-2.8-hd-tts">
-                  minimax-speech-2.8-hd-tts (schema unverified)
-                </option>
-                <option value="elevenlabs-v4-tts">
-                  elevenlabs-v4-tts (schema unverified)
-                </option>
               </>
             )}
           </select>

@@ -45,16 +45,12 @@ describe("Phase 4 Safe Performance Optimization Regressions", () => {
   it("ensures heavy client components avoid runtime imports from zod-heavy modules/barrels", () => {
     const wizard = readSrc("src/components/CreateProjectWizard.tsx");
     const review = readSrc("src/components/CreativeReviewClient.tsx");
-    const voiceStudio = readSrc("src/components/VoiceAuditionStudio.tsx");
 
     expect(wizard).toMatch(/from\s+["']@\/lib\/creative\/constants["']/);
     expect(wizard).not.toMatch(/import\s+\{[^}]*\bAVAILABLE_GENRES\b[^}]*\}\s+from\s+["']@\/lib\/creative\/types["']/);
 
     expect(review).toMatch(/from\s+["']@\/lib\/creative\/constants["']/);
     expect(review).not.toMatch(/import\s+\{[^}]*\bresolveEffectiveCastSelection\b[^}]*\}\s+from\s+["']@\/lib\/creative\/types["']/);
-
-    expect(voiceStudio).toMatch(/from\s+["']@\/lib\/voice\/presets["']/);
-    expect(voiceStudio).not.toMatch(/from\s+["']@\/lib\/voice["']/);
   });
 
   it("preserves exact backward-compatible re-exports between pure helpers and server modules", () => {
@@ -72,22 +68,17 @@ describe("Phase 4 Safe Performance Optimization Regressions", () => {
     expect(presetGetScript("neoz", "character_script").length).toBeGreaterThan(20);
   });
 
-  it("lazy-loads VoiceAuditionStudio, TimelineEditor, and ProviderBalanceMonitorCard via next/dynamic", () => {
+  it("lazy-loads TimelineEditor and ProviderBalanceMonitorCard via next/dynamic", () => {
     const prodClient = readSrc("src/components/ProductionRoomClient.tsx");
-    const voiceLazy = readSrc("src/components/VoiceAuditionStudioLazy.tsx");
     const balanceLazy = readSrc("src/components/ProviderBalanceMonitorLazy.tsx");
-    const reviewPage = readSrc("src/app/(studio)/review/page.tsx");
     const settingsPage = readSrc("src/app/(studio)/settings/page.tsx");
     const usagePage = readSrc("src/app/(studio)/usage/page.tsx");
 
     expect(prodClient).toMatch(/import\s+dynamic\s+from\s+["']next\/dynamic["']/);
     expect(prodClient).not.toMatch(/import\s+\{\s*TimelineEditor\s*\}\s+from\s+["']\.\/TimelineEditor["']/);
 
-    expect(voiceLazy).toMatch(/IntersectionObserver/);
-    expect(voiceLazy).toMatch(/import\(["']\.\/VoiceAuditionStudio["']\)/);
     expect(balanceLazy).toMatch(/import\(["']\.\/ProviderBalanceMonitorCard["']\)/);
 
-    expect(reviewPage).toContain("VoiceAuditionStudioLazy");
     expect(settingsPage).toContain("ProviderBalanceMonitorLazy");
     expect(usagePage).toContain("ProviderBalanceMonitorLazy");
   });

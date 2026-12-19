@@ -239,7 +239,7 @@ describe("Phase 12 — Uncapped Owner Paid Video Generation & Production Safegua
     expect(mockDispatchClips).toHaveBeenCalledTimes(1);
   });
 
-  it("3. keeps paid VOICE generation strictly disabled (409 on /api/production/start voice_bible_tts_mix, 403 on /api/production/voice/synthesize)", async () => {
+  it("3. rejects deprecated voice_bible_tts_mix on /api/production/start with 410 TTS_REMOVED and keeps voice handler fail-closed", async () => {
     process.env.SHAA_ENABLE_PAID_VIDEO_GENERATION = "true";
     delete process.env.SHAA_ENABLE_PAID_VOICE_GENERATION;
 
@@ -256,13 +256,13 @@ describe("Phase 12 — Uncapped Owner Paid Video Generation & Production Safegua
         }),
       })
     );
-    expect(voiceStartRes.status).toBe(409);
+    expect(voiceStartRes.status).toBe(410);
     const voiceStartBody = (await voiceStartRes.json()) as {
       code: string;
       paidVideoGenerationEnabled: boolean;
       paidVoiceGenerationEnabled: boolean;
     };
-    expect(voiceStartBody.code).toBe("PAID_GENERATION_DISABLED");
+    expect(voiceStartBody.code).toBe("TTS_REMOVED");
     expect(voiceStartBody.paidVideoGenerationEnabled).toBe(true);
     expect(voiceStartBody.paidVoiceGenerationEnabled).toBe(false);
 
@@ -445,9 +445,9 @@ describe("Phase 12 — Uncapped Owner Paid Video Generation & Production Safegua
     expect(healthBody.config.paidVoiceGenerationEnabled).toBe(true);
     expect(healthBody.config.spendingCapsEnforced).toBe(false);
 
-    // Authenticated owner passes voice gate on POST /api/production/start with voice_bible_tts_mix (no 409)
+    // Standard 1: POST /api/production/start dispatches cleanly with minimax_h3_native
     const startRoute = await import("@/app/api/production/start/route");
-    const voiceStartRes = await startRoute.POST(
+    const nativeStartRes = await startRoute.POST(
       new NextRequest("http://localhost/api/production/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -455,11 +455,11 @@ describe("Phase 12 — Uncapped Owner Paid Video Generation & Production Safegua
           projectId: PROJECT_ID,
           productionRunId: RUN_ID,
           mode: "dispatch_live",
-          audioMode: "voice_bible_tts_mix",
+          audioMode: "minimax_h3_native",
         }),
       })
     );
-    expect(voiceStartRes.status).toBe(200);
+    expect(nativeStartRes.status).toBe(200);
 
     // Authenticated owner passes voice gate on POST /api/production/voice/synthesize (no 403; proceeds to synthesis with mocked adapter)
     const { InMemoryAudioTakeStore } = await import("@/lib/voice/audio-take-service");

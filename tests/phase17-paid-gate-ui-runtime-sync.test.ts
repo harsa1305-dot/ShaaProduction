@@ -193,22 +193,13 @@ describe("Phase 17 — Paid Video Gen & Paid Voice Gen UI + Runtime Sync", () =>
     );
 
     expect(html).toContain("Paid Video Gen: ON");
-    expect(html).toContain("Paid Voice Gen: ON");
     expect(html).not.toContain("Paid Video Gen: OFF");
-    expect(html).not.toContain("Paid Voice Gen: OFF");
-
-    // Verify green emerald styling is applied to both top badges
+    // TTS removed: Standard 1 native audio badge replaces the Paid Voice Gen badge
+    expect(html).not.toContain("Paid Voice Gen");
+    expect(html).toContain("Standar 1");
     expect(html).toMatch(
       /bg-emerald-500\/15 text-emerald-300 border-emerald-500\/35[^>]*>[\s\S]*?Paid Video Gen: ON/
     );
-    expect(html).toMatch(
-      /bg-emerald-500\/15 text-emerald-300 border-emerald-500\/35[^>]*>[\s\S]*?Paid Voice Gen: ON/
-    );
-
-    // Inline Production TTS gate indicator also reflects ON
-    expect(html).toContain("Paid Gate:");
-    expect(html).toMatch(/Paid Gate:[\s\S]*?text-emerald-300[^>]*>ON</);
-    expect(html).not.toContain("· Paid Gate: OFF");
   });
 
   it("renders Paid Video Gen and Paid Voice Gen badges dynamically as OFF in ProductionRoomClient when snapshot flags are false", () => {
@@ -223,10 +214,8 @@ describe("Phase 17 — Paid Video Gen & Paid Voice Gen UI + Runtime Sync", () =>
     );
 
     expect(html).toContain("Paid Video Gen: OFF");
-    expect(html).toContain("Paid Voice Gen: OFF");
     expect(html).not.toContain("Paid Video Gen: ON");
-    expect(html).not.toContain("Paid Voice Gen: ON");
-    expect(html).toMatch(/Paid Gate:[\s\S]*?text-\[#FBBF24\][^>]*>OFF</);
+    expect(html).not.toContain("Paid Voice Gen");
   });
 
   it("supports independent ON/OFF combinations between Paid Video Gen and Paid Voice Gen in ProductionRoomClient", () => {
@@ -240,9 +229,8 @@ describe("Phase 17 — Paid Video Gen & Paid Voice Gen UI + Runtime Sync", () =>
       })
     );
     expect(videoOnlyHtml).toContain("Paid Video Gen: ON");
-    expect(videoOnlyHtml).toContain("Paid Voice Gen: OFF");
     expect(videoOnlyHtml).not.toContain("Paid Video Gen: OFF");
-    expect(videoOnlyHtml).not.toContain("Paid Voice Gen: ON");
+    expect(videoOnlyHtml).not.toContain("Paid Voice Gen");
 
     const voiceOnlyHtml = renderToStaticMarkup(
       React.createElement(ProductionRoomClient, {
@@ -254,9 +242,8 @@ describe("Phase 17 — Paid Video Gen & Paid Voice Gen UI + Runtime Sync", () =>
       })
     );
     expect(voiceOnlyHtml).toContain("Paid Video Gen: OFF");
-    expect(voiceOnlyHtml).toContain("Paid Voice Gen: ON");
     expect(voiceOnlyHtml).not.toContain("Paid Video Gen: ON");
-    expect(voiceOnlyHtml).not.toContain("Paid Voice Gen: OFF");
+    expect(voiceOnlyHtml).not.toContain("Paid Voice Gen");
   });
 
   it("renders Paid Video Gen badge dynamically (ON green / OFF neutral) in VideoProviderRouterCard for both ID and EN", () => {

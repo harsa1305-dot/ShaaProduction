@@ -491,20 +491,6 @@ import {
   updateStudioSettingsAction,
   uploadMascotReferenceAction,
 } from "@/app/(studio)/settings/actions";
-import {
-  GET as getAuditions,
-  POST as postAuditions,
-} from "@/app/api/voice/auditions/route";
-import { PATCH as patchEvaluate } from "@/app/api/voice/auditions/[id]/evaluate/route";
-import { POST as postPlayback } from "@/app/api/voice/auditions/[id]/playback/route";
-import { GET as getAudio } from "@/app/api/voice/auditions/[id]/audio/route";
-import { POST as postCompletePlayback } from "@/app/api/voice/auditions/[id]/playback/complete/route";
-import { POST as postApproveBible } from "@/app/api/voice/bible/approve/route";
-import {
-  DELETE as deleteNpc,
-  GET as getNpcs,
-  POST as postNpc,
-} from "@/app/api/voice/npcs/route";
 import { POST as postVerifyProviders } from "@/app/api/providers/verify/route";
 
 describe("Single-Owner Security Hardening — SQL Migration Verification", () => {
@@ -709,7 +695,7 @@ describe("Single-Owner Security Hardening — Bootstrap, Login, Data API & API E
     expect(state.signOutCalls).toBe(2);
   });
 
-  it("rejects a second user across ALL /api/voice/* and /api/providers/verify endpoints with HTTP 403 and zero mutations", async () => {
+  it("rejects a second user on /api/providers/verify with HTTP 403 and zero mutations", async () => {
     await bootstrapOwnerStudioData({
       id: OWNER_1_UUID,
       email: "owner@shaa.studio",
@@ -722,104 +708,10 @@ describe("Single-Owner Security Hardening — Bootstrap, Login, Data API & API E
       email: "intruder@example.com",
     };
 
-    const responses = await Promise.all([
-      getAuditions(),
-      postAuditions(
-        new NextRequest("http://localhost/api/voice/auditions", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            characterSlug: "neoz",
-            characterName: "Neoz",
-            voiceId: "Indonesian_ReservedYoungMan",
-            scriptText: "Unauthorized audition attempt.",
-            executionMode: "mock_preview",
-          }),
-        })
-      ),
-      patchEvaluate(
-        new NextRequest(`http://localhost/api/voice/auditions/${AUDITION_UUID}/evaluate`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ scores: { clarity: 5 } }),
-        }),
-        { params: Promise.resolve({ id: AUDITION_UUID }) }
-      ),
-      postPlayback(
-        new NextRequest(`http://localhost/api/voice/auditions/${AUDITION_UUID}/playback`, {
-          method: "POST",
-        }),
-        { params: Promise.resolve({ id: AUDITION_UUID }) }
-      ),
-      getAudio(
-        new NextRequest(`http://localhost/api/voice/auditions/${AUDITION_UUID}/audio`, {
-          headers: {
-            "X-SHAA-Playback-Session": "11111111-1111-4111-8111-111111111111",
-            "X-SHAA-Playback-Token": "a".repeat(64),
-          },
-        }),
-        { params: Promise.resolve({ id: AUDITION_UUID }) }
-      ),
-      postCompletePlayback(
-        new NextRequest(
-          `http://localhost/api/voice/auditions/${AUDITION_UUID}/playback/complete`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              playbackSessionId: "11111111-1111-4111-8111-111111111111",
-              playbackToken: "a".repeat(64),
-            }),
-          }
-        ),
-        { params: Promise.resolve({ id: AUDITION_UUID }) }
-      ),
-      postApproveBible(
-        new NextRequest("http://localhost/api/voice/bible/approve", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            targetMascot: "neoz",
-            auditionId: AUDITION_UUID,
-            candidateVoiceId: "Indonesian_ReservedYoungMan",
-            candidateModelId: "minimax/speech-2.8-turbo",
-            ownerExplicitlyApproved: true,
-          }),
-        })
-      ),
-      getNpcs(),
-      postNpc(
-        new NextRequest("http://localhost/api/voice/npcs", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            npcName: "Unauthorized NPC",
-            voiceId: "Indonesian_CaringMan",
-          }),
-        })
-      ),
-      deleteNpc(
-        new NextRequest("http://localhost/api/voice/npcs?id=npc-1234", {
-          method: "DELETE",
-        })
-      ),
-      postVerifyProviders(),
-    ]);
-
-    for (const res of responses) {
-      expect(res.status).toBe(403);
-      const body = (await res.json()) as { code?: string };
-      expect(body.code).toBe("OWNER_FORBIDDEN");
-    }
-
-    // Security headers must still be attached on playback/audio 403 responses
-    expect(responses[3]?.headers.get("Cache-Control")).toBe("private, no-store");
-    expect(responses[4]?.headers.get("Referrer-Policy")).toBe("no-referrer");
-    expect(responses[5]?.headers.get("Cache-Control")).toBe("private, no-store");
-
-    // Zero mutations occurred before verification rejected the second user
-    expect(state.auditions).toHaveLength(0);
-    expect(state.npcAssignments).toHaveLength(0);
+    const res = await postVerifyProviders();
+    expect(res.status).toBe(403);
+    const body = (await res.json()) as { code?: string };
+    expect(body.code).toBe("OWNER_FORBIDDEN");
     expect(state.storageUploads).toHaveLength(0);
   });
 
@@ -1025,7 +917,7 @@ describe("Single-Owner Security Hardening — Bootstrap, Login, Data API & API E
     }
   });
 
-  it("allows verified single owner to access Voice Engine APIs normally after bootstrap", async () => {
+  it("allows verified single owner to verify providers normally after bootstrap", async () => {
     await bootstrapOwnerStudioData({
       id: OWNER_1_UUID,
       email: "owner@shaa.studio",
@@ -1034,19 +926,8 @@ describe("Single-Owner Security Hardening — Bootstrap, Login, Data API & API E
 
     state.sessionUser = { id: OWNER_1_UUID, email: "owner@shaa.studio" };
 
-    const getRes = await getAuditions();
-    expect(getRes.status).toBe(200);
-    const snapshot = (await getRes.json()) as {
-      paidVoiceGenerationEnabled: boolean;
-      mascotBible: Array<{ characterSlug: string; isLocked: boolean }>;
-    };
-    expect(snapshot.paidVoiceGenerationEnabled).toBe(false);
-    expect(snapshot.mascotBible.map((m) => m.characterSlug)).toEqual([
-      "neoz",
-      "vara",
-      "yuji",
-    ]);
-    expect(snapshot.mascotBible.every((m) => m.isLocked === false)).toBe(true);
+    const auth = await requireVerifiedOwnerApi();
+    expect(auth.ok).toBe(true);
   });
 
   it("verifies 20261206000004_owner_login_identity.sql enforces server-only single-owner alias mapping with zero password storage", () => {

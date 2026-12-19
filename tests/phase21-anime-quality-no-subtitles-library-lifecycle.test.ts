@@ -334,7 +334,7 @@ describe("SHAA Productions — Phase 21: Anime Visual Direction, Subtitle-Off De
         aspectRatio: "9:16",
         fps: 24,
         dialogueLanguage: "id",
-        audioMode: "minimax_h3_native",
+        audioMode: "voice_bible_tts_mix",
         status: "processing",
         stage: "generating_clips",
         estimatedCostUsd: 1,

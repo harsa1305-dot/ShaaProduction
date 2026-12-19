@@ -16,7 +16,6 @@ import {
   Film,
   Layers,
   Lock,
-  Mic,
   Pause,
   Play,
   RefreshCw,
@@ -36,7 +35,6 @@ import type { UiLanguage } from "@/lib/i18n/types";
 import type { AnimeMotionMode } from "@/lib/production/anime-motion";
 import type {
   ProductionApprovalRecord,
-  ProductionAudioAssetTakeSummary,
   ProductionJobState,
   ProductionRoomSnapshot,
   ProductionTimelineRecord,
@@ -64,11 +62,6 @@ import {
 } from "@/lib/video/manual-selection";
 import { resolveVideoProviderLabels } from "@/lib/video/provider-labels";
 import type { VideoProviderId } from "@/lib/video/types";
-import {
-  getDefaultVoiceModelDescriptor,
-  type ConfiguredVoiceProviderOption,
-  type VoiceProviderId,
-} from "@/lib/voice/manual-selection";
 import { ManualVideoProviderSelector } from "./ManualVideoProviderSelector";
 import { ProductionRunLifecycleControls } from "./ProductionRunLifecycleControls";
 import { SocialMediaMetadataPanel } from "./SocialMediaMetadataPanel";
@@ -95,30 +88,6 @@ const TimelineEditor = dynamic(
         className="studio-card rounded-2xl p-8 text-xs text-gray-400 animate-pulse"
       >
         Memuat Timeline Editor...
-      </div>
-    ),
-  }
-);
-const ProductionVoiceTtsPanel = dynamic(
-  () =>
-    loadDynamicModuleWithRetry(() =>
-      import("./ProductionVoiceTtsPanel").then((mod) => {
-        if (!mod?.ProductionVoiceTtsPanel) {
-          const err = new Error("ProductionVoiceTtsPanel export missing from chunk.");
-          err.name = "ChunkLoadError";
-          throw err;
-        }
-        return mod.ProductionVoiceTtsPanel;
-      })
-    ),
-  {
-    ssr: false,
-    loading: () => (
-      <div
-        aria-busy="true"
-        className="studio-card rounded-2xl p-6 text-xs text-gray-400 animate-pulse"
-      >
-        Memuat Panel Production TTS (Kiosapi.id · Grok TTS · xai/grok-tts)...
       </div>
     ),
   }
@@ -229,75 +198,6 @@ export function ProductionRoomClient({
   const [selectedVideoProvider, setSelectedVideoProvider] =
     useState<VideoProviderId>(resolvedInitProvider);
   const [selectedVideoModel, setSelectedVideoModel] = useState<string>(resolvedInitModel);
-  const [selectedAudioMode, setSelectedAudioMode] = useState<
-    "voice_bible_tts_mix" | "minimax_h3_native"
-  >(
-    initialSnapshot.activeRun?.audioMode ??
-      (initialSnapshot.paidVoiceGenerationEnabled
-        ? "voice_bible_tts_mix"
-        : "minimax_h3_native")
-  );
-
-  // Independent Manual AI Voice Provider & Model Selection state (never coupled to video provider!)
-  const [voiceProviders, setVoiceProviders] = useState<ConfiguredVoiceProviderOption[]>(
-    initialSnapshot.configuredVoiceProviders ?? []
-  );
-  const [verifyingVoiceProviders, setVerifyingVoiceProviders] = useState(false);
-  const preferredVoiceProvider: VoiceProviderId =
-    initialSnapshot.activeRunVoiceProvider ??
-    initialSnapshot.project?.voiceProvider ??
-    resolvedProviderSelection.ttsProvider ??
-    initialSnapshot.activeVoiceProvider ??
-    "kiosapi_id";
-  const resolvedInitVoiceProvider: VoiceProviderId =
-    (initialSnapshot.configuredVoiceProviders ?? []).find(
-      (p) => p.id === preferredVoiceProvider
-    )?.id ??
-    initialSnapshot.configuredVoiceProviders?.[0]?.id ??
-    "kiosapi_id";
-  const initVoiceProviderObj = (initialSnapshot.configuredVoiceProviders ?? []).find(
-    (p) => p.id === resolvedInitVoiceProvider
-  );
-  const preferredVoiceModel =
-    initialSnapshot.activeRunVoiceModel ??
-    (initialSnapshot.project?.voiceProvider === resolvedInitVoiceProvider
-      ? initialSnapshot.project?.voiceModel
-      : null) ??
-    (resolvedProviderSelection.ttsProvider === resolvedInitVoiceProvider
-      ? resolvedProviderSelection.ttsModel
-      : null) ??
-    getDefaultVoiceModelDescriptor(resolvedInitVoiceProvider).modelId;
-  const resolvedInitVoiceModel =
-    initVoiceProviderObj &&
-    initVoiceProviderObj.models.some((m) => m.modelId === preferredVoiceModel && m.executable)
-      ? preferredVoiceModel
-      : initVoiceProviderObj?.models.find((m) => m.executable)?.modelId ??
-        getDefaultVoiceModelDescriptor(resolvedInitVoiceProvider).modelId;
-
-  const [selectedVoiceProvider, setSelectedVoiceProvider] =
-    useState<VoiceProviderId>(resolvedInitVoiceProvider);
-  const [selectedVoiceModel, setSelectedVoiceModel] = useState<string>(resolvedInitVoiceModel);
-
-  const handleVerifyVoiceProviders = async () => {
-    setVerifyingVoiceProviders(true);
-    try {
-      const res = await fetch("/api/voice/providers?verify=1", {
-        headers: { Accept: "application/json" },
-        cache: "no-store",
-      });
-      if (!res.ok) return;
-      const data = (await res.json()) as {
-        providers?: ConfiguredVoiceProviderOption[];
-      };
-      if (Array.isArray(data.providers)) {
-        setVoiceProviders(data.providers);
-      }
-    } catch {
-      // Non-fatal connection verification error
-    } finally {
-      setVerifyingVoiceProviders(false);
-    }
-  };
 
   const hasBoundClipsOnActiveRun = useMemo(
     () =>
@@ -340,7 +240,7 @@ export function ProductionRoomClient({
       generationResolution: effGenRes,
       exportResolution: snapshot.project.targetResolution,
       aspectRatio: snapshot.project.aspectRatio,
-      audioMode: snapshot.activeRun?.audioMode ?? selectedAudioMode,
+      audioMode: "minimax_h3_native",
       dialogueCharCount: totalDialogueChars,
       balance: activeOpt?.balance ?? null,
       customModelOverride: activeMod,
@@ -350,8 +250,6 @@ export function ProductionRoomClient({
     snapshot.scenes,
     snapshot.estimate,
     snapshot.clips.length,
-    snapshot.activeRun?.audioMode,
-    selectedAudioMode,
     videoProviders,
     selectedVideoProvider,
     selectedVideoModel,
@@ -676,42 +574,6 @@ export function ProductionRoomClient({
     }
   };
 
-  const handleVoiceTakePersisted = (take: ProductionAudioAssetTakeSummary) => {
-    setSnapshot((prev) => {
-      const others = (prev.voiceAudioTakes ?? []).filter(
-        (t) => t.dialogueLineId !== take.dialogueLineId
-      );
-      const nextTakes = [...others, take];
-      const nextScenes = prev.scenes.map((scene) =>
-        scene.sceneId !== take.sceneId
-          ? scene
-          : {
-              ...scene,
-              dialogueCues: scene.dialogueCues.map((cue) =>
-                cue.id !== take.dialogueLineId
-                  ? cue
-                  : {
-                      ...cue,
-                      audioAssetId: take.id,
-                      takeVersion: take.takeVersion,
-                      actualAudioDurationSec:
-                        take.durationSeconds > 0
-                          ? take.durationSeconds
-                          : cue.actualAudioDurationSec,
-                      voiceProfileId: take.voiceProfileId ?? cue.voiceProfileId,
-                      providerVoiceId: take.voiceId ?? cue.providerVoiceId,
-                    }
-              ),
-            }
-      );
-      return {
-        ...prev,
-        scenes: nextScenes,
-        voiceAudioTakes: nextTakes,
-      };
-    });
-  };
-
   const handleEnqueueFullAssembly = async () => {
     if (!snapshot.activeRun) return;
     setEnqueuingAssembly(true);
@@ -936,7 +798,7 @@ export function ProductionRoomClient({
         body: JSON.stringify({
           projectId: snapshot.project.id,
           mode: "plan_only",
-          audioMode: selectedAudioMode,
+          audioMode: "minimax_h3_native",
           ...(customRunKey ? { runKey: customRunKey } : {}),
           videoProvider: selectedVideoProvider,
           videoModel: selectedVideoModel,
@@ -1010,7 +872,7 @@ export function ProductionRoomClient({
           projectId: snapshot.project.id,
           productionRunId: snapshot.activeRun?.id ?? null,
           mode,
-          audioMode: snapshot.activeRun?.audioMode ?? selectedAudioMode,
+          audioMode: "minimax_h3_native",
           videoProvider: dispatchProvider,
           videoModel: dispatchModel,
         }),
@@ -1193,15 +1055,9 @@ export function ProductionRoomClient({
           body: JSON.stringify({
             projectId: snapshot.project.id,
             mode: "plan_only",
-            audioMode: selectedAudioMode,
+            audioMode: "minimax_h3_native",
             videoProvider: selectedVideoProvider,
             videoModel: selectedVideoModel,
-            ...(voiceProviders.length > 0
-              ? {
-                  voiceProvider: selectedVoiceProvider,
-                  voiceModel: selectedVoiceModel,
-                }
-              : {}),
           }),
         });
         const planData = (await planRes.json()) as {
@@ -1247,7 +1103,7 @@ export function ProductionRoomClient({
           projectId: snapshot.project.id,
           productionRunId: targetRunId,
           mode: "dispatch_live",
-          audioMode: snapshot.activeRun?.audioMode ?? selectedAudioMode,
+          audioMode: "minimax_h3_native",
           videoProvider: effectiveDispatchProvider,
           videoModel: effectiveDispatchModel,
           ...(confirmedDuplicatePaid ? { confirmDuplicatePaidRun: true } : {}),
@@ -1524,8 +1380,6 @@ export function ProductionRoomClient({
         initialSelection={resolvedProviderSelection}
         syncedVideoProvider={selectedVideoProvider}
         syncedVideoModel={selectedVideoModel}
-        syncedVoiceProvider={selectedVoiceProvider}
-        syncedVoiceModel={selectedVoiceModel}
         videoSelectionLocked={hasBoundClipsOnActiveRun}
         hasExhaustedQueuedClips={snapshot.clips.some(
           (c) => c.status === "queued" && c.attemptCount > 0 && !c.videoProviderJobId
@@ -1535,8 +1389,6 @@ export function ProductionRoomClient({
             setSelectedVideoProvider(sel.videoProvider);
             setSelectedVideoModel(sel.videoModel);
           }
-          setSelectedVoiceProvider(sel.ttsProvider);
-          setSelectedVoiceModel(sel.ttsModel);
           setSnapshot((prev) => ({
             ...prev,
             activeVideoProvider: sel.videoProvider,
@@ -1546,9 +1398,6 @@ export function ProductionRoomClient({
             activeRunVideoModel: hasBoundClipsOnActiveRun
               ? prev.activeRunVideoModel
               : sel.videoModel,
-            activeVoiceProvider: sel.ttsProvider,
-            activeRunVoiceProvider: sel.ttsProvider,
-            activeRunVoiceModel: sel.ttsModel,
           }));
         }}
         onRefreshSnapshot={refreshProductionSnapshot}
@@ -1613,23 +1462,9 @@ export function ProductionRoomClient({
             ? "Paid Video Gen: ON"
             : "Paid Video Gen: OFF"}
         </span>
-        <span
-          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border ${
-            snapshot.paidVoiceGenerationEnabled
-              ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
-              : "bg-white/[0.04] border-white/10 text-gray-200"
-          }`}
-        >
-          <Mic
-            className={`h-3.5 w-3.5 ${
-              snapshot.paidVoiceGenerationEnabled
-                ? "text-emerald-300"
-                : "text-[#F59E0B]"
-            }`}
-          />
-          {snapshot.paidVoiceGenerationEnabled
-            ? "Paid Voice Gen: ON"
-            : "Paid Voice Gen: OFF"}
+        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border bg-emerald-500/15 text-emerald-300 border-emerald-500/35">
+          <Sparkles className="h-3.5 w-3.5 text-emerald-300" />
+          {isId ? "Audio: Standar 1 (Native MiniMax-H3)" : "Audio: Standard 1 (Native MiniMax-H3)"}
         </span>
         <span
           className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border ${
@@ -1982,61 +1817,16 @@ export function ProductionRoomClient({
                       </span>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <span className="text-gray-500">Voice ID:</span>
-                      <span
-                        className={`font-mono ${
-                          char.voiceApproved ? "text-emerald-300" : "text-[#FBBF24]"
-                        }`}
-                      >
-                        {char.voiceApproved && char.providerVoiceId
-                          ? char.providerVoiceId
-                          : isId
-                            ? "Perlu approval"
-                            : "Approval needed"}
+                      <span className="text-gray-500">
+                        {isId ? "Audio:" : "Audio:"}
+                      </span>
+                      <span className="font-mono text-emerald-300">
+                        Native MiniMax-H3
                       </span>
                     </div>
                   </div>
                 </div>
               ))}
-            </div>
-            {!snapshot.voiceReadiness.ready && (
-              <p className="text-[11px] text-[#FBBF24]">
-                {isId
-                  ? `Tidak ada voice yang dipilih otomatis. Selesaikan persetujuan suara di Voice Audition Studio (/review) untuk: ${snapshot.voiceReadiness.missingSpeakers.join(", ")}.`
-                  : `No voice is auto-selected. Approve locked voices in Voice Audition Studio (/review) for: ${snapshot.voiceReadiness.missingSpeakers.join(", ")}.`}
-              </p>
-            )}
-            <div className="pt-2 border-t border-white/8 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-              <span className="font-mono text-gray-300">
-                {isId ? "Production TTS (KiosAPI.id · audio_assets):" : "Production TTS (KiosAPI.id · audio_assets):"}{" "}
-                <strong className="text-emerald-300">
-                  {(snapshot.voiceAudioTakes ?? []).length}/
-                  {snapshot.scenes.reduce((acc, s) => acc + s.dialogueCues.length, 0)}{" "}
-                  {isId ? "dialog selesai" : "lines completed"}
-                </strong>{" "}
-                · Paid Gate:{" "}
-                <strong
-                  className={
-                    snapshot.paidVoiceGenerationEnabled
-                      ? "text-emerald-300"
-                      : "text-[#FBBF24]"
-                  }
-                >
-                  {snapshot.paidVoiceGenerationEnabled ? "ON" : "OFF"}
-                </strong>
-              </span>
-              <button
-                type="button"
-                onClick={() => startTransition(() => setActiveTab("orchestrator"))}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 px-3 py-1.5 font-semibold text-white cursor-pointer"
-              >
-                <Mic className="h-3.5 w-3.5 text-[#E11D48]" />
-                <span>
-                  {isId
-                    ? "Buka Panel Sintesis Dialog (Stage 6)"
-                    : "Open Dialogue TTS Panel (Stage 6)"}
-                </span>
-              </button>
             </div>
           </section>
 
@@ -2316,7 +2106,7 @@ export function ProductionRoomClient({
               }
               exportResolution={snapshot.project.targetResolution}
               aspectRatio={snapshot.project.aspectRatio}
-              audioMode={snapshot.activeRun?.audioMode ?? selectedAudioMode}
+              audioMode="minimax_h3_native"
               dialogueCharCount={snapshot.scenes.reduce(
                 (acc, s) =>
                   acc +
@@ -2333,59 +2123,23 @@ export function ProductionRoomClient({
             />
           )}
 
-          {/* Audio Pipeline Mode Selector + Transparent Lip-Sync Disclosure */}
+          {/* Standard 1 — MiniMax-H3 Native Audio Banner */}
           {snapshot.project && (
-            <section className="studio-card rounded-2xl p-5 space-y-3 border border-white/10">
+            <section className="studio-card rounded-2xl p-5 space-y-2 border border-emerald-500/25">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-bold text-white">
-                    {isId
-                      ? "Jalur Audio & Dubbing Karakter"
-                      : "Character Voice & Audio Pipeline Mode"}
-                  </h3>
-                  <p className="text-[11px] text-gray-400 mt-0.5">
-                    {isId
-                      ? "Grok TTS (Voice Bible) direkomendasikan untuk Bahasa Indonesia jernih & suara konsisten Neoz/Vara/Yuji."
-                      : "Grok TTS (Voice Bible) is recommended for clear dialogue and consistent Neoz/Vara/Yuji voices."}
-                  </p>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    disabled={hasBoundClipsOnActiveRun}
-                    onClick={() => setSelectedAudioMode("voice_bible_tts_mix")}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer disabled:opacity-60 ${
-                      selectedAudioMode === "voice_bible_tts_mix"
-                        ? "bg-emerald-500/20 border-emerald-400 text-emerald-100"
-                        : "bg-[#090A0F] border-white/10 text-gray-300"
-                    }`}
-                  >
-                    {isId
-                      ? "Voice Bible · Grok TTS (Direkomendasikan)"
-                      : "Voice Bible · Grok TTS (Recommended)"}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={hasBoundClipsOnActiveRun}
-                    onClick={() => setSelectedAudioMode("minimax_h3_native")}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer disabled:opacity-60 ${
-                      selectedAudioMode === "minimax_h3_native"
-                        ? "bg-amber-500/20 border-amber-400 text-amber-100"
-                        : "bg-[#090A0F] border-white/10 text-gray-300"
-                    }`}
-                  >
-                    {isId ? "MiniMax-H3 Native Audio" : "MiniMax-H3 Native Audio"}
-                  </button>
-                </div>
+                <h3 className="text-sm font-bold text-white">
+                  {isId
+                    ? "Standar 1 · MiniMax-H3 Native Audio Aktif"
+                    : "Standard 1 · MiniMax-H3 Native Audio Active"}
+                </h3>
+                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
+                  NATIVE AUDIO · Rp 0 TTS
+                </span>
               </div>
-              <p className="text-[11px] text-gray-400 leading-relaxed">
-                {selectedAudioMode === "voice_bible_tts_mix"
-                  ? isId
-                    ? "Keterbukaan Lip-Sync: MiniMax-H3 belum menerima input MP3 eksternal untuk lip-sync fonem per-frame. Klip dirender tanpa suara native (menghindari bahasa acak), diarahkan dengan akting mulut & reaksi visual, lalu disinkronkan dengan MP3 Grok TTS dan pemotongan trailing silence teknis di FFmpeg."
-                    : "Lip-Sync Transparency: MiniMax-H3 does not accept external MP3 audio for frame-exact phoneme lip-sync. Clips generate silent prompt-guided mouth acting, then sync cleanly with Grok TTS MP3s and safe trailing-silence trimming in FFmpeg."
-                  : isId
-                    ? "Catatan Mode Native: MiniMax-H3 menghasilkan suara sendiri per klip sehingga nada suara atau bahasa bisa berubah antarklip."
-                    : "Native Mode Note: MiniMax-H3 synthesizes speech independently per clip, so vocal timbre or language can drift across cuts."}
+              <p className="text-[11px] text-gray-300 leading-relaxed">
+                {isId
+                  ? "Dialog Bahasa Indonesia/Inggris, gerak mulut (lip-sync), BGM sinematik, SFX, dan ambient dirender langsung satu paket oleh MiniMax-H3 per klip — tanpa TTS eksternal dan tanpa suara bertabrakan."
+                  : "Dialogue, lip-sync, cinematic BGM, SFX, and ambient are rendered natively inside each MiniMax-H3 clip — zero external TTS and zero overlapping voices."}
               </p>
             </section>
           )}
@@ -2438,8 +2192,8 @@ export function ProductionRoomClient({
                   checked: gateVoice,
                   set: setGateVoice,
                   label: isId
-                    ? "3. Voice assignment yang sudah disetujui di Voice Identity Bible."
-                    : "3. Owner-approved voice assignments from Voice Identity Bible.",
+                    ? "3. Standar 1 · MiniMax-H3 Native Audio (dialog, BGM, SFX, dan lip-sync bawaan · Rp 0 TTS)."
+                    : "3. Standard 1 · MiniMax-H3 Native Audio (native dialogue, BGM, SFX & lip-sync · $0 TTS).",
                 },
                 {
                   checked: gatePlan,
@@ -2966,25 +2720,6 @@ export function ProductionRoomClient({
               </div>
             </section>
           )}
-
-          {/* Stage 6 — Production Dialogue TTS Pipeline (Independent Manual Voice Provider & Model Selection) */}
-          <StudioModuleBoundary moduleName="Production Voice TTS Panel" lang={lang}>
-            <ProductionVoiceTtsPanel
-              lang={lang}
-              snapshot={snapshot}
-              voiceProviders={voiceProviders}
-              selectedVoiceProvider={selectedVoiceProvider}
-              selectedVoiceModel={selectedVoiceModel}
-              onVoiceSelectionChange={(prov, modelId) => {
-                setSelectedVoiceProvider(prov);
-                setSelectedVoiceModel(modelId);
-              }}
-              onVerifyVoiceProviders={handleVerifyVoiceProviders}
-              verifyingVoiceProviders={verifyingVoiceProviders}
-              onTakePersisted={handleVoiceTakePersisted}
-              onRefreshSnapshot={refreshProductionSnapshot}
-            />
-          </StudioModuleBoundary>
 
           {/* Stage 6 — Anime Compositing Profile & Motion Engine Controls (Phase 1–3) */}
           {snapshot.project && (

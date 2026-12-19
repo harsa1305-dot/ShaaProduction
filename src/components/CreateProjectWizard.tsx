@@ -65,13 +65,7 @@ import {
   type ConfiguredVideoProviderOption,
 } from "@/lib/video/manual-selection";
 import type { MediaProviderStatus, VideoProviderId } from "@/lib/video/types";
-import {
-  getDefaultVoiceModelDescriptor,
-  type ConfiguredVoiceProviderOption,
-  type VoiceProviderId,
-} from "@/lib/voice/manual-selection";
 import { ManualVideoProviderSelector } from "./ManualVideoProviderSelector";
-import { ManualVoiceProviderSelector } from "./ManualVoiceProviderSelector";
 
 interface CreateProjectWizardProps {
   lang: UiLanguage;
@@ -82,9 +76,6 @@ interface CreateProjectWizardProps {
   activeVideoProviderStatus?: MediaProviderStatus;
   defaultVideoModel?: string;
   configuredVideoProviders?: ConfiguredVideoProviderOption[];
-  activeVoiceProvider?: VoiceProviderId;
-  defaultVoiceModel?: string;
-  configuredVoiceProviders?: ConfiguredVoiceProviderOption[];
 }
 
 interface SourceDraft {
@@ -116,9 +107,6 @@ export function CreateProjectWizard({
   activeVideoProvider = "kiosapi",
   defaultVideoModel,
   configuredVideoProviders = [],
-  activeVoiceProvider = "kiosapi_id",
-  defaultVoiceModel,
-  configuredVoiceProviders = [],
 }: CreateProjectWizardProps) {
   const isId = lang === "id";
   const router = useRouter();
@@ -162,53 +150,6 @@ export function CreateProjectWizard({
       // Non-fatal connection verification error
     } finally {
       setVerifyingVideoProviders(false);
-    }
-  };
-
-  // Independent Manual AI Voice Provider & Model Selection state (never coupled to video provider!)
-  const [voiceProviders, setVoiceProviders] = useState<ConfiguredVoiceProviderOption[]>(
-    configuredVoiceProviders
-  );
-  const [verifyingVoiceProviders, setVerifyingVoiceProviders] = useState(false);
-  const initialSelectedVoiceProvider: VoiceProviderId =
-    configuredVoiceProviders.find((p) => p.id === activeVoiceProvider)?.id ??
-    configuredVoiceProviders[0]?.id ??
-    activeVoiceProvider;
-  const initialVoiceProviderObj = configuredVoiceProviders.find(
-    (p) => p.id === initialSelectedVoiceProvider
-  );
-  const initialSelectedVoiceModel: string =
-    (defaultVoiceModel &&
-    initialVoiceProviderObj?.models.some(
-      (m) => m.modelId === defaultVoiceModel && m.executable
-    )
-      ? defaultVoiceModel
-      : initialVoiceProviderObj?.models.find((m) => m.executable)?.modelId) ??
-    getDefaultVoiceModelDescriptor(initialSelectedVoiceProvider).modelId;
-  const [selectedVoiceProvider, setSelectedVoiceProvider] =
-    useState<VoiceProviderId>(initialSelectedVoiceProvider);
-  const [selectedVoiceModel, setSelectedVoiceModel] = useState<string>(
-    initialSelectedVoiceModel
-  );
-
-  const handleVerifyVoiceProviders = async () => {
-    setVerifyingVoiceProviders(true);
-    try {
-      const res = await fetch("/api/voice/providers?verify=1", {
-        headers: { Accept: "application/json" },
-        cache: "no-store",
-      });
-      if (!res.ok) return;
-      const data = (await res.json()) as {
-        providers?: ConfiguredVoiceProviderOption[];
-      };
-      if (Array.isArray(data.providers)) {
-        setVoiceProviders(data.providers);
-      }
-    } catch {
-      // Non-fatal connection verification error
-    } finally {
-      setVerifyingVoiceProviders(false);
     }
   };
 
@@ -834,12 +775,6 @@ export function CreateProjectWizard({
           ? {
               videoProvider: selectedVideoProvider,
               videoModel: selectedVideoModel,
-            }
-          : {}),
-        ...(voiceProviders.length > 0
-          ? {
-              voiceProvider: selectedVoiceProvider,
-              voiceModel: selectedVoiceModel,
             }
           : {}),
         ...(hasResearchRecord
@@ -2035,12 +1970,8 @@ export function CreateProjectWizard({
                             />
                             {card.name}
                           </span>
-                          <span
-                            className={`text-[10px] font-mono ${
-                              card.voiceApproved ? "text-emerald-300" : "text-[#FBBF24]"
-                            }`}
-                          >
-                            {card.voiceApproved ? "Voice OK" : "Voice Pending"}
+                          <span className="text-[10px] font-mono text-emerald-300">
+                            Native Audio
                           </span>
                         </div>
 
@@ -2654,34 +2585,9 @@ export function CreateProjectWizard({
               generationResolution={generationResolution}
               exportResolution={targetResolution}
               aspectRatio={aspectRatio}
-              audioMode="voice_bible_tts_mix"
+              audioMode="minimax_h3_native"
               onVerifyConnections={handleVerifyVideoProviders}
               verifyingConnections={verifyingVideoProviders}
-              compact
-            />
-
-            {/* Independent Manual AI Voice Provider & Model Selection (TTS) */}
-            <ManualVoiceProviderSelector
-              lang={lang}
-              providers={voiceProviders}
-              selectedProvider={selectedVoiceProvider}
-              selectedModelId={selectedVoiceModel}
-              onChange={(prov, modelId) => {
-                setSelectedVoiceProvider(prov);
-                setSelectedVoiceModel(modelId);
-              }}
-              language={dialogueLanguage}
-              totalChars={Math.max(120, Math.round(safeDuration * 12))}
-              personas={mascotCards.map((m) => ({
-                slug: m.slug,
-                name: m.name,
-                approvedStatus: m.voiceApproved ? "approved" : "draft",
-                isLocked: m.voiceApproved,
-                lockedVoiceId: m.providerVoiceId,
-                lockedProvider: "kiosapi_id",
-              }))}
-              onVerifyConnections={handleVerifyVoiceProviders}
-              verifyingConnections={verifyingVoiceProviders}
               compact
             />
 

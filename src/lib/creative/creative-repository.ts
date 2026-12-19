@@ -2854,7 +2854,7 @@ export async function loadCreativeReviewSnapshot(
       clips: planned.clips,
       exportResolution: selectedProject.targetResolution,
       generationResolution: effectiveGenRes,
-      audioMode: "voice_bible_tts_mix",
+      audioMode: "minimax_h3_native",
     });
   }
 

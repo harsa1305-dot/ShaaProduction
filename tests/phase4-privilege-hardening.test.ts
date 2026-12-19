@@ -336,11 +336,5 @@ describe("Phase 4 Security Privilege Hardening Audit (Migration 000007 & Provide
     expect(verifyRoute.indexOf("requireVerifiedOwnerApi")).toBeLessThan(
       verifyRoute.indexOf("recordProviderLog")
     );
-
-    const auditionsRoute = fs.readFileSync(
-      path.resolve(process.cwd(), "src", "app", "api", "voice", "auditions", "route.ts"),
-      "utf8"
-    );
-    expect(auditionsRoute).toContain("requireVerifiedOwnerApi");
   });
 });

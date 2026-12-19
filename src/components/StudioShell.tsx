@@ -15,7 +15,6 @@ import {
   Library,
   LogOut,
   Menu,
-  Mic,
   PlaySquare,
   Settings,
   ShieldCheck,
@@ -116,12 +115,6 @@ export function StudioShell({
       exactOnly: true,
     },
     { href: "/review", label: nav.review, icon: Clapperboard, primary: true },
-    {
-      href: "/review#custom-voice-library",
-      label: isId ? "Pustaka Suara Kustom" : "Custom Voice Library",
-      icon: Mic,
-      exactOnly: true,
-    },
     { href: "/usage", label: nav.usage, icon: Coins, primary: true },
     { href: "/settings", label: nav.settings, icon: Settings, primary: true },
   ];
