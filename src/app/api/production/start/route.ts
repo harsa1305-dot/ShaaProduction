@@ -30,6 +30,8 @@ import {
 } from "@/lib/voice/manual-selection";
 import { assertValidConfiguredVoiceSelection } from "@/lib/voice/provider-registry";
 
+export const maxDuration = 300;
+
 const SECURITY_HEADERS = {
   "Cache-Control": "private, no-store",
   "Referrer-Policy": "no-referrer",

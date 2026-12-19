@@ -1225,8 +1225,13 @@ describe("SHAA Productions — Cross-OS FFmpeg Worker, Multi-Track Audio Mixing 
     expect(railwayJson.deploy.numReplicas).toBe(1);
     expect(Object.keys(workerPkg.dependencies)).toEqual(["@supabase/supabase-js"]);
 
-    // Root vercel.json MUST NOT be created automatically (Production stays untouched until owner approval)
-    expect(fsSync.existsSync(path.resolve(process.cwd(), "vercel.json"))).toBe(false);
+    // Root vercel.json (owner-approved for Fluid Compute) contains strictly fluid: true and zero secrets
+    const vercelJsonPath = path.resolve(process.cwd(), "vercel.json");
+    if (fsSync.existsSync(vercelJsonPath)) {
+      const parsedVercel = JSON.parse(fsSync.readFileSync(vercelJsonPath, "utf8")) as Record<string, unknown>;
+      expect(parsedVercel.fluid).toBe(true);
+      expect(JSON.stringify(parsedVercel)).not.toMatch(/sb_secret_|sk-|kios_live_/i);
+    }
 
     // Production Room auto-polls snapshot while active and cleans up cleanly
     expect(prodClient).toContain("/api/production/snapshot?project=");

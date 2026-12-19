@@ -24,6 +24,7 @@
 # Local media / render temp files
 /tmp/
 /.render-cache/
+/.workflow-data/
 *.mp4
 *.mov
 *.wav
@@ -48,3 +49,4 @@ yarn-error.log*
 .vercel
 *.tsbuildinfo
 next-env.d.ts
+/.swc

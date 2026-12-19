@@ -1,4 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { getRun, start } from "workflow/api";
 import { z } from "zod";
 import { socialMediaMetadataEditSchema } from "@/lib/brain/social-metadata-generator";
 import {
@@ -9,6 +10,9 @@ import {
 import { ProviderError } from "@/lib/providers/errors";
 import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
 import { assertNoClientUserIdOverride } from "@/lib/voice";
+import { socialMetadataWorkflow } from "@/workflows/social-metadata-workflow";
+
+export const maxDuration = 300;
 
 const SECURITY_HEADERS = {
   "Cache-Control": "private, no-store",
@@ -21,6 +25,8 @@ const generatePublishingSchema = z
     productionRunId: z.string().uuid(),
     useAiBrain: z.boolean().optional().default(true),
     forceRegenerate: z.boolean().optional().default(false),
+    /** When true, launches durable Vercel Workflow in the background (zero timeout). */
+    asyncMode: z.boolean().optional().default(false),
   })
   .strict();
 
@@ -56,6 +62,7 @@ export async function GET(request: NextRequest) {
 
   const productionRunId = request.nextUrl.searchParams.get("productionRunId");
   const projectId = request.nextUrl.searchParams.get("projectId");
+  const workflowRunId = request.nextUrl.searchParams.get("workflowRunId");
   if (!productionRunId && !projectId) {
     return NextResponse.json(
       { error: "Provide productionRunId or projectId query parameter.", code: "VALIDATION_ERROR" },
@@ -68,6 +75,18 @@ export async function GET(request: NextRequest) {
     projectId,
   });
 
+  let workflowStatus: string | null = null;
+  if (workflowRunId && !persisted) {
+    try {
+      const wf = getRun(workflowRunId);
+      if (await wf.exists) {
+        workflowStatus = await wf.status;
+      }
+    } catch {
+      workflowStatus = null;
+    }
+  }
+
   return NextResponse.json(
     {
       ok: true,
@@ -75,6 +94,7 @@ export async function GET(request: NextRequest) {
       socialMetadata: persisted?.metadata ?? null,
       productionRunId: persisted?.productionRunId ?? productionRunId ?? null,
       projectId: persisted?.projectId ?? projectId ?? null,
+      workflowStatus,
       autoPublishEnabled: false,
     },
     { status: 200, headers: SECURITY_HEADERS }
@@ -129,6 +149,52 @@ export async function POST(request: NextRequest) {
   }
 
   try {
+    if (parsed.data.asyncMode) {
+      if (!parsed.data.forceRegenerate) {
+        const existing = await loadPersistedSocialMetadata(auth.ownerId, {
+          productionRunId: parsed.data.productionRunId,
+        });
+        if (existing) {
+          return NextResponse.json(
+            {
+              ok: true,
+              cached: true,
+              asyncStarted: false,
+              socialMetadata: existing.metadata,
+              autoPublishEnabled: false,
+            },
+            { status: 200, headers: SECURITY_HEADERS }
+          );
+        }
+      }
+      try {
+        const wfRun = await start(socialMetadataWorkflow, [
+          {
+            ownerId: auth.ownerId,
+            projectId: parsed.data.projectId,
+            productionRunId: parsed.data.productionRunId,
+            useAiBrain: parsed.data.useAiBrain,
+            forceRegenerate: parsed.data.forceRegenerate,
+          },
+        ]);
+        return NextResponse.json(
+          {
+            ok: true,
+            asyncStarted: true,
+            workflowRunId: wfRun.runId,
+            productionRunId: parsed.data.productionRunId,
+            autoPublishEnabled: false,
+          },
+          { status: 202, headers: SECURITY_HEADERS }
+        );
+      } catch (wfErr) {
+        console.warn(
+          "[SHAA Durable] socialMetadataWorkflow start() unavailable; running under Fluid Compute 300s:",
+          wfErr instanceof Error ? wfErr.message : String(wfErr)
+        );
+      }
+    }
+
     const result = await ensureSocialMetadataForRun({
       ownerId: auth.ownerId,
       projectId: parsed.data.projectId,

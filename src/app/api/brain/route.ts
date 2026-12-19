@@ -14,6 +14,8 @@ import { checkApiRouteRateLimit, STUDIO_RATE_LIMITS } from "@/lib/security/rate-
 import { requireVerifiedOwnerApi } from "@/lib/supabase/owner-auth";
 import { assertNoClientUserIdOverride } from "@/lib/voice";
 
+export const maxDuration = 300;
+
 const SECURITY_HEADERS = {
   "Cache-Control": "private, no-store",
   "Referrer-Policy": "no-referrer",

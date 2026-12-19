@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
-import nextConfig from "../next.config";
+import { nextConfig } from "../next.config";
 import {
   DEFAULT_SPENDING_CONTROLS,
   evaluateSpendingGuardrail,

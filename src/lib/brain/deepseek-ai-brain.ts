@@ -22,6 +22,7 @@ import {
 } from "@/lib/mascots/official-mascots";
 import { enforceProjectCastDiscipline } from "@/lib/production/cinematography-pacing";
 import { ProviderError } from "@/lib/providers/errors";
+import { AI_SOCKET_TIMEOUT_MS } from "@/lib/providers/timeout-policy";
 import {
   buildStudioSystemPrefix,
   compactSeriesContinuity,
@@ -87,6 +88,7 @@ import {
   BrainResourceLedger,
   computeAnalysisFingerprint,
   type MaximumIntelligencePolicyConfig,
+  type ModeResourceUsageRecord,
   type ResourceLedgerSummary,
 } from "./resource-policy";
 import {
@@ -695,57 +697,190 @@ function aggregateDeepSeekMetas(
 }
 
 // ============================================================================
-// Primary 8-Stage DeepSeek AI Brain Orchestrator
+// Checkpointed Stage-by-Stage SHAA AI Brain Engine (Zero-Timeout Durable Core)
 // ============================================================================
 
-/**
- * Executes the complete 8-Stage SHAA AI Brain powered by Sumopod DeepSeek:
- *   1. Understand   -> parse topic, goal, audience, content type, duration
- *   2. Research     -> ground in autonomous/verified sources & separate facts vs assumptions vs unverified
- *   3. Reason       -> establish core thesis, key takeaways, causal chain, delivery order, conclusion
- *   4. Plan         -> construct adaptive narrative plan aligned to exact Intelligent Duration Plan slots
- *   5. Write        -> draft natural spoken script fitting target duration (ZERO forced TTS speed-up)
- *   6. Critique     -> run BOTH DeepSeek structured self-critique AND 8-check deterministic validator
- *   7. Revise       -> automatically rewrite tightly when Critique or Validator flags defects (bounded)
- *   [HARD PRE-STORYBOARD GATE] -> blocks broken/bloated/off-duration scripts before storyboard
- *   8. Direct       -> direct full 2D anime storyboard, camera, acting & visuals strictly under
- *                      Permanent Anime Style Lock (Violet Evergarden vs Attack on Titan)
- *   [HARD STYLE LOCK GATE]     -> validates style/character/color/continuity drift & repairs if needed
- */
-export async function runDeepSeekAiBrain(
-  input: RunDeepSeekAiBrainInput
-): Promise<RunDeepSeekAiBrainResult> {
-  const { project } = input;
+export type AiBrainCheckpointStage =
+  | "plan"
+  | "write"
+  | "critique"
+  | "revise"
+  | "direct"
+  | "repair_style"
+  | "finalize"
+  | "completed";
 
-  // Enforce Fixed Model Strategy (ZERO automatic model switching or fallback!)
+export interface AiBrainStageCheckpoint {
+  version: 1;
+  nextStage: AiBrainCheckpointStage;
+  revisionPassesUsed: number;
+  styleRepairPassesUsed: number;
+  maxRevisionPasses: number;
+  maxStyleRepairPasses: number;
+  failClosedOnScriptGate: boolean;
+  failClosedOnStyleLock: boolean;
+  plan: BrainUnderstandReasonPlan | null;
+  currentDraft: BrainScriptDraft | null;
+  initialScriptScore: number | null;
+  selfCritique: BrainSelfCritique | null;
+  directedStory: StructuredStoryOutput | null;
+  strippedOfficialSlugs: string[];
+  modesInvoked: BrainInternalModeId[];
+  stagesExecuted: BrainStageExecutionRecord[];
+  collectedMetas: DeepSeekCompletionResult[];
+  resourceRecords: ModeResourceUsageRecord[];
+}
+
+export interface AdvanceDeepSeekAiBrainStageResult {
+  done: boolean;
+  executedStage: AiBrainCheckpointStage;
+  checkpoint: AiBrainStageCheckpoint;
+  finalResult?: RunDeepSeekAiBrainResult;
+}
+
+export const AI_BRAIN_STAGE_META: Record<
+  "research" | AiBrainCheckpointStage,
+  { order: number; labelId: string; labelEn: string }
+> = {
+  research: {
+    order: 1,
+    labelId: "Riset Internet Otonom DeepSeek",
+    labelEn: "Autonomous DeepSeek Internet Research",
+  },
+  plan: {
+    order: 2,
+    labelId: "Memahami, Menalar & Merencanakan Cerita",
+    labelEn: "Understanding, Reasoning & Story Planning",
+  },
+  write: {
+    order: 3,
+    labelId: "Menulis Naskah & Dialog Natural",
+    labelEn: "Writing Script & Natural Dialogue",
+  },
+  critique: {
+    order: 4,
+    labelId: "Kritik Mandiri & Validasi Kualitas Naskah",
+    labelEn: "Editorial Self-Critique & Quality Gate",
+  },
+  revise: {
+    order: 5,
+    labelId: "Revisi Terarah Naskah & Ritme Durasi",
+    labelEn: "Targeted Script & Pacing Revision",
+  },
+  direct: {
+    order: 6,
+    labelId: "Sutradara Storyboard & Kunci Gaya Anime 2D",
+    labelEn: "Directing 2D Anime Storyboard & Style Lock",
+  },
+  repair_style: {
+    order: 7,
+    labelId: "Perbaikan Penguncian Gaya Anime Permanen",
+    labelEn: "Permanent Anime Style Lock Repair",
+  },
+  finalize: {
+    order: 8,
+    labelId: "Evaluasi Multi-Lapis & Menyimpan ke Studio",
+    labelEn: "Multi-Layer Evaluation & Saving to Studio",
+  },
+  completed: {
+    order: 9,
+    labelId: "Selesai",
+    labelEn: "Completed",
+  },
+};
+
+export function createInitialAiBrainCheckpoint(
+  input: Pick<
+    RunDeepSeekAiBrainInput,
+    "resourcePolicy" | "maxRevisionPasses" | "maxStyleRepairPasses" | "failClosedOnScriptGate" | "failClosedOnStyleLock"
+  > = {}
+): AiBrainStageCheckpoint {
+  return {
+    version: 1,
+    nextStage: "plan",
+    revisionPassesUsed: 0,
+    styleRepairPassesUsed: 0,
+    maxRevisionPasses:
+      input.maxRevisionPasses ?? input.resourcePolicy?.maxRevisionPasses ?? 2,
+    maxStyleRepairPasses:
+      input.maxStyleRepairPasses ?? input.resourcePolicy?.maxStyleRepairPasses ?? 1,
+    failClosedOnScriptGate: input.failClosedOnScriptGate !== false,
+    failClosedOnStyleLock: input.failClosedOnStyleLock !== false,
+    plan: null,
+    currentDraft: null,
+    initialScriptScore: null,
+    selfCritique: null,
+    directedStory: null,
+    strippedOfficialSlugs: [],
+    modesInvoked: ["research"],
+    stagesExecuted: [],
+    collectedMetas: [],
+    resourceRecords: [],
+  };
+}
+
+interface PreparedBrainRuntime {
+  fixedModel: FixedBrainModelIdentity;
+  deepseekAdapter: Pick<SumopodDeepSeekAdapter, "createStructuredJsonCompletion">;
+  resourceLedger: BrainResourceLedger;
+  memoryStore: AdaptiveMemoryStore;
+  knowledgeEngine: KnowledgeEngine;
+  learningEngine: HybridLearningEngine;
+  researchPlan: RiskAdaptiveResearchPlan;
+  memoryContextUsed: ContextMemorySelection;
+  ragContextUsed: RagRetrievalResult;
+  styleLock: PermanentAnimeStyleLock;
+  adaptiveStrategy: ResolvedAdaptiveBrainStrategy;
+  durationPlan: IntelligentDurationPlan;
+  castCtx: ReturnType<typeof buildCastContextBlock>;
+  fallbackSlug: string;
+  researchContext: string;
+  effectiveInfoSelection: ReturnType<typeof resolveInformationalSelectionFromRecord> | null;
+  continuity: string;
+  systemPrefix: string;
+  compactSceneSlots: string;
+}
+
+function prepareBrainRuntime(
+  input: RunDeepSeekAiBrainInput,
+  checkpoint: AiBrainStageCheckpoint
+): PreparedBrainRuntime {
+  const { project } = input;
   const fixedModel = resolveFixedBrainModelIdentity();
   const deepseekAdapter = createFixedModelGuardedAdapter(
     input.deepseekAdapter,
     fixedModel
   );
 
-  // Enforce Maximum Intelligence Resource Policy (finite loop bounds + duplicate prevention + telemetry)
   const resourceLedger = new BrainResourceLedger({
     ownerAuthorizationConfirmed: input.ownerAuthorizationConfirmed !== false,
     config: {
       ...(input.resourcePolicy ?? {}),
-      maxRevisionPasses:
-        input.maxRevisionPasses ?? input.resourcePolicy?.maxRevisionPasses ?? 2,
-      maxStyleRepairPasses:
-        input.maxStyleRepairPasses ?? input.resourcePolicy?.maxStyleRepairPasses ?? 1,
+      maxRevisionPasses: checkpoint.maxRevisionPasses,
+      maxStyleRepairPasses: checkpoint.maxStyleRepairPasses,
     },
   });
-
-  const maxRevisionPasses = resourceLedger.policy.maxRevisionPasses;
-  const maxStyleRepairPasses = resourceLedger.policy.maxStyleRepairPasses;
-  const failClosedOnScriptGate = input.failClosedOnScriptGate !== false;
-  const failClosedOnStyleLock = input.failClosedOnStyleLock !== false;
+  for (const rec of checkpoint.resourceRecords) {
+    resourceLedger.recordUsage({
+      mode: rec.mode,
+      stage: rec.stage,
+      attempt: rec.attempt,
+      modelId: rec.modelId,
+      promptTokens: rec.promptTokens,
+      cachedPromptTokens: rec.cachedPromptTokens,
+      completionTokens: rec.completionTokens,
+      totalTokens: rec.totalTokens,
+      estimatedCostUsd: rec.estimatedCostUsd,
+      actualCostUsd: rec.actualCostUsd,
+      durationMs: rec.durationMs,
+      analysisFingerprint: rec.analysisFingerprint,
+    });
+  }
 
   const memoryStore = input.memoryStore ?? new AdaptiveMemoryStore();
   const knowledgeEngine = input.knowledgeEngine ?? new KnowledgeEngine();
   const learningEngine = input.learningEngine ?? new HybridLearningEngine();
 
-  // Mode 1 (Research Mode): ingest verified autonomous research into Knowledge Engine & compute Risk-Adaptive plan
   if (input.autonomousResearch?.researchPerformed) {
     knowledgeEngine.ingestFromAutonomousResearch(input.autonomousResearch, project.id);
   }
@@ -758,7 +893,6 @@ export async function runDeepSeekAiBrain(
     knowledgeEngine,
   });
 
-  // Retrieve strictly context-window-budgeted Adaptive Persistent Memory & RAG Knowledge
   const topicQuery = `${project.title} ${project.ideaPrompt} ${project.genres.join(" ")}`;
   const memoryContextUsed = memoryStore.selectRelevantForContext({
     query: topicQuery,
@@ -776,7 +910,6 @@ export async function runDeepSeekAiBrain(
     limit: 5,
   });
 
-  // Stage 0: Deterministic Single-Source-of-Truth Locks & Strategy
   const styleLock = resolvePermanentStyleLockForProject(project);
   const adaptiveStrategy = resolveAdaptiveBrainStrategy(project);
   const durationPlan = buildIntelligentDurationPlan({
@@ -816,9 +949,83 @@ export async function runDeepSeekAiBrain(
   const systemPrefix = buildStudioSystemPrefix(
     "Execute the SHAA AI Brain single-central-intelligence 6-mode workflow (Research -> Reasoning -> Writing -> Critic -> Director -> Learning) obeying Fixed Model Policy, Permanent Anime Style Lock, Strict Duration Engine, and deterministic Rule Engine constraints."
   );
-  const collectedMetas: DeepSeekCompletionResult[] = [];
-  const stagesExecuted: BrainStageExecutionRecord[] = [];
-  const modesInvokedSet = new Set<BrainInternalModeId>(["research"]);
+
+  const compactSceneSlots = durationPlan.sceneSlots
+    .map(
+      (s) =>
+        `S${s.sceneNumber}[${s.section},${s.allocatedSeconds}s,${s.minWords}-${s.maxWords}w,max${s.maxDialogueLines}L]`
+    )
+    .join(" | ");
+
+  return {
+    fixedModel,
+    deepseekAdapter,
+    resourceLedger,
+    memoryStore,
+    knowledgeEngine,
+    learningEngine,
+    researchPlan,
+    memoryContextUsed,
+    ragContextUsed,
+    styleLock,
+    adaptiveStrategy,
+    durationPlan,
+    castCtx,
+    fallbackSlug,
+    researchContext,
+    effectiveInfoSelection,
+    continuity,
+    systemPrefix,
+    compactSceneSlots,
+  };
+}
+
+/**
+ * Advances the SHAA AI Brain pipeline by EXACTLY ONE atomic checkpointed stage
+ * (one DeepSeek call or deterministic finalization). Safe to run inside a Vercel Workflow
+ * `"use step"` function OR via sequential HTTP step calls with persistent Supabase checkpoints.
+ */
+export async function advanceDeepSeekAiBrainStage(
+  input: RunDeepSeekAiBrainInput,
+  existingCheckpoint: AiBrainStageCheckpoint,
+  precomputedRuntime?: PreparedBrainRuntime
+): Promise<AdvanceDeepSeekAiBrainStageResult> {
+  const { project } = input;
+  const cp: AiBrainStageCheckpoint = {
+    ...existingCheckpoint,
+    strippedOfficialSlugs: [...existingCheckpoint.strippedOfficialSlugs],
+    modesInvoked: [...existingCheckpoint.modesInvoked],
+    stagesExecuted: [...existingCheckpoint.stagesExecuted],
+    collectedMetas: [...existingCheckpoint.collectedMetas],
+    resourceRecords: [...existingCheckpoint.resourceRecords],
+  };
+
+  const rt = precomputedRuntime ?? prepareBrainRuntime(input, cp);
+  const {
+    fixedModel,
+    deepseekAdapter,
+    resourceLedger,
+    memoryStore,
+    researchPlan,
+    memoryContextUsed,
+    ragContextUsed,
+    styleLock,
+    adaptiveStrategy,
+    durationPlan,
+    castCtx,
+    fallbackSlug,
+    researchContext,
+    effectiveInfoSelection,
+    continuity,
+    systemPrefix,
+    compactSceneSlots,
+  } = rt;
+
+  const modesInvokedSet = new Set<BrainInternalModeId>(cp.modesInvoked);
+  const syncLedgerRecords = () => {
+    cp.modesInvoked = [...modesInvokedSet];
+    cp.resourceRecords = resourceLedger.summarize().records;
+  };
 
   const invokeBrainMode = async <T>(params: {
     mode: BrainInternalModeId;
@@ -879,8 +1086,8 @@ export async function runDeepSeekAiBrain(
     outcome: BrainStageExecutionRecord["outcome"],
     summary: string
   ) => {
-    collectedMetas.push(meta);
-    stagesExecuted.push({
+    cp.collectedMetas.push(meta);
+    cp.stagesExecuted.push({
       mode,
       stage,
       attempt,
@@ -892,128 +1099,148 @@ export async function runDeepSeekAiBrain(
       outcome,
       summary,
     });
+    syncLedgerRecords();
   };
 
-  // ==========================================================================
-  // STAGES 1–4: UNDERSTAND -> RESEARCH -> REASON -> PLAN
-  // ==========================================================================
-  const compactSceneSlots = durationPlan.sceneSlots
-    .map(
-      (s) =>
-        `S${s.sceneNumber}[${s.section},${s.allocatedSeconds}s,${s.minWords}-${s.maxWords}w,max${s.maxDialogueLines}L]`
-    )
-    .join(" | ");
+  const stageToRun = cp.nextStage;
 
-  const planPrompt = [
-    "STAGE 1-4 (SHAA AI BRAIN: CREATIVE DIRECTOR + STORY WRITER + PRODUCTION DIRECTOR — UNDERSTAND -> RESEARCH -> REASON -> PLAN)",
-    "Act as Creative Director, Story Writer, and Production Director. Do NOT write full dialogue or storyboards yet.",
-    `PRODUCTION QUANTITY & DURATION INTENT: outputMode=${durationPlan.outputIntent.outputMode} | requestedFinalVideos=${durationPlan.outputIntent.requestedVideoCount} | targetDurationPerVideo=${project.targetDurationSeconds}s | scale=${durationPlan.outputIntent.creativeScaleProfile}. ${durationPlan.outputIntent.creativeScaleGuidance}`,
-    "ORIGINALITY & ANTI-TEMPLATE RULE: Design the story concept organically FOR the requested duration from scratch (NEVER write a sprawling story and cut it, NEVER copy existing works or swap character names onto recycled plots, and NEVER force artificial twists/cliffhangers when the genre/concept calls for quiet atmosphere, humor, slice-of-life, or focused drama). Separate verifiedFacts, assumptions, and unverifiedPoints cleanly.",
-    `PROJECT: Title="${project.title}" | Ep="${project.episodeTitle ?? project.title}" | Type=${project.contentType} | Platform=${project.platform} (${project.aspectRatio}) | Lang=${project.dialogueLanguage} | Target=${project.targetDurationSeconds}s | Ending=${project.endingType}`,
-    `OWNER IDEA: ${project.ideaPrompt.trim()}`,
-    input.revisionFeedback
-      ? `OWNER REVISION FEEDBACK: ${input.revisionFeedback.trim()}`
-      : "",
-    effectiveInfoSelection
-      ? buildInformationalDirectionPromptBlock(effectiveInfoSelection)
-      : "",
-    `ADAPTIVE STRATEGY (${adaptiveStrategy.strategyFingerprint}): Domain=${adaptiveStrategy.domainDirective.reasoningPattern} | Arc=${adaptiveStrategy.domainDirective.narrativeArcBlueprint} | Format=${adaptiveStrategy.formatDirective.reasoningPattern}`,
-    `PERMANENT ANIME STYLE LOCK (${styleLock.referenceInspiration}): ${styleLock.copyrightSafetyRule}`,
-    `DURATION CONTRACT (${durationPlan.sceneCount} internal scenes summing to ${project.targetDurationSeconds}s for 1 final video; recommended range ${durationPlan.recommendedSceneRange[0]}-${durationPlan.recommendedSceneRange[1]} scenes; ${durationPlan.totalTargetWordRange[0]}-${durationPlan.totalTargetWordRange[1]}w total, realism=${durationPlan.realism.status}): ${compactSceneSlots}`,
-    `ACTIVE CAST (ONLY ALLOWED OFFICIAL MASCOTS: ${castCtx.allowedSlugs.join(", ")}):\n${castCtx.castBlock}\nDynamics: ${castCtx.dynamicsBlock}`,
-    `RESEARCH (${researchPlan.depthTier}):\n${researchContext}`,
-    memoryContextUsed.formattedMemoryBlock,
-    ragContextUsed.formattedContextBlock,
-    `CONTINUITY: ${continuity}`,
-    PLAN_JSON_CONTRACT,
-    CONCISE_REASONING_JSON_REMINDER,
-  ]
-    .filter(Boolean)
-    .join("\n\n");
+  if (stageToRun === "plan") {
+    const planPrompt = [
+      "STAGE 1-4 (SHAA AI BRAIN: CREATIVE DIRECTOR + STORY WRITER + PRODUCTION DIRECTOR — UNDERSTAND -> RESEARCH -> REASON -> PLAN)",
+      "Act as Creative Director, Story Writer, and Production Director. Do NOT write full dialogue or storyboards yet.",
+      `PRODUCTION QUANTITY & DURATION INTENT: outputMode=${durationPlan.outputIntent.outputMode} | requestedFinalVideos=${durationPlan.outputIntent.requestedVideoCount} | targetDurationPerVideo=${project.targetDurationSeconds}s | scale=${durationPlan.outputIntent.creativeScaleProfile}. ${durationPlan.outputIntent.creativeScaleGuidance}`,
+      "ORIGINALITY & ANTI-TEMPLATE RULE: Design the story concept organically FOR the requested duration from scratch (NEVER write a sprawling story and cut it, NEVER copy existing works or swap character names onto recycled plots, and NEVER force artificial twists/cliffhangers when the genre/concept calls for quiet atmosphere, humor, slice-of-life, or focused drama). Separate verifiedFacts, assumptions, and unverifiedPoints cleanly.",
+      `PROJECT: Title="${project.title}" | Ep="${project.episodeTitle ?? project.title}" | Type=${project.contentType} | Platform=${project.platform} (${project.aspectRatio}) | Lang=${project.dialogueLanguage} | Target=${project.targetDurationSeconds}s | Ending=${project.endingType}`,
+      `OWNER IDEA: ${project.ideaPrompt.trim()}`,
+      input.revisionFeedback
+        ? `OWNER REVISION FEEDBACK: ${input.revisionFeedback.trim()}`
+        : "",
+      effectiveInfoSelection
+        ? buildInformationalDirectionPromptBlock(effectiveInfoSelection)
+        : "",
+      `ADAPTIVE STRATEGY (${adaptiveStrategy.strategyFingerprint}): Domain=${adaptiveStrategy.domainDirective.reasoningPattern} | Arc=${adaptiveStrategy.domainDirective.narrativeArcBlueprint} | Format=${adaptiveStrategy.formatDirective.reasoningPattern}`,
+      `PERMANENT ANIME STYLE LOCK (${styleLock.referenceInspiration}): ${styleLock.copyrightSafetyRule}`,
+      `DURATION CONTRACT (${durationPlan.sceneCount} internal scenes summing to ${project.targetDurationSeconds}s for 1 final video; recommended range ${durationPlan.recommendedSceneRange[0]}-${durationPlan.recommendedSceneRange[1]} scenes; ${durationPlan.totalTargetWordRange[0]}-${durationPlan.totalTargetWordRange[1]}w total, realism=${durationPlan.realism.status}): ${compactSceneSlots}`,
+      `ACTIVE CAST (ONLY ALLOWED OFFICIAL MASCOTS: ${castCtx.allowedSlugs.join(", ")}):\n${castCtx.castBlock}\nDynamics: ${castCtx.dynamicsBlock}`,
+      `RESEARCH (${researchPlan.depthTier}):\n${researchContext}`,
+      memoryContextUsed.formattedMemoryBlock,
+      ragContextUsed.formattedContextBlock,
+      `CONTINUITY: ${continuity}`,
+      PLAN_JSON_CONTRACT,
+      CONCISE_REASONING_JSON_REMINDER,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
 
-  const planRes = await invokeBrainMode({
-    mode: "reasoning",
-    stage: "understand_research_reason_plan",
-    attempt: 1,
-    prompt: planPrompt,
-    temperature: 0.45,
-    maxTokens: BRAIN_STAGE_OUTPUT_BUDGETS.plan(durationPlan.sceneCount),
-    timeoutMs: 90_000,
-    schema: brainUnderstandReasonPlanSchema,
-  });
-  const plan = planRes.data;
-  recordStage(
-    "reasoning",
-    "understand_research_reason_plan",
-    1,
-    planRes.meta,
-    "passed",
-    `Planned ${plan.narrativePlan.sceneBlueprints.length} scenes | ${plan.reasoning.keyTakeaways.length} key takeaways | strategy=${adaptiveStrategy.strategyFingerprint}`
-  );
+    const planRes = await invokeBrainMode({
+      mode: "reasoning",
+      stage: "understand_research_reason_plan",
+      attempt: 1,
+      prompt: planPrompt,
+      temperature: 0.45,
+      maxTokens: BRAIN_STAGE_OUTPUT_BUDGETS.plan(durationPlan.sceneCount),
+      timeoutMs: AI_SOCKET_TIMEOUT_MS.deepseekBrainStage,
+      schema: brainUnderstandReasonPlanSchema,
+    });
+    cp.plan = planRes.data;
+    cp.nextStage = "write";
+    recordStage(
+      "reasoning",
+      "understand_research_reason_plan",
+      1,
+      planRes.meta,
+      "passed",
+      `Planned ${planRes.data.narrativePlan.sceneBlueprints.length} scenes | ${planRes.data.reasoning.keyTakeaways.length} key takeaways | strategy=${adaptiveStrategy.strategyFingerprint}`
+    );
+    return { done: false, executedStage: "plan", checkpoint: cp };
+  }
 
-  // ==========================================================================
-  // STAGE 5: WRITE (Script strictly fitted to Duration Plan & Natural Cadence)
-  // ==========================================================================
-  const compactPlanForWriting = JSON.stringify({
-    reasoning: plan.reasoning,
-    narrativePlan: plan.narrativePlan,
-  });
-  const writePrompt = [
-    "STAGE 5 (SHAA AI BRAIN: DIALOGUE WRITER & STORY WRITER)",
-    `LANGUAGE: ${project.dialogueLanguage === "id" ? "Natural spoken Bahasa Indonesia" : "Natural spoken English"} | ALLOWED CAST: ${castCtx.allowedSlugs.join(", ")}`,
-    castCtx.castBlock,
-    `LOCALIZATION:\n${castCtx.localizationBlock}`,
-    `APPROVED PLAN:\n${compactPlanForWriting}`,
-    `DURATION BUDGETS (${durationPlan.totalTargetWordRange[0]}-${durationPlan.totalTargetWordRange[1]}w total @ ~${Math.round(durationPlan.speakingRate.naturalWordsPerSec * 60)} WPM — NEVER force sped-up speech): ${compactSceneSlots}`,
-    `DIALOGUE & CREATIVE INTELLIGENCE RULES: 1) Every spoken line MUST serve a concrete narrative/emotional purpose, reflect each character's canonical persona (Neoz cold/mysterious/firm, Vara warm/gentle/mature/expressive, Yuji energetic/cheerful/playful; Neoz+Vara strictly platonic), and include authentic pauseBeforeMs/pauseAfterMs + reaction rhythm. 2) Visual-only scenes (dialogueLines: []) are ALLOWED whenever silent acting, pause, tension, or reveal communicates stronger than dialogue — NEVER force unnecessary talking in every scene. 3) Immediate compelling opening (ZERO greetings/channel intros). 4) Zero boilerplate/repetition. 5) Closing fulfills the concept/thesis organically. 6) Clean spoken text only (no URLs/markdown/SSML, <=30w/cue). 7) Emotions: ${CANONICAL_DIALOGUE_EMOTIONS.join(",")}.`,
-    SCRIPT_DRAFT_JSON_CONTRACT,
-    CONCISE_REASONING_JSON_REMINDER,
-  ].join("\n\n");
+  if (stageToRun === "write") {
+    if (!cp.plan) {
+      throw new ProviderError({
+        provider: "sumopod",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: "Cannot run AI Brain Stage 'write' without completed 'plan' checkpoint.",
+      });
+    }
+    const compactPlanForWriting = JSON.stringify({
+      reasoning: cp.plan.reasoning,
+      narrativePlan: cp.plan.narrativePlan,
+    });
+    const writePrompt = [
+      "STAGE 5 (SHAA AI BRAIN: DIALOGUE WRITER & STORY WRITER)",
+      `LANGUAGE: ${project.dialogueLanguage === "id" ? "Natural spoken Bahasa Indonesia" : "Natural spoken English"} | ALLOWED CAST: ${castCtx.allowedSlugs.join(", ")}`,
+      castCtx.castBlock,
+      `LOCALIZATION:\n${castCtx.localizationBlock}`,
+      `APPROVED PLAN:\n${compactPlanForWriting}`,
+      `DURATION BUDGETS (${durationPlan.totalTargetWordRange[0]}-${durationPlan.totalTargetWordRange[1]}w total @ ~${Math.round(durationPlan.speakingRate.naturalWordsPerSec * 60)} WPM — NEVER force sped-up speech): ${compactSceneSlots}`,
+      `DIALOGUE & CREATIVE INTELLIGENCE RULES: 1) Every spoken line MUST serve a concrete narrative/emotional purpose, reflect each character's canonical persona (Neoz cold/mysterious/firm, Vara warm/gentle/mature/expressive, Yuji energetic/cheerful/playful; Neoz+Vara strictly platonic), and include authentic pauseBeforeMs/pauseAfterMs + reaction rhythm. 2) Visual-only scenes (dialogueLines: []) are ALLOWED whenever silent acting, pause, tension, or reveal communicates stronger than dialogue — NEVER force unnecessary talking in every scene. 3) Immediate compelling opening (ZERO greetings/channel intros). 4) Zero boilerplate/repetition. 5) Closing fulfills the concept/thesis organically. 6) Clean spoken text only (no URLs/markdown/SSML, <=30w/cue). 7) Emotions: ${CANONICAL_DIALOGUE_EMOTIONS.join(",")}.`,
+      SCRIPT_DRAFT_JSON_CONTRACT,
+      CONCISE_REASONING_JSON_REMINDER,
+    ].join("\n\n");
 
-  const writeRes = await invokeBrainMode({
-    mode: "writing",
-    stage: "write_script",
-    attempt: 1,
-    prompt: writePrompt,
-    temperature: 0.6,
-    maxTokens: BRAIN_STAGE_OUTPUT_BUDGETS.writeOrRevise(durationPlan.sceneCount),
-    timeoutMs: 90_000,
-    schema: brainScriptDraftSchema,
-  });
+    const writeRes = await invokeBrainMode({
+      mode: "writing",
+      stage: "write_script",
+      attempt: 1,
+      prompt: writePrompt,
+      temperature: 0.6,
+      maxTokens: BRAIN_STAGE_OUTPUT_BUDGETS.writeOrRevise(durationPlan.sceneCount),
+      timeoutMs: AI_SOCKET_TIMEOUT_MS.deepseekBrainStage,
+      schema: brainScriptDraftSchema,
+    });
 
-  let currentDraft = writeRes.data;
-  let alignedScenes = alignDraftSlotsWithDurationPlan(currentDraft, durationPlan);
-  let scriptValidation = validateScriptQualityBeforeStoryboard({
-    topicTitle: project.title,
-    ideaPrompt: project.ideaPrompt,
-    coreThesis: plan.reasoning.coreThesis,
-    keyTakeaways: plan.reasoning.keyTakeaways,
-    conclusionSummary: plan.reasoning.conclusionSummary,
-    targetDurationSeconds: project.targetDurationSeconds,
-    language: project.dialogueLanguage,
-    contentType: project.contentType,
-    scenes: alignedScenes,
-  });
-  const initialScriptScore = scriptValidation.overallScore;
+    cp.currentDraft = writeRes.data;
+    const alignedScenes = alignDraftSlotsWithDurationPlan(cp.currentDraft, durationPlan);
+    const scriptValidation = validateScriptQualityBeforeStoryboard({
+      topicTitle: project.title,
+      ideaPrompt: project.ideaPrompt,
+      coreThesis: cp.plan.reasoning.coreThesis,
+      keyTakeaways: cp.plan.reasoning.keyTakeaways,
+      conclusionSummary: cp.plan.reasoning.conclusionSummary,
+      targetDurationSeconds: project.targetDurationSeconds,
+      language: project.dialogueLanguage,
+      contentType: project.contentType,
+      scenes: alignedScenes,
+    });
+    cp.initialScriptScore = scriptValidation.overallScore;
+    cp.nextStage = "critique";
+    recordStage(
+      "writing",
+      "write_script",
+      1,
+      writeRes.meta,
+      scriptValidation.passed ? "passed" : "needs_revision",
+      `Initial draft: ${scriptValidation.durationEstimate.totalWords} words (~${scriptValidation.durationEstimate.totalEstimatedSeconds}s/${project.targetDurationSeconds}s), deterministic score=${scriptValidation.overallScore}/100`
+    );
+    return { done: false, executedStage: "write", checkpoint: cp };
+  }
 
-  recordStage(
-    "writing",
-    "write_script",
-    1,
-    writeRes.meta,
-    scriptValidation.passed ? "passed" : "needs_revision",
-    `Initial draft: ${scriptValidation.durationEstimate.totalWords} words (~${scriptValidation.durationEstimate.totalEstimatedSeconds}s/${project.targetDurationSeconds}s), deterministic score=${scriptValidation.overallScore}/100`
-  );
+  if (stageToRun === "critique") {
+    if (!cp.plan || !cp.currentDraft) {
+      throw new ProviderError({
+        provider: "sumopod",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: "Cannot run AI Brain Stage 'critique' without 'plan' and 'currentDraft' checkpoints.",
+      });
+    }
+    const attempt = cp.revisionPassesUsed + 1;
+    const alignedScenes = alignDraftSlotsWithDurationPlan(cp.currentDraft, durationPlan);
+    const scriptValidation = validateScriptQualityBeforeStoryboard({
+      topicTitle: project.title,
+      ideaPrompt: project.ideaPrompt,
+      coreThesis: cp.plan.reasoning.coreThesis,
+      keyTakeaways: cp.plan.reasoning.keyTakeaways,
+      conclusionSummary: cp.plan.reasoning.conclusionSummary,
+      targetDurationSeconds: project.targetDurationSeconds,
+      language: project.dialogueLanguage,
+      contentType: project.contentType,
+      scenes: alignedScenes,
+    });
 
-  // ==========================================================================
-  // STAGE 6: CRITIQUE (NEVER blindly accept DeepSeek's first output!)
-  // ==========================================================================
-  const runSelfCritique = async (
-    draft: BrainScriptDraft,
-    validation: ScriptQualityValidationReport,
-    attempt: number
-  ): Promise<BrainSelfCritique> => {
-    const compactDraftDigest = draft.scenes
+    const compactDraftDigest = cp.currentDraft.scenes
       .map(
         (s) =>
           `S${s.sceneNumber}[${s.section},${s.allocatedSeconds}s] "${s.title}": ${s.dialogueLines
@@ -1025,8 +1252,8 @@ export async function runDeepSeekAiBrain(
     const critiquePrompt = [
       `STAGE 6 (SHAA AI BRAIN: EDITORIAL SELF-CRITIQUE — ATTEMPT ${attempt})`,
       "Audit strictly for: logic, accuracy vs verified facts, relevance, repetition, completeness, natural duration fit (NEVER speeding up speech), and spoken naturalness. Set `isApproved: false` if ANY blocking issue exists.",
-      `THESIS: ${plan.reasoning.coreThesis} | TAKEAWAYS: ${plan.reasoning.keyTakeaways.join(" | ")} | VERIFIED FACTS: ${plan.researchSeparation.verifiedFacts.join(" | ") || "None"}`,
-      `VALIDATOR: passed=${validation.passed}, score=${validation.overallScore}/100, est=${validation.durationEstimate.totalEstimatedSeconds}s/${validation.durationEstimate.targetDurationSeconds}s (${validation.durationEstimate.effectiveWordsPerMinute} WPM, ${validation.durationEstimate.totalWords}w, fit=${validation.durationEstimate.fitStatus}) | blocking=${validation.blockingIssues.join(" ; ") || "None"} | warnings=${validation.warnings.join(" ; ") || "None"}`,
+      `THESIS: ${cp.plan.reasoning.coreThesis} | TAKEAWAYS: ${cp.plan.reasoning.keyTakeaways.join(" | ")} | VERIFIED FACTS: ${cp.plan.researchSeparation.verifiedFacts.join(" | ") || "None"}`,
+      `VALIDATOR: passed=${scriptValidation.passed}, score=${scriptValidation.overallScore}/100, est=${scriptValidation.durationEstimate.totalEstimatedSeconds}s/${scriptValidation.durationEstimate.targetDurationSeconds}s (${scriptValidation.durationEstimate.effectiveWordsPerMinute} WPM, ${scriptValidation.durationEstimate.totalWords}w, fit=${scriptValidation.durationEstimate.fitStatus}) | blocking=${scriptValidation.blockingIssues.join(" ; ") || "None"} | warnings=${scriptValidation.warnings.join(" ; ") || "None"}`,
       `SCRIPT:\n${compactDraftDigest}`,
       CRITIQUE_JSON_CONTRACT,
       CONCISE_REASONING_JSON_REMINDER,
@@ -1039,50 +1266,80 @@ export async function runDeepSeekAiBrain(
       prompt: critiquePrompt,
       temperature: 0.2,
       maxTokens: BRAIN_STAGE_OUTPUT_BUDGETS.critique(durationPlan.sceneCount),
-      timeoutMs: 60_000,
+      timeoutMs: AI_SOCKET_TIMEOUT_MS.deepseekBrainStage,
       schema: brainSelfCritiqueSchema,
     });
 
+    cp.selfCritique = critiqueRes.data;
     recordStage(
       "critic",
       "critique_script",
       attempt,
       critiqueRes.meta,
-      critiqueRes.data.isApproved && validation.passed
+      critiqueRes.data.isApproved && scriptValidation.passed
         ? "passed"
         : "needs_revision",
       `Critique approved=${critiqueRes.data.isApproved} (logic=${critiqueRes.data.logicScore}, accuracy=${critiqueRes.data.accuracyScore}, natural=${critiqueRes.data.naturalnessScore}, issues=${critiqueRes.data.issuesFound.length})`
     );
 
-    return critiqueRes.data;
-  };
+    if (
+      (!scriptValidation.passed || !cp.selfCritique.isApproved) &&
+      cp.revisionPassesUsed < cp.maxRevisionPasses
+    ) {
+      cp.nextStage = "revise";
+      return { done: false, executedStage: "critique", checkpoint: cp };
+    }
 
-  let selfCritique = await runSelfCritique(currentDraft, scriptValidation, 1);
+    if (!scriptValidation.passed && cp.failClosedOnScriptGate) {
+      throw new ProviderError({
+        provider: "sumopod",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: `Pre-Storyboard Script Quality Gate blocked generation after ${cp.revisionPassesUsed} revision pass(es) (score ${scriptValidation.overallScore}/100): ${scriptValidation.blockingIssues.join(" | ")}`,
+      });
+    }
 
-  // ==========================================================================
-  // STAGE 7: REVISE LOOP (Automatic Bounded Rewrite Until Quality Gate Passes)
-  // ==========================================================================
-  let revisionPassesUsed = 0;
+    cp.nextStage = "direct";
+    return { done: false, executedStage: "critique", checkpoint: cp };
+  }
 
-  while (
-    (!scriptValidation.passed || !selfCritique.isApproved) &&
-    revisionPassesUsed < maxRevisionPasses
-  ) {
-    revisionPassesUsed += 1;
+  if (stageToRun === "revise") {
+    if (!cp.plan || !cp.currentDraft || !cp.selfCritique) {
+      throw new ProviderError({
+        provider: "sumopod",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: "Cannot run AI Brain Stage 'revise' without 'plan', 'currentDraft', and 'selfCritique' checkpoints.",
+      });
+    }
+    const alignedBefore = alignDraftSlotsWithDurationPlan(cp.currentDraft, durationPlan);
+    const validationBefore = validateScriptQualityBeforeStoryboard({
+      topicTitle: project.title,
+      ideaPrompt: project.ideaPrompt,
+      coreThesis: cp.plan.reasoning.coreThesis,
+      keyTakeaways: cp.plan.reasoning.keyTakeaways,
+      conclusionSummary: cp.plan.reasoning.conclusionSummary,
+      targetDurationSeconds: project.targetDurationSeconds,
+      language: project.dialogueLanguage,
+      contentType: project.contentType,
+      scenes: alignedBefore,
+    });
+
+    cp.revisionPassesUsed += 1;
     const combinedFixes = [
-      ...scriptValidation.revisionInstructions,
-      ...selfCritique.issuesFound.map(
+      ...validationBefore.revisionInstructions,
+      ...cp.selfCritique.issuesFound.map(
         (iss) =>
           `[${iss.category}${iss.sceneNumber ? ` Scene ${iss.sceneNumber}` : ""}] ${iss.description} -> FIX: ${iss.fixInstruction}`
       ),
     ];
 
     const revisePrompt = [
-      `STAGE 7 (SHAA AI BRAIN: TARGETED SCRIPT REVISION — PASS ${revisionPassesUsed}/${maxRevisionPasses})`,
+      `STAGE 7 (SHAA AI BRAIN: TARGETED SCRIPT REVISION — PASS ${cp.revisionPassesUsed}/${cp.maxRevisionPasses})`,
       "Rewrite tightly to resolve EVERY defect below while preserving core message, factual integrity, and natural speaking pace (condense semantically if over budget — NEVER delete facts randomly or speed up speech).",
       `FIXES:\n${combinedFixes.map((f, i) => `${i + 1}. ${f}`).join("\n")}`,
       `DURATION CONTRACT (${project.targetDurationSeconds}s, ${durationPlan.totalTargetWordRange[0]}-${durationPlan.totalTargetWordRange[1]}w): ${compactSceneSlots}`,
-      `PREVIOUS DRAFT:\n${JSON.stringify(currentDraft)}`,
+      `PREVIOUS DRAFT:\n${JSON.stringify(cp.currentDraft)}`,
       SCRIPT_DRAFT_JSON_CONTRACT,
       CONCISE_REASONING_JSON_REMINDER,
     ].join("\n\n");
@@ -1090,115 +1347,123 @@ export async function runDeepSeekAiBrain(
     const reviseRes = await invokeBrainMode({
       mode: "writing",
       stage: "revise_script",
-      attempt: revisionPassesUsed,
+      attempt: cp.revisionPassesUsed,
       prompt: revisePrompt,
       temperature: 0.45,
       maxTokens: BRAIN_STAGE_OUTPUT_BUDGETS.writeOrRevise(durationPlan.sceneCount),
-      timeoutMs: 90_000,
+      timeoutMs: AI_SOCKET_TIMEOUT_MS.deepseekBrainStage,
       schema: brainScriptDraftSchema,
     });
 
-    currentDraft = reviseRes.data;
-    alignedScenes = alignDraftSlotsWithDurationPlan(currentDraft, durationPlan);
-    scriptValidation = validateScriptQualityBeforeStoryboard({
+    cp.currentDraft = reviseRes.data;
+    const alignedAfter = alignDraftSlotsWithDurationPlan(cp.currentDraft, durationPlan);
+    const validationAfter = validateScriptQualityBeforeStoryboard({
       topicTitle: project.title,
       ideaPrompt: project.ideaPrompt,
-      coreThesis: plan.reasoning.coreThesis,
-      keyTakeaways: plan.reasoning.keyTakeaways,
-      conclusionSummary: plan.reasoning.conclusionSummary,
+      coreThesis: cp.plan.reasoning.coreThesis,
+      keyTakeaways: cp.plan.reasoning.keyTakeaways,
+      conclusionSummary: cp.plan.reasoning.conclusionSummary,
       targetDurationSeconds: project.targetDurationSeconds,
       language: project.dialogueLanguage,
       contentType: project.contentType,
-      scenes: alignedScenes,
+      scenes: alignedAfter,
     });
 
+    cp.nextStage = "critique";
     recordStage(
       "writing",
       "revise_script",
-      revisionPassesUsed,
+      cp.revisionPassesUsed,
       reviseRes.meta,
-      scriptValidation.passed ? "repaired" : "needs_revision",
-      `Revision #${revisionPassesUsed}: ${scriptValidation.durationEstimate.totalWords} words (~${scriptValidation.durationEstimate.totalEstimatedSeconds}s/${project.targetDurationSeconds}s), score=${scriptValidation.overallScore}/100, passed=${scriptValidation.passed}`
+      validationAfter.passed ? "repaired" : "needs_revision",
+      `Revision #${cp.revisionPassesUsed}: ${validationAfter.durationEstimate.totalWords} words (~${validationAfter.durationEstimate.totalEstimatedSeconds}s/${project.targetDurationSeconds}s), score=${validationAfter.overallScore}/100, passed=${validationAfter.passed}`
     );
-
-    selfCritique = await runSelfCritique(
-      currentDraft,
-      scriptValidation,
-      revisionPassesUsed + 1
-    );
+    return { done: false, executedStage: "revise", checkpoint: cp };
   }
 
-  // HARD PRE-STORYBOARD GATE: NEVER advance a broken script to storyboard!
-  if (!scriptValidation.passed && failClosedOnScriptGate) {
-    throw new ProviderError({
-      provider: "sumopod",
-      code: "VALIDATION_ERROR",
-      retryable: false,
-      message: `Pre-Storyboard Script Quality Gate blocked generation after ${revisionPassesUsed} revision pass(es) (score ${scriptValidation.overallScore}/100): ${scriptValidation.blockingIssues.join(" | ")}`,
+  if (stageToRun === "direct") {
+    if (!cp.plan || !cp.currentDraft) {
+      throw new ProviderError({
+        provider: "sumopod",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: "Cannot run AI Brain Stage 'direct' without 'plan' and 'currentDraft' checkpoints.",
+      });
+    }
+    const alignedScenes = alignDraftSlotsWithDurationPlan(cp.currentDraft, durationPlan);
+    const directPrompt = [
+      "STAGE 8 (SHAA AI BRAIN: VISUAL & ANIME STORYBOARD DIRECTION)",
+      `PERMANENT ANIME STYLE LOCK (${styleLock.referenceInspiration}): Storyboard=${styleLock.artDirection.storyboardRule} | Animation=${styleLock.artDirection.animationRule} | Camera=${styleLock.artDirection.cameraRule} | Lighting=${styleLock.artDirection.lightingAndBackgroundRule} | Safety=${styleLock.copyrightSafetyRule}`,
+      `VISUAL STRATEGY (${adaptiveStrategy.strategyFingerprint}): ${adaptiveStrategy.domainDirective.visualStorytellingRule} | ${adaptiveStrategy.formatDirective.visualStorytellingRule}`,
+      `DIRECTION RULES: 1) Keep EXACT validated dialogue & scene durations (4-12s) whose sum strictly equals ${project.targetDurationSeconds}s for ONE cohesive final video. 2) Direct living 24 FPS 2D Japanese TV anime acting, blinking, gestures, hair/clothing motion, visual-only silent beats where planned, and topic-authentic settings (NO 3D CGI/photoreal/slideshow/generic dark observatory). 3) Vary shot types, framing, and transitions across consecutive scenes with clear visual continuity. 4) Allowed cast ONLY (${castCtx.allowedSlugs.join(",")}); NEVER put neoz/vara/yuji in newCharacters; keep Neoz+Vara strictly platonic. 5) Register every scene environmentName in environments[]. 6) Keep subtitleDirection.speakerStyled=false (subtitles disabled by default).`,
+      `VALIDATED SCRIPT:\n${JSON.stringify({
+        title: project.episodeTitle ?? project.title,
+        coreThesis: cp.plan.reasoning.coreThesis,
+        conclusionSummary: cp.plan.reasoning.conclusionSummary,
+        scenes: alignedScenes,
+      })}`,
+      `RESEARCH SOURCES:\n${researchContext}`,
+      STORY_OUTPUT_JSON_CONTRACT,
+      CONCISE_REASONING_JSON_REMINDER,
+    ].join("\n\n");
+
+    const directRes = await invokeBrainMode({
+      mode: "director",
+      stage: "direct_storyboard",
+      attempt: 1,
+      prompt: directPrompt,
+      temperature: 0.55,
+      maxTokens: BRAIN_STAGE_OUTPUT_BUDGETS.directOrRepair(durationPlan.sceneCount),
+      timeoutMs: AI_SOCKET_TIMEOUT_MS.deepseekBrainStage,
+      schema: structuredStoryOutputSchema,
     });
+
+    const sanitized = normalizeAndSanitizeDirectedStory({
+      rawStory: directRes.data,
+      project,
+      verifiedSources: input.verifiedSources,
+      fallbackSlug,
+    });
+    const styleCheck = validatePermanentAnimeStyleLock(sanitized.story, styleLock, {
+      topicText: `${project.title} ${project.ideaPrompt}`,
+    });
+
+    cp.directedStory = sanitized.story;
+    cp.strippedOfficialSlugs = sanitized.strippedOfficialSlugs;
+    cp.nextStage =
+      !styleCheck.passed && cp.styleRepairPassesUsed < cp.maxStyleRepairPasses
+        ? "repair_style"
+        : "finalize";
+
+    recordStage(
+      "director",
+      "direct_storyboard",
+      1,
+      directRes.meta,
+      styleCheck.passed ? "passed" : "needs_revision",
+      `Directed ${sanitized.story.scenes.length} scenes | initial Style Lock score=${styleCheck.score}/100 (blocking=${styleCheck.blockingCount})`
+    );
+    return { done: false, executedStage: "direct", checkpoint: cp };
   }
 
-  // ==========================================================================
-  // STAGE 8: DIRECT (Storyboard, Camera, Acting, Visual Prompts + Style Lock)
-  // ==========================================================================
-  const directPrompt = [
-    "STAGE 8 (SHAA AI BRAIN: VISUAL & ANIME STORYBOARD DIRECTION)",
-    `PERMANENT ANIME STYLE LOCK (${styleLock.referenceInspiration}): Storyboard=${styleLock.artDirection.storyboardRule} | Animation=${styleLock.artDirection.animationRule} | Camera=${styleLock.artDirection.cameraRule} | Lighting=${styleLock.artDirection.lightingAndBackgroundRule} | Safety=${styleLock.copyrightSafetyRule}`,
-    `VISUAL STRATEGY (${adaptiveStrategy.strategyFingerprint}): ${adaptiveStrategy.domainDirective.visualStorytellingRule} | ${adaptiveStrategy.formatDirective.visualStorytellingRule}`,
-    `DIRECTION RULES: 1) Keep EXACT validated dialogue & scene durations (4-12s) whose sum strictly equals ${project.targetDurationSeconds}s for ONE cohesive final video. 2) Direct living 24 FPS 2D Japanese TV anime acting, blinking, gestures, hair/clothing motion, visual-only silent beats where planned, and topic-authentic settings (NO 3D CGI/photoreal/slideshow/generic dark observatory). 3) Vary shot types, framing, and transitions across consecutive scenes with clear visual continuity. 4) Allowed cast ONLY (${castCtx.allowedSlugs.join(",")}); NEVER put neoz/vara/yuji in newCharacters; keep Neoz+Vara strictly platonic. 5) Register every scene environmentName in environments[]. 6) Keep subtitleDirection.speakerStyled=false (subtitles disabled by default).`,
-    `VALIDATED SCRIPT:\n${JSON.stringify({
-      title: project.episodeTitle ?? project.title,
-      coreThesis: plan.reasoning.coreThesis,
-      conclusionSummary: plan.reasoning.conclusionSummary,
-      scenes: alignedScenes,
-    })}`,
-    `RESEARCH SOURCES:\n${researchContext}`,
-    STORY_OUTPUT_JSON_CONTRACT,
-    CONCISE_REASONING_JSON_REMINDER,
-  ].join("\n\n");
+  if (stageToRun === "repair_style") {
+    if (!cp.directedStory) {
+      throw new ProviderError({
+        provider: "sumopod",
+        code: "VALIDATION_ERROR",
+        retryable: false,
+        message: "Cannot run AI Brain Stage 'repair_style' without 'directedStory' checkpoint.",
+      });
+    }
+    const currentStyleCheck = validatePermanentAnimeStyleLock(cp.directedStory, styleLock, {
+      topicText: `${project.title} ${project.ideaPrompt}`,
+    });
+    cp.styleRepairPassesUsed += 1;
 
-  const directRes = await invokeBrainMode({
-    mode: "director",
-    stage: "direct_storyboard",
-    attempt: 1,
-    prompt: directPrompt,
-    temperature: 0.55,
-    maxTokens: BRAIN_STAGE_OUTPUT_BUDGETS.directOrRepair(durationPlan.sceneCount),
-    timeoutMs: 110_000,
-    schema: structuredStoryOutputSchema,
-  });
-
-  let sanitized = normalizeAndSanitizeDirectedStory({
-    rawStory: directRes.data,
-    project,
-    verifiedSources: input.verifiedSources,
-    fallbackSlug,
-  });
-
-  let styleCheck = validatePermanentAnimeStyleLock(sanitized.story, styleLock, {
-    topicText: `${project.title} ${project.ideaPrompt}`,
-  });
-
-  recordStage(
-    "director",
-    "direct_storyboard",
-    1,
-    directRes.meta,
-    styleCheck.passed ? "passed" : "needs_revision",
-    `Directed ${sanitized.story.scenes.length} scenes | initial Style Lock score=${styleCheck.score}/100 (blocking=${styleCheck.blockingCount})`
-  );
-
-  // ==========================================================================
-  // POST-DIRECTION PERMANENT ANIME STYLE LOCK GATE + BOUNDED REPAIR
-  // ==========================================================================
-  let styleRepairPassesUsed = 0;
-
-  while (!styleCheck.passed && styleRepairPassesUsed < maxStyleRepairPasses) {
-    styleRepairPassesUsed += 1;
     const repairPrompt = [
-      `PERMANENT ANIME STYLE LOCK REPAIR PASS (${styleRepairPassesUsed}/${maxStyleRepairPasses})`,
+      `PERMANENT ANIME STYLE LOCK REPAIR PASS (${cp.styleRepairPassesUsed}/${cp.maxStyleRepairPasses})`,
       `Repair ALL blocking Style Lock violations (${styleLock.referenceInspiration}) while preserving validated dialogue & durations:`,
-      styleCheck.violations
+      currentStyleCheck.violations
         .map(
           (v, idx) =>
             `${idx + 1}. [${v.severity.toUpperCase()}/${v.category}${v.sceneNumber ? ` S${v.sceneNumber}` : ""}] ${v.message} -> ${v.suggestedFix}`
@@ -1206,7 +1471,7 @@ export async function runDeepSeekAiBrain(
         .join("\n"),
       `PROTECTED MASCOTS: ${styleLock.protectedMascots.map((m) => `${m.name}(${m.slug})=${m.canonicalVisualTokens}`).join(" | ")}`,
       `STYLE SAFETY: ${styleLock.copyrightSafetyRule}`,
-      `STORY TO REPAIR:\n${JSON.stringify(sanitized.story)}`,
+      `STORY TO REPAIR:\n${JSON.stringify(cp.directedStory)}`,
       STORY_OUTPUT_JSON_CONTRACT,
       CONCISE_REASONING_JSON_REMINDER,
     ].join("\n\n");
@@ -1214,54 +1479,85 @@ export async function runDeepSeekAiBrain(
     const repairRes = await invokeBrainMode({
       mode: "director",
       stage: "repair_style_lock",
-      attempt: styleRepairPassesUsed,
+      attempt: cp.styleRepairPassesUsed,
       prompt: repairPrompt,
       temperature: 0.35,
       maxTokens: BRAIN_STAGE_OUTPUT_BUDGETS.directOrRepair(durationPlan.sceneCount),
-      timeoutMs: 110_000,
+      timeoutMs: AI_SOCKET_TIMEOUT_MS.deepseekBrainStage,
       schema: structuredStoryOutputSchema,
     });
 
-    sanitized = normalizeAndSanitizeDirectedStory({
+    const sanitized = normalizeAndSanitizeDirectedStory({
       rawStory: repairRes.data,
       project,
       verifiedSources: input.verifiedSources,
       fallbackSlug,
     });
-    styleCheck = validatePermanentAnimeStyleLock(sanitized.story, styleLock, {
+    const nextStyleCheck = validatePermanentAnimeStyleLock(sanitized.story, styleLock, {
       topicText: `${project.title} ${project.ideaPrompt}`,
     });
+
+    cp.directedStory = sanitized.story;
+    cp.strippedOfficialSlugs = sanitized.strippedOfficialSlugs;
+    cp.nextStage =
+      !nextStyleCheck.passed && cp.styleRepairPassesUsed < cp.maxStyleRepairPasses
+        ? "repair_style"
+        : "finalize";
 
     recordStage(
       "director",
       "repair_style_lock",
-      styleRepairPassesUsed,
+      cp.styleRepairPassesUsed,
       repairRes.meta,
-      styleCheck.passed ? "repaired" : "failed",
-      `Style Lock repair #${styleRepairPassesUsed}: score=${styleCheck.score}/100 (blocking=${styleCheck.blockingCount})`
+      nextStyleCheck.passed ? "repaired" : "failed",
+      `Style Lock repair #${cp.styleRepairPassesUsed}: score=${nextStyleCheck.score}/100 (blocking=${nextStyleCheck.blockingCount})`
     );
+    return { done: false, executedStage: "repair_style", checkpoint: cp };
   }
 
-  // Deterministic final pipeline enforcement of Permanent Anime Style Lock
-  const enforcedStyle = enforcePermanentStyleLockOnStory(sanitized.story, styleLock, {
-    topicText: `${project.title} ${project.ideaPrompt}`,
-  });
-
-  if (!enforcedStyle.report.passed && failClosedOnStyleLock) {
+  // ==========================================================================
+  // STAGE: FINALIZE (Deterministic — $0.00 extra tokens)
+  // ==========================================================================
+  if (!cp.plan || !cp.currentDraft || !cp.selfCritique || !cp.directedStory) {
     throw new ProviderError({
       provider: "sumopod",
       code: "VALIDATION_ERROR",
       retryable: false,
-      message: `Permanent Anime Style Lock blocked output after ${styleRepairPassesUsed} repair pass(es): ${enforcedStyle.report.violations
+      message: "Cannot finalize AI Brain checkpoint without completed plan, draft, critique, and storyboard.",
+    });
+  }
+
+  const alignedScenes = alignDraftSlotsWithDurationPlan(cp.currentDraft, durationPlan);
+  const scriptValidation = validateScriptQualityBeforeStoryboard({
+    topicTitle: project.title,
+    ideaPrompt: project.ideaPrompt,
+    coreThesis: cp.plan.reasoning.coreThesis,
+    keyTakeaways: cp.plan.reasoning.keyTakeaways,
+    conclusionSummary: cp.plan.reasoning.conclusionSummary,
+    targetDurationSeconds: project.targetDurationSeconds,
+    language: project.dialogueLanguage,
+    contentType: project.contentType,
+    scenes: alignedScenes,
+  });
+
+  const enforcedStyle = enforcePermanentStyleLockOnStory(cp.directedStory, styleLock, {
+    topicText: `${project.title} ${project.ideaPrompt}`,
+  });
+
+  if (!enforcedStyle.report.passed && cp.failClosedOnStyleLock) {
+    throw new ProviderError({
+      provider: "sumopod",
+      code: "VALIDATION_ERROR",
+      retryable: false,
+      message: `Permanent Anime Style Lock blocked output after ${cp.styleRepairPassesUsed} repair pass(es): ${enforcedStyle.report.violations
         .filter((v) => v.severity === "blocking")
         .map((v) => `[${v.category}] ${v.message}`)
         .join(" | ")}`,
     });
   }
 
-  const aggregatedMeta = aggregateDeepSeekMetas(collectedMetas);
+  const aggregatedMeta = aggregateDeepSeekMetas(cp.collectedMetas);
 
-  // Deterministic Strict Duration (11-factor) + Rule Engine + Multi-Layer Evaluation
   const strictDuration = evaluateStrictDuration({
     scenes: enforcedStyle.story.scenes.map((sc) => ({
       sceneNumber: sc.sceneNumber,
@@ -1296,31 +1592,31 @@ export async function runDeepSeekAiBrain(
     strictDuration,
     styleValidation: enforcedStyle.report,
     scriptValidation,
-    reasoningPlan: plan,
-    selfCritique,
+    reasoningPlan: cp.plan,
+    selfCritique: cp.selfCritique,
     ownerFeedback: input.ownerFeedback ?? null,
     renderedMediaProbe: input.renderedMediaProbe ?? null,
     billedCostUsd: aggregatedMeta.usage.estimatedCostUsd,
   });
 
-  // Mode 6 (Learning Mode — deterministic reflection, $0.00 extra tokens, never touches protected owner controls)
   modesInvokedSet.add("learning");
+  const initialScriptScore = cp.initialScriptScore ?? scriptValidation.overallScore;
   const evalIssues: ProductionEvaluationSignal["issues"] = [];
-  if (revisionPassesUsed > 0) {
+  if (cp.revisionPassesUsed > 0) {
     evalIssues.push({
       code: "initial_script_revision_required",
       category: "script_quality",
       severity: "warning",
-      message: `Initial script scored ${initialScriptScore}/100 and required ${revisionPassesUsed} revision pass(es).`,
+      message: `Initial script scored ${initialScriptScore}/100 and required ${cp.revisionPassesUsed} revision pass(es).`,
       provenFix: `Apply tight semantic duration budgets (${durationPlan.totalTargetWordRange[0]}-${durationPlan.totalTargetWordRange[1]} words) and sharp immediate hooks in Scene 1.`,
     });
   }
-  if (styleRepairPassesUsed > 0) {
+  if (cp.styleRepairPassesUsed > 0) {
     evalIssues.push({
       code: "director_style_drift_repaired",
       category: "style",
       severity: "warning",
-      message: `Initial storyboard required ${styleRepairPassesUsed} Permanent Anime Style Lock repair pass(es).`,
+      message: `Initial storyboard required ${cp.styleRepairPassesUsed} Permanent Anime Style Lock repair pass(es).`,
       provenFix: `Anchor every scene promptVisual explicitly to ${styleLock.referenceInspiration} with zero cross-genre or generic observatory drift.`,
     });
   }
@@ -1334,7 +1630,6 @@ export async function runDeepSeekAiBrain(
     },
   ]);
 
-  // Persist non-protected Production & Learning memory summaries safely
   memoryStore.writeMemory({
     category: "production",
     memoryKey: `project:${project.id}:latest_story`,
@@ -1363,13 +1658,15 @@ export async function runDeepSeekAiBrain(
     });
   }
 
+  cp.nextStage = "completed";
+  syncLedgerRecords();
   const resourceSummary = resourceLedger.summarize();
 
-  return {
+  const finalResult: RunDeepSeekAiBrainResult = {
     identity: SHAA_AI_BRAIN_IDENTITY,
     fixedModel,
     story: enforcedStyle.story,
-    strippedOfficialSlugs: sanitized.strippedOfficialSlugs,
+    strippedOfficialSlugs: cp.strippedOfficialSlugs,
     styleLock,
     styleValidation: enforcedStyle.report,
     durationPlan,
@@ -1386,13 +1683,13 @@ export async function runDeepSeekAiBrain(
     brainTrace: {
       brainVersion: "shaa-ai-brain.v2",
       modesInvoked: [...modesInvokedSet],
-      stagesExecuted,
-      revisionPassesUsed,
-      styleRepairPassesUsed,
-      plan,
+      stagesExecuted: cp.stagesExecuted,
+      revisionPassesUsed: cp.revisionPassesUsed,
+      styleRepairPassesUsed: cp.styleRepairPassesUsed,
+      plan: cp.plan,
       initialScriptScore,
       finalScriptScore: scriptValidation.overallScore,
-      finalSelfCritique: selfCritique,
+      finalSelfCritique: cp.selfCritique,
       preStoryboardGatePassed: scriptValidation.passed,
       styleLockPassed: enforcedStyle.report.passed,
       ruleEnginePassed: ruleReport.passed,
@@ -1401,4 +1698,52 @@ export async function runDeepSeekAiBrain(
     deepseekMeta: aggregatedMeta,
     billedCostUsd: aggregatedMeta.usage.estimatedCostUsd,
   };
+
+  return {
+    done: true,
+    executedStage: "finalize",
+    checkpoint: cp,
+    finalResult,
+  };
+}
+
+// ============================================================================
+// Primary 8-Stage DeepSeek AI Brain Orchestrator (Drives Atomic Checkpoints)
+// ============================================================================
+
+/**
+ * Executes the complete 8-Stage SHAA AI Brain powered by Sumopod DeepSeek:
+ *   1. Understand   -> parse topic, goal, audience, content type, duration
+ *   2. Research     -> ground in autonomous/verified sources & separate facts vs assumptions vs unverified
+ *   3. Reason       -> establish core thesis, key takeaways, causal chain, delivery order, conclusion
+ *   4. Plan         -> construct adaptive narrative plan aligned to exact Intelligent Duration Plan slots
+ *   5. Write        -> draft natural spoken script fitting target duration (ZERO forced TTS speed-up)
+ *   6. Critique     -> run BOTH DeepSeek structured self-critique AND 8-check deterministic validator
+ *   7. Revise       -> automatically rewrite tightly when Critique or Validator flags defects (bounded)
+ *   [HARD PRE-STORYBOARD GATE] -> blocks broken/bloated/off-duration scripts before storyboard
+ *   8. Direct       -> direct full 2D anime storyboard, camera, acting & visuals strictly under
+ *                      Permanent Anime Style Lock (Violet Evergarden vs Attack on Titan)
+ *   [HARD STYLE LOCK GATE]     -> validates style/character/color/continuity drift & repairs if needed
+ */
+export async function runDeepSeekAiBrain(
+  input: RunDeepSeekAiBrainInput
+): Promise<RunDeepSeekAiBrainResult> {
+  let checkpoint = createInitialAiBrainCheckpoint(input);
+  const runtime = prepareBrainRuntime(input, checkpoint);
+  const maxSafetySteps = 16;
+
+  for (let i = 0; i < maxSafetySteps; i += 1) {
+    const step = await advanceDeepSeekAiBrainStage(input, checkpoint, runtime);
+    checkpoint = step.checkpoint;
+    if (step.done && step.finalResult) {
+      return step.finalResult;
+    }
+  }
+
+  throw new ProviderError({
+    provider: "sumopod",
+    code: "UNKNOWN_ERROR",
+    retryable: false,
+    message: "SHAA AI Brain exceeded maximum internal stage transitions without finalizing.",
+  });
 }

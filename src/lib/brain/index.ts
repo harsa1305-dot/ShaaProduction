@@ -208,11 +208,17 @@ export {
 } from "./adaptive-strategy";
 
 export {
+  AI_BRAIN_STAGE_META,
+  advanceDeepSeekAiBrainStage,
   BRAIN_STAGE_OUTPUT_BUDGETS,
   brainUnderstandReasonPlanSchema,
   brainScriptDraftSchema,
   brainSelfCritiqueSchema,
+  createInitialAiBrainCheckpoint,
   runDeepSeekAiBrain,
+  type AdvanceDeepSeekAiBrainStageResult,
+  type AiBrainCheckpointStage,
+  type AiBrainStageCheckpoint,
   type BrainUnderstandReasonPlan,
   type BrainScriptDraft,
   type BrainSelfCritique,

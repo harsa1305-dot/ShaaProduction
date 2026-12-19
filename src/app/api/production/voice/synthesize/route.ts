@@ -1,6 +1,8 @@
 import type { NextRequest } from "next/server";
 import { handleProductionVoiceSynthesize } from "@/lib/voice/production-tts-handler";
 
+export const maxDuration = 300;
+
 /**
  * Owner-only Production TTS synthesis endpoint (`POST /api/production/voice/synthesize`).
  * Exclusively uses Kiosapi.id (`xai/grok-tts` primary; legacy `minimax/speech-2.8-*` restorable),

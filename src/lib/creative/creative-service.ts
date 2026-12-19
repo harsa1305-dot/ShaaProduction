@@ -52,6 +52,7 @@ import {
 } from "@/lib/production/visual-profiles";
 import { normalizeGenerationResolution } from "@/lib/providers/cost-calculator";
 import { ProviderError } from "@/lib/providers/errors";
+import { AI_SOCKET_TIMEOUT_MS } from "@/lib/providers/timeout-policy";
 import {
   buildStudioSystemPrefix,
   compactSeriesContinuity,
@@ -1133,7 +1134,7 @@ export async function generateStructuredStoryBundle(params: {
         maxCeiling: 24_576,
       }),
       maxTruncationRetries: DEEPSEEK_OUTPUT_BUDGETS.maxTruncationRecoveryRetries,
-      timeoutMs: 90_000,
+      timeoutMs: AI_SOCKET_TIMEOUT_MS.deepseekBrainStage,
     },
     structuredStoryOutputSchema
   );

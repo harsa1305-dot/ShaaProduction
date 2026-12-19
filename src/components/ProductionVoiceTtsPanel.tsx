@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
@@ -42,6 +42,11 @@ import {
   type ProductionVoiceLineStatus,
   type ProductionVoiceSynthesizeApiSuccess,
 } from "@/lib/production/voice-tts-client";
+import {
+  driveDurableJobToCompletion,
+  type PublicVoiceBatchJob,
+} from "@/lib/studio/durable-job-client";
+import { parseApiResponseSafely } from "@/lib/studio/error-classification";
 
 interface ProductionVoiceTtsPanelProps {
   lang: UiLanguage;
@@ -137,6 +142,9 @@ export function ProductionVoiceTtsPanel({
     spendingCapIdr !== null ? String(spendingCapIdr) : ""
   );
   const [busySceneId, setBusySceneId] = useState<string | null>(null);
+  const [durableVoiceJob, setDurableVoiceJob] = useState<PublicVoiceBatchJob | null>(null);
+  const durableVoiceAbortRef = useRef<AbortController | null>(null);
+  const durableVoiceRunningRef = useRef(false);
   const [refreshing, setRefreshing] = useState(false);
   const [panelFeedback, setPanelFeedback] = useState<{
     tone: "ok" | "warn" | "err";
@@ -421,6 +429,232 @@ export function ProductionVoiceTtsPanel({
           : `Scene ${sceneNumber}: ${batch.succeededCount} succeeded (${batch.deduplicatedCount} idempotent reuse), ${batch.failedCount} failed, ${batch.skippedCount} skipped · Total billed ${formatIdr(batch.totalBilledIdr)}${batch.haltedEarly && batch.haltReason ? ` · Halted: ${batch.haltReason}` : ""}`,
       });
     } finally {
+      setBusySceneId(null);
+    }
+  };
+
+  const trackDurableVoiceBatch = async (
+    projectId: string,
+    initialJob: PublicVoiceBatchJob
+  ) => {
+    const controller = new AbortController();
+    durableVoiceAbortRef.current = controller;
+    setDurableVoiceJob(initialJob);
+    const outcome = await driveDurableJobToCompletion<PublicVoiceBatchJob>({
+      endpoint: "/api/production/voice/jobs",
+      projectId,
+      initialJob,
+      signal: controller.signal,
+      onUpdate: (updated) => setDurableVoiceJob(updated),
+    });
+    if (outcome.aborted) return;
+    if (onRefreshSnapshot) {
+      await onRefreshSnapshot();
+    }
+    const finalJob = outcome.job;
+    if (finalJob) {
+      setPanelFeedback({
+        tone: finalJob.failedCount > 0 ? "warn" : "ok",
+        text: isId
+          ? `Batch Suara Durable selesai (${finalJob.executionEngine === "vercel_workflow" ? "Vercel Workflow" : "Checkpoint"}): ${finalJob.completedCount}/${finalJob.totalLines} baris berhasil (${finalJob.reusedCount} reuse Rp 0), ${finalJob.failedCount} gagal · Total tagihan ${formatIdr(finalJob.totalBilledCostIdr)}.`
+          : `Durable Voice Batch finished (${finalJob.executionEngine === "vercel_workflow" ? "Vercel Workflow" : "Checkpoint"}): ${finalJob.completedCount}/${finalJob.totalLines} lines succeeded (${finalJob.reusedCount} Rp 0 reused), ${finalJob.failedCount} failed · Total billed ${formatIdr(finalJob.totalBilledCostIdr)}.`,
+      });
+    } else if (!outcome.ok && outcome.errorMessage) {
+      setPanelFeedback({ tone: "err", text: outcome.errorMessage });
+    }
+  };
+
+  useEffect(() => {
+    const projectId = snapshot.project?.id;
+    if (!projectId) return;
+    let cancelled = false;
+    const controller = new AbortController();
+
+    const reconnectVoice = async () => {
+      try {
+        const res = await fetch(
+          `/api/production/voice/jobs?projectId=${encodeURIComponent(projectId)}`,
+          { headers: { Accept: "application/json" }, cache: "no-store", signal: controller.signal }
+        );
+        if (cancelled) return;
+        const parsed = await parseApiResponseSafely<{
+          ok?: boolean;
+          found?: boolean;
+          job?: PublicVoiceBatchJob | null;
+        }>(res);
+        const existing = parsed.data?.job ?? null;
+        if (!existing || cancelled) return;
+        if (existing.status === "running" && !durableVoiceRunningRef.current) {
+          durableVoiceRunningRef.current = true;
+          setBusySceneId("__episode_durable__");
+          try {
+            await trackDurableVoiceBatch(projectId, existing);
+          } finally {
+            durableVoiceRunningRef.current = false;
+            if (!cancelled) setBusySceneId(null);
+          }
+        } else if (existing.status === "failed" && existing.hasResumableSpecs) {
+          setDurableVoiceJob(existing);
+        }
+      } catch {
+        // Ignore transient reconnect error on mount
+      }
+    };
+
+    void reconnectVoice();
+    return () => {
+      cancelled = true;
+      controller.abort();
+      durableVoiceAbortRef.current?.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [snapshot.project?.id]);
+
+  const handleSynthesizeEpisodeDurable = async () => {
+    if (!snapshot.project || durableVoiceRunningRef.current) return;
+    setPanelFeedback(null);
+
+    if (summary.pendingLines === 0) {
+      setPanelFeedback({
+        tone: "ok",
+        text: isId
+          ? `Seluruh ${summary.completedLines} baris dialog episode sudah memiliki audio aktif di audio_assets (Rp 0).`
+          : `All ${summary.completedLines} episode dialogue lines already have active audio_assets takes (Rp 0).`,
+      });
+      return;
+    }
+    if (!paidVoiceEnabled) {
+      setPanelFeedback({
+        tone: "warn",
+        text: isId
+          ? "Paid Voice Generation masih OFF (PAID_VOICE_GENERATION_ENABLED=false)."
+          : "Paid Voice Generation is OFF (PAID_VOICE_GENERATION_ENABLED=false).",
+      });
+      return;
+    }
+    if (summary.unapprovedSpeakers.length > 0) {
+      setPanelFeedback({
+        tone: "err",
+        text: isId
+          ? `Voice Identity Bible belum disetujui untuk: ${summary.unapprovedSpeakers.join(", ")}.`
+          : `Voice Identity Bible not approved for: ${summary.unapprovedSpeakers.join(", ")}.`,
+      });
+      return;
+    }
+    if (summary.exceedsCap) {
+      setPanelFeedback({
+        tone: "err",
+        text: isId
+          ? `Estimasi total (${formatIdr(summary.estimatedPendingIdr)}) melebihi batas anggaran (${formatIdr(summary.effectiveCapIdr ?? 0)}).`
+          : `Estimated total (${formatIdr(summary.estimatedPendingIdr)}) exceeds budget cap (${formatIdr(summary.effectiveCapIdr ?? 0)}).`,
+      });
+      return;
+    }
+
+    const pendingCues = cues.filter((c) => c.status !== "completed" && c.voiceApproved);
+    if (pendingCues.length === 0) return;
+
+    durableVoiceRunningRef.current = true;
+    setBusySceneId("__episode_durable__");
+    try {
+      const res = await fetch("/api/production/voice/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          action: "start",
+          projectId: snapshot.project.id,
+          scope: "episode",
+          provider: activeVoiceProvider,
+          modelId: activeVoiceModel,
+          lines: pendingCues.map((cue) => ({
+            projectId: snapshot.project!.id,
+            episodeId: snapshot.project!.episodeId ?? null,
+            sceneId: cue.sceneId,
+            sceneNumber: cue.sceneNumber,
+            productionRunId: snapshot.activeRun?.id ?? null,
+            dialogueLineId: cue.dialogueLineId,
+            characterSlug: cue.speakerSlug,
+            npcAssignmentId: cue.npcAssignmentId ?? null,
+            text: cue.text,
+            language: cue.language,
+            provider: activeVoiceProvider,
+            modelId: activeVoiceModel,
+            voiceId: cue.effectiveVoiceId ?? cue.lockedVoiceId ?? undefined,
+            startOffsetSeconds: cue.startOffsetSeconds,
+            expressive: {
+              emotion: cue.emotion,
+              speed: cue.baselineSpeed,
+              pauseBeforeMs: cue.pauseBeforeMs,
+              pauseAfterMs: cue.pauseAfterMs,
+              interruptionMode: cue.interruptionMode,
+            },
+            ...(effectiveCapIdr !== null ? { maxCapIdr: effectiveCapIdr } : {}),
+            regenerate: false,
+          })),
+        }),
+      });
+      const parsed = await parseApiResponseSafely<{
+        ok?: boolean;
+        job?: PublicVoiceBatchJob;
+        error?: string;
+      }>(res);
+      if (!parsed.ok || !parsed.data?.ok || !parsed.data.job) {
+        setPanelFeedback({
+          tone: "err",
+          text:
+            parsed.data?.error ??
+            (isId
+              ? `Gagal memulai batch suara durable (HTTP ${parsed.status}).`
+              : `Failed to start durable voice batch (HTTP ${parsed.status}).`),
+        });
+        return;
+      }
+      await trackDurableVoiceBatch(snapshot.project.id, parsed.data.job);
+    } catch (err) {
+      setPanelFeedback({
+        tone: "err",
+        text: err instanceof Error ? err.message : "Network error starting durable voice batch.",
+      });
+    } finally {
+      durableVoiceRunningRef.current = false;
+      setBusySceneId(null);
+    }
+  };
+
+  const handleResumeDurableVoiceBatch = async () => {
+    if (!snapshot.project || !durableVoiceJob || durableVoiceRunningRef.current) return;
+    durableVoiceRunningRef.current = true;
+    setBusySceneId("__episode_durable__");
+    setPanelFeedback(null);
+    try {
+      const res = await fetch("/api/production/voice/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          action: "resume",
+          projectId: snapshot.project.id,
+          jobId: durableVoiceJob.jobId,
+        }),
+      });
+      const parsed = await parseApiResponseSafely<{
+        ok?: boolean;
+        job?: PublicVoiceBatchJob;
+        error?: string;
+      }>(res);
+      if (!parsed.ok || !parsed.data?.ok || !parsed.data.job) {
+        setPanelFeedback({
+          tone: "err",
+          text:
+            parsed.data?.error ??
+            (isId
+              ? "Gagal melanjutkan batch suara durable."
+              : "Failed to resume durable voice batch."),
+        });
+        return;
+      }
+      await trackDurableVoiceBatch(snapshot.project.id, parsed.data.job);
+    } finally {
+      durableVoiceRunningRef.current = false;
       setBusySceneId(null);
     }
   };
@@ -809,6 +1043,89 @@ export function ProductionVoiceTtsPanel({
           </p>
         </div>
       </div>
+
+      {/* Durable Background Episode Voice Synthesis Bar (Zero-Timeout Workflow) */}
+      {summary.totalLines > 0 && (
+        <div className="rounded-xl bg-[#090A0F] border border-sky-500/30 p-3.5 space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="font-bold text-white flex items-center gap-1.5">
+                <Sparkles className="h-3.5 w-3.5 text-sky-400" />
+                {isId
+                  ? "Sintesis Batch Seluruh Episode (Durable · Bebas Timeout)"
+                  : "Full-Episode Durable Voice Batch (Zero-Timeout)"}
+              </p>
+              <p className="text-[11px] text-gray-400">
+                {isId
+                  ? "Menjalankan 1 baris per tahap durable di background — aman untuk episode panjang, tahan refresh, dan otomatis melewati baris yang sudah selesai (Rp 0)."
+                  : "Runs one dialogue line per durable background step — safe for long episodes, survives page refresh, and skips completed lines automatically (Rp 0)."}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {durableVoiceJob?.status === "failed" && durableVoiceJob.hasResumableSpecs && (
+                <button
+                  type="button"
+                  disabled={isAnyProcessing}
+                  onClick={() => void handleResumeDurableVoiceBatch()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span>
+                    {isId ? "Lanjutkan Batch Terakhir" : "Resume Last Batch"}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={
+                  !paidVoiceEnabled ||
+                  summary.unapprovedSpeakers.length > 0 ||
+                  summary.exceedsCap ||
+                  summary.pendingLines === 0 ||
+                  isAnyProcessing
+                }
+                onClick={() => void handleSynthesizeEpisodeDurable()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-45 disabled:cursor-not-allowed px-3.5 py-1.5 text-[11px] font-bold text-white cursor-pointer"
+              >
+                <Mic className="h-3.5 w-3.5" />
+                <span>
+                  {busySceneId === "__episode_durable__"
+                    ? isId
+                      ? "Memproses Batch Durable..."
+                      : "Processing Durable Batch..."
+                    : isId
+                      ? `Sintesis ${summary.pendingLines} Baris Tersisa (${formatIdr(summary.estimatedPendingIdr)})`
+                      : `Synthesize ${summary.pendingLines} Remaining Lines (${formatIdr(summary.estimatedPendingIdr)})`}
+                </span>
+              </button>
+            </div>
+          </div>
+          {durableVoiceJob && durableVoiceJob.status === "running" && (
+            <div className="space-y-1.5 pt-1 border-t border-white/10">
+              <div className="flex flex-wrap items-center justify-between text-[11px] font-mono text-sky-300">
+                <span>
+                  {durableVoiceJob.executionEngine === "vercel_workflow"
+                    ? "Vercel Durable Workflow"
+                    : "Checkpointed Step Engine"}{" "}
+                  · {durableVoiceJob.completedCount + durableVoiceJob.failedCount}/
+                  {durableVoiceJob.totalLines}{" "}
+                  {isId ? "baris diproses" : "lines processed"}
+                </span>
+                <span>
+                  {durableVoiceJob.progressPercent}% ·{" "}
+                  {formatIdr(durableVoiceJob.totalBilledCostIdr)}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+                <div
+                  className="h-full bg-sky-400 transition-all duration-500"
+                  style={{ width: `${Math.max(5, durableVoiceJob.progressPercent)}%` }}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Inline Feedback Banner */}
       {panelFeedback && (

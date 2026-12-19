@@ -2,6 +2,7 @@ import { z } from "zod";
 import { PROVIDER_ENDPOINTS, sanitizeSecrets } from "@/lib/env";
 import { probeAudioDurationFromBytes } from "@/lib/voice/audio-analysis";
 import { mapHttpErrorToProviderError, ProviderError } from "./errors";
+import { AI_SOCKET_TIMEOUT_MS } from "./timeout-policy";
 
 /**
  * Dedicated, strictly isolated KiosAPI.com Audio / TTS Adapter (`kiosapi` USD billing).
@@ -90,7 +91,7 @@ export class KiosApiComTtsAdapter {
     this.schemaVerified = Boolean(options.schemaVerified);
     this.verifiedUsdPer1kChars = options.verifiedUsdPer1kChars ?? 0;
     this.fetchImpl = options.fetchImpl ?? fetch;
-    this.defaultTimeoutMs = options.timeoutMs ?? 45_000;
+    this.defaultTimeoutMs = options.timeoutMs ?? AI_SOCKET_TIMEOUT_MS.voiceTtsSynthesize;
   }
 
   async synthesizeSpeech(

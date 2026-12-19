@@ -10,6 +10,7 @@ import {
 } from "./cost-calculator";
 import { mapHttpErrorToProviderError, ProviderError } from "./errors";
 import { executeWithRetry, type RetryPolicyOptions } from "./retry";
+import { AI_SOCKET_TIMEOUT_MS } from "./timeout-policy";
 
 import {
   isGrokVoiceId,
@@ -1051,7 +1052,7 @@ export class KiosApiIdAdapter {
   ): Promise<SynthesizeKiosApiIdSpeechResult> {
     const built = this.buildSpeechRequestPayload(input);
     const endpoint = this.url("/audio/speech");
-    const timeoutMs = options.timeoutMs ?? 45_000;
+    const timeoutMs = options.timeoutMs ?? AI_SOCKET_TIMEOUT_MS.voiceTtsSynthesize;
     const started = Date.now();
 
     const retryConfig: RetryPolicyOptions = {
@@ -1235,7 +1236,7 @@ export class KiosApiIdAdapter {
   ): Promise<KiosApiIdVideoJobAccepted> {
     const built = this.buildVideoRequestPayload(input);
     const endpoint = this.url("/videos/generations");
-    const timeoutMs = options.timeoutMs ?? 30_000;
+    const timeoutMs = options.timeoutMs ?? AI_SOCKET_TIMEOUT_MS.videoTaskSubmit;
     const started = Date.now();
 
     // Strict duplicate-billing protection: never auto-resubmit POST video creation by default
@@ -1339,7 +1340,7 @@ export class KiosApiIdAdapter {
     }
 
     const endpoint = this.url(`/jobs/${encodeURIComponent(cleanId)}`);
-    const timeoutMs = options.timeoutMs ?? 20_000;
+    const timeoutMs = options.timeoutMs ?? AI_SOCKET_TIMEOUT_MS.videoTaskPoll;
     const started = Date.now();
 
     return executeWithRetry(async () => {
@@ -1424,7 +1425,7 @@ export class KiosApiIdAdapter {
     }
 
     const endpoint = this.url(`/jobs/${encodeURIComponent(cleanId)}/video`);
-    const timeoutMs = options.timeoutMs ?? 90_000;
+    const timeoutMs = options.timeoutMs ?? AI_SOCKET_TIMEOUT_MS.videoContentDownload;
     const started = Date.now();
 
     return executeWithRetry(async () => {

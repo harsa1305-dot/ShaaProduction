@@ -1,4 +1,5 @@
 import type { NextConfig } from "next";
+import { withWorkflow } from "workflow/next";
 
 const SECURITY_RESPONSE_HEADERS = [
   { key: "X-Frame-Options", value: "DENY" },
@@ -29,7 +30,7 @@ const SECURITY_RESPONSE_HEADERS = [
   },
 ];
 
-const nextConfig: NextConfig = {
+export const nextConfig: NextConfig = {
   turbopack: {
     root: process.cwd(),
   },
@@ -57,4 +58,4 @@ const nextConfig: NextConfig = {
   },
 };
 
-export default nextConfig;
+export default withWorkflow(nextConfig);

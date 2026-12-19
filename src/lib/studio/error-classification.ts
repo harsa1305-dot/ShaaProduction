@@ -394,10 +394,10 @@ export function classifyStudioError(params: {
         ? "DeepSeek V4 Flash Request Timed Out"
         : "DeepSeek (Sumopod) Provider Connection Failed",
       messageId: isTimeout
-        ? "Modul Studio berhasil dimuat, namun rangkaian generasi SHAA AI Brain via Sumopod DeepSeek V4 Flash melebihi batas waktu serverless (60 detik). Jika Riset Internet Otonom aktif bersamaan, jalankan riset terpisah terlebih dahulu atau coba lagi."
+        ? "Modul Studio berhasil dimuat, namun panggilan tunggal ke Sumopod DeepSeek V4 Flash melebihi batas pengaman jaringan. Tahap yang sudah selesai tersimpan aman di checkpoint — lanjutkan tanpa membayar ulang tahap sebelumnya."
         : "Modul Studio berhasil dimuat, namun koneksi ke gateway Sumopod (deepseek-v4-flash) mengalami gangguan jaringan atau upstream tidak tersedia.",
       messageEn: isTimeout
-        ? "Studio modules loaded normally, but the multi-stage SHAA AI Brain run via Sumopod DeepSeek V4 Flash exceeded the 60s serverless timeout. If Autonomous Research was also enabled, run research separately first or retry."
+        ? "Studio modules loaded normally, but an individual Sumopod DeepSeek V4 Flash upstream call exceeded its network safety ceiling. Completed stages are preserved in the checkpoint — resume without re-billing prior stages."
         : "Studio modules loaded normally, but the connection to the Sumopod gateway (deepseek-v4-flash) encountered a network or upstream error.",
       actionId:
         "Klik 'Coba Lagi' secara aman (sistem mencegah pengiriman ganda) atau uji koneksi Sumopod di halaman Settings ($0.00).",

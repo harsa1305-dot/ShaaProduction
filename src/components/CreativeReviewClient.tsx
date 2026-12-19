@@ -1,6 +1,6 @@
 "use client";
 
-import { startTransition, useMemo, useRef, useState } from "react";
+import { startTransition, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -60,6 +60,11 @@ import {
   parseApiResponseSafely,
   type ClassifiedStudioError,
 } from "@/lib/studio/error-classification";
+import {
+  driveDurableJobToCompletion,
+  type PublicAiBrainJob,
+  type PublicAutonomousResearchJob,
+} from "@/lib/studio/durable-job-client";
 
 interface CreativeReviewClientProps {
   lang: UiLanguage;
@@ -109,6 +114,10 @@ export function CreativeReviewClient({
   const [runningAutonomousResearch, setRunningAutonomousResearch] = useState(false);
   const generatingInFlightRef = useRef(false);
   const researchInFlightRef = useRef(false);
+  const unmountAbortRef = useRef<AbortController | null>(null);
+  const [activeAiBrainJob, setActiveAiBrainJob] = useState<PublicAiBrainJob | null>(null);
+  const [activeResearchJob, setActiveResearchJob] =
+    useState<PublicAutonomousResearchJob | null>(null);
   const [llmError, setLlmError] = useState<{
     source: "story_generation" | "autonomous_research";
     classified: ClassifiedStudioError;
@@ -518,6 +527,199 @@ export function CreativeReviewClient({
     text: string;
   } | null>(null);
 
+  const applyCompletedAiBrainJob = (completedJob: PublicAiBrainJob) => {
+    const data = completedJob.result;
+    if (!data) return;
+    const strippedNote =
+      data.strippedOfficialSlugs && data.strippedOfficialSlugs.length > 0
+        ? isId
+          ? ` (Identitas resmi dilindungi & tidak ditimpa: ${data.strippedOfficialSlugs.join(", ")}.)`
+          : ` (Official mascots protected & untouched: ${data.strippedOfficialSlugs.join(", ")}.)`
+        : "";
+    const sourceLabel = `SHAA AI Brain · DeepSeek (${formatUsd(data.billedCostUsd ?? 0)})`;
+    if (data.aiBrain) {
+      setLatestAiBrainReport(
+        data.aiBrain as NonNullable<typeof latestAiBrainReport>
+      );
+    }
+    const researchNote = data.autonomousResearch?.researchPerformed
+      ? isId
+        ? ` · Riset Otonom: ${data.autonomousResearch.queriesExecuted.length} pencarian, ${data.autonomousResearch.pagesReadOk} halaman dibaca, ${data.autonomousResearch.verifiedFactsCount} fakta terverifikasi`
+        : ` · Autonomous Research: ${data.autonomousResearch.queriesExecuted.length} queries, ${data.autonomousResearch.pagesReadOk} pages read, ${data.autonomousResearch.verifiedFactsCount} verified facts`
+      : "";
+    setBanner({
+      tone: "ok",
+      text: isId
+        ? `Script v${data.saved.scriptVersion} tersimpan via ${sourceLabel}: ${data.saved.scenesSaved} scene (4–12s), ${data.saved.storyboardsSaved} panel storyboard, ${data.saved.environmentsSaved} environment, ${data.saved.newCharactersSaved} karakter baru${researchNote}.${strippedNote}`
+        : `Script v${data.saved.scriptVersion} saved via ${sourceLabel}: ${data.saved.scenesSaved} scenes (4–12s), ${data.saved.storyboardsSaved} storyboard panels, ${data.saved.environmentsSaved} environments, ${data.saved.newCharactersSaved} new characters${researchNote}.${strippedNote}`,
+    });
+    setRevisionFeedback("");
+    setConfirmDeepSeekCall(false);
+    startTransition(() => {
+      router.refresh();
+    });
+  };
+
+  const trackAiBrainDurableJob = async (
+    projectId: string,
+    initialJob: PublicAiBrainJob
+  ) => {
+    const controller = new AbortController();
+    unmountAbortRef.current = controller;
+    setActiveAiBrainJob(initialJob);
+    const outcome = await driveDurableJobToCompletion<PublicAiBrainJob>({
+      endpoint: "/api/creative/generate/jobs",
+      projectId,
+      initialJob,
+      signal: controller.signal,
+      onUpdate: (updated) => setActiveAiBrainJob(updated),
+    });
+    if (outcome.aborted) return;
+    if (outcome.ok && outcome.job?.result) {
+      applyCompletedAiBrainJob(outcome.job);
+      return;
+    }
+    const errJob = outcome.job;
+    const classified = classifyStudioError({
+      error:
+        outcome.errorMessage ??
+        errJob?.error?.message ??
+        (isId
+          ? "Generasi SHAA AI Brain terhenti. Tahap yang sudah selesai tersimpan di checkpoint."
+          : "SHAA AI Brain generation paused. Completed stages are preserved in checkpoint."),
+      httpStatus: outcome.httpStatus ?? errJob?.error?.httpStatus ?? null,
+      code: outcome.errorCode ?? errJob?.error?.code ?? null,
+      errorCategory:
+        outcome.errorCategory ?? errJob?.error?.errorCategory ?? null,
+      provider: outcome.provider ?? errJob?.error?.provider ?? "sumopod",
+      context: "deepseek_generation",
+      lang,
+    });
+    setLlmError({ source: "story_generation", classified });
+  };
+
+  const trackResearchDurableJob = async (
+    projectId: string,
+    initialJob: PublicAutonomousResearchJob
+  ) => {
+    const controller = new AbortController();
+    unmountAbortRef.current = controller;
+    setActiveResearchJob(initialJob);
+    const outcome = await driveDurableJobToCompletion<PublicAutonomousResearchJob>({
+      endpoint: "/api/research/autonomous/jobs",
+      projectId,
+      initialJob,
+      signal: controller.signal,
+      onUpdate: (updated) => setActiveResearchJob(updated),
+    });
+    if (outcome.aborted) return;
+    if (outcome.ok && outcome.job?.research) {
+      const research = outcome.job.research;
+      setLatestAutonomousResearch(research);
+      const readOk = research.pagesRead.filter((p) => p.ok).length;
+      setBanner({
+        tone: "ok",
+        text: isId
+          ? `Riset Otonom DeepSeek selesai tanpa URL pengguna: ${research.queriesExecuted.length} pencarian mandiri, ${readOk} halaman dibuka & dibaca, ${research.verifiedFacts.length} fakta terverifikasi, ${research.sources.length} sumber nyata (${formatUsd(research.llmUsage.estimatedCostUsd)}).`
+          : `Autonomous DeepSeek Research completed with zero user URLs: ${research.queriesExecuted.length} self-generated queries, ${readOk} webpages opened & read, ${research.verifiedFacts.length} verified facts, ${research.sources.length} real sources (${formatUsd(research.llmUsage.estimatedCostUsd)}).`,
+      });
+      startTransition(() => {
+        router.refresh();
+      });
+      return;
+    }
+    const errJob = outcome.job;
+    const classified = classifyStudioError({
+      error:
+        outcome.errorMessage ??
+        errJob?.error?.message ??
+        (isId
+          ? "Riset internet otonom DeepSeek gagal diselesaikan."
+          : "Autonomous DeepSeek internet research failed."),
+      httpStatus: outcome.httpStatus ?? errJob?.error?.httpStatus ?? null,
+      code: outcome.errorCode ?? errJob?.error?.code ?? null,
+      errorCategory:
+        outcome.errorCategory ?? errJob?.error?.errorCategory ?? null,
+      provider: outcome.provider ?? errJob?.error?.provider ?? "sumopod",
+      context: "autonomous_research",
+      lang,
+    });
+    setLlmError({ source: "autonomous_research", classified });
+  };
+
+  // Auto-reconnect to any running or resumable durable background workflow on page reload
+  useEffect(() => {
+    if (!project?.id) return;
+    let cancelled = false;
+    const controller = new AbortController();
+
+    const reconnect = async () => {
+      try {
+        const [brainRes, researchRes] = await Promise.all([
+          fetch(
+            `/api/creative/generate/jobs?projectId=${encodeURIComponent(project.id)}`,
+            { headers: { Accept: "application/json" }, cache: "no-store", signal: controller.signal }
+          ),
+          fetch(
+            `/api/research/autonomous/jobs?projectId=${encodeURIComponent(project.id)}`,
+            { headers: { Accept: "application/json" }, cache: "no-store", signal: controller.signal }
+          ),
+        ]);
+        if (cancelled) return;
+
+        const brainParsed = await parseApiResponseSafely<{
+          ok?: boolean;
+          found?: boolean;
+          job?: PublicAiBrainJob | null;
+        }>(brainRes);
+        const brainJob = brainParsed.data?.job ?? null;
+        if (brainJob && !cancelled) {
+          if (brainJob.status === "running" && !generatingInFlightRef.current) {
+            generatingInFlightRef.current = true;
+            setGenerating(true);
+            setActiveAiBrainJob(brainJob);
+            try {
+              await trackAiBrainDurableJob(project.id, brainJob);
+            } finally {
+              generatingInFlightRef.current = false;
+              if (!cancelled) setGenerating(false);
+            }
+          } else if (brainJob.status === "failed" && brainJob.hasResumableCheckpoint) {
+            setActiveAiBrainJob(brainJob);
+          }
+        }
+
+        const resParsed = await parseApiResponseSafely<{
+          ok?: boolean;
+          found?: boolean;
+          job?: PublicAutonomousResearchJob | null;
+        }>(researchRes);
+        const resJob = resParsed.data?.job ?? null;
+        if (resJob && !cancelled && resJob.status === "running" && !researchInFlightRef.current) {
+          researchInFlightRef.current = true;
+          setRunningAutonomousResearch(true);
+          setActiveResearchJob(resJob);
+          try {
+            await trackResearchDurableJob(project.id, resJob);
+          } finally {
+            researchInFlightRef.current = false;
+            if (!cancelled) setRunningAutonomousResearch(false);
+          }
+        }
+      } catch {
+        // Ignore transient reconnect errors on initial mount
+      }
+    };
+
+    void reconnect();
+    return () => {
+      cancelled = true;
+      controller.abort();
+      unmountAbortRef.current?.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project?.id]);
+
   const handleRunAutonomousResearch = async () => {
     if (!project || researchInFlightRef.current) return;
     researchInFlightRef.current = true;
@@ -525,32 +727,32 @@ export function CreativeReviewClient({
     setBanner(null);
     setLlmError(null);
     try {
-      const res = await fetch("/api/research/autonomous", {
+      const startRes = await fetch("/api/research/autonomous/jobs", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify({
+          action: "start",
           projectId: project.id,
           forceResearch: true,
         }),
       });
       const parsed = await parseApiResponseSafely<{
         ok?: boolean;
-        research?: AutonomousResearchOutput;
-        persisted?: { sourcesSaved: number; researchRecordUpdated: boolean } | null;
+        job?: PublicAutonomousResearchJob;
         error?: string;
         code?: string;
         errorCategory?: string;
         provider?: string;
-      }>(res);
+      }>(startRes);
       const data = parsed.data;
-      if (!parsed.ok || !data?.ok || !data.research) {
+      if (!parsed.ok || !data?.ok || !data.job) {
         const classified = classifyStudioError({
           error:
             data?.error ??
             (parsed.rawText ||
               (isId
-                ? `HTTP ${parsed.status} saat menjalankan riset internet otonom DeepSeek.`
-                : `HTTP ${parsed.status} while running autonomous DeepSeek internet research.`)),
+                ? `HTTP ${parsed.status} saat memulai riset internet otonom DeepSeek.`
+                : `HTTP ${parsed.status} while starting autonomous DeepSeek internet research.`)),
           httpStatus: parsed.status,
           code: data?.code ?? null,
           errorCategory: data?.errorCategory ?? null,
@@ -561,17 +763,8 @@ export function CreativeReviewClient({
         setLlmError({ source: "autonomous_research", classified });
         return;
       }
-      setLatestAutonomousResearch(data.research);
-      const readOk = data.research.pagesRead.filter((p) => p.ok).length;
-      setBanner({
-        tone: "ok",
-        text: isId
-          ? `Riset Otonom DeepSeek selesai tanpa URL pengguna: ${data.research.queriesExecuted.length} pencarian mandiri, ${readOk} halaman dibuka & dibaca, ${data.research.verifiedFacts.length} fakta terverifikasi, ${data.research.sources.length} sumber nyata (${formatUsd(data.research.llmUsage.estimatedCostUsd)}).`
-          : `Autonomous DeepSeek Research completed with zero user URLs: ${data.research.queriesExecuted.length} self-generated queries, ${readOk} webpages opened & read, ${data.research.verifiedFacts.length} verified facts, ${data.research.sources.length} real sources (${formatUsd(data.research.llmUsage.estimatedCostUsd)}).`,
-      });
-      startTransition(() => {
-        router.refresh();
-      });
+
+      await trackResearchDurableJob(project.id, data.job);
     } catch (err) {
       const classified = classifyStudioError({
         error: err,
@@ -583,6 +776,63 @@ export function CreativeReviewClient({
     } finally {
       researchInFlightRef.current = false;
       setRunningAutonomousResearch(false);
+    }
+  };
+
+  const handleResumeAiBrainJob = async (jobId?: string) => {
+    if (!project || generatingInFlightRef.current) return;
+    generatingInFlightRef.current = true;
+    setGenerating(true);
+    setBanner(null);
+    setLlmError(null);
+    try {
+      const res = await fetch("/api/creative/generate/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          action: "resume",
+          projectId: project.id,
+          ...(jobId ? { jobId } : {}),
+        }),
+      });
+      const parsed = await parseApiResponseSafely<{
+        ok?: boolean;
+        job?: PublicAiBrainJob;
+        error?: string;
+        code?: string;
+        errorCategory?: string;
+        provider?: string;
+      }>(res);
+      if (!parsed.ok || !parsed.data?.ok || !parsed.data.job) {
+        const classified = classifyStudioError({
+          error:
+            parsed.data?.error ??
+            (parsed.rawText ||
+              (isId
+                ? "Gagal melanjutkan checkpoint SHAA AI Brain."
+                : "Failed to resume SHAA AI Brain checkpoint.")),
+          httpStatus: parsed.status,
+          code: parsed.data?.code ?? null,
+          errorCategory: parsed.data?.errorCategory ?? null,
+          provider: parsed.data?.provider ?? "sumopod",
+          context: "deepseek_generation",
+          lang,
+        });
+        setLlmError({ source: "story_generation", classified });
+        return;
+      }
+      await trackAiBrainDurableJob(project.id, parsed.data.job);
+    } catch (err) {
+      const classified = classifyStudioError({
+        error: err,
+        provider: "sumopod",
+        context: "deepseek_generation",
+        lang,
+      });
+      setLlmError({ source: "story_generation", classified });
+    } finally {
+      generatingInFlightRef.current = false;
+      setGenerating(false);
     }
   };
 
@@ -603,17 +853,57 @@ export function CreativeReviewClient({
     setBanner(null);
     setLlmError(null);
     try {
+      // Live DeepSeek SHAA AI Brain uses durable zero-timeout Workflow + Checkpointed Steps!
+      if (executionMode === "live_deepseek") {
+        const startRes = await fetch("/api/creative/generate/jobs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({
+            action: "start",
+            projectId: project.id,
+            confirmDeepSeekCall: true,
+            enableAutonomousResearch,
+            revisionFeedback: revisionFeedback.trim(),
+          }),
+        });
+        const startParsed = await parseApiResponseSafely<{
+          ok?: boolean;
+          job?: PublicAiBrainJob;
+          error?: string;
+          code?: string;
+          errorCategory?: string;
+          provider?: string;
+        }>(startRes);
+        if (!startParsed.ok || !startParsed.data?.ok || !startParsed.data.job) {
+          const classified = classifyStudioError({
+            error:
+              startParsed.data?.error ??
+              (startParsed.rawText ||
+                (isId
+                  ? `HTTP ${startParsed.status} saat memulai durable workflow SHAA AI Brain.`
+                  : `HTTP ${startParsed.status} while starting durable SHAA AI Brain workflow.`)),
+            httpStatus: startParsed.status,
+            code: startParsed.data?.code ?? null,
+            errorCategory: startParsed.data?.errorCategory ?? null,
+            provider: startParsed.data?.provider ?? "sumopod",
+            context: "deepseek_generation",
+            lang,
+          });
+          setLlmError({ source: "story_generation", classified });
+          return;
+        }
+        await trackAiBrainDurableJob(project.id, startParsed.data.job);
+        return;
+      }
+
+      // $0.00 deterministic draft_template preview remains instant synchronous
       const res = await fetch("/api/creative/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify({
           projectId: project.id,
-          executionMode,
-          confirmDeepSeekCall:
-            executionMode === "live_deepseek" ? confirmDeepSeekCall : false,
-          ...(executionMode === "live_deepseek"
-            ? { enableAutonomousResearch }
-            : {}),
+          executionMode: "draft_template",
+          confirmDeepSeekCall: false,
           revisionFeedback: revisionFeedback.trim(),
           informationalSources: [],
         }),
@@ -683,14 +973,12 @@ export function CreativeReviewClient({
             data?.error ??
             (parsed.rawText ||
               (isId
-                ? `HTTP ${parsed.status} saat menghasilkan cerita & storyboard via DeepSeek V4 Flash.`
-                : `HTTP ${parsed.status} while generating story & storyboard via DeepSeek V4 Flash.`)),
+                ? `HTTP ${parsed.status} saat menghasilkan Draft Template.`
+                : `HTTP ${parsed.status} while generating Draft Template.`)),
           httpStatus: parsed.status,
           code: data?.code ?? null,
           errorCategory: data?.errorCategory ?? null,
-          provider:
-            data?.provider ??
-            (executionMode === "live_deepseek" ? "sumopod" : null),
+          provider: data?.provider ?? null,
           context: "deepseek_generation",
           lang,
         });
@@ -705,27 +993,17 @@ export function CreativeReviewClient({
             : ` (Official mascots protected & untouched: ${data.strippedOfficialSlugs.join(", ")}.)`
           : "";
 
-      const sourceLabel =
-        data.generationSource === "deepseek"
-          ? `SHAA AI Brain · DeepSeek (${formatUsd(data.billedCostUsd ?? 0)})`
-          : "Draft Template Offline Preview ($0.00 / Rp 0)";
+      const sourceLabel = "Draft Template Offline Preview ($0.00 / Rp 0)";
 
       if (data.aiBrain) {
         setLatestAiBrainReport(data.aiBrain);
       }
 
-      const researchNote =
-        data.autonomousResearch?.researchPerformed
-          ? isId
-            ? ` · Riset Otonom: ${data.autonomousResearch.queriesExecuted.length} pencarian, ${data.autonomousResearch.pagesReadOk} halaman dibaca, ${data.autonomousResearch.verifiedFactsCount} fakta terverifikasi`
-            : ` · Autonomous Research: ${data.autonomousResearch.queriesExecuted.length} queries, ${data.autonomousResearch.pagesReadOk} pages read, ${data.autonomousResearch.verifiedFactsCount} verified facts`
-          : "";
-
       setBanner({
         tone: "ok",
         text: isId
-          ? `Script v${data.saved.scriptVersion} tersimpan via ${sourceLabel}: ${data.saved.scenesSaved} scene (4–12s), ${data.saved.storyboardsSaved} panel storyboard, ${data.saved.environmentsSaved} environment, ${data.saved.newCharactersSaved} karakter baru${researchNote}.${strippedNote}`
-          : `Script v${data.saved.scriptVersion} saved via ${sourceLabel}: ${data.saved.scenesSaved} scenes (4–12s), ${data.saved.storyboardsSaved} storyboard panels, ${data.saved.environmentsSaved} environments, ${data.saved.newCharactersSaved} new characters${researchNote}.${strippedNote}`,
+          ? `Script v${data.saved.scriptVersion} tersimpan via ${sourceLabel}: ${data.saved.scenesSaved} scene (4–12s), ${data.saved.storyboardsSaved} panel storyboard, ${data.saved.environmentsSaved} environment, ${data.saved.newCharactersSaved} karakter baru.${strippedNote}`
+          : `Script v${data.saved.scriptVersion} saved via ${sourceLabel}: ${data.saved.scenesSaved} scenes (4–12s), ${data.saved.storyboardsSaved} storyboard panels, ${data.saved.environmentsSaved} environments, ${data.saved.newCharactersSaved} new characters.${strippedNote}`,
       });
       setRevisionFeedback("");
       setConfirmDeepSeekCall(false);
@@ -1721,6 +1999,104 @@ export function CreativeReviewClient({
                 {isId ? "versi script tersimpan" : "saved script version(s)"}
               </span>
             </div>
+
+            {/* Live Durable AI Brain / Research Progress & Checkpoint Resume Tracker */}
+            {activeAiBrainJob &&
+              (activeAiBrainJob.status === "running" ||
+                (activeAiBrainJob.status === "failed" &&
+                  activeAiBrainJob.hasResumableCheckpoint)) && (
+                <div className="rounded-xl bg-[#090A0F] border border-sky-500/35 p-4 space-y-2.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold text-sky-300 inline-flex items-center gap-1.5">
+                      <Cpu
+                        className={`h-3.5 w-3.5 ${
+                          activeAiBrainJob.status === "running" ? "animate-pulse" : ""
+                        }`}
+                      />
+                      {activeAiBrainJob.status === "running"
+                        ? isId
+                          ? `SHAA AI Brain Berjalan (Bebas Timeout): ${activeAiBrainJob.stageLabelId}`
+                          : `SHAA AI Brain Running (Zero-Timeout): ${activeAiBrainJob.stageLabelEn}`
+                        : isId
+                          ? "Checkpoint SHAA AI Brain Tersimpan — Siap Dilanjutkan"
+                          : "SHAA AI Brain Checkpoint Saved — Ready to Resume"}
+                    </span>
+                    <span className="font-mono text-[10px] text-gray-300">
+                      {activeAiBrainJob.executionEngine === "vercel_workflow"
+                        ? "Vercel Durable Workflow"
+                        : "Checkpointed Step Engine"}{" "}
+                      · {activeAiBrainJob.progressPercent}% ·{" "}
+                      {formatUsd(activeAiBrainJob.accumulatedCostUsd)}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-500 ${
+                        activeAiBrainJob.status === "failed"
+                          ? "bg-amber-400"
+                          : "bg-gradient-to-r from-sky-400 to-emerald-400"
+                      }`}
+                      style={{ width: `${Math.max(6, activeAiBrainJob.progressPercent)}%` }}
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-gray-400">
+                    <span>
+                      {isId ? "Tahap selesai:" : "Completed stages:"}{" "}
+                      <strong className="text-gray-200 font-mono">
+                        {activeAiBrainJob.completedStages.length > 0
+                          ? activeAiBrainJob.completedStages.join(" → ")
+                          : isId
+                            ? "Memulai tahap pertama..."
+                            : "Starting first stage..."}
+                      </strong>
+                    </span>
+                    {activeAiBrainJob.status === "running" ? (
+                      <span className="text-emerald-300/90">
+                        {isId
+                          ? "Aman walau halaman di-refresh · checkpoint tersimpan per tahap"
+                          : "Safe across page reloads · checkpoint saved after every stage"}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={generating}
+                        onClick={() => void handleResumeAiBrainJob(activeAiBrainJob.jobId)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        <span>
+                          {isId
+                            ? "Lanjutkan dari Tahap Terakhir (Hemat Saldo)"
+                            : "Resume from Last Checkpoint (Zero Re-Billing)"}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+            {activeResearchJob && activeResearchJob.status === "running" && (
+              <div className="rounded-xl bg-[#090A0F] border border-sky-500/35 p-3.5 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-sky-300 inline-flex items-center gap-1.5">
+                    <Globe className="h-3.5 w-3.5 animate-spin" />
+                    {isId ? activeResearchJob.stageLabelId : activeResearchJob.stageLabelEn}
+                  </span>
+                  <span className="font-mono text-[10px] text-gray-300">
+                    {activeResearchJob.executionEngine === "vercel_workflow"
+                      ? "Vercel Durable Workflow"
+                      : "Fluid Compute 300s"}{" "}
+                    · {activeResearchJob.progressPercent}%
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full bg-sky-400 transition-all duration-500"
+                    style={{ width: `${Math.max(12, activeResearchJob.progressPercent)}%` }}
+                  />
+                </div>
+              </div>
+            )}
 
             {latestAiBrainReport && (
               <div className="rounded-xl bg-[#090A0F] border border-emerald-500/35 p-4 space-y-2 text-xs">

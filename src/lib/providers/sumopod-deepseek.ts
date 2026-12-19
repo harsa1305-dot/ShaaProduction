@@ -2,6 +2,7 @@ import { z } from "zod";
 import { getDeepSeekConfig, PROVIDER_ENDPOINTS } from "@/lib/env";
 import { calculateDeepSeekTokenCostUsd } from "./cost-calculator";
 import { mapHttpErrorToProviderError, ProviderError } from "./errors";
+import { AI_SOCKET_TIMEOUT_MS } from "./timeout-policy";
 import { executeWithRetry, type RetryPolicyOptions } from "./retry";
 
 export type ChatRole = "system" | "user" | "assistant" | "tool";
@@ -453,7 +454,7 @@ export class SumopodDeepSeekAdapter {
 
     const model = this.defaultModel;
     const endpoint = PROVIDER_ENDPOINTS.sumopod.chatCompletions;
-    const timeoutMs = request.timeoutMs ?? 60_000;
+    const timeoutMs = request.timeoutMs ?? AI_SOCKET_TIMEOUT_MS.deepseekChat;
     const started = Date.now();
 
     const payload: Record<string, unknown> = {

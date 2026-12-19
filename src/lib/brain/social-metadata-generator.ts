@@ -2,6 +2,7 @@ import { z } from "zod";
 import { getDeepSeekConfig } from "@/lib/env";
 import type { InformationalContentSelection } from "@/lib/creative/informational-selection";
 import { ProviderError } from "@/lib/providers/errors";
+import { AI_SOCKET_TIMEOUT_MS } from "@/lib/providers/timeout-policy";
 import {
   computeBrainStageMaxTokens,
   createSumopodAdapter,
@@ -631,7 +632,7 @@ export async function generateAiSocialMediaMetadata(
       messages,
       temperature: 0.45,
       maxTokens,
-      timeoutMs: 60_000,
+      timeoutMs: AI_SOCKET_TIMEOUT_MS.deepseekSocialMetadata,
       maxTruncationRetries: DEEPSEEK_OUTPUT_BUDGETS.maxTruncationRecoveryRetries,
       truncationRecoveryMaxTokensCeiling: 16_384,
     },

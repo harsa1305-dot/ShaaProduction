@@ -1,4 +1,5 @@
 import type { InformationalResearchRecord } from "@/lib/creative/types";
+import { AI_SOCKET_TIMEOUT_MS } from "@/lib/providers/timeout-policy";
 import {
   createSumopodAdapter,
   extractJsonString,
@@ -413,7 +414,13 @@ export async function runAutonomousDeepSeekResearch(
   const maxIterations = Math.max(2, Math.min(6, input.maxIterations ?? 4));
   const maxSearches = Math.max(1, Math.min(5, input.maxSearches ?? 3));
   const maxPagesRead = Math.max(1, Math.min(5, input.maxPagesRead ?? 3));
-  const maxWallClockMs = Math.max(10_000, Math.min(55_000, input.maxWallClockMs ?? 48_000));
+  const maxWallClockMs = Math.max(
+    10_000,
+    Math.min(
+      AI_SOCKET_TIMEOUT_MS.deepseekResearchWallClockMax,
+      input.maxWallClockMs ?? AI_SOCKET_TIMEOUT_MS.deepseekResearchWallClock
+    )
+  );
 
   const adapter = deps.adapter ?? createSumopodAdapter();
   const searchFn = deps.searchFn ?? ((p) => executeAutonomousWebSearch(p));
@@ -536,8 +543,11 @@ export async function runAutonomousDeepSeekResearch(
       break;
     }
     const turnTimeoutMs = Math.max(
-      12_000,
-      Math.min(25_000, maxWallClockMs - (now() - startedAt) + 4_000)
+      20_000,
+      Math.min(
+        AI_SOCKET_TIMEOUT_MS.deepseekResearchTurn,
+        maxWallClockMs - (now() - startedAt) + 5_000
+      )
     );
 
     const turn = await adapter.createChatCompletion({
@@ -927,7 +937,7 @@ export async function runAutonomousDeepSeekResearch(
           messages: synthMessages,
           temperature: 0.2,
           maxTokens: 8192,
-          timeoutMs: 45_000,
+          timeoutMs: AI_SOCKET_TIMEOUT_MS.deepseekResearchSynthesis,
           retry: { maxAttempts: 1 },
         });
         addUsage(synthTurn.usage);

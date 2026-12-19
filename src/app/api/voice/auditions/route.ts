@@ -13,6 +13,8 @@ import {
   runAndPersistVoiceAudition,
 } from "@/lib/voice/voice-repository";
 
+export const maxDuration = 300;
+
 const SECURITY_HEADERS = {
   "Cache-Control": "private, no-store",
   "Referrer-Policy": "no-referrer",

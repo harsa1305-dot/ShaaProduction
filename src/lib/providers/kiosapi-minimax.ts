@@ -7,6 +7,7 @@ import {
 } from "./cost-calculator";
 import { mapHttpErrorToProviderError, ProviderError } from "./errors";
 import { executeWithRetry, type RetryPolicyOptions } from "./retry";
+import { AI_SOCKET_TIMEOUT_MS } from "./timeout-policy";
 
 export type KiosApiAspectRatio =
   | "16:9"
@@ -416,7 +417,7 @@ export class KiosApiMiniMaxAdapter {
   ): Promise<CreateMiniMaxVideoResult> {
     const built = this.buildVideoRequestPayload(input);
     const endpoint = PROVIDER_ENDPOINTS.kiosapi.videos;
-    const timeoutMs = options.timeoutMs ?? 30_000;
+    const timeoutMs = options.timeoutMs ?? AI_SOCKET_TIMEOUT_MS.videoTaskSubmit;
     const started = Date.now();
 
     // Note: Keep maxAttempts conservative on POST creation to avoid accidental duplicate reservations
@@ -510,7 +511,7 @@ export class KiosApiMiniMaxAdapter {
     }
 
     const endpoint = `${PROVIDER_ENDPOINTS.kiosapi.videos}/${encodeURIComponent(cleanId)}`;
-    const timeoutMs = options.timeoutMs ?? 20_000;
+    const timeoutMs = options.timeoutMs ?? AI_SOCKET_TIMEOUT_MS.videoTaskPoll;
 
     return executeWithRetry(async () => {
       let response: Response;
@@ -573,7 +574,7 @@ export class KiosApiMiniMaxAdapter {
     }
 
     const endpoint = `${PROVIDER_ENDPOINTS.kiosapi.videos}/${encodeURIComponent(cleanId)}/content`;
-    const timeoutMs = options.timeoutMs ?? 90_000;
+    const timeoutMs = options.timeoutMs ?? AI_SOCKET_TIMEOUT_MS.videoContentDownload;
     const started = Date.now();
 
     return executeWithRetry(async () => {
@@ -649,7 +650,7 @@ export class KiosApiMiniMaxAdapter {
 
     const v = parsed.data;
     const endpoint = PROVIDER_ENDPOINTS.kiosapi.imagesGenerations;
-    const timeoutMs = options.timeoutMs ?? 60_000;
+    const timeoutMs = options.timeoutMs ?? AI_SOCKET_TIMEOUT_MS.imageGeneration;
     const started = Date.now();
 
     const body: Record<string, unknown> = {

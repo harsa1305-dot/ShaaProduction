@@ -18,6 +18,12 @@ export async function proxy(request: NextRequest) {
     return NextResponse.next({ request });
   }
 
+  // Fast-path Vercel Workflow internal callback endpoints
+  // (Workflow SDK verifies its own signed queue/OIDC tokens on /.well-known/workflow/*)
+  if (pathname.startsWith("/.well-known/workflow/")) {
+    return NextResponse.next({ request });
+  }
+
   const config = getSupabasePublicConfig();
 
   // If Supabase is not configured yet, allow only /login and /api/health
@@ -96,6 +102,6 @@ export async function proxy(request: NextRequest) {
 
 export const config = {
   matcher: [
-    "/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
+    "/((?!_next/static|_next/image|favicon.ico|\\.well-known/workflow/|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
   ],
 };
