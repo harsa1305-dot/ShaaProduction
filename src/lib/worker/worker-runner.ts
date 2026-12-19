@@ -491,6 +491,9 @@ export class ProductionWorkerRunner {
           nativeAudioVolume: job.payload.nativeAudioVolume,
           visualProfile: job.payload.visualProfile ?? null,
           motionConfig: job.payload.motionConfig ?? null,
+          audioMode: job.payload.audioMode,
+          intentionalPauseWindows: job.payload.intentionalPauseWindows ?? [],
+          trimTechnicalTrailingSilence: job.payload.trimTechnicalTrailingSilence !== false,
           cleanupReplacedSourceClips: true,
           omitOutputBytesInMemory: supportsStreamingUpload,
           branding: normalizeBrandingSpec(job.payload.branding),
@@ -650,6 +653,8 @@ export class ProductionWorkerRunner {
             brandingApplied: assemblyResult.brandingApplied,
             engine: assemblyResult.engine,
             durationValidation: assemblyResult.durationValidation,
+            trailingSilenceTrimmedSeconds: assemblyResult.trailingSilenceTrimmedSeconds,
+            qualityGate: assemblyResult.qualityGate,
           },
           completedAt: this.now().toISOString(),
         });

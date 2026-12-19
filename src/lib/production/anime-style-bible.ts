@@ -132,7 +132,7 @@ export function compileAnimeStyleLockedVideoPrompt(
   }
 
   sections.push(
-    `Animation Motion (REQUIRED — NOT a static zoom or stiff lineup): ${ANIME_STYLE_BIBLE.requiredAnimationMotionStandards[0]} ${ANIME_STYLE_BIBLE.requiredAnimationMotionStandards[1]} ${ANIME_STYLE_BIBLE.requiredAnimationMotionStandards[2]} Natural eye blinking, expressive hand gestures, physical interaction between characters, and living environmental motion (wind, drifting light/clouds/particles).`,
+    `Animation Motion (REQUIRED — sequential Start -> Mid -> End living 24 FPS character acting; camera zoom/pan MUST NEVER substitute for physical character movement): ${ANIME_STYLE_BIBLE.requiredAnimationMotionStandards[0]} ${ANIME_STYLE_BIBLE.requiredAnimationMotionStandards[1]} ${ANIME_STYLE_BIBLE.requiredAnimationMotionStandards[2]} Continuous natural blinking, expressive hand/arm acting, active listener reactions & eye-line between characters, and living environmental motion (wind, drifting light/clouds/particles).`,
     `Visual Direction: ${ANIME_STYLE_BIBLE.lineArtAndShadingRules[0]} ${ANIME_STYLE_BIBLE.lineArtAndShadingRules[1]}`,
     `Composition (${input.aspectRatio}): ${aspectRule}`,
     refDirective
@@ -321,12 +321,23 @@ export interface SceneMotionContinuityReport {
   clipsWithPhysicalMotionVerbs: number;
   clipsWithDialogueAlignment: number;
   duplicateDialogueLineCount: number;
+  cameraZoomOnlyClipCount?: number;
+  staticLineupRiskCount?: number;
   warnings: string[];
   blockingIssues: string[];
 }
 
 const ACTIVE_MOTION_VERB_REGEX =
   /\b(steps?|walks?|turns?|leans?|gestures?|points?|reaches?|raises?|nods?|blinks?|shifts?|glances?|moves?|sweeps?|tracks?|pushes?|pulls?|breeze|wind|drifting|flowing|flutter|shadows?|lighting|reaches|extends|tilts?|clenches?|smiles?|frowns?|speaks?|exhales?|blocking|camera)\b/i;
+
+const PHYSICAL_CHARACTER_ACTING_REGEX =
+  /\b(steps?|walks?|turns?|leans?|gestures?|points?|reaches?|raises?|nods?|blinks?|shifts?|glances?|tilts?|clenches?|smiles?|frowns?|speaks?|exhales?|mouth|jaw|brow|hand|arm|shoulder|head|torso|hair)\b/i;
+
+const CAMERA_ONLY_ZOOM_REGEX =
+  /\b(slow zoom|ken burns|static portrait|still illustration|standing still|stands still|camera zooms? in on static)\b/i;
+
+const STATIC_TRIO_LINEUP_REGEX =
+  /\b(standing side by side|lined up shoulder to shoulder|all three stand facing camera|pose berdiri sejajar)\b/i;
 
 function normalizeCameraShotSignature(cameraDirection: string): string {
   const lower = cameraDirection.toLowerCase();
@@ -370,6 +381,8 @@ export function evaluateSceneMotionAndContinuityPlan(
   let clipsWithDialogueAlignment = 0;
   const seenDialogueNormalized = new Set<string>();
   let duplicateDialogueLineCount = 0;
+  let cameraZoomOnlyClipCount = 0;
+  let staticLineupRiskCount = 0;
 
   for (let i = 0; i < ordered.length; i += 1) {
     const clip = ordered[i]!;
@@ -377,6 +390,20 @@ export function evaluateSceneMotionAndContinuityPlan(
     shotSignatures.push(sig);
     if (i > 0 && sig && sig === shotSignatures[i - 1]) {
       consecutiveRepeatedCameraCount += 1;
+    }
+    const hasPhysicalActing = PHYSICAL_CHARACTER_ACTING_REGEX.test(clip.promptVisual);
+    const hasZoomOnlyPhrase = CAMERA_ONLY_ZOOM_REGEX.test(clip.promptVisual);
+    if (hasZoomOnlyPhrase && !hasPhysicalActing) {
+      cameraZoomOnlyClipCount += 1;
+      blockingIssues.push(
+        `Clip #${clip.clipOrder} relies on static camera zoom/pan without concrete physical character acting.`
+      );
+    }
+    if (STATIC_TRIO_LINEUP_REGEX.test(clip.promptVisual)) {
+      staticLineupRiskCount += 1;
+      warnings.push(
+        `Clip #${clip.clipOrder} describes a static standing lineup; use 1–2 character dynamic framing or depth-plane blocking instead.`
+      );
     }
     if (ACTIVE_MOTION_VERB_REGEX.test(clip.promptVisual)) {
       clipsWithPhysicalMotionVerbs += 1;
@@ -444,6 +471,8 @@ export function evaluateSceneMotionAndContinuityPlan(
     clipsWithPhysicalMotionVerbs,
     clipsWithDialogueAlignment,
     duplicateDialogueLineCount,
+    cameraZoomOnlyClipCount,
+    staticLineupRiskCount,
     warnings,
     blockingIssues,
   };

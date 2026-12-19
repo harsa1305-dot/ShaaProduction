@@ -186,44 +186,121 @@ const DYNAMIC_SHOT_ROTATION: readonly DynamicShotPlan[] = [
     shotType: "wide",
     cameraMovement: "gentle_pan",
     angleAndBlockingDirective:
-      "Wide cinematic establishing angle showing deep 2D anime environment architecture, characters staged across depth planes (not lined up shoulder-to-shoulder), subtle wind/light motion.",
+      "Wide cinematic establishing angle showing deep 2D anime environment architecture, characters staged dynamically across foreground/midground/background depth planes while walking, turning, or gesturing (NEVER standing stiffly shoulder-to-shoulder facing camera), subtle wind/light motion.",
   },
   {
     shotLabel: "Over-the-Shoulder Exchange",
     shotType: "over_the_shoulder",
     cameraMovement: "slow_push_in",
     angleAndBlockingDirective:
-      "Three-quarter over-the-shoulder angle with foreground shoulder parallax, characters turning heads and gesturing actively toward each other with expressive eye-line.",
+      "Intimate 1–2 character over-the-shoulder angle with foreground shoulder parallax, speaker leaning forward with expressive hand gestures while listener turns head, blinks, and visibly reacts with clear eye-line.",
   },
   {
     shotLabel: "Low-Angle Dynamic Action",
     shotType: "tracking",
     cameraMovement: "smooth_tracking",
     angleAndBlockingDirective:
-      "Dramatic low-angle tracking camera following a decisive step, lean, or hand gesture with flowing jacket/hair physics and crisp rim lighting.",
+      "Dramatic low-angle tracking camera following a decisive step, weight shift, torso twist, or emphatic hand gesture with flowing jacket/hair physics and crisp rim lighting.",
   },
   {
     shotLabel: "Expressive Close-Up",
     shotType: "close_up",
     cameraMovement: "slow_push_in",
     angleAndBlockingDirective:
-      "Intimate expressive close-up on upper face, luminous eyes blinking, brow/expression shift, and clear natural mouth articulation during key line.",
+      "Focused single-character expressive close-up capturing micro-expression shift, luminous eyes blinking, brow/chin movement, hair strand sway, and active speaking mouth articulation during dialogue.",
   },
   {
     shotLabel: "Side-Profile Reveal",
     shotType: "pan",
     cameraMovement: "gentle_pan",
     angleAndBlockingDirective:
-      "Cinematic side-profile medium shot panning gently as character turns toward background scenery or focal subject with hair and fabric catching directional light.",
+      "Cinematic 1–2 character side-profile medium shot as character turns shoulders and glances toward focal subject or companion while fabric and hair catch directional light.",
   },
   {
     shotLabel: "Cinematic Pull-Out",
     shotType: "pull_out",
     cameraMovement: "slow_pull_out",
     angleAndBlockingDirective:
-      "Smooth cinematic pull-out widening from characters into the rich anime environment, leaving breathing room for final beat and subtle ShaaProduction ending mark.",
+      "Smooth cinematic pull-out while character completes a clear closing gesture, exhale, or subtle look toward companion inside the rich anime environment, leaving breathing room for clean ending branding.",
   },
 ];
+
+export interface MotionFirstSceneArc {
+  startBeat: string;
+  midBeat: string;
+  endBeat: string;
+  listenerReaction: string | null;
+  stagingDirective: string;
+  compiledDirective: string;
+}
+
+/**
+ * Generates a concrete sequential Start -> Mid -> End physical character acting arc
+ * for an anime clip so video diffusion models animate continuous living body/face/hand
+ * motion instead of freezing on a single illustration with camera zoom/pan.
+ */
+export function buildMotionFirstSceneArc(params: {
+  durationSeconds: number;
+  characterSlugs: readonly string[];
+  primarySpeakerSlug?: string | null;
+  primaryEmotion?: string | null;
+  beatRole: "hook" | "setup" | "development" | "tension" | "climax" | "resolution" | "cliffhanger";
+  hasSpokenDialogue: boolean;
+}): MotionFirstSceneArc {
+  const dur = Math.max(4, Math.min(12, Math.round(params.durationSeconds || 6)));
+  const startEnd = Math.max(1, Math.round(dur * 0.32 * 10) / 10);
+  const midEnd = Math.max(startEnd + 1, Math.round(dur * 0.72 * 10) / 10);
+  const uniqueSlugs = [
+    ...new Set(params.characterSlugs.map((s) => s.trim().toLowerCase()).filter(Boolean)),
+  ];
+  const speaker =
+    params.primarySpeakerSlug?.trim().toLowerCase() || uniqueSlugs[0] || "character";
+  const listeners = uniqueSlugs.filter((s) => s !== speaker);
+  const emotion = (params.primaryEmotion || "focused").trim().toLowerCase();
+
+  const startBeat = params.hasSpokenDialogue
+    ? `[0.0s–${startEnd}s] ${speaker} shifts weight, turns head toward focus, blinks naturally, and begins speaking (${emotion}) with visible jaw/mouth articulation and brow lift.`
+    : `[0.0s–${startEnd}s] ${speaker} initiates purposeful physical movement (step, turn, or lean) with natural blinking and shifting gaze (${emotion}).`;
+
+  const midBeat =
+    params.beatRole === "climax" || params.beatRole === "tension"
+      ? `[${startEnd}s–${midEnd}s] ${speaker} commits to an emphatic upper-body lean and expressive hand/arm gesture while expression intensifies, hair strands and clothing folds reacting to motion.`
+      : `[${startEnd}s–${midEnd}s] ${speaker} transitions facial expression smoothly while gesturing naturally with hands/shoulders, keeping continuous 24 FPS secondary motion on hair and fabric.`;
+
+  const endBeat =
+    params.beatRole === "resolution"
+      ? `[${midEnd}s–${dur}.0s] ${speaker} completes the gesture, exhales softly, and settles gaze naturally without freezing stiffly.`
+      : `[${midEnd}s–${dur}.0s] ${speaker} lands the beat with a clear reaction glance, head tilt, or follow-through posture shift carrying momentum into the next cut.`;
+
+  const listenerReaction =
+    listeners.length > 0
+      ? `Active Listener Reaction (${listeners.join(", ")}): visibly listens with subtle head nod, eye-line tracking, blinking, and reactive facial expression change (NEVER frozen bystander pose).`
+      : null;
+
+  const stagingDirective =
+    uniqueSlugs.length >= 3
+      ? "Staging: Favor active 1–2 character focal framing (foreground speaker + midground/background depth parallax) rather than a static 3-person shoulder-to-shoulder lineup."
+      : uniqueSlugs.length === 2
+        ? "Staging: Dynamic 2-character interaction angle (over-the-shoulder or angled medium two-shot) with active eye-line exchange."
+        : "Staging: Expressive single-character framing with living body movement, not a static portrait zoom.";
+
+  const compiledDirective = [
+    `Motion Arc (living 24 FPS character acting — camera movement MUST NOT substitute for physical character animation): ${startBeat} ${midBeat} ${endBeat}`,
+    listenerReaction,
+    stagingDirective,
+  ]
+    .filter(Boolean)
+    .join(" | ");
+
+  return {
+    startBeat,
+    midBeat,
+    endBeat,
+    listenerReaction,
+    stagingDirective,
+    compiledDirective,
+  };
+}
 
 /**
  * Selects a varied cinematic anime shot & camera choreography for each clip so

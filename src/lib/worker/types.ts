@@ -2,9 +2,12 @@ import type {
   AnimeMotionConfig,
   ClipMotionPlanItem,
 } from "@/lib/production/anime-motion";
+import type { IntentionalPauseWindow } from "@/lib/production/audio-sync";
+import type { MeasurableVideoQualityGateReport } from "@/lib/production/video-quality-gate";
 import type { ResolvedVisualProfileConfig } from "@/lib/production/visual-profiles";
 import type {
   ProductionAspectRatio,
+  ProductionAudioMode,
   ProductionJobState,
   ProductionStorageBucket,
 } from "@/lib/production/types";
@@ -181,10 +184,16 @@ export interface AssemblyRequest {
   fontFile?: string | null;
   /** Optional category-aware visual compositing profile (Profile A Informational / Profile B Entertainment). */
   visualProfile?: ResolvedVisualProfileConfig | null;
-  /** Optional Anime Motion Engine configuration (Animate on Twos 12-in-24 vs smooth 24 FPS). */
+  /** Optional Anime Motion Engine configuration (Smooth 24 FPS default, optional 12-in-24). */
   motionConfig?: Partial<AnimeMotionConfig> | null;
   /** Optional pre-computed per-clip motion plan overrides. */
   clipMotionPlans?: ClipMotionPlanItem[];
+  /** Optional audio pipeline mode for honest quality-gate lip-sync disclosure. */
+  audioMode?: ProductionAudioMode;
+  /** AI Director intentional dramatic pause windows that MUST NEVER be trimmed as dead air. */
+  intentionalPauseWindows?: IntentionalPauseWindow[];
+  /** Safely trims non-intentional technical trailing silence at video end (default true). */
+  trimTechnicalTrailingSilence?: boolean;
   /**
    * When true, disposable source clips inside `workDir` that are replaced by
    * intermediate pre-passes (`clip-silent-padded-*`, `clip-twos-*`) are unlinked
@@ -226,6 +235,8 @@ export interface AssemblyResult {
   compositingReport?: AssemblyCompositingReport;
   outputVerification?: AssembledOutputVerification;
   durationValidation?: AssemblyDurationValidationReport;
+  trailingSilenceTrimmedSeconds?: number;
+  qualityGate?: MeasurableVideoQualityGateReport;
   performanceMetrics?: AssemblyPerformanceMetrics;
 }
 
@@ -282,6 +293,9 @@ export interface ClaimedAssemblyJob {
     nativeAudioVolume?: number;
     visualProfile?: ResolvedVisualProfileConfig | null;
     motionConfig?: Partial<AnimeMotionConfig> | null;
+    audioMode?: ProductionAudioMode;
+    intentionalPauseWindows?: IntentionalPauseWindow[];
+    trimTechnicalTrailingSilence?: boolean;
     branding?: Partial<VideoBrandingSpec>;
     /** End-to-end duration & output-count contract carried inside existing JSONB payload. */
     requestedTargetDurationSeconds?: number;
@@ -323,6 +337,8 @@ export interface WorkerQueuePort {
       brandingApplied: boolean;
       engine: "local_ffmpeg" | "mock_fixture";
       durationValidation?: AssemblyDurationValidationReport;
+      trailingSilenceTrimmedSeconds?: number;
+      qualityGate?: MeasurableVideoQualityGateReport;
     };
     completedAt: string;
   }): Promise<{ videoAssetId: string }>;

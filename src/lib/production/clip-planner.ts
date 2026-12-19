@@ -24,6 +24,7 @@ import {
 } from "@/lib/providers/cost-calculator";
 import { ProviderError } from "@/lib/providers/errors";
 import {
+  buildMotionFirstSceneArc,
   selectDynamicShotForClip,
   selectPurposefulCinematographyShot,
 } from "./cinematography-pacing";
@@ -282,10 +283,22 @@ export function planEpisodeClips(input: PlanEpisodeClipsInput): PlanEpisodeClips
           }).promptCue;
         });
 
+      const motionArc = buildMotionFirstSceneArc({
+        durationSeconds,
+        characterSlugs: normalizedSceneSlugs,
+        primarySpeakerSlug: clipCues[0]?.speakerSlug ?? normalizedSceneSlugs[0] ?? null,
+        primaryEmotion: clipCues[0]?.emotion ?? null,
+        beatRole: inferredBeatRole,
+        hasSpokenDialogue: clipCues.length > 0,
+      });
+
       const basePrompt = scene.promptVisual.trim();
       const promptParts = [basePrompt];
       if (!basePrompt.includes("Storyboard (") && !basePrompt.includes("Cinematography (")) {
         promptParts.push(panelFramingHint);
+      }
+      if (!basePrompt.includes("Motion Arc (")) {
+        promptParts.push(motionArc.compiledDirective);
       }
       if (actingCues.length > 0 && !basePrompt.includes("Acting:")) {
         promptParts.push(`Acting: ${actingCues.join("; ")}`);

@@ -11,6 +11,7 @@ import {
   type VideoProviderId,
 } from "@/lib/video/types";
 import { PAID_VOICE_GENERATION_ENABLED } from "@/lib/voice/presets";
+import { extractIntentionalPauseWindowsFromClips } from "./audio-sync";
 import { buildProviderAwareVideoInput } from "./character-continuity";
 import {
   estimatePhase4ProductionCosts,
@@ -968,13 +969,18 @@ export class ProductionOrchestrator {
         estimatedCostIdr: clip.estimatedCostIdr,
       };
 
+      const shouldGenerateNativeAudio =
+        run.audioMode === "voice_bible_tts_mix"
+          ? false
+          : (clip.audioDirection?.nativeAudioEnabled ?? true);
+
       const unifiedInput = buildProviderAwareVideoInput({
         targetProvider,
         clip: plannedShape,
         registry: options.characterRegistry,
         nativeResolution: run.nativeResolution,
         aspectRatio: run.aspectRatio,
-        generateAudio: clip.audioDirection?.nativeAudioEnabled ?? true,
+        generateAudio: shouldGenerateNativeAudio,
         projectId: run.projectId,
         productionJobId: childJobRes.job.id,
         lastFrameSignedUrl: refMedia.lastFrameSignedUrl ?? null,
@@ -1657,8 +1663,30 @@ export class ProductionOrchestrator {
       (a) => Boolean(a && !a.muted && typeof a.path === "string" && a.path.trim().length > 0)
     );
     const hasExternalVoiceTrack = validAudioPaths.some((a) => a.kind === "voice");
+    // In `voice_bible_tts_mix` mode with external Grok TTS voice tracks, mute native clip audio
+    // by default so garbled/mismatched MiniMax-H3 speech NEVER bleeds underneath clean Grok TTS!
+    const defaultIncludeNativeAudio =
+      run.audioMode === "voice_bible_tts_mix" && hasExternalVoiceTrack ? false : true;
     const defaultNativeVol =
-      run.audioMode === "voice_bible_tts_mix" && hasExternalVoiceTrack ? 0.12 : 1.0;
+      run.audioMode === "voice_bible_tts_mix" && hasExternalVoiceTrack ? 0 : 1.0;
+
+    let clipCursorSec = 0;
+    const sortedForAssembly = [...clips]
+      .sort((a, b) => a.clipOrder - b.clipOrder)
+      .map((c) => {
+        const entry = {
+          clipOrder: c.clipOrder,
+          startOffsetSeconds: clipCursorSec,
+          durationSeconds: c.durationSeconds,
+          dialogueCues: c.dialogueCues ?? [],
+          sceneTitle: c.sceneTitle,
+          promptVisual: c.promptVisual,
+        };
+        clipCursorSec += c.durationSeconds;
+        return entry;
+      });
+    const intentionalPauseWindows =
+      extractIntentionalPauseWindowsFromClips(sortedForAssembly);
 
     const assemblyProviderSnapshot = parsePersistedProviderSnapshot(
       run.diagnostics?.providerSnapshot
@@ -1681,6 +1709,7 @@ export class ProductionOrchestrator {
         projectId: run.projectId,
         episodeId: run.episodeId,
         title: run.title,
+        audioMode: run.audioMode,
         ...(assemblyProviderSnapshot
           ? {
               videoProvider: assemblyProviderSnapshot.videoProvider,
@@ -1718,8 +1747,11 @@ export class ProductionOrchestrator {
         requestedTargetDurationSeconds: run.targetDurationSeconds,
         expectedClipCount: Math.max(run.totalClips || 0, clips.length),
         requestedVideoCount: 1,
-        includeNativeClipAudio: options?.includeNativeClipAudio ?? true,
+        includeNativeClipAudio:
+          options?.includeNativeClipAudio ?? defaultIncludeNativeAudio,
         nativeAudioVolume: options?.nativeAudioVolume ?? defaultNativeVol,
+        intentionalPauseWindows,
+        trimTechnicalTrailingSilence: true,
         ...(options?.visualProfile ? { visualProfile: options.visualProfile } : {}),
         ...(options?.motionConfig ? { motionConfig: options.motionConfig } : {}),
         ...(options?.informationalSelection

@@ -289,7 +289,7 @@ export function buildCreativeStoryMessages(params: {
   const effectiveWorkflowMode =
     params.project.workflowMode ??
     (params.project.platform === "youtube" ? "post_youtube" : "post_short");
-  const effectiveMotionMode = params.project.motionMode ?? "auto_smart";
+  const effectiveMotionMode = params.project.motionMode ?? "smooth_24fps";
   const effectiveGenRes = normalizeGenerationResolution(
     params.project.generationResolution,
     params.project.targetResolution

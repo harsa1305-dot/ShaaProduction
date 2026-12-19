@@ -210,6 +210,14 @@ export function ProductionRoomClient({
   const [selectedVideoProvider, setSelectedVideoProvider] =
     useState<VideoProviderId>(resolvedInitProvider);
   const [selectedVideoModel, setSelectedVideoModel] = useState<string>(resolvedInitModel);
+  const [selectedAudioMode, setSelectedAudioMode] = useState<
+    "voice_bible_tts_mix" | "minimax_h3_native"
+  >(
+    initialSnapshot.activeRun?.audioMode ??
+      (initialSnapshot.paidVoiceGenerationEnabled
+        ? "voice_bible_tts_mix"
+        : "minimax_h3_native")
+  );
 
   // Independent Manual AI Voice Provider & Model Selection state (never coupled to video provider!)
   const [voiceProviders, setVoiceProviders] = useState<ConfiguredVoiceProviderOption[]>(
@@ -313,7 +321,7 @@ export function ProductionRoomClient({
       generationResolution: effGenRes,
       exportResolution: snapshot.project.targetResolution,
       aspectRatio: snapshot.project.aspectRatio,
-      audioMode: snapshot.activeRun?.audioMode ?? "minimax_h3_native",
+      audioMode: snapshot.activeRun?.audioMode ?? selectedAudioMode,
       dialogueCharCount: totalDialogueChars,
       balance: activeOpt?.balance ?? null,
       customModelOverride: activeMod,
@@ -324,6 +332,7 @@ export function ProductionRoomClient({
     snapshot.estimate,
     snapshot.clips.length,
     snapshot.activeRun?.audioMode,
+    selectedAudioMode,
     videoProviders,
     selectedVideoProvider,
     selectedVideoModel,
@@ -455,7 +464,7 @@ export function ProductionRoomClient({
     Partial<CompositingEffectFlags>
   >(initialVisual?.flags ?? {});
   const [renderMotionMode, setRenderMotionMode] = useState<AnimeMotionMode>(
-    initialSnapshot.project?.motionMode ?? "auto_smart"
+    initialSnapshot.project?.motionMode ?? "smooth_24fps"
   );
   // Owner decision: subtitles are strictly OFF by default across the rendering pipeline.
   const [includeSubtitlesOnRender, setIncludeSubtitlesOnRender] = useState(false);
@@ -901,7 +910,7 @@ export function ProductionRoomClient({
         body: JSON.stringify({
           projectId: snapshot.project.id,
           mode: "plan_only",
-          audioMode: "minimax_h3_native",
+          audioMode: selectedAudioMode,
           ...(customRunKey ? { runKey: customRunKey } : {}),
           videoProvider: selectedVideoProvider,
           videoModel: selectedVideoModel,
@@ -975,7 +984,7 @@ export function ProductionRoomClient({
           projectId: snapshot.project.id,
           productionRunId: snapshot.activeRun?.id ?? null,
           mode,
-          audioMode: snapshot.activeRun?.audioMode ?? "minimax_h3_native",
+          audioMode: snapshot.activeRun?.audioMode ?? selectedAudioMode,
           videoProvider: dispatchProvider,
           videoModel: dispatchModel,
         }),
@@ -1085,7 +1094,7 @@ export function ProductionRoomClient({
           body: JSON.stringify({
             projectId: snapshot.project.id,
             mode: "plan_only",
-            audioMode: "minimax_h3_native",
+            audioMode: selectedAudioMode,
             videoProvider: selectedVideoProvider,
             videoModel: selectedVideoModel,
             ...(voiceProviders.length > 0
@@ -1131,7 +1140,7 @@ export function ProductionRoomClient({
           projectId: snapshot.project.id,
           productionRunId: targetRunId,
           mode: "dispatch_live",
-          audioMode: snapshot.activeRun?.audioMode ?? "minimax_h3_native",
+          audioMode: snapshot.activeRun?.audioMode ?? selectedAudioMode,
           videoProvider: selectedVideoProvider,
           videoModel: selectedVideoModel,
         }),
@@ -2136,7 +2145,7 @@ export function ProductionRoomClient({
               }
               exportResolution={snapshot.project.targetResolution}
               aspectRatio={snapshot.project.aspectRatio}
-              audioMode={snapshot.activeRun?.audioMode ?? "minimax_h3_native"}
+              audioMode={snapshot.activeRun?.audioMode ?? selectedAudioMode}
               dialogueCharCount={snapshot.scenes.reduce(
                 (acc, s) =>
                   acc +
@@ -2151,6 +2160,63 @@ export function ProductionRoomClient({
               onVerifyConnections={handleVerifyVideoProviders}
               verifyingConnections={verifyingVideoProviders}
             />
+          )}
+
+          {/* Audio Pipeline Mode Selector + Transparent Lip-Sync Disclosure */}
+          {snapshot.project && (
+            <section className="studio-card rounded-2xl p-5 space-y-3 border border-white/10">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-white">
+                    {isId
+                      ? "Jalur Audio & Dubbing Karakter"
+                      : "Character Voice & Audio Pipeline Mode"}
+                  </h3>
+                  <p className="text-[11px] text-gray-400 mt-0.5">
+                    {isId
+                      ? "Grok TTS (Voice Bible) direkomendasikan untuk Bahasa Indonesia jernih & suara konsisten Neoz/Vara/Yuji."
+                      : "Grok TTS (Voice Bible) is recommended for clear dialogue and consistent Neoz/Vara/Yuji voices."}
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={hasBoundClipsOnActiveRun}
+                    onClick={() => setSelectedAudioMode("voice_bible_tts_mix")}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer disabled:opacity-60 ${
+                      selectedAudioMode === "voice_bible_tts_mix"
+                        ? "bg-emerald-500/20 border-emerald-400 text-emerald-100"
+                        : "bg-[#090A0F] border-white/10 text-gray-300"
+                    }`}
+                  >
+                    {isId
+                      ? "Voice Bible · Grok TTS (Direkomendasikan)"
+                      : "Voice Bible · Grok TTS (Recommended)"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={hasBoundClipsOnActiveRun}
+                    onClick={() => setSelectedAudioMode("minimax_h3_native")}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer disabled:opacity-60 ${
+                      selectedAudioMode === "minimax_h3_native"
+                        ? "bg-amber-500/20 border-amber-400 text-amber-100"
+                        : "bg-[#090A0F] border-white/10 text-gray-300"
+                    }`}
+                  >
+                    {isId ? "MiniMax-H3 Native Audio" : "MiniMax-H3 Native Audio"}
+                  </button>
+                </div>
+              </div>
+              <p className="text-[11px] text-gray-400 leading-relaxed">
+                {selectedAudioMode === "voice_bible_tts_mix"
+                  ? isId
+                    ? "Keterbukaan Lip-Sync: MiniMax-H3 belum menerima input MP3 eksternal untuk lip-sync fonem per-frame. Klip dirender tanpa suara native (menghindari bahasa acak), diarahkan dengan akting mulut & reaksi visual, lalu disinkronkan dengan MP3 Grok TTS dan pemotongan trailing silence teknis di FFmpeg."
+                    : "Lip-Sync Transparency: MiniMax-H3 does not accept external MP3 audio for frame-exact phoneme lip-sync. Clips generate silent prompt-guided mouth acting, then sync cleanly with Grok TTS MP3s and safe trailing-silence trimming in FFmpeg."
+                  : isId
+                    ? "Catatan Mode Native: MiniMax-H3 menghasilkan suara sendiri per klip sehingga nada suara atau bahasa bisa berubah antarklip."
+                    : "Native Mode Note: MiniMax-H3 synthesizes speech independently per clip, so vocal timbre or language can drift across cuts."}
+              </p>
+            </section>
           )}
 
           {/* 5-Checkpoint Persistent Production Approval Gate */}
@@ -2797,9 +2863,9 @@ export function ProductionRoomClient({
                   }
                   className="ml-auto rounded-lg bg-[#090A0F] border border-white/12 px-2.5 py-1 text-[11px] text-white font-mono"
                 >
-                  <option value="auto_smart">Auto Smart (12-in-24 + 24p Pans)</option>
-                  <option value="animate_on_twos_12_in_24">Animate on Twos (12-in-24)</option>
-                  <option value="smooth_24fps">Smooth 24 FPS</option>
+                  <option value="smooth_24fps">Smooth 24 FPS (Direkomendasikan)</option>
+                  <option value="auto_smart">Auto Smart (12-in-24 + 24p Pans · Opsional)</option>
+                  <option value="animate_on_twos_12_in_24">Animate on Twos (12-in-24 · Opsional)</option>
                 </select>
               </div>
             </section>

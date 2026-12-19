@@ -10,6 +10,7 @@ import type {
   ClaimedAssemblyJob,
   WorkerQueuePort,
 } from "./types";
+import type { MeasurableVideoQualityGateReport } from "@/lib/production/video-quality-gate";
 
 /**
  * Server-only Supabase persistent queue adapter implementing optimistic lease-locking
@@ -164,6 +165,8 @@ export class SupabaseWorkerQueue implements WorkerQueuePort {
       brandingApplied: boolean;
       engine: "local_ffmpeg" | "mock_fixture";
       durationValidation?: AssemblyDurationValidationReport;
+      trailingSilenceTrimmedSeconds?: number;
+      qualityGate?: MeasurableVideoQualityGateReport;
     };
     completedAt: string;
   }): Promise<{ videoAssetId: string }> {
@@ -281,6 +284,12 @@ export class SupabaseWorkerQueue implements WorkerQueuePort {
           sceneCount: params.job.payload.clipPaths.length,
           ...(params.asset.durationValidation
             ? { durationValidation: params.asset.durationValidation }
+            : {}),
+          ...(typeof params.asset.trailingSilenceTrimmedSeconds === "number"
+            ? { trailingSilenceTrimmedSeconds: params.asset.trailingSilenceTrimmedSeconds }
+            : {}),
+          ...(params.asset.qualityGate
+            ? { qualityGate: params.asset.qualityGate }
             : {}),
         },
       })

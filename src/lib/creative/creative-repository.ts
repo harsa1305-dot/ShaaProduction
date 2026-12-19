@@ -711,7 +711,7 @@ export class SupabaseCreativeStore implements CreativeStore {
       visualIntensity: resolvedVisual.intensity,
       entertainmentPalette: resolvedVisual.entertainmentPalette,
       visualEffectFlags: resolvedVisual.flags,
-      motionMode: input.motionMode ?? "auto_smart",
+      motionMode: input.motionMode ?? "smooth_24fps",
       ...(persistedProviderSnapshot
         ? { providerConfigSnapshot: persistedProviderSnapshot }
         : {}),

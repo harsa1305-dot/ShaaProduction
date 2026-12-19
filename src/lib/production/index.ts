@@ -10,6 +10,7 @@ export * from "./character-continuity";
 export * from "./voice-integration";
 export * from "./subtitle-generator";
 export * from "./audio-sync";
+export * from "./video-quality-gate";
 export * from "./storage-service";
 export * from "./tus-upload";
 export * from "./timeline-service";

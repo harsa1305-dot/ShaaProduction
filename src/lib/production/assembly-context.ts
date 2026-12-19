@@ -209,7 +209,7 @@ export async function loadAssemblyContextForRun(
     });
     const resolvedMotionMode =
       overrides.motionMode ??
-      (isAnimeMotionMode(pPkg.motionMode) ? pPkg.motionMode : "auto_smart");
+      (isAnimeMotionMode(pPkg.motionMode) ? pPkg.motionMode : "smooth_24fps");
     motionConfig = { mode: resolvedMotionMode };
   }
 

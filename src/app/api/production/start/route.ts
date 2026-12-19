@@ -44,7 +44,7 @@ const startRequestSchema = z
     mode: z.enum(["plan_only", "dispatch_live", "retry_failed"]).default("plan_only"),
     audioMode: z
       .enum(["minimax_h3_native", "voice_bible_tts_mix"])
-      .default("minimax_h3_native"),
+      .optional(),
     runKey: z.string().trim().min(4).max(80).optional(),
     /** Explicit owner-selected AI video provider & model (re-validated strictly on server). */
     videoProvider: z.enum(["kiosapi", "kiosapi_id"]).optional(),
@@ -119,7 +119,7 @@ export async function POST(request: NextRequest) {
     projectId,
     productionRunId,
     mode,
-    audioMode,
+    audioMode: requestedAudioMode,
     runKey,
     videoProvider,
     videoModel,
@@ -129,6 +129,11 @@ export async function POST(request: NextRequest) {
 
   const paidVideoEnabled = isPaidVideoGenerationEnabled();
   const paidVoiceEnabled = isPaidVoiceGenerationEnabled();
+  // Default cleanly to Voice Bible Grok TTS (`voice_bible_tts_mix`) whenever paid voice is enabled,
+  // preserving explicit owner selection and falling back to native audio when paid voice gate is OFF.
+  const audioMode =
+    requestedAudioMode ??
+    (paidVoiceEnabled ? "voice_bible_tts_mix" : "minimax_h3_native");
 
   // Hard server-side execution boundary before dispatching any paid provider job
   if (mode !== "plan_only" && !paidVideoEnabled) {

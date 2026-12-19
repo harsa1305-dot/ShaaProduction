@@ -9,6 +9,11 @@ import {
   buildEpisodeMotionPlan,
   type AnimeMotionConfig,
 } from "@/lib/production/anime-motion";
+import { classifyAudioSilenceGaps } from "@/lib/production/audio-sync";
+import {
+  probeAudioSilencesWithFfmpeg,
+  runMeasurableVideoQualityGate,
+} from "@/lib/production/video-quality-gate";
 import {
   normalizeEntertainmentPaletteId,
   normalizeVisualIntensityId,
@@ -673,6 +678,8 @@ export function buildFfmpegAssemblyArgs(params: {
   aspectRatio: ProductionAspectRatio;
   fps: number;
   totalDurationSeconds: number;
+  /** Optional safe trimmed duration ceiling (e.g. after trimming non-intentional technical trailing silence). */
+  effectiveDurationCapSeconds?: number | null;
   targetLufs?: number;
   /** `pad` preserves exact aspect ratio with dark #090A0F bars; `crop_fill` cleanly center-crops 16:9->9:16 teasers. */
   framingMode?: "pad" | "crop_fill";
@@ -705,15 +712,31 @@ export function buildFfmpegAssemblyArgs(params: {
   );
   const fps = Math.max(1, Math.min(60, Math.round(params.fps || 24)));
   const branding = normalizeBrandingSpec(params.branding);
-  const totalDur = Math.max(4, params.totalDurationSeconds);
+  const rawTotalDur = Math.max(4, params.totalDurationSeconds);
+  const hasDurationCap =
+    typeof params.effectiveDurationCapSeconds === "number" &&
+    Number.isFinite(params.effectiveDurationCapSeconds) &&
+    params.effectiveDurationCapSeconds >= 4 &&
+    params.effectiveDurationCapSeconds < rawTotalDur - 0.1;
+  const totalDur = hasDurationCap
+    ? Math.round(params.effectiveDurationCapSeconds! * 1000) / 1000
+    : rawTotalDur;
   const endWindowStart = Math.max(0, Math.round((totalDur - branding.endingWindowSeconds) * 100) / 100);
   const endWindowEnd = Math.round(totalDur * 100) / 100;
 
   const cornerText = sanitizeDrawtextLiteral(branding.cornerWatermarkText);
   const centerText = sanitizeDrawtextLiteral(branding.endingCenterText);
   const cornerFontSize = params.exportResolution === "720p" ? 18 : 24;
-  const centerFontSize = params.exportResolution === "720p" ? 44 : 62;
-  const cornerY = branding.cornerPosition === "bottom_right" ? "h-th-28" : "28";
+  const centerFontSize =
+    params.aspectRatio === "9:16"
+      ? params.exportResolution === "720p"
+        ? 34
+        : 48
+      : params.exportResolution === "720p"
+        ? 42
+        : 58;
+  const cornerY = branding.cornerPosition === "bottom_right" ? "h-th-24" : "24";
+  const endingSafeBottomMargin = Math.round(height * 0.1);
 
   const resolvedFontFile =
     params.fontFile === undefined ? resolveFfmpegFontFile() : params.fontFile;
@@ -751,14 +774,15 @@ export function buildFfmpegAssemblyArgs(params: {
     overlayBrandingFilters.push(`ass='${escapePathForFfmpegFilter(params.subtitlePath)}'`);
   }
 
-  // Persistent corner watermark `ShaaProduction` (keeps `drawtext=text='ShaaProduction'` prefix + cross-OS `fontfile`)
+  // Persistent corner watermark `ShaaProduction` tucked cleanly in safe corner margin
   overlayBrandingFilters.push(
-    `drawtext=text='${cornerText}'${fontArg}:fontsize=${cornerFontSize}:fontcolor=white@0.48:borderw=1.5:bordercolor=0x090A0F@0.65:x=w-tw-32:y=${cornerY}`
+    `drawtext=text='${cornerText}'${fontArg}:fontsize=${cornerFontSize}:fontcolor=white@0.42:borderw=1.5:bordercolor=0x090A0F@0.65:x=w-tw-28:y=${cornerY}`
   );
 
-  // Centered `ShaaProduction` overlay during final 2–5 seconds before video ends (no separate end card!)
+  // Horizontally centered `ShaaProduction` ending text during final 2–5 seconds in lower-third safe zone
+  // (avoids slicing across character faces/torsos while preserving NO separate end card!)
   overlayBrandingFilters.push(
-    `drawtext=text='${centerText}'${fontArg}:fontsize=${centerFontSize}:fontcolor=white@0.92:borderw=3:bordercolor=0x090A0F@0.85:shadowx=0:shadowy=4:shadowcolor=0xE11D48@0.45:x=(w-text_w)/2:y=(h-text_h)/2:enable='between(t,${endWindowStart},${endWindowEnd})'`
+    `drawtext=text='${centerText}'${fontArg}:fontsize=${centerFontSize}:fontcolor=white@0.90:borderw=2.5:bordercolor=0x090A0F@0.85:shadowx=0:shadowy=3:shadowcolor=0xE11D48@0.40:x=(w-text_w)/2:y=h-text_h-${endingSafeBottomMargin}:enable='between(t,${endWindowStart},${endWindowEnd})'`
   );
 
   const audioFilter = buildFfmpegAudioNormalizeFilter({
@@ -993,6 +1017,10 @@ export function buildFfmpegAssemblyArgs(params: {
       );
     }
 
+    if (hasDurationCap) {
+      args.push("-t", totalDur.toFixed(3));
+    }
+
     args.push(params.outputPath);
 
     return {
@@ -1054,6 +1082,7 @@ export function buildFfmpegAssemblyArgs(params: {
       String(DEFAULT_ANIME_AUDIO_POSTPROCESS.sampleRateHz),
       "-ac",
       "2",
+      ...(hasDurationCap ? ["-t", totalDur.toFixed(3)] : []),
       params.outputPath
     );
   } else {
@@ -1075,6 +1104,7 @@ export function buildFfmpegAssemblyArgs(params: {
       "yuv420p",
       "-movflags",
       "+faststart",
+      ...(hasDurationCap ? ["-t", totalDur.toFixed(3)] : []),
       params.outputPath
     );
   }
@@ -1432,6 +1462,100 @@ export class LocalFfmpegAssembler implements MediaAssembler {
           return acc + (typeof actual === "number" && actual > 0 ? actual : c.durationSeconds);
         }, 0) * 100
       ) / 100;
+
+    // Safe automatic trimming of non-intentional technical trailing silence BEFORE final encode
+    // (strictly preserves AI Director intentional dramatic pauses!)
+    const intentionalPauseWindows = request.intentionalPauseWindows ?? [];
+    const shouldTrimTail = request.trimTechnicalTrailingSilence !== false;
+    const expectAudioStream =
+      validatedAudioTracks.length > 0 ||
+      (effectiveHasNativeClipAudio && request.includeNativeClipAudio !== false);
+    let effectiveDurationCapSeconds: number | null = null;
+    let trailingSilenceTrimmedSeconds = 0;
+
+    if (shouldTrimTail && expectAudioStream && totalDurationSeconds > 4.5) {
+      const usingOnlyExternalAudio =
+        validatedAudioTracks.length > 0 &&
+        (!effectiveHasNativeClipAudio || request.includeNativeClipAudio === false);
+      if (usingOnlyExternalAudio) {
+        const hasLoopingAudio = validatedAudioTracks.some((t) => Boolean(t.loop));
+        const nonLoopingTracks = hasLoopingAudio
+          ? []
+          : validatedAudioTracks.filter((t) => !t.loop);
+        if (nonLoopingTracks.length > 0) {
+          const trackDurs = await Promise.all(
+            nonLoopingTracks.map(async (t) => {
+              const probed = await probeMediaDurationSeconds(t.localPath, this.ffprobePath);
+              const startSec = Math.max(
+                0,
+                (Number.isFinite(t.startOffsetSeconds) ? Number(t.startOffsetSeconds) : 0) +
+                  (Number.isFinite(t.offsetMs) ? Number(t.offsetMs) / 1000 : 0)
+              );
+              const dur =
+                typeof probed === "number" && probed > 0
+                  ? probed
+                  : typeof t.durationSeconds === "number" && t.durationSeconds > 0
+                    ? t.durationSeconds
+                    : 0;
+              return dur > 0 ? startSec + dur : 0;
+            })
+          );
+          const lastAudibleEnd = Math.max(0, ...trackDurs);
+          if (lastAudibleEnd >= 1.0 && totalDurationSeconds - lastAudibleEnd >= 0.75) {
+            const tailReport = classifyAudioSilenceGaps({
+              silenceEvents: [
+                {
+                  startSec: lastAudibleEnd,
+                  endSec: totalDurationSeconds,
+                  durationSec: totalDurationSeconds - lastAudibleEnd,
+                  reachesEof: true,
+                },
+              ],
+              totalDurationSec: totalDurationSeconds,
+              intentionalPauseWindows,
+            });
+            if (
+              tailReport.recommendedSafeTrimDurationSec !== null &&
+              tailReport.recommendedSafeTrimDurationSec >= 4 &&
+              tailReport.recommendedSafeTrimDurationSec < totalDurationSeconds - 0.25
+            ) {
+              effectiveDurationCapSeconds = tailReport.recommendedSafeTrimDurationSec;
+              trailingSilenceTrimmedSeconds =
+                Math.round((totalDurationSeconds - effectiveDurationCapSeconds) * 1000) / 1000;
+            }
+          }
+        }
+      } else if (validatedAudioTracks.length === 0 && effectiveHasNativeClipAudio) {
+        const preProbe = await probeAudioSilencesWithFfmpeg({
+          inputPath: concatListPath,
+          isConcatList: true,
+          totalDurationSec: totalDurationSeconds,
+          ffmpegBinary: this.binaryPath,
+          noiseDb: -30,
+          minDurationSec: 0.35,
+        });
+        if (preProbe.ok && preProbe.events.length > 0) {
+          const tailReport = classifyAudioSilenceGaps({
+            silenceEvents: preProbe.events,
+            totalDurationSec: totalDurationSeconds,
+            intentionalPauseWindows,
+          });
+          if (
+            tailReport.recommendedSafeTrimDurationSec !== null &&
+            tailReport.recommendedSafeTrimDurationSec >= 4 &&
+            tailReport.recommendedSafeTrimDurationSec < totalDurationSeconds - 0.25
+          ) {
+            effectiveDurationCapSeconds = tailReport.recommendedSafeTrimDurationSec;
+            trailingSilenceTrimmedSeconds =
+              Math.round((totalDurationSeconds - effectiveDurationCapSeconds) * 1000) / 1000;
+          }
+        }
+      }
+    }
+
+    const effectivePlannedDurationSeconds =
+      effectiveDurationCapSeconds ?? totalDurationSeconds;
+
     const built = buildFfmpegAssemblyArgs({
       concatListPath,
       outputPath: safeOutputPath,
@@ -1446,6 +1570,7 @@ export class LocalFfmpegAssembler implements MediaAssembler {
       framingMode: request.framingMode,
       fps: request.fps,
       totalDurationSeconds,
+      effectiveDurationCapSeconds,
       targetLufs: request.targetLufs,
       fontFile: request.fontFile !== undefined ? request.fontFile : this.fontFile,
       branding: request.branding,
@@ -1486,18 +1611,15 @@ export class LocalFfmpegAssembler implements MediaAssembler {
 
     // Mandatory post-render ffprobe verification (Section 11.2 + End-to-End Duration Validation):
     // NEVER treat FFmpeg exit code 0 as success without verifying actual streams, codec, dimensions, FPS, duration & sync!
-    const expectAudioStream =
-      validatedAudioTracks.length > 0 ||
-      (effectiveHasNativeClipAudio && request.includeNativeClipAudio !== false);
     const outputVerification = await verifyAssembledVideoOutputWithFfprobe({
       outputPath: outChecked.resolvedPath,
       expectedWidth: width,
       expectedHeight: height,
       expectedFps: Math.max(1, Math.min(60, Math.round(request.fps || 24))),
-      expectedMinDurationSeconds: Math.max(0.5, totalDurationSeconds * 0.85),
+      expectedMinDurationSeconds: Math.max(0.5, effectivePlannedDurationSeconds * 0.85),
       expectedMaxDurationSeconds: Math.max(
-        totalDurationSeconds + 2.5,
-        totalDurationSeconds * 1.15
+        effectivePlannedDurationSeconds + 2.5,
+        effectivePlannedDurationSeconds * 1.15
       ),
       expectAudioStream,
       ffprobeBinary: this.ffprobePath,
@@ -1514,11 +1636,13 @@ export class LocalFfmpegAssembler implements MediaAssembler {
 
     const durationValidation = validateAssembledOutputDuration({
       requestedDurationSeconds:
-        typeof request.requestedTargetDurationSeconds === "number" &&
-        request.requestedTargetDurationSeconds > 0
-          ? request.requestedTargetDurationSeconds
-          : totalDurationSeconds,
-      plannedDurationSeconds: totalDurationSeconds,
+        trailingSilenceTrimmedSeconds > 0
+          ? effectivePlannedDurationSeconds
+          : typeof request.requestedTargetDurationSeconds === "number" &&
+              request.requestedTargetDurationSeconds > 0
+            ? request.requestedTargetDurationSeconds
+            : effectivePlannedDurationSeconds,
+      plannedDurationSeconds: effectivePlannedDurationSeconds,
       actualDurationSeconds: outputVerification.durationSeconds,
       expectedClipCount: request.expectedClipCount ?? sortedClips.length,
       assembledClipCount: sortedClips.length,
@@ -1533,6 +1657,23 @@ export class LocalFfmpegAssembler implements MediaAssembler {
         message: `Assembled output failed duration validation: ${durationValidation.issues.join("; ")}`,
       });
     }
+
+    // Measurable Motion, Freeze-Frame, and 3-Category Silence Quality Gate (non-destructive)
+    const qualityGate = await runMeasurableVideoQualityGate({
+      outputPath: outChecked.resolvedPath,
+      ffmpegBinary: this.binaryPath,
+      width: outputVerification.width,
+      height: outputVerification.height,
+      fps: outputVerification.fps,
+      videoDurationSeconds: outputVerification.durationSeconds,
+      audioDurationSeconds: outputVerification.audioDurationSeconds,
+      avSyncDriftSeconds: outputVerification.audioSyncDriftSeconds,
+      hasAudioStream: outputVerification.hasAudioStream,
+      audioMode: request.audioMode ?? (validatedAudioTracks.length > 0 ? "voice_bible_tts_mix" : "minimax_h3_native"),
+      motionMode: motionPlan.config.mode,
+      intentionalPauseWindows,
+      trailingSilenceTrimmedSeconds,
+    });
 
     const sha256Checksum = await computeFileSha256Stream(outChecked.resolvedPath);
     const shouldBufferInMemory =
@@ -1608,6 +1749,8 @@ export class LocalFfmpegAssembler implements MediaAssembler {
       compositingReport,
       outputVerification,
       durationValidation,
+      trailingSilenceTrimmedSeconds,
+      qualityGate,
       performanceMetrics: {
         renderDurationMs,
         secondsPerVideoMinute,

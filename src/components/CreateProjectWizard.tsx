@@ -301,7 +301,7 @@ export function CreateProjectWizard({
     null
   );
   const [overrideFlags, setOverrideFlags] = useState<Partial<CompositingEffectFlags>>({});
-  const [motionMode, setMotionMode] = useState<AnimeMotionMode>("auto_smart");
+  const [motionMode, setMotionMode] = useState<AnimeMotionMode>("smooth_24fps");
   /** Structured Informational Research Record (facts vs uncertainty). */
   const [researchTopic, setResearchTopic] = useState("");
   const [mainFindingsText, setMainFindingsText] = useState("");
@@ -2403,25 +2403,27 @@ export function CreateProjectWizard({
                   {(
                     [
                       {
+                        id: "smooth_24fps",
+                        label: isId
+                          ? "Smooth 24 FPS (Direkomendasikan)"
+                          : "Smooth 24 FPS (Recommended)",
+                        hint: isId
+                          ? "24 FPS penuh tanpa frame-hold — mencegah gerakan patah/slideshow"
+                          : "Continuous 24 FPS across all clips — prevents frame-hold stutter",
+                      },
+                      {
                         id: "auto_smart",
-                        label: "Auto Smart 12-in-24",
+                        label: "Auto Smart 12-in-24 (Opsional)",
                         hint: isId
                           ? "Akting karakter 12 FPS, pan kamera & lip-sync tetap 24 FPS"
                           : "12 FPS character acting, 24 FPS pans & lip-sync",
                       },
                       {
                         id: "animate_on_twos_12_in_24",
-                        label: "Animate on Twos",
+                        label: "Animate on Twos (Opsional)",
                         hint: isId
                           ? "Gaya pose-to-pose anime klasik 12-in-24"
                           : "Classic 12-in-24 anime pose-to-pose timing",
-                      },
-                      {
-                        id: "smooth_24fps",
-                        label: "Smooth 24 FPS",
-                        hint: isId
-                          ? "24 FPS penuh tanpa frame-hold"
-                          : "Continuous 24 FPS across all clips",
                       },
                     ] as const
                   ).map((m) => (
@@ -2652,7 +2654,7 @@ export function CreateProjectWizard({
               generationResolution={generationResolution}
               exportResolution={targetResolution}
               aspectRatio={aspectRatio}
-              audioMode="minimax_h3_native"
+              audioMode="voice_bible_tts_mix"
               onVerifyConnections={handleVerifyVideoProviders}
               verifyingConnections={verifyingVideoProviders}
               compact

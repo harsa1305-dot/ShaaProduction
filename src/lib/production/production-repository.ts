@@ -1916,7 +1916,9 @@ export async function loadProductionRoomSnapshot(
 
   const effectiveGenerationResolution: VideoGenerationResolution =
     activeRun?.nativeResolution ?? generationResolution;
-  const audioMode: ProductionAudioMode = activeRun?.audioMode ?? "minimax_h3_native";
+  const audioMode: ProductionAudioMode =
+    activeRun?.audioMode ??
+    (isPaidVoiceGenerationEnabled() ? "voice_bible_tts_mix" : "minimax_h3_native");
   const plannedForEstimate: PlannedClipSpec[] =
     scenes.length > 0
       ? planEpisodeClips({
@@ -2242,7 +2244,7 @@ export async function loadProductionRoomSnapshot(
   });
   const motionMode: AnimeMotionMode = isAnimeMotionMode(pPkg.motionMode)
     ? pPkg.motionMode
-    : "auto_smart";
+    : "smooth_24fps";
   const researchRecord: InformationalResearchRecord | null =
     pPkg.researchRecord && typeof pPkg.researchRecord === "object" && !Array.isArray(pPkg.researchRecord)
       ? (pPkg.researchRecord as InformationalResearchRecord)

@@ -122,7 +122,7 @@ export function buildSpokenDialogueCueSummary(params: {
     return `Spoken dialogue strictly in clear ${langLabel} (NO gibberish or unintended languages) with synchronized 2D anime lip-sync, natural blinking, and reactive listener eye-line: ${linesSummary}`;
   }
 
-  return `External voice-over lip-sync timing (silent video track; external Grok TTS voice-over mixed in FFmpeg — animate clear speaking mouth shapes, jaw/cheek movement, natural blinking, and listener reactions at these cues): ${linesSummary}`;
+  return `External voice-over lip-sync timing (prompt-guided mouth acting on silent video track; external Grok TTS voice-over mixed in FFmpeg — animate clear speaking mouth shapes, jaw/cheek movement, natural blinking, expressive hand gestures, and active listener reactions at these cues): ${linesSummary}`;
 }
 
 /**

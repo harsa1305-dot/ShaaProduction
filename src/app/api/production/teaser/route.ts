@@ -147,7 +147,7 @@ async function loadTeaserVisualContext(
   });
   const motionMode =
     overrides.motionMode ??
-    (isAnimeMotionMode(pPkg.motionMode) ? pPkg.motionMode : "auto_smart");
+    (isAnimeMotionMode(pPkg.motionMode) ? pPkg.motionMode : "smooth_24fps");
   return { visualProfile, motionConfig: { mode: motionMode }, informationalSelection };
 }
 

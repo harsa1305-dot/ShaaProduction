@@ -55,9 +55,9 @@ export interface ClipMotionPlanItem {
 }
 
 export const DEFAULT_ANIME_MOTION_CONFIG: Readonly<AnimeMotionConfig> = Object.freeze({
-  mode: "auto_smart",
+  mode: "smooth_24fps",
   targetOutputFps: 24,
-  characterCadenceFps: 12,
+  characterCadenceFps: 24,
   protectCameraPans: true,
   protectLipSyncCloseups: true,
   protectFastAction: true,
