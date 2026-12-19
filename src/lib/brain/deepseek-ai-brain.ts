@@ -4,6 +4,7 @@ import {
   resolveInformationalSelectionFromRecord,
 } from "@/lib/creative/informational-selection";
 import {
+  normalizeAiInterruptionMode,
   resolveEffectiveCastSelection,
   structuredStoryOutputSchema,
   type ProjectSummaryRecord,
@@ -117,13 +118,13 @@ const PLAN_JSON_CONTRACT =
   'REQUIRED JSON SCHEMA: {"understanding":{"goal":"str","topic":"str","targetAudience":"str","contentType":"entertainment|informational","narrativeTone":"str"},"researchSeparation":{"researchNeeded":bool,"verifiedFacts":["str"],"assumptions":["str"],"unverifiedPoints":["str"]},"reasoning":{"coreThesis":"str","keyTakeaways":["str"],"causalChain":["str"],"deliveryOrder":["str"],"conclusionSummary":"str"},"narrativePlan":{"hookSummary":"str","bodyChapters":["str"],"closingSummary":"str","sceneBlueprints":[{"sceneNumber":1,"section":"hook|main_body|closing","allocatedSeconds":6,"beatObjective":"str","keyPointDelivered":"str","environmentIdea":"str"}]}}';
 
 const SCRIPT_DRAFT_JSON_CONTRACT =
-  'REQUIRED JSON SCHEMA: {"scenes":[{"sceneNumber":1,"title":"str","section":"hook|main_body|closing","allocatedSeconds":6,"beatObjective":"str","actionBeatSeconds":1.0,"dialogueLines":[{"id":"s1_l1","speakerSlug":"neoz","speakerName":"Neoz","text":"str","emotion":"calm","pauseBeforeMs":200,"pauseAfterMs":200,"interruptionMode":"none"}]}]}';
+  'REQUIRED JSON SCHEMA: {"scenes":[{"sceneNumber":1,"title":"str","section":"hook|main_body|closing","allocatedSeconds":6,"beatObjective":"str","actionBeatSeconds":1.0,"dialogueLines":[{"id":"s1_l1","speakerSlug":"neoz","speakerName":"Neoz","text":"str","emotion":"calm","pauseBeforeMs":200,"pauseAfterMs":200,"interruptionMode":"none|tight_turn|overlap_interrupt"}]}]}';
 
 const CRITIQUE_JSON_CONTRACT =
   'REQUIRED JSON SCHEMA: {"logicScore":0,"accuracyScore":0,"relevanceScore":0,"naturalnessScore":0,"isApproved":true,"durationAssessment":"optimal|too_long|too_short","issuesFound":[{"category":"logic|accuracy|relevance|repetition|completeness|duration|naturalness","severity":"blocking|warning","sceneNumber":1,"description":"str","fixInstruction":"str"}],"summary":"str"}';
 
 const STORY_OUTPUT_JSON_CONTRACT =
-  'REQUIRED JSON SCHEMA: {"title":"str","synopsis":"str","hook":"str","storyOutline":"str","conflict":"str","plotTwist":"str","climax":"str","ending":"str","researchSources":[{"title":"str","sourceUrl":"https://...","publisher":"str","summary":"str","keyFacts":["str"],"verified":true}],"newCharacters":[],"environments":[{"name":"str","architectureSpec":"str","layoutSpec":"str","propsSpec":"str","lightingSpec":"str","colorPalette":"str","cameraOrientationRules":"str"}],"scenes":[{"sceneNumber":1,"title":"str","durationSeconds":6,"environmentName":"str","promptVisual":"str","cameraDirection":"str","actingDirection":{"expression":"str","posture":"str","pacing":"str"},"dialogueLines":[{"id":"s1_l1","speakerSlug":"neoz","speakerName":"Neoz","text":"str","emotion":"calm","startSec":0.2,"endSec":5.2,"faceSafeZone":"bottom_safe","pauseBeforeMs":200,"pauseAfterMs":200,"interruptionMode":"none"}],"audioDirection":{"mood":"str","bgmCue":"str","sfxCues":["str"],"ambientCue":"str","nativeAudioEnabled":true},"subtitleDirection":{"position":"bottom_safe","speakerStyled":false,"notes":"Subtitles disabled by default"},"continuityNotes":"str","characterSlugs":["neoz"],"characterAssignments":[{"characterSlug":"neoz","role":"lead","actingNotes":"str","interactionNotes":"str"}],"inputMode":"images|input_reference","storyboards":[{"panelOrder":1,"shotType":"str","framingNotes":"str","actionDescription":"str"}]}]}';
+  'REQUIRED JSON SCHEMA: {"title":"str","synopsis":"str","hook":"str","storyOutline":"str","conflict":"str","plotTwist":"str","climax":"str","ending":"str","researchSources":[{"title":"str","sourceUrl":"https://...","publisher":"str","summary":"str","keyFacts":["str"],"verified":true}],"newCharacters":[],"environments":[{"name":"str","architectureSpec":"str","layoutSpec":"str","propsSpec":"str","lightingSpec":"str","colorPalette":"str","cameraOrientationRules":"str"}],"scenes":[{"sceneNumber":1,"title":"str","durationSeconds":6,"environmentName":"str","promptVisual":"str","cameraDirection":"str","actingDirection":{"expression":"str","posture":"str","pacing":"str"},"dialogueLines":[{"id":"s1_l1","speakerSlug":"neoz","speakerName":"Neoz","text":"str","emotion":"calm","startSec":0.2,"endSec":5.2,"faceSafeZone":"bottom_safe|lower_occupied","pauseBeforeMs":200,"pauseAfterMs":200,"interruptionMode":"none|tight_turn|overlap_interrupt"}],"audioDirection":{"mood":"str","bgmCue":"str","sfxCues":["str"],"ambientCue":"str","nativeAudioEnabled":true},"subtitleDirection":{"position":"bottom_safe|top_safe","speakerStyled":false,"notes":"Subtitles disabled by default"},"continuityNotes":"str","characterSlugs":["neoz"],"characterAssignments":[{"characterSlug":"neoz","role":"lead|supporting|cameo|presenter|narrator","actingNotes":"str","interactionNotes":"str"}],"inputMode":"images|input_reference|text","storyboards":[{"panelOrder":1,"shotType":"str","framingNotes":"str","actionDescription":"str"}]}]}';
 
 const CONCISE_REASONING_JSON_REMINDER =
   "OUTPUT EFFICIENCY RULE: Keep internal chain-of-thought concise and purposeful so output budget is never exhausted, then emit ONLY one complete valid minified JSON object with zero markdown fences or trailing commentary.";
@@ -198,9 +199,141 @@ function boundedAiStringArray(
   maxItems: number
 ) {
   return z.preprocess(
-    (raw) => (Array.isArray(raw) ? raw.slice(0, maxItems) : raw),
+    (raw) =>
+      Array.isArray(raw)
+        ? raw
+            .filter((item) =>
+              typeof item === "string" ? item.trim().length >= itemMinLen : true
+            )
+            .slice(0, maxItems)
+        : raw,
     z.array(boundedAiString(itemMinLen, itemMaxLen)).min(minItems).max(maxItems)
   );
+}
+
+function normalizeBrainToken(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[\s/.-]+/g, "_")
+    .replace(/[^a-z0-9_]/g, "");
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+function normalizeBrainContentType(raw: unknown): "entertainment" | "informational" | unknown {
+  if (typeof raw !== "string") return raw;
+  const tok = normalizeBrainToken(raw);
+  if (!tok) return raw;
+  if (tok === "informational" || tok.includes("inform") || tok.includes("educat") || tok.includes("docu") || tok.includes("explain")) {
+    return "informational";
+  }
+  if (tok === "entertainment" || tok.includes("entertain") || tok.includes("story") || tok.includes("anime") || tok.includes("fiction") || tok.includes("drama") || tok.includes("comedy")) {
+    return "entertainment";
+  }
+  return raw;
+}
+
+function normalizeBrainSection(raw: unknown): "hook" | "main_body" | "closing" | unknown {
+  if (typeof raw !== "string") return raw;
+  const tok = normalizeBrainToken(raw);
+  if (!tok) return "main_body";
+  if (tok === "hook" || tok === "main_body" || tok === "closing") return tok;
+  if (tok.includes("hook") || tok.includes("intro") || tok.includes("open")) return "hook";
+  if (tok.includes("clos") || tok.includes("outro") || tok.includes("end") || tok.includes("conclu") || tok.includes("resolut")) return "closing";
+  return "main_body";
+}
+
+function normalizeCritiqueDurationAssessment(
+  raw: unknown
+): "optimal" | "too_long" | "too_short" | unknown {
+  if (typeof raw !== "string") return raw;
+  const tok = normalizeBrainToken(raw);
+  if (!tok) return "optimal";
+  if (tok === "optimal" || tok === "too_long" || tok === "too_short") return tok;
+  if (tok.includes("long") || tok.includes("over") || tok.includes("exceed")) return "too_long";
+  if (tok.includes("short") || tok.includes("under") || tok.includes("brief")) return "too_short";
+  return "optimal";
+}
+
+function normalizeCritiqueCategory(
+  raw: unknown
+):
+  | "logic"
+  | "accuracy"
+  | "relevance"
+  | "repetition"
+  | "completeness"
+  | "duration"
+  | "naturalness"
+  | unknown {
+  if (typeof raw !== "string") return raw;
+  const tok = normalizeBrainToken(raw);
+  if (!tok) return "naturalness";
+  if (
+    tok === "logic" ||
+    tok === "accuracy" ||
+    tok === "relevance" ||
+    tok === "repetition" ||
+    tok === "completeness" ||
+    tok === "duration" ||
+    tok === "naturalness"
+  ) {
+    return tok;
+  }
+  if (tok.includes("pac") || tok.includes("tim") || tok.includes("dur") || tok.includes("length")) return "duration";
+  if (tok.includes("fact") || tok.includes("accur") || tok.includes("research")) return "accuracy";
+  if (tok.includes("logic") || tok.includes("coher") || tok.includes("contin") || tok.includes("struct")) return "logic";
+  if (tok.includes("repet") || tok.includes("duplic") || tok.includes("redund")) return "repetition";
+  if (tok.includes("complet") || tok.includes("miss")) return "completeness";
+  if (tok.includes("relev") || tok.includes("topic")) return "relevance";
+  return "naturalness";
+}
+
+function normalizeCritiqueSeverity(raw: unknown): "blocking" | "warning" | unknown {
+  if (typeof raw !== "string") return raw;
+  const tok = normalizeBrainToken(raw);
+  if (!tok) return "warning";
+  if (tok === "blocking" || tok === "warning") return tok;
+  if (tok.includes("block") || tok.includes("crit") || tok.includes("err") || tok === "high" || tok === "major") {
+    return "blocking";
+  }
+  return "warning";
+}
+
+function roundedIntInRange(min: number, max: number) {
+  return z.preprocess((raw) => {
+    if (typeof raw === "number" && Number.isFinite(raw)) return Math.round(raw);
+    if (typeof raw === "string" && /^\s*-?\d+(?:\.\d+)?\s*$/.test(raw)) {
+      return Math.round(Number(raw));
+    }
+    return raw;
+  }, z.number().int().min(min).max(max));
+}
+
+function clampedOptionalInt(min: number, max: number) {
+  return z.preprocess((raw) => {
+    if (raw === null || raw === undefined || raw === "") return undefined;
+    if (typeof raw === "number" && Number.isFinite(raw)) {
+      return Math.max(min, Math.min(max, Math.round(raw)));
+    }
+    if (typeof raw === "string" && /^\s*-?\d+(?:\.\d+)?\s*$/.test(raw)) {
+      return Math.max(min, Math.min(max, Math.round(Number(raw))));
+    }
+    return raw;
+  }, z.number().int().min(min).max(max).optional());
+}
+
+function clampedNumber(min: number, max: number) {
+  return z.preprocess((raw) => {
+    if (typeof raw === "number" && Number.isFinite(raw)) {
+      return Math.max(min, Math.min(max, raw));
+    }
+    if (typeof raw === "string" && /^\s*-?\d+(?:\.\d+)?\s*$/.test(raw)) {
+      return Math.max(min, Math.min(max, Number(raw)));
+    }
+    return raw;
+  }, z.number().min(min).max(max));
 }
 
 export const brainUnderstandReasonPlanSchema = z.object({
@@ -208,7 +341,10 @@ export const brainUnderstandReasonPlanSchema = z.object({
     goal: boundedAiString(4, 800),
     topic: boundedAiString(2, 400),
     targetAudience: boundedAiString(3, 500),
-    contentType: z.enum(["entertainment", "informational"]),
+    contentType: z.preprocess(
+      normalizeBrainContentType,
+      z.enum(["entertainment", "informational"])
+    ),
     narrativeTone: boundedAiString(3, 400),
   }),
   researchSeparation: z.object({
@@ -231,9 +367,12 @@ export const brainUnderstandReasonPlanSchema = z.object({
     sceneBlueprints: z
       .array(
         z.object({
-          sceneNumber: z.number().int().min(1).max(120),
-          section: z.enum(["hook", "main_body", "closing"]),
-          allocatedSeconds: z.number().int().min(4).max(12),
+          sceneNumber: roundedIntInRange(1, 120),
+          section: z.preprocess(
+            normalizeBrainSection,
+            z.enum(["hook", "main_body", "closing"])
+          ),
+          allocatedSeconds: roundedIntInRange(4, 12),
           beatObjective: boundedAiString(6, 800),
           keyPointDelivered: boundedAiString(4, 800),
           environmentIdea: boundedAiString(3, 800),
@@ -252,29 +391,69 @@ export const brainScriptDraftSchema = z.object({
   scenes: z
     .array(
       z.object({
-        sceneNumber: z.number().int().min(1).max(120),
+        sceneNumber: roundedIntInRange(1, 120),
         title: boundedAiString(2, 240),
-        section: z.enum(["hook", "main_body", "closing"]),
-        allocatedSeconds: z.number().int().min(4).max(12),
+        section: z.preprocess(
+          normalizeBrainSection,
+          z.enum(["hook", "main_body", "closing"])
+        ),
+        allocatedSeconds: roundedIntInRange(4, 12),
         beatObjective: boundedAiString(6, 800),
-        actionBeatSeconds: z.number().min(0.2).max(10).optional(),
-        dialogueLines: z
-          .array(
-            z.object({
-              id: boundedAiString(1, 64),
-              speakerSlug: boundedAiString(1, 64),
-              speakerName: boundedAiString(1, 100),
-              text: boundedAiString(2, 800),
-              emotion: boundedAiString(1, 80).default("neutral"),
-              pauseBeforeMs: z.number().int().min(0).max(5000).optional(),
-              pauseAfterMs: z.number().int().min(0).max(5000).optional(),
-              interruptionMode: z
-                .enum(["none", "tight_turn", "overlap_interrupt"])
-                .optional(),
-            })
-          )
-          .min(0)
-          .max(12),
+        actionBeatSeconds: z.preprocess(
+          (raw) =>
+            raw === null || raw === undefined
+              ? undefined
+              : typeof raw === "number" && Number.isFinite(raw)
+                ? Math.max(0.2, Math.min(10, raw))
+                : raw,
+          z.number().min(0.2).max(10).optional()
+        ),
+        dialogueLines: z.preprocess(
+          (raw) =>
+            Array.isArray(raw)
+              ? raw
+                  .filter(
+                    (item) =>
+                      !(
+                        item &&
+                        typeof item === "object" &&
+                        typeof (item as Record<string, unknown>).text === "string" &&
+                        String((item as Record<string, unknown>).text).trim().length === 0
+                      )
+                  )
+                  .slice(0, 12)
+              : raw,
+          z
+            .array(
+              z.object({
+                id: z.preprocess(
+                  (raw) =>
+                    typeof raw === "number" && Number.isFinite(raw) ? String(raw) : raw,
+                  boundedAiString(1, 64)
+                ),
+                speakerSlug: boundedAiString(1, 64),
+                speakerName: boundedAiString(1, 100),
+                text: boundedAiString(2, 800),
+                emotion: z.preprocess(
+                  (raw) =>
+                    raw === null ||
+                    raw === undefined ||
+                    (typeof raw === "string" && raw.trim() === "")
+                      ? "neutral"
+                      : raw,
+                  boundedAiString(1, 80).default("neutral")
+                ),
+                pauseBeforeMs: clampedOptionalInt(0, 5000),
+                pauseAfterMs: clampedOptionalInt(0, 5000),
+                interruptionMode: z.preprocess(
+                  normalizeAiInterruptionMode,
+                  z.enum(["none", "tight_turn", "overlap_interrupt"]).optional()
+                ),
+              })
+            )
+            .min(0)
+            .max(12)
+        ),
       })
     )
     .min(1)
@@ -284,28 +463,37 @@ export const brainScriptDraftSchema = z.object({
 export type BrainScriptDraft = z.infer<typeof brainScriptDraftSchema>;
 
 export const brainSelfCritiqueSchema = z.object({
-  logicScore: z.number().min(0).max(100),
-  accuracyScore: z.number().min(0).max(100),
-  relevanceScore: z.number().min(0).max(100),
-  naturalnessScore: z.number().min(0).max(100),
+  logicScore: clampedNumber(0, 100),
+  accuracyScore: clampedNumber(0, 100),
+  relevanceScore: clampedNumber(0, 100),
+  naturalnessScore: clampedNumber(0, 100),
   isApproved: z.boolean(),
-  durationAssessment: z.enum(["optimal", "too_long", "too_short"]),
+  durationAssessment: z.preprocess(
+    normalizeCritiqueDurationAssessment,
+    z.enum(["optimal", "too_long", "too_short"])
+  ),
   issuesFound: z
     .preprocess(
       (raw) => (Array.isArray(raw) ? raw.slice(0, 24) : raw),
       z.array(
         z.object({
-          category: z.enum([
-            "logic",
-            "accuracy",
-            "relevance",
-            "repetition",
-            "completeness",
-            "duration",
-            "naturalness",
-          ]),
-          severity: z.enum(["blocking", "warning"]),
-          sceneNumber: z.number().int().min(1).max(120).optional(),
+          category: z.preprocess(
+            normalizeCritiqueCategory,
+            z.enum([
+              "logic",
+              "accuracy",
+              "relevance",
+              "repetition",
+              "completeness",
+              "duration",
+              "naturalness",
+            ])
+          ),
+          severity: z.preprocess(
+            normalizeCritiqueSeverity,
+            z.enum(["blocking", "warning"])
+          ),
+          sceneNumber: clampedOptionalInt(1, 120),
           description: boundedAiString(4, 800),
           fixInstruction: boundedAiString(4, 800),
         })

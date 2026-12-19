@@ -473,61 +473,313 @@ function aiOptionalBoundedString(maxLen: number) {
   );
 }
 
+function normalizeToken(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[\s/.-]+/g, "_")
+    .replace(/[^a-z0-9_]/g, "");
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+/**
+ * Maps valid AI-emitted scene character role synonyms (e.g. `listener`, `reactor`,
+ * `co-host`, `partner`, `speaker`, `host`) onto the canonical 5-value enum
+ * (`lead` | `supporting` | `cameo` | `presenter` | `narrator`) without discarding
+ * valid paid DeepSeek storyboards. Rejects non-string types cleanly.
+ */
+export function normalizeAiSceneCharacterRole(
+  raw: unknown
+): "lead" | "supporting" | "cameo" | "presenter" | "narrator" | unknown {
+  if (raw === null || raw === undefined) return "supporting";
+  if (typeof raw !== "string") return raw;
+  const tok = normalizeToken(raw);
+  if (!tok) return "supporting";
+
+  if (
+    tok === "lead" ||
+    tok === "supporting" ||
+    tok === "cameo" ||
+    tok === "presenter" ||
+    tok === "narrator"
+  ) {
+    return tok;
+  }
+  if (
+    tok.includes("narrat") ||
+    tok === "vo" ||
+    tok.includes("voiceover") ||
+    tok.includes("voice_over") ||
+    tok.includes("storyteller")
+  ) {
+    return "narrator";
+  }
+  if (
+    tok.includes("present") ||
+    tok === "host" ||
+    tok.includes("co_host") ||
+    tok === "cohost" ||
+    tok === "anchor" ||
+    tok === "mc"
+  ) {
+    return "presenter";
+  }
+  if (
+    tok === "cameo" ||
+    tok.includes("background") ||
+    tok.includes("extra") ||
+    tok.includes("minor") ||
+    tok.includes("guest") ||
+    tok.includes("passerby") ||
+    tok.includes("brief")
+  ) {
+    return "cameo";
+  }
+  if (
+    tok === "protagonist" ||
+    tok === "main" ||
+    tok === "primary" ||
+    tok === "hero" ||
+    tok === "utama" ||
+    tok === "featured" ||
+    tok === "speaker" ||
+    tok === "primary_speaker" ||
+    tok === "active_speaker" ||
+    tok === "lead_speaker"
+  ) {
+    return "lead";
+  }
+  // Listener / reactor / partner / companion / secondary / co-lead / other descriptive roles
+  return "supporting";
+}
+
+export function normalizeAiNewCharacterRole(
+  raw: unknown
+): "protagonist" | "supporting" | "antagonist" | "narrator" | unknown {
+  if (raw === null || raw === undefined) return "supporting";
+  if (typeof raw !== "string") return raw;
+  const tok = normalizeToken(raw);
+  if (!tok) return "supporting";
+  if (
+    tok === "protagonist" ||
+    tok === "supporting" ||
+    tok === "antagonist" ||
+    tok === "narrator"
+  ) {
+    return tok;
+  }
+  if (tok.includes("antagon") || tok.includes("villain") || tok.includes("rival") || tok.includes("enemy")) {
+    return "antagonist";
+  }
+  if (tok.includes("narrat") || tok === "vo" || tok.includes("voiceover")) {
+    return "narrator";
+  }
+  if (tok === "lead" || tok === "main" || tok === "hero" || tok === "utama") {
+    return "protagonist";
+  }
+  return "supporting";
+}
+
+export function normalizeAiInterruptionMode(
+  raw: unknown
+): "none" | "tight_turn" | "overlap_interrupt" | undefined | unknown {
+  if (raw === null || raw === undefined) return undefined;
+  if (typeof raw !== "string") return raw;
+  const tok = normalizeToken(raw);
+  if (!tok) return "none";
+  if (tok === "none" || tok === "tight_turn" || tok === "overlap_interrupt") {
+    return tok;
+  }
+  if (tok.includes("overlap") || tok.includes("interrupt") || tok.includes("cut_in") || tok.includes("crosstalk")) {
+    return "overlap_interrupt";
+  }
+  if (tok.includes("tight") || tok.includes("quick") || tok.includes("fast") || tok.includes("snappy") || tok.includes("rapid")) {
+    return "tight_turn";
+  }
+  return "none";
+}
+
+export function normalizeAiFaceSafeZone(
+  raw: unknown
+): "bottom_safe" | "lower_occupied" | unknown {
+  if (raw === null || raw === undefined) return "bottom_safe";
+  if (typeof raw !== "string") return raw;
+  const tok = normalizeToken(raw);
+  if (!tok) return "bottom_safe";
+  if (tok === "bottom_safe" || tok === "lower_occupied") return tok;
+  if (tok.includes("occupied") || tok.includes("lower") || tok.includes("top") || tok.includes("upper")) {
+    return "lower_occupied";
+  }
+  return "bottom_safe";
+}
+
+export function normalizeAiSubtitlePosition(
+  raw: unknown
+): "bottom_safe" | "top_safe" | unknown {
+  if (raw === null || raw === undefined) return "bottom_safe";
+  if (typeof raw !== "string") return raw;
+  const tok = normalizeToken(raw);
+  if (!tok) return "bottom_safe";
+  if (tok === "bottom_safe" || tok === "top_safe") return tok;
+  if (tok.includes("top") || tok.includes("upper")) return "top_safe";
+  return "bottom_safe";
+}
+
+export function normalizeAiInputMode(
+  raw: unknown
+): "images" | "input_reference" | "text" | unknown {
+  if (raw === null || raw === undefined) return "images";
+  if (typeof raw !== "string") return raw;
+  const tok = normalizeToken(raw);
+  if (!tok) return "images";
+  if (tok === "images" || tok === "input_reference" || tok === "text") return tok;
+  if (
+    tok.includes("input_reference") ||
+    tok.includes("last_frame") ||
+    tok.includes("i2v") ||
+    tok.includes("continuation") ||
+    tok === "reference"
+  ) {
+    return "input_reference";
+  }
+  if (tok === "text_only" || tok === "t2v" || tok.includes("text_to_video")) {
+    return "text";
+  }
+  return "images";
+}
+
+function aiRoundedIntInRange(min: number, max: number) {
+  return z.preprocess((raw) => {
+    if (typeof raw === "number" && Number.isFinite(raw)) {
+      const rounded = Math.round(raw);
+      return rounded;
+    }
+    if (typeof raw === "string" && /^\s*-?\d+(?:\.\d+)?\s*$/.test(raw)) {
+      return Math.round(Number(raw));
+    }
+    return raw;
+  }, z.number().int().min(min).max(max));
+}
+
+function aiClampedOptionalInt(min: number, max: number) {
+  return z.preprocess((raw) => {
+    if (raw === null || raw === undefined || raw === "") return undefined;
+    if (typeof raw === "number" && Number.isFinite(raw)) {
+      return Math.max(min, Math.min(max, Math.round(raw)));
+    }
+    if (typeof raw === "string" && /^\s*-?\d+(?:\.\d+)?\s*$/.test(raw)) {
+      return Math.max(min, Math.min(max, Math.round(Number(raw))));
+    }
+    return raw;
+  }, z.number().int().min(min).max(max).optional());
+}
+
+function aiClampedNumber(min: number, max: number) {
+  return z.preprocess((raw) => {
+    if (typeof raw === "number" && Number.isFinite(raw)) {
+      return Math.max(min, Math.min(max, raw));
+    }
+    if (typeof raw === "string" && /^\s*-?\d+(?:\.\d+)?\s*$/.test(raw)) {
+      return Math.max(min, Math.min(max, Number(raw)));
+    }
+    return raw;
+  }, z.number().min(min).max(max));
+}
+
+function aiNormalizedSlug(minLen: number, maxLen: number) {
+  return z.preprocess(
+    (raw) =>
+      typeof raw === "string"
+        ? raw
+            .trim()
+            .toLowerCase()
+            .replace(/\s+/g, "_")
+            .replace(/[^a-z0-9_-]/g, "")
+            .slice(0, maxLen)
+        : raw,
+    z
+      .string()
+      .min(minLen)
+      .max(maxLen)
+      .regex(/^[a-z0-9_-]+$/i, "Slug karakter hanya boleh huruf, angka, _ atau -")
+  );
+}
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /**
  * Strictly validated Zod schema for Stage 2 DeepSeek V4.1 Flash structured JSON output.
  * Enforces 4–12s dual-provider scene duration compatibility and canonical storyboard shape,
- * while applying word-safe bounds to rich descriptive anime text fields so valid paid model
- * prose is never discarded solely for verbosity.
+ * while applying word-safe bounds and canonical enum alias normalization so valid paid model
+ * responses are never discarded for benign wording synonyms.
  */
 export const structuredStoryboardPanelSchema = z.object({
-  panelOrder: z.number().int().min(1).max(12),
+  panelOrder: aiRoundedIntInRange(1, 12),
   shotType: aiBoundedString(2, 160),
   framingNotes: aiBoundedString(2, 800),
   actionDescription: aiBoundedString(4, 1200),
 });
 
 export const structuredDialogueLineSchema = z.object({
-  id: aiBoundedString(1, 64),
+  id: z.preprocess(
+    (raw) => (typeof raw === "number" && Number.isFinite(raw) ? String(raw) : raw),
+    aiBoundedString(1, 64)
+  ),
   speakerSlug: aiBoundedString(1, 64),
   speakerName: aiBoundedString(1, 100),
   text: aiBoundedString(1, 1000),
-  startSec: z.number().min(0).max(15),
-  endSec: z.number().min(0.2).max(15),
-  emotion: aiOptionalBoundedString(100).default("neutral"),
-  pauseBeforeMs: z.number().int().min(0).max(5000).optional(),
-  pauseAfterMs: z.number().int().min(0).max(5000).optional(),
-  interruptionMode: z
-    .enum(["none", "tight_turn", "overlap_interrupt"])
-    .optional(),
+  startSec: aiClampedNumber(0, 15),
+  endSec: aiClampedNumber(0.2, 15),
+  emotion: z.preprocess(
+    (raw) =>
+      raw === null || raw === undefined || (typeof raw === "string" && raw.trim() === "")
+        ? "neutral"
+        : raw,
+    aiOptionalBoundedString(100).default("neutral")
+  ),
+  pauseBeforeMs: aiClampedOptionalInt(0, 5000),
+  pauseAfterMs: aiClampedOptionalInt(0, 5000),
+  interruptionMode: z.preprocess(
+    normalizeAiInterruptionMode,
+    z.enum(["none", "tight_turn", "overlap_interrupt"]).optional()
+  ),
   emotionNormalizationWarning: aiOptionalBoundedString(600).optional(),
-  faceSafeZone: z
-    .enum(["bottom_safe", "lower_occupied"])
-    .optional()
-    .default("bottom_safe"),
+  faceSafeZone: z.preprocess(
+    normalizeAiFaceSafeZone,
+    z.enum(["bottom_safe", "lower_occupied"]).optional().default("bottom_safe")
+  ),
 });
 
 const aiSceneCharacterAssignmentSchema = z.object({
-  characterSlug: z
-    .string()
-    .trim()
-    .min(1)
-    .max(60)
-    .regex(/^[a-z0-9_-]+$/i, "Slug karakter hanya boleh huruf, angka, _ atau -"),
-  characterId: z.string().uuid().nullable().optional(),
-  role: z
-    .enum(["lead", "supporting", "cameo", "presenter", "narrator"])
-    .optional()
-    .default("supporting"),
+  characterSlug: aiNormalizedSlug(1, 60),
+  characterId: z.preprocess(
+    (raw) => (typeof raw === "string" && UUID_REGEX.test(raw.trim()) ? raw.trim() : null),
+    z.string().uuid().nullable().optional()
+  ),
+  role: z.preprocess(
+    normalizeAiSceneCharacterRole,
+    z
+      .enum(["lead", "supporting", "cameo", "presenter", "narrator"])
+      .optional()
+      .default("supporting")
+  ),
   actingNotes: aiOptionalBoundedString(800).default(""),
   interactionNotes: aiOptionalBoundedString(800).default(""),
-  voiceProfileId: z.string().trim().max(120).nullable().optional(),
-  referencePath: z.string().trim().max(400).nullable().optional(),
+  voiceProfileId: z.preprocess(
+    (raw) => (typeof raw === "string" && raw.trim().length > 0 ? raw.trim().slice(0, 120) : null),
+    z.string().trim().max(120).nullable().optional()
+  ),
+  referencePath: z.preprocess(
+    (raw) => (typeof raw === "string" && raw.trim().length > 0 ? raw.trim().slice(0, 400) : null),
+    z.string().trim().max(400).nullable().optional()
+  ),
 });
 
 export const structuredSceneSchema = z.object({
-  sceneNumber: z.number().int().min(1).max(200),
+  sceneNumber: aiRoundedIntInRange(1, 200),
   title: aiBoundedString(2, 240),
-  durationSeconds: z.number().int().min(4).max(12),
+  durationSeconds: aiRoundedIntInRange(4, 12),
   environmentName: aiBoundedString(2, 200),
   promptVisual: aiBoundedString(10, 4000),
   cameraDirection: aiBoundedString(3, 1000),
@@ -536,7 +788,23 @@ export const structuredSceneSchema = z.object({
     posture: aiBoundedString(2, 600),
     pacing: aiBoundedString(2, 400),
   }),
-  dialogueLines: z.array(structuredDialogueLineSchema).max(15),
+  dialogueLines: z.preprocess(
+    (raw) =>
+      Array.isArray(raw)
+        ? raw
+            .filter(
+              (item) =>
+                !(
+                  item &&
+                  typeof item === "object" &&
+                  typeof (item as Record<string, unknown>).text === "string" &&
+                  String((item as Record<string, unknown>).text).trim().length === 0
+                )
+            )
+            .slice(0, 15)
+        : raw,
+    z.array(structuredDialogueLineSchema).max(15)
+  ),
   audioDirection: z.object({
     mood: aiBoundedString(2, 200),
     bgmCue: aiOptionalBoundedString(600).default(""),
@@ -550,7 +818,10 @@ export const structuredSceneSchema = z.object({
     nativeAudioEnabled: z.boolean().default(true),
   }),
   subtitleDirection: z.object({
-    position: z.enum(["bottom_safe", "top_safe"]).default("bottom_safe"),
+    position: z.preprocess(
+      normalizeAiSubtitlePosition,
+      z.enum(["bottom_safe", "top_safe"]).default("bottom_safe")
+    ),
     speakerStyled: z.boolean().default(true),
     notes: aiOptionalBoundedString(500).default(""),
   }),
@@ -561,7 +832,10 @@ export const structuredSceneSchema = z.object({
     .max(12)
     .optional()
     .default([]),
-  inputMode: z.enum(["images", "input_reference", "text"]).default("images"),
+  inputMode: z.preprocess(
+    normalizeAiInputMode,
+    z.enum(["images", "input_reference", "text"]).default("images")
+  ),
   storyboards: z
     .preprocess(
       (raw) => (Array.isArray(raw) ? raw.slice(0, 10) : raw),
@@ -570,14 +844,12 @@ export const structuredSceneSchema = z.object({
 });
 
 export const structuredCharacterSpecSchema = z.object({
-  slug: z
-    .string()
-    .trim()
-    .min(2)
-    .max(50)
-    .regex(/^[a-z0-9_-]+$/i),
+  slug: aiNormalizedSlug(2, 50),
   name: aiBoundedString(2, 100),
-  role: z.enum(["protagonist", "supporting", "antagonist", "narrator"]),
+  role: z.preprocess(
+    normalizeAiNewCharacterRole,
+    z.enum(["protagonist", "supporting", "antagonist", "narrator"])
+  ),
   description: aiBoundedString(5, 1200),
   faceSpec: aiBoundedString(3, 800),
   hairSpec: aiBoundedString(3, 800),
@@ -586,11 +858,17 @@ export const structuredCharacterSpecSchema = z.object({
   outfitSpec: aiBoundedString(3, 800),
   accessoriesSpec: aiOptionalBoundedString(600).default("Minimal"),
   personalitySpec: aiBoundedString(3, 1000),
-  accentColor: z
-    .string()
-    .trim()
-    .regex(/^#[0-9A-Fa-f]{6}$/)
-    .default("#38BDF8"),
+  accentColor: z.preprocess(
+    (raw) =>
+      typeof raw === "string" && /^#[0-9A-Fa-f]{6}$/.test(raw.trim())
+        ? raw.trim()
+        : "#38BDF8",
+    z
+      .string()
+      .trim()
+      .regex(/^#[0-9A-Fa-f]{6}$/)
+      .default("#38BDF8")
+  ),
 });
 
 export const structuredEnvironmentSpecSchema = z.object({
@@ -628,7 +906,20 @@ export const structuredStoryOutputSchema = z.object({
   ending: aiBoundedString(5, 2000),
   researchSources: z
     .preprocess(
-      (raw) => (Array.isArray(raw) ? raw.slice(0, 25) : raw),
+      (raw) =>
+        Array.isArray(raw)
+          ? raw
+              .filter(
+                (item) =>
+                  item &&
+                  typeof item === "object" &&
+                  typeof (item as Record<string, unknown>).sourceUrl === "string" &&
+                  /^https?:\/\/\S+/i.test(
+                    String((item as Record<string, unknown>).sourceUrl).trim()
+                  )
+              )
+              .slice(0, 25)
+          : raw,
       z.array(structuredResearchSourceSchema).max(25)
     )
     .default([]),

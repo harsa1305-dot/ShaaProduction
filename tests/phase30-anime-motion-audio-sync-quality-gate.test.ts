@@ -6,6 +6,17 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
 import {
+  brainScriptDraftSchema,
+  brainSelfCritiqueSchema,
+  brainUnderstandReasonPlanSchema,
+} from "@/lib/brain/deepseek-ai-brain";
+import {
+  normalizeAiInterruptionMode,
+  normalizeAiSceneCharacterRole,
+  sceneCharacterAssignmentSchema,
+  structuredStoryOutputSchema,
+} from "@/lib/creative/types";
+import {
   buildEpisodeMotionPlan,
   classifyClipMotionCadence,
   DEFAULT_ANIME_MOTION_CONFIG,
@@ -597,4 +608,262 @@ describe("Phase 30 — Anime Animation Quality, 24 FPS Default, Silence Gap Anal
       await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
     }
   }, 60_000);
+
+  it("7. normalizes DeepSeek AI enum synonyms (listener/reactor/co-host/etc.) cleanly while keeping strict validation for bad durations & API inputs", () => {
+    // Reproduces exact reported failure: DeepSeek emitting "listener", "reactor", "co-host", "partner", "speaker"
+    expect(normalizeAiSceneCharacterRole("listener")).toBe("supporting");
+    expect(normalizeAiSceneCharacterRole("active_listener")).toBe("supporting");
+    expect(normalizeAiSceneCharacterRole("reactor")).toBe("supporting");
+    expect(normalizeAiSceneCharacterRole("partner")).toBe("supporting");
+    expect(normalizeAiSceneCharacterRole("co-host")).toBe("presenter");
+    expect(normalizeAiSceneCharacterRole("primary_speaker")).toBe("lead");
+    expect(normalizeAiSceneCharacterRole("voiceover")).toBe("narrator");
+    expect(normalizeAiSceneCharacterRole("extra")).toBe("cameo");
+    expect(normalizeAiInterruptionMode("overlap")).toBe("overlap_interrupt");
+    expect(normalizeAiInterruptionMode("quick_turn")).toBe("tight_turn");
+    expect(normalizeAiInterruptionMode("normal")).toBe("none");
+
+    // Full storyboard payload matching the real DeepSeek Stage 8 response pattern
+    const parsedStory = structuredStoryOutputSchema.parse({
+      title: "Misteri Puncak Olympus",
+      synopsis: "Vara, Neoz, dan Yuji menelusuri jejak mitologi Yunani di reruntuhan batu kuno.",
+      hook: "Angin pegunungan menyapu pilar marmer tinggi di balik awan.",
+      storyOutline: "Pengenalan mitologi Yunani, peran dewa Olympus, dan maknanya bagi sejarah.",
+      conflict: "Banyak versi legenda saling bertolak belakang antara mitos dan fakta arkeologi.",
+      plotTwist: "Kuil tertua ternyata dibangun jauh sebelum kisah epik ditulis.",
+      climax: "Cahaya senja membelah awan di puncak batu kuno.",
+      ending: "Ketiganya merangkum warisan sejarah Yunani Kuno dengan jernih.",
+      researchSources: [
+        {
+          title: "Invalid Local Citation",
+          sourceUrl: "not-a-valid-url",
+          summary: "Should be filtered cleanly without failing storyboard parse.",
+        },
+        {
+          title: "Mount Olympus Archaeology",
+          sourceUrl: "https://example.org/olympus",
+          summary: "Overview of ancient Greek archaeological findings.",
+          keyFacts: ["Gunung Olympus adalah puncak tertinggi di Yunani."],
+          verified: true,
+        },
+      ],
+      newCharacters: [
+        {
+          slug: "Greek Guide",
+          name: "Pemandu Lokal",
+          role: "npc_mentor",
+          description: "Pemandu sejarah ramah di lereng Olympus.",
+          faceSpec: "Wajah tegas ramah dengan garis senyum.",
+          hairSpec: "Rambut cokelat tua bergelombang pendek.",
+          eyeSpec: "Mata cokelat hangat.",
+          bodyProportions: "Proporsi anime dewasa standar.",
+          outfitSpec: "Rompi lapangan krem dan kemeja linen.",
+          personalitySpec: "Tenang dan berpengetahuan luas.",
+          accentColor: "amber",
+        },
+      ],
+      environments: [
+        {
+          name: "Teras Pilar Olympus",
+          architectureSpec: "Pilar marmer klasik retak di tepi tebing berkabut.",
+          layoutSpec: "Jalan batu terbuka menghadap jurang awan.",
+          lightingSpec: "Cahaya sore dramatis dengan rim light emas.",
+          colorPalette: "Emas senja, batu abu hangat, langit biru tua.",
+        },
+      ],
+      scenes: [
+        {
+          sceneNumber: 1,
+          title: "Pembuka di Tebing Awan",
+          durationSeconds: 6.4,
+          environmentName: "Teras Pilar Olympus",
+          promptVisual:
+            "Vara melangkah ke tepi teras batu dan menoleh pada Neoz sambil angin menggerakkan rambutnya.",
+          cameraDirection: "Over-the-shoulder push in",
+          actingDirection: {
+            expression: "Antusias lalu serius",
+            posture: "Condong ke depan sambil menunjuk puncak",
+            pacing: "Natural 24 FPS",
+          },
+          dialogueLines: [
+            {
+              id: 1,
+              speakerSlug: "vara",
+              speakerName: "Vara",
+              text: "Di balik awan ini, kisah para dewa Olympus dimulai.",
+              startSec: 0.2,
+              endSec: 5.2,
+              emotion: "",
+              pauseBeforeMs: 150.4,
+              pauseAfterMs: 300.2,
+              interruptionMode: "quick",
+              faceSafeZone: "bottom",
+            },
+            {
+              id: "empty_silent",
+              speakerSlug: "neoz",
+              speakerName: "Neoz",
+              text: "   ",
+              startSec: 5.2,
+              endSec: 5.8,
+            },
+          ],
+          audioDirection: {
+            mood: "epic",
+            bgmCue: "dramatic strings",
+            sfxCues: ["mountain wind"],
+            ambientCue: "high altitude breeze",
+            nativeAudioEnabled: false,
+          },
+          subtitleDirection: {
+            position: "upper",
+            speakerStyled: false,
+            notes: "Subtitles disabled by default",
+          },
+          continuityNotes: "Jaga arah cahaya matahari sore.",
+          characterSlugs: ["vara", "neoz"],
+          characterAssignments: [
+            {
+              characterSlug: "Vara",
+              characterId: "vara",
+              role: "primary_speaker",
+              actingNotes: "Berbicara hangat sambil menunjuk ke langit",
+              interactionNotes: "Menatap Neoz",
+            },
+            {
+              characterSlug: "Neoz",
+              characterId: "not-a-uuid",
+              role: "listener",
+              actingNotes: "Mengangguk tipis dengan tatapan tajam",
+              interactionNotes: "Merespons ucapan Vara secara platonik",
+            },
+          ],
+          inputMode: "last_frame_i2v",
+          storyboards: [
+            {
+              panelOrder: 1,
+              shotType: "Over-the-shoulder",
+              framingNotes: "Vara di kiri tengah, bahu Neoz di foreground kanan",
+              actionDescription: "Vara berbalik dan menunjuk puncak gunung saat Neoz mengangguk.",
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(parsedStory.scenes[0]?.durationSeconds).toBe(6);
+    expect(parsedStory.scenes[0]?.characterAssignments[0]?.role).toBe("lead");
+    expect(parsedStory.scenes[0]?.characterAssignments[1]?.role).toBe("supporting");
+    expect(parsedStory.scenes[0]?.characterAssignments[1]?.characterId).toBeNull();
+    expect(parsedStory.scenes[0]?.dialogueLines).toHaveLength(1);
+    expect(parsedStory.scenes[0]?.dialogueLines[0]?.interruptionMode).toBe("tight_turn");
+    expect(parsedStory.scenes[0]?.dialogueLines[0]?.emotion).toBe("neutral");
+    expect(parsedStory.scenes[0]?.inputMode).toBe("input_reference");
+    expect(parsedStory.scenes[0]?.subtitleDirection.position).toBe("top_safe");
+    expect(parsedStory.newCharacters[0]?.role).toBe("supporting");
+    expect(parsedStory.newCharacters[0]?.accentColor).toBe("#38BDF8");
+    expect(parsedStory.researchSources).toHaveLength(1);
+
+    // Intermediate AI Brain schemas normalize benign synonyms cleanly too
+    const parsedPlan = brainUnderstandReasonPlanSchema.parse({
+      understanding: {
+        goal: "Menjelaskan mitologi Yunani secara dramatis",
+        topic: "Mitologi Yunani",
+        targetAudience: "Penonton YouTube & TikTok umum",
+        contentType: "documentary",
+        narrativeTone: "Dramatis dan informatif",
+      },
+      researchSeparation: {
+        researchNeeded: true,
+        verifiedFacts: ["Olympus terletak di Yunani utara.", ""],
+        assumptions: [""],
+        unverifiedPoints: [],
+      },
+      reasoning: {
+        coreThesis: "Mitologi Yunani membentuk fondasi budaya Barat modern.",
+        keyTakeaways: ["Mengenal dewa utama Olympus"],
+        causalChain: ["Tradisi lisan melahirkan epos Yunani"],
+        deliveryOrder: ["Hook", "Inti", "Penutup"],
+        conclusionSummary: "Kisah Olympus terus relevan hingga kini.",
+      },
+      narrativePlan: {
+        hookSummary: "Membuka di puncak gunung berkabut.",
+        bodyChapters: ["Asal-usul 12 Dewa Olympus"],
+        closingSummary: "Merangkum pengaruhnya di era modern.",
+        sceneBlueprints: [
+          {
+            sceneNumber: 1,
+            section: "intro",
+            allocatedSeconds: 6,
+            beatObjective: "Menarik perhatian penonton seketika.",
+            keyPointDelivered: "Pengantar puncak Olympus.",
+            environmentIdea: "Teras batu marmer di balik awan senja.",
+          },
+        ],
+      },
+    });
+    expect(parsedPlan.understanding.contentType).toBe("informational");
+    expect(parsedPlan.narrativePlan.sceneBlueprints[0]?.section).toBe("hook");
+    expect(parsedPlan.researchSeparation.verifiedFacts).toHaveLength(1);
+
+    const parsedDraft = brainScriptDraftSchema.parse({
+      scenes: [
+        {
+          sceneNumber: 1,
+          title: "Pembuka",
+          section: "opening",
+          allocatedSeconds: 6,
+          beatObjective: "Memperkenalkan latar Olympus.",
+          dialogueLines: [
+            {
+              id: 1,
+              speakerSlug: "vara",
+              speakerName: "Vara",
+              text: "Tahukah kamu kisah puncak ini?",
+              emotion: "",
+              interruptionMode: "overlap",
+            },
+          ],
+        },
+      ],
+    });
+    expect(parsedDraft.scenes[0]?.section).toBe("hook");
+    expect(parsedDraft.scenes[0]?.dialogueLines[0]?.interruptionMode).toBe("overlap_interrupt");
+
+    const parsedCritique = brainSelfCritiqueSchema.parse({
+      logicScore: 90,
+      accuracyScore: 92,
+      relevanceScore: 95,
+      naturalnessScore: 88,
+      isApproved: true,
+      durationAssessment: "good",
+      issuesFound: [
+        {
+          category: "pacing",
+          severity: "minor",
+          sceneNumber: 1,
+          description: "Sedikit terlalu cepat di awal kalimat.",
+          fixInstruction: "Tambahkan jeda napas tipis sebelum baris kedua.",
+        },
+      ],
+      summary: "Naskah sudah solid dan natural.",
+    });
+    expect(parsedCritique.durationAssessment).toBe("optimal");
+    expect(parsedCritique.issuesFound[0]?.category).toBe("duration");
+    expect(parsedCritique.issuesFound[0]?.severity).toBe("warning");
+
+    // Strict invariants remain ENFORCED: out-of-range duration (>12s) and direct API input invalid role still fail!
+    expect(
+      structuredStoryOutputSchema.safeParse({
+        ...parsedStory,
+        scenes: [{ ...parsedStory.scenes[0], durationSeconds: 25 }],
+      }).success
+    ).toBe(false);
+    expect(
+      sceneCharacterAssignmentSchema.safeParse({
+        characterSlug: "neoz",
+        role: "listener",
+      }).success
+    ).toBe(false);
+  });
 });
